@@ -1,5 +1,12 @@
 [workspace]
-members = ["badfs-server", "badfs-client", "badfs-intercept", "badfs-common", "badfs-fuzz"]
+members = [
+    "badfs-server",
+    "badfs-client",
+    "badfs-intercept",
+    "badfs-common",
+    "badfs-fuzz",
+    "badfs-bench",
+]
 resolver = "2"
 [profile.release]
 debug = true
