@@ -1,7 +1,5 @@
-mod rdma;
 mod rpc;
 
-use once_cell::sync::Lazy;
 use tarpc::server;
 use tarpc::server::Channel;
 use tokio_serde::formats::Bincode;
@@ -13,7 +11,7 @@ use rpc::*;
 pub async fn start_server(server_address: &str) {
     env_logger::init();
 
-    let rpc_handler = BadfsServer::new(&rdma::CONTEXT, &rdma::PD, &rdma::CQ);
+    let rpc_handler = BadfsServer::new();
     let listener = tokio::net::TcpListener::bind(server_address).await.unwrap();
     loop {
         let (stream, _) = listener.accept().await.unwrap();

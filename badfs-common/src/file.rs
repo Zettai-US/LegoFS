@@ -165,13 +165,13 @@ impl DirEntries {
             offset: 0,
         }
     }
-    pub fn iter(&mut self) -> DirEntriesIterator {
+    pub fn iter(&mut self) -> DirEntriesIterator<'_> {
         DirEntriesIterator {
             buf: &*self.buf,
             offset: &mut self.offset,
         }
     }
-    pub unsafe fn iter_at(&mut self, offset: usize) -> DirEntriesIterator {
+    pub unsafe fn iter_at(&mut self, offset: usize) -> DirEntriesIterator<'_> {
         self.offset = offset;
         DirEntriesIterator {
             buf: &self.buf[offset..],

@@ -116,7 +116,7 @@ impl MetadataStorage for DashMapMetadataStorage<RWLockMetadataWrapper> {
     }
 
     fn inner_remove(&self, key: &str) -> () {
-        self.metadata_storage.remove(key.into());
+        self.metadata_storage.remove(key);
     }
 
     fn inner_dirent_create(&self, parent_path: &str, dirent_filename: &str, filetype: FileType) {
@@ -147,7 +147,7 @@ impl MetadataStorage for DashMapMetadataStorage<RWLockMetadataWrapper> {
         if let Some(result) = result {
             let result = result.value();
             result.access_dirent_mut(|set| {
-                set.remove(dirent_filename.into());
+                set.remove(dirent_filename);
             })
         }
     }

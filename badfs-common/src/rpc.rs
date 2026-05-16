@@ -1,5 +1,5 @@
+use crate::fabric::{FabricBlockHandle, FabricEndpoint, FabricSession};
 use crate::metadata::metadata::Metadata;
-use ibverbs::{QueuePairEndpoint, RemoteKey, RemoteMemoryBlockAddress};
 use serde::{Deserialize, Serialize};
 
 pub enum RPCError {
@@ -50,19 +50,17 @@ pub trait BadfsService {
     async fn read_metadata(path: String) -> Option<Metadata>;
     async fn update_file_metadata_size(path: String, new_file_size: usize) -> ();
     async fn remove_metadata(path: String) -> ();
-    // rdma handshake
-    async fn handshake(endpoint: QueuePairEndpoint) -> (usize, QueuePairEndpoint);
+    async fn connect_fabric(endpoint: FabricEndpoint) -> FabricSession;
     // actual size that we can write
     async fn read_file_block(
         path: String,
         offset: usize,
         length: usize,
-    ) -> (usize, Vec<(RemoteKey, RemoteMemoryBlockAddress)>);
-    async fn write_file_block(
-        path: String,
-        offset: usize,
-        length: usize,
-    ) -> Vec<(RemoteKey, RemoteMemoryBlockAddress)>;
+    ) -> (usize, Vec<FabricBlockHandle>);
+    async fn write_file_block(path: String, offset: usize, length: usize)
+        -> Vec<FabricBlockHandle>;
+    async fn read_fabric_block(handle: FabricBlockHandle, offset: usize, length: usize) -> Blob;
+    async fn write_fabric_block(handle: FabricBlockHandle, offset: usize, data: Blob) -> usize;
     async fn remove_file_block(path: String) -> ();
     async fn read_dirents(father_path: String) -> Blob;
 }
