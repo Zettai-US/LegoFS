@@ -27,11 +27,28 @@ pub struct BadfsConfig {
 
 impl BadfsConfig {
     fn new() -> Self {
+        let server_address = std::env::var("BADFS_SERVERS")
+            .ok()
+            .map(|servers| {
+                servers
+                    .split(',')
+                    .filter_map(|server| {
+                        let server = server.trim();
+                        if server.is_empty() {
+                            None
+                        } else {
+                            Some(server.to_owned())
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .filter(|servers| !servers.is_empty())
+            .unwrap_or_else(|| vec!["192.168.10.4:3344".into(), "0.0.0.0:3345".into()]);
+        let base_path =
+            std::env::var("BADFS_BASE_PATH").unwrap_or_else(|_| "/storage/io500-test".to_string());
         BadfsConfig {
-            server_address: vec!["192.168.10.4:3344".into(), "0.0.0.0:3345".into()],
-            // server_address: vec!["192.168.10.4:3344".into()],
-            // server_address: vec!["localhost:3344".into(), "localhost:3345".into(),"localhost:3346".into()],
-            base_path: "/storage/io500-test".to_string(),
+            server_address,
+            base_path,
         }
     }
 }
