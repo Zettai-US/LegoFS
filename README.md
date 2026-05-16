@@ -32,9 +32,12 @@ Current tree:
 - `badfs-common`: shared metadata, file descriptor, RPC, and data storage types.
 - `badfs-server`: server binary and RPC service implementation.
 - `badfs-client`: syscall-level client logic and distributed read/write path.
-- `badfs-intercept`: `libsyscall_intercept` hook that redirects supported
-  syscalls to `badfs-client`.
+- `badfs-intercept`: preload library that redirects supported file-system calls
+  to `badfs-client` through `libsyscall_intercept` on x86 and libc symbol
+  interposition on RISC-V.
 - `badfs-fuzz`: fuzzing harness for client operation sequences.
+- `badfs-bench`: small client-side read/write benchmark used by the RISC-V QEMU
+  smoke test.
 
 ## Architecture
 
@@ -82,7 +85,7 @@ The default workspace no longer requires the old local RDMA and Corundum paths.
 You need:
 
 - Rust stable toolchain.
-- `libsyscall_intercept` for `badfs-intercept`.
+- `libsyscall_intercept` for the x86 `badfs-intercept` backend.
 - Linux userspace.
 
 The core crates check without RDMA hardware or CXL hardware. Real CXL hardware
@@ -99,25 +102,47 @@ Linux, including `openat`, `mkdirat`, `unlinkat`, `newfstatat`, `faccessat`,
 Directory entries are packed with the Linux `getdents64` record layout instead
 of relying on an x86-only `libc::dirent64` field hack.
 
-The installed toolchain in this workspace only has `x86_64-unknown-linux-gnu`
-and `wasm32-unknown-emscripten`, so a real RISC-V cross-check still requires:
+For a RISC-V cross-check, install the Rust target and use a RISC-V Linux
+linker:
 
 ```bash
 rustup target add riscv64gc-unknown-linux-gnu
-cargo check -p badfs-client --target riscv64gc-unknown-linux-gnu
+CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER=riscv64-linux-gnu-gcc \
+  cargo check -p badfs-client --target riscv64gc-unknown-linux-gnu
 ```
 
-`badfs-intercept` may still depend on whether `libsyscall_intercept` is
-available for the selected RISC-V userspace.
+On `riscv64gc-unknown-linux-gnu`, `badfs-intercept` does not link
+`libsyscall_intercept`; it builds a `LD_PRELOAD` library that interposes common
+libc entry points such as `openat`, `read`, `write`, `close`, `mkdirat`,
+`unlinkat`, `newfstatat`, and `getdents64`, then falls back to raw Linux
+syscalls for non-BadFS paths and fds.
+
+Build the RISC-V preload library with:
+
+```bash
+CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER=riscv64-linux-gnu-gcc \
+  cargo build -p badfs-intercept --target riscv64gc-unknown-linux-gnu
+```
+
+For user-mode QEMU smoke testing, run a RISC-V dynamically linked application
+with the guest environment set through `qemu-riscv64`:
+
+```bash
+qemu-riscv64 -L /usr/riscv64-linux-gnu \
+  -E LD_PRELOAD=$PWD/target/riscv64gc-unknown-linux-gnu/debug/libbadfs_intercept.so \
+  -E BADFS_SERVERS=127.0.0.1:3345 \
+  -E BADFS_BASE_PATH=/storage/io500-test \
+  ./your-riscv64-program
+```
 
 ## Running The Prototype
 
-Server addresses and the intercepted base path are currently hard-coded in
-`BadfsConfig`:
+Runtime configuration is intentionally simple and environment-based:
 
-```rust
-server_address: vec!["192.168.10.4:3344".into(), "0.0.0.0:3345".into()],
-base_path: "/storage/io500-test".to_string(),
+```bash
+BADFS_SERVER_ADDR=0.0.0.0:3345        # server bind address
+BADFS_SERVERS=127.0.0.1:3345          # comma-separated client server list
+BADFS_BASE_PATH=/storage/io500-test   # intercepted path prefix
 ```
 
 To run the current prototype:
@@ -138,6 +163,48 @@ LD_PRELOAD=target/release/libbadfs_intercept.so <application>
 The exact command may need adjustment for the local toolchain and hardware
 setup.
 
+## Benchmarking In qemu-system-riscv64
+
+`scripts/qemu-riscv64-bench.sh` builds `badfs-server` and `badfs-bench` as
+static `riscv64gc-unknown-linux-gnu` binaries, creates a minimal initramfs, boots
+it with `qemu-system-riscv64`, starts a local BadFS server inside the guest, and
+prints a single benchmark line.
+
+Requirements:
+
+- `qemu-system-riscv64`
+- `riscv64-linux-gnu-gcc`
+- Rust target `riscv64gc-unknown-linux-gnu`
+- A RISC-V Linux kernel `Image`
+
+Example:
+
+```bash
+rustup target add riscv64gc-unknown-linux-gnu
+
+QEMU_KERNEL=/path/to/riscv64/boot/Image \
+BADFS_BENCH_FILE_SIZE=$((8 * 1024 * 1024)) \
+BADFS_BENCH_ITERATIONS=1 \
+scripts/qemu-riscv64-bench.sh
+```
+
+Benchmark knobs:
+
+```bash
+BADFS_BENCH_FILE_SIZE=67108864
+BADFS_BENCH_BLOCK_SIZE=1048576
+BADFS_BENCH_ITERATIONS=3
+BADFS_BENCH_PATH=/bench.dat
+QEMU_CPUS=2
+QEMU_MEMORY=2G
+```
+
+The output line has this shape:
+
+```text
+badfs_bench file_size=8388608 block_size=1048576 iterations=1 written_bytes=8388608 read_bytes=8388608 write_secs=0.164573 read_secs=0.091254 write_mib_s=48.611 read_mib_s=87.668 checksum=1048515208
+```
+
 ## Supported Operations
 
 The client currently intercepts a subset of common file-system syscalls:
@@ -155,7 +222,7 @@ Unsupported operations are forwarded back to the kernel when possible.
 
 - The checked-in CXL path is an RPC-backed fabric fallback, not a hardware CXL
   mapping backend yet.
-- Configuration is hard-coded instead of loaded from a file or environment.
+- Configuration is environment-only and does not yet have a config file format.
 - The implementation is Linux-specific.
 - Persistence, crash recovery, permissions, and full POSIX semantics are not
   complete.
