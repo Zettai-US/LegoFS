@@ -1,12 +1,11 @@
 use badfs_client::BadfsClient;
-use futures::FutureExt;
 use once_cell::sync::Lazy;
 use std::future::Future;
 
 #[derive(Clone, Debug, arbitrary::Arbitrary)]
 pub enum ClientOperations {
-    ReadRdma(String, u8, u8, u8),
-    WriteRdma(String, Vec<u8>, u8),
+    ReadFabric(String, u8, u8, u8),
+    WriteFabric(String, Vec<u8>, u8),
 }
 
 const SERVER_ADDRESS: &str = "localhost:3344";
@@ -61,13 +60,13 @@ pub fn test_client(ops: &[ClientOperations]) {
             .map(|(op, client)| {
                 async move {
                     match op {
-                        ClientOperations::ReadRdma(path, length_0, length_1, offset) => {
+                        ClientOperations::ReadFabric(path, length_0, length_1, offset) => {
                             let mut buf: Vec<u8> =
                                 Vec::with_capacity((length_0 + length_1) as usize);
                             buf.resize((length_0 + length_1) as usize, 0);
-                            client.read_at(&path, *offset as _, &mut buf).await;
+                            let _ = client.read_at(&path, *offset as _, &mut buf).await;
                         }
-                        ClientOperations::WriteRdma(path, data, offset) => {
+                        ClientOperations::WriteFabric(path, data, offset) => {
                             let buf = data.as_slice();
                             let buf = unsafe {
                                 let len = buf.len();
@@ -76,7 +75,7 @@ pub fn test_client(ops: &[ClientOperations]) {
                                 let buf = buf as *mut u8;
                                 std::slice::from_raw_parts_mut(buf, len)
                             };
-                            client.write_at(&path, *offset as _, buf).await;
+                            let _ = client.write_at(&path, *offset as _, buf).await;
                         }
                     }
                 }

@@ -1,7 +1,7 @@
 #[macro_use]
 extern crate log;
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ctor::{ctor, dtor};
@@ -11,8 +11,6 @@ use std::sync::RwLock;
 use libc::c_long;
 
 use badfs_client::BadfsClient;
-use badfs_common::error::Error::ForwardToKernel;
-use std::time::Duration;
 
 static CLIENT: Lazy<RwLock<Option<BadfsClient>>> = Lazy::new(|| RwLock::new(None));
 static LOGGER_INITED: OnceCell<()> = OnceCell::new();
