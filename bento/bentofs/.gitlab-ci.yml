@@ -1,5 +1,0 @@
-image: "ubuntu/18.04"
-
-build:
-  script:
-    - make
