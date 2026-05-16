@@ -1,18 +1,12 @@
-#![feature(once_cell)]
-#![feature(test)]
-extern crate test;
-
 #[macro_use]
 extern crate log;
 
-use std::borrow::{Borrow, BorrowMut};
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ctor::{ctor, dtor};
-use once_cell::sync::OnceCell;
-use std::lazy::SyncLazy;
-use std::sync::{Mutex, RwLock};
+use once_cell::sync::{Lazy, OnceCell};
+use std::sync::RwLock;
 
 use libc::c_long;
 
@@ -20,13 +14,13 @@ use badfs_client::BadfsClient;
 use badfs_common::error::Error::ForwardToKernel;
 use std::time::Duration;
 
-static CLIENT: SyncLazy<RwLock<Option<BadfsClient>>> = SyncLazy::new(|| RwLock::new(None));
+static CLIENT: Lazy<RwLock<Option<BadfsClient>>> = Lazy::new(|| RwLock::new(None));
 static LOGGER_INITED: OnceCell<()> = OnceCell::new();
 static TASK_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
     // thread local tokio runtime, blocking when there is a async request
-    static TOKIO_RUNTIME: SyncLazy<tokio::runtime::Runtime> = SyncLazy::new(||{
+    static TOKIO_RUNTIME: Lazy<tokio::runtime::Runtime> = Lazy::new(||{
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
     });
     // only intercept the initial thread, filter out threads spawned by ourselves
@@ -159,38 +153,4 @@ extern "C" fn intercept_hook(
     };
     INTERCEPTED.with(|f| f.set(false));
     intercept_result
-}
-
-#[cfg(test)]
-mod tests {
-    use std::lazy::SyncLazy;
-    use std::sync::RwLock;
-    use test::Bencher;
-
-    fn fetch_from_option<T, U>(o: &Option<T>, accessor: impl Fn(&T) -> U) -> U {
-        accessor(o.as_ref().unwrap())
-    }
-
-    fn fetch_from_rwlock_option<T, U>(o: &RwLock<Option<T>>, accessor: impl Fn(&T) -> U) -> U {
-        let guard = o.read().unwrap();
-        accessor(guard.as_ref().unwrap())
-    }
-
-    #[bench]
-    fn test_pure_option(b: &mut Bencher) {
-        let o = Some(2);
-        b.iter(|| fetch_from_option(&o, |i| i + 1))
-    }
-
-    #[bench]
-    fn test_rwlock_option(b: &mut Bencher) {
-        let o = RwLock::new(Some(2));
-        b.iter(|| fetch_from_rwlock_option(&o, |i| i + 1))
-    }
-
-    #[bench]
-    fn test_lazy_init_rwlock_option(b: &mut Bencher) {
-        let o = SyncLazy::new(|| RwLock::new(Some(2)));
-        b.iter(|| fetch_from_rwlock_option(&o, |i| i + 1))
-    }
 }

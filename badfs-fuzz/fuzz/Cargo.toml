@@ -19,7 +19,7 @@ path = ".."
 members = ["."]
 
 [[bin]]
-name = "rdma"
-path = "fuzz_targets/rdma.rs"
+name = "fabric"
+path = "fuzz_targets/fabric.rs"
 test = false
 doc = false

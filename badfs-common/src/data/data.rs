@@ -1,118 +1,122 @@
-use ibverbs::memory_container::MemoryContainer;
-use ibverbs::{MemoryRegion, ProtectionDomain};
+use std::cmp::min;
 use std::ops::Deref;
 use std::sync::RwLock;
 
 pub const BLOCK_SIZE: usize = 1 * 1024 * 1024;
 
 #[derive(Debug)]
-pub struct Array<T, const CAPACITY: usize> {
-    data: Box<[T; CAPACITY]>,
-    length: usize,
+pub struct Block {
+    data: Vec<u8>,
 }
 
-impl<T, const CAPACITY: usize> Array<T, CAPACITY> {
+impl Block {
     pub fn new() -> Self {
-        Self {
-            data: unsafe { Box::new_uninit().assume_init() },
-            length: 0,
-        }
+        Self { data: Vec::new() }
     }
 
-    pub fn set_len(&mut self, length: usize) {
-        self.length = length;
+    pub fn resize(&mut self, length: usize) {
+        debug_assert!(length <= BLOCK_SIZE);
+        if self.data.len() < length {
+            self.data.resize(length, 0);
+        }
     }
 
     pub fn len(&self) -> usize {
-        self.length
+        self.data.len()
+    }
+
+    pub fn read_at(&self, offset: usize, length: usize) -> Vec<u8> {
+        if offset >= self.data.len() {
+            return Vec::new();
+        }
+
+        let end = min(self.data.len(), offset + length);
+        self.data[offset..end].to_vec()
+    }
+
+    pub fn write_at(&mut self, offset: usize, data: &[u8]) -> usize {
+        if offset >= BLOCK_SIZE {
+            return 0;
+        }
+
+        let length = min(data.len(), BLOCK_SIZE - offset);
+        let end = offset + length;
+        self.resize(end);
+        self.data[offset..end].copy_from_slice(&data[..length]);
+        length
     }
 }
 
-impl<T, const CAPACITY: usize> MemoryContainer for Array<T, CAPACITY> {
-    type Element = T;
-
-    fn access_memory<U>(&mut self, accessor: impl FnOnce(&mut [Self::Element]) -> U) -> U {
-        accessor(&mut self.data[..self.length])
-    }
-
-    unsafe fn access_maybe_uninit_memory<U>(
-        &mut self,
-        accessor: impl FnOnce(&mut [Self::Element]) -> U,
-    ) -> U {
-        accessor(&mut self.data[..])
-    }
-}
-
-pub struct Data(RwLock<Vec<MemoryRegion<Array<u8, BLOCK_SIZE>>>>);
+pub struct Data(RwLock<Vec<Block>>);
 
 impl Data {
     pub fn cast_data_length_to_total_block_count(data_full_size: usize) -> usize {
-        ((data_full_size as isize - 1) / BLOCK_SIZE as isize + 1) as usize
+        if data_full_size == 0 {
+            0
+        } else {
+            (data_full_size - 1) / BLOCK_SIZE + 1
+        }
     }
 
-    pub fn with_capacity(data_size: usize, pd: &'static ProtectionDomain) -> Self {
+    pub fn with_capacity(data_size: usize) -> Self {
         let block_count = Self::cast_data_length_to_total_block_count(data_size);
-        // let mut block_count = Self::cast_data_length_to_total_block_count(data_size);
-        // if block_count == 0{
-        //     block_count = 1;
-        // }
         let data = Data {
             0: RwLock::new(Vec::with_capacity(block_count)),
         };
-        data.resize(data_size, pd);
+        data.resize(data_size);
         data
     }
 
-    pub fn resize(&self, mut new_size: usize, pd: &'static ProtectionDomain) {
-        {
-            let guard = self.read().unwrap();
-            if guard.len() > 0 {
-                if (guard.len() - 1) * BLOCK_SIZE
-                    + guard.last().unwrap().access_container(|c| c.length)
-                    >= new_size
-                {
-                    return;
-                }
-            }
+    pub fn resize(&self, new_size: usize) {
+        if new_size == 0 {
+            return;
         }
+
         let mut guard = self.write().unwrap();
-        if guard.len() * BLOCK_SIZE < new_size {
-            let mut append_size = new_size - guard.len() * BLOCK_SIZE;
-            guard.resize_with(
-                Self::cast_data_length_to_total_block_count(new_size),
-                || {
-                    let mut array = Array::new();
-                    if append_size > BLOCK_SIZE {
-                        array.set_len(BLOCK_SIZE);
-                        append_size -= BLOCK_SIZE;
-                    } else {
-                        assert_ne!(append_size, 0);
-                        array.set_len(append_size);
-                        append_size = 0;
-                    }
-                    MemoryRegion::new(array, pd).unwrap()
-                },
-            )
-        } else {
-            let vec_len = guard.len();
-            let mut last_option = guard.last_mut();
-            let mut last = last_option.as_mut().unwrap();
-            let actual_size = (vec_len - 1) * BLOCK_SIZE + last.access_container(|c| c.length);
-            if actual_size < new_size {
-                last.access_container_mut(|c| {
-                    c.length += new_size - actual_size;
-                });
+        let current_size = guard
+            .last()
+            .map(|last| (guard.len() - 1) * BLOCK_SIZE + last.len())
+            .unwrap_or(0);
+        if current_size >= new_size {
+            return;
+        }
+
+        let target_block_count = Self::cast_data_length_to_total_block_count(new_size);
+        guard.resize_with(target_block_count, Block::new);
+        for (block_index, block) in guard.iter_mut().enumerate() {
+            let block_start = block_index * BLOCK_SIZE;
+            if block_start >= new_size {
+                break;
             }
+
+            let target_len = min(BLOCK_SIZE, new_size - block_start);
+            block.resize(target_len);
         }
     }
 
     pub fn len(&self) -> usize {
         self.0.read().unwrap().len()
     }
+
+    pub fn read_block(&self, block_index: usize, offset: usize, length: usize) -> Vec<u8> {
+        let guard = self.0.read().unwrap();
+        guard
+            .get(block_index)
+            .map(|block| block.read_at(offset, length))
+            .unwrap_or_default()
+    }
+
+    pub fn write_block(&self, block_index: usize, offset: usize, data: &[u8]) -> usize {
+        let mut guard = self.0.write().unwrap();
+        guard
+            .get_mut(block_index)
+            .map(|block| block.write_at(offset, data))
+            .unwrap_or(0)
+    }
 }
 
 impl Deref for Data {
-    type Target = RwLock<Vec<MemoryRegion<Array<u8, BLOCK_SIZE>>>>;
+    type Target = RwLock<Vec<Block>>;
 
     fn deref(&self) -> &Self::Target {
         &self.0

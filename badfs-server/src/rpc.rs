@@ -1,69 +1,50 @@
+use badfs_common::fabric::{FabricEndpoint, FabricSession};
 use badfs_common::metadata::metadata_storage::{DashMapMetadataStorage, MetadataStorage};
 use badfs_common::metadata::metadata_wrapper::RWLockMetadataWrapper;
-use std::collections::BTreeMap;
 
 use badfs_common::data::data_storage::{DashMapDataStorage, DataStorage};
 use badfs_common::metadata::metadata::Metadata;
 use badfs_common::rpc::*;
 
-use ibverbs::{CompletionQueue, Context as RDMAContext, ProtectionDomain, QueuePairEndpoint};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use tarpc::context::Context;
 
-use crate::rdma::ServerSideConnection;
 use log::trace;
 
 static CLIENT_ID: AtomicUsize = AtomicUsize::new(0);
 
-struct BadfsServerInner<'server> {
-    ctx: &'static RDMAContext,
-    pd: &'static ProtectionDomain<'static>,
-    cq: &'static CompletionQueue<'static>,
-    connection: RwLock<BTreeMap<usize, ServerSideConnection<'server>>>,
+struct BadfsServerInner {
     metadata_storage: DashMapMetadataStorage<RWLockMetadataWrapper>,
     data_storage: DashMapDataStorage,
 }
 
-impl<'server> BadfsServerInner<'server> {
-    pub fn new(
-        ctx: &'static RDMAContext,
-        pd: &'static ProtectionDomain,
-        cq: &'static CompletionQueue,
-    ) -> Self {
+impl BadfsServerInner {
+    pub fn new() -> Self {
         BadfsServerInner {
-            ctx,
-            pd,
-            cq,
-            connection: Default::default(),
             metadata_storage: DashMapMetadataStorage::new(),
-            data_storage: DashMapDataStorage::new(pd),
+            data_storage: DashMapDataStorage::new(),
         }
     }
 
-    pub fn rdma_handshake(&self, endpoint: QueuePairEndpoint) -> (usize, QueuePairEndpoint) {
-        let (connection, local_endpoint) =
-            ServerSideConnection::new_connection(self.ctx, self.pd, self.cq, endpoint);
+    pub fn connect_fabric(&self, endpoint: FabricEndpoint) -> FabricSession {
         let client_id = CLIENT_ID.fetch_add(1, Ordering::Relaxed);
-        let mut guard = self.connection.write().unwrap();
-        guard.insert(client_id, connection);
-        (client_id, local_endpoint)
+        FabricSession {
+            client_id,
+            kind: endpoint.kind,
+        }
     }
 }
 
 #[derive(Clone)]
 pub struct BadfsServer {
-    data: Arc<BadfsServerInner<'static>>,
+    data: Arc<BadfsServerInner>,
 }
 
 impl BadfsServer {
-    pub fn new(
-        ctx: &'static RDMAContext,
-        pd: &'static ProtectionDomain,
-        cq: &'static CompletionQueue,
-    ) -> Self {
+    pub fn new() -> Self {
         BadfsServer {
-            data: Arc::new(BadfsServerInner::new(ctx, pd, cq)),
+            data: Arc::new(BadfsServerInner::new()),
         }
     }
 }
@@ -90,12 +71,8 @@ impl BadfsService for BadfsServer {
         self.data.metadata_storage.remove(&path)
     }
 
-    async fn handshake(
-        self,
-        _: Context,
-        endpoint: QueuePairEndpoint,
-    ) -> (usize, QueuePairEndpoint) {
-        self.data.rdma_handshake(endpoint)
+    async fn connect_fabric(self, _: Context, endpoint: FabricEndpoint) -> FabricSession {
+        self.data.connect_fabric(endpoint)
     }
 
     async fn read_file_block(
@@ -104,10 +81,7 @@ impl BadfsService for BadfsServer {
         path: String,
         offset: usize,
         length: usize,
-    ) -> (
-        usize,
-        Vec<(ibverbs::RemoteKey, ibverbs::RemoteMemoryBlockAddress)>,
-    ) {
+    ) -> (usize, Vec<badfs_common::fabric::FabricBlockHandle>) {
         trace!("read_file_block");
         self.data.data_storage.read_access(&path, offset, length)
     }
@@ -118,9 +92,37 @@ impl BadfsService for BadfsServer {
         path: String,
         offset: usize,
         length: usize,
-    ) -> Vec<(ibverbs::RemoteKey, ibverbs::RemoteMemoryBlockAddress)> {
+    ) -> Vec<badfs_common::fabric::FabricBlockHandle> {
         trace!("write_file_block");
         self.data.data_storage.write_access(&path, offset, length)
+    }
+
+    async fn read_fabric_block(
+        self,
+        _: Context,
+        handle: badfs_common::fabric::FabricBlockHandle,
+        offset: usize,
+        length: usize,
+    ) -> Blob {
+        trace!("read_fabric_block");
+        Blob::new(
+            self.data
+                .data_storage
+                .read_fabric_block(&handle, offset, length),
+        )
+    }
+
+    async fn write_fabric_block(
+        self,
+        _: Context,
+        handle: badfs_common::fabric::FabricBlockHandle,
+        offset: usize,
+        data: Blob,
+    ) -> usize {
+        trace!("write_fabric_block");
+        self.data
+            .data_storage
+            .write_fabric_block(&handle, offset, &data.data)
     }
 
     async fn remove_file_block(self, _: Context, path: String) -> () {
