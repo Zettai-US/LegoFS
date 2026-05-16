@@ -254,6 +254,12 @@ impl BadfsClient {
         if num == libc::SYS_write as c_long {
             return self.write_by_fd(a0 as _, a1 as _, a2 as _).await;
         }
+        if num == libc::SYS_dup as c_long {
+            return self.dup(a0 as _);
+        }
+        if num == libc::SYS_dup3 as c_long {
+            return self.dup3(a0 as _, a1 as _);
+        }
         if Self::is_syscall(num, Self::legacy_sys_creat()) {
             return self
                 .open_at(
@@ -375,8 +381,8 @@ impl BadfsClient {
     }
 
     async fn close(&self, fd: c_long) -> Result<c_long> {
-        let fd = self.fd_table.get(fd).ok_or(ForwardToKernel)?;
-        let (is_file, file_size, metadata_host_id, file_path) = fd.access_ref(|file| {
+        let fd_wrapper = self.fd_table.get(fd).ok_or(ForwardToKernel)?;
+        let (is_file, file_size, metadata_host_id, file_path) = fd_wrapper.access_ref(|file| {
             (
                 {
                     match file {
@@ -394,6 +400,7 @@ impl BadfsClient {
                 .update_file_metadata_size(self.context(), file_path, file_size)
                 .await;
         }
+        self.fd_table.remove(fd);
         Ok(0)
     }
 
@@ -483,8 +490,18 @@ impl BadfsClient {
     }
 
     pub fn dup3(&self, oldfd: i32, newfd: i32) -> Result<c_long> {
+        if !self.fd_table.contains(oldfd.into()) {
+            return Err(Error::ForwardToKernel);
+        }
         self.fd_table.dup2(oldfd.into(), newfd.into());
         Ok(newfd as i64)
+    }
+
+    pub fn dup(&self, oldfd: i32) -> Result<c_long> {
+        if !self.fd_table.contains(oldfd.into()) {
+            return Err(Error::ForwardToKernel);
+        }
+        Ok(self.fd_table.dup(oldfd.into()))
     }
 
     pub fn getdents64(&self, fd: i32, dirp: *mut u8, count: u32) -> Result<c_long> {
