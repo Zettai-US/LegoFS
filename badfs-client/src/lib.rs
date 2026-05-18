@@ -118,7 +118,7 @@ impl BadfsConfig {
                     .collect::<Vec<_>>()
             })
             .filter(|servers| !servers.is_empty())
-            .unwrap_or_else(|| vec!["192.168.10.4:3344".into(), "0.0.0.0:3345".into()]);
+            .unwrap_or_else(|| vec!["127.0.0.1:3345".into()]);
         let base_path =
             std::env::var("BADFS_BASE_PATH").unwrap_or_else(|_| "/storage/io500-test".to_string());
         BadfsConfig {
@@ -159,15 +159,23 @@ fn make_owner_id() -> u64 {
 impl BadfsClient {
     pub async fn new() -> Result<Self> {
         let config = BadfsConfig::new();
-        let future_tcp_stream: Vec<_> = config
-            .server_address
-            .iter()
-            .map(|server_address| tokio::net::TcpStream::connect(server_address))
-            .collect();
-
+        // Connect to every configured server, surfacing the first failure as a
+        // typed error rather than panicking. The intercept crate's library
+        // ctor relies on this: a misconfigured BADFS_SERVERS environment must
+        // not crash the host process.
         let mut result = Vec::new();
-        for i in future_tcp_stream {
-            let stream = i.await.unwrap();
+        for server_address in &config.server_address {
+            let stream = match tokio::net::TcpStream::connect(server_address).await {
+                Ok(s) => s,
+                Err(e) => {
+                    log::warn!(
+                        "badfs: cannot reach server {}: {}; declining intercept",
+                        server_address,
+                        e
+                    );
+                    return Err(Error::Errno(libc::ENETUNREACH));
+                }
+            };
             let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
             result
                 .push(BadfsServiceClient::new(tarpc::client::Config::default(), transport).spawn());
