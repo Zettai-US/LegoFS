@@ -665,7 +665,39 @@ impl BadfsClient {
         if num == libc::SYS_fcntl as c_long {
             return self.fcntl(a0 as _, a1 as _, a2 as _).await;
         }
+        if num == libc::SYS_statfs as c_long {
+            return self
+                .statfs(self.convert_cstr_to_path(a0 as _)?, a1 as _)
+                .await;
+        }
+        if num == libc::SYS_fstatfs as c_long {
+            return self.fstatfs(a0 as _, a1 as _).await;
+        }
         Err(Error::ForwardToKernel)
+    }
+
+    async fn statfs(&self, _path: &str, buf: *mut libc::statfs) -> Result<c_long> {
+        let s = self.clients[0]
+            .statfs(self.context())
+            .await
+            .map_err(|_| Error::Io)?;
+        unsafe {
+            let mut tgt = std::mem::zeroed::<libc::statfs>();
+            tgt.f_bsize = s.block_size as _;
+            tgt.f_blocks = s.blocks;
+            tgt.f_bfree = s.bfree;
+            tgt.f_bavail = s.bavail;
+            tgt.f_files = s.files;
+            tgt.f_ffree = s.ffree;
+            tgt.f_namelen = s.max_name_len as _;
+            std::ptr::write(buf, tgt);
+        }
+        Ok(0)
+    }
+
+    async fn fstatfs(&self, fd: c_long, buf: *mut libc::statfs) -> Result<c_long> {
+        let _ = self.fd_table.get(fd).ok_or(Error::ForwardToKernel)?;
+        self.statfs("/", buf).await
     }
 
     async fn flock(&self, fd: c_long, op: c_int) -> Result<c_long> {
@@ -885,21 +917,34 @@ impl BadfsClient {
                 file.path().to_owned(),
             )
         });
-        let metadata = self.clients[metadata_host_id]
-            .read_metadata(self.context(), file_path.clone())
+        // SEEK_END needs the current file size; if metadata isn't available
+        // (raced unlink, server unreachable) we fall back to size 0 rather
+        // than panicking and crashing the calling process.
+        let end_size = match self.clients[metadata_host_id]
+            .read_metadata(self.context(), file_path)
             .await
-            .unwrap()
-            .unwrap();
-
-        fd.access_mut(|file| match whence as _ {
-            libc::SEEK_SET => file.set_offset(offset as usize),
-            libc::SEEK_CUR => file.add_offset(offset as isize),
-            libc::SEEK_END => {
-                file.set_offset(metadata.size);
+        {
+            Ok(Some(m)) => m.size,
+            _ => 0,
+        };
+        let new_offset = fd.access_mut(|file| -> Result<usize> {
+            match whence as _ {
+                libc::SEEK_SET => {
+                    if offset < 0 {
+                        return Err(Error::Invalid);
+                    }
+                    file.set_offset(offset as usize);
+                }
+                libc::SEEK_CUR => file.add_offset(offset as isize),
+                libc::SEEK_END => {
+                    let new = (end_size as i64 + offset).max(0) as usize;
+                    file.set_offset(new);
+                }
+                _ => return Err(Error::Invalid),
             }
-            _ => todo!(),
-        });
-        Ok(0)
+            Ok(file.offset())
+        })?;
+        Ok(new_offset as c_long)
     }
 
     async fn stat(&self, path: &str, buf: *mut libc::stat) -> Result<c_long> {
@@ -1010,22 +1055,48 @@ impl BadfsClient {
     }
 
     async fn mknod(&self, path: &str, mode: mode_t) -> Result<()> {
-        let host = self.distributor.locate_data(path);
         let time = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .expect("failed to get time")
             .as_secs() as i64;
-        let metadata = if mode & libc::S_IFDIR != 0 {
+        let is_dir = mode & libc::S_IFDIR != 0;
+        let metadata = if is_dir {
             Metadata::new_dir(mode & 0o7777, self.cred.uid, self.cred.gid, time)
         } else {
             let mut m = Metadata::new_file(mode & 0o7777, self.cred.uid, self.cred.gid, time);
             m.mode = mode;
             m
         };
-        self.clients[host]
-            .create_metadata(self.context(), self.cred(), path.into(), metadata)
-            .await
-            .unwrap()?;
+        if is_dir {
+            // Directories must live on every server so that file creates
+            // hashed onto any server can find their parent directory locally.
+            // EEXIST from a peer that already heard the create is fine.
+            let cred = self.cred();
+            let results = futures::future::join_all(self.clients.iter().map(|client| {
+                client.create_metadata(
+                    self.context(),
+                    cred.clone(),
+                    path.into(),
+                    metadata.clone(),
+                )
+            }))
+            .await;
+            for r in results {
+                match r {
+                    Ok(Ok(())) => {}
+                    Ok(Err(Error::Exists)) => {}
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) => return Err(Error::Io),
+                }
+            }
+        } else {
+            let host = self.distributor.locate_data(path);
+            self.clients[host]
+                .create_metadata(self.context(), self.cred(), path.into(), metadata)
+                .await
+                .map_err(|_| Error::Io)?
+                .or_else(|e| if matches!(e, Error::Exists) { Ok(()) } else { Err(e) })?;
+        }
         Ok(())
     }
 

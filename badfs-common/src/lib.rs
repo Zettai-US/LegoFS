@@ -11,4 +11,5 @@ pub mod metadata;
 pub mod openset;
 pub mod persistence;
 pub mod rpc;
+pub mod telemetry;
 pub mod txnlog;

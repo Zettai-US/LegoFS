@@ -31,9 +31,9 @@ thread_local! {
 #[ctor]
 fn init() {
     LOGGER_INITED.get_or_init(|| {
-        env_logger::init();
+        badfs_common::telemetry::init("badfs-intercept");
         info!(
-            "env_logger has initialized.(thread_id: {:?})",
+            "telemetry subscriber installed.(thread_id: {:?})",
             std::thread::current().id()
         );
     });

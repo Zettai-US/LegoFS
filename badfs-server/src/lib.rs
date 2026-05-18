@@ -9,7 +9,7 @@ use badfs_common::rpc::BadfsService;
 pub use rpc::{snapshot_loop, BackendKind, BadfsServer, ServerConfig};
 
 pub async fn start_server(server_address: &str) {
-    let _ = env_logger::try_init();
+    badfs_common::telemetry::init("badfs-server");
     let cfg = ServerConfig::from_env();
     let rpc_handler = BadfsServer::new(&cfg);
 
