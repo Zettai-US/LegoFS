@@ -227,7 +227,20 @@ extern "C" fn intercept_hook(
     a5: c_long,
     result: &mut c_long,
 ) -> InterceptResult {
-    match dispatch_syscall(num, a0, a1, a2, a3, a4, a5) {
+    // Unwinding across the `extern "C"` boundary is undefined behavior and
+    // will abort. Catch any panic from the dispatch path and turn it into
+    // ENOSYS, so a bug in the BadFS client doesn't take down the host.
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        dispatch_syscall(num, a0, a1, a2, a3, a4, a5)
+    }));
+    let outcome = match outcome {
+        Ok(o) => o,
+        Err(_) => {
+            log::error!("badfs intercept: panic in dispatch_syscall #{}", num);
+            DispatchResult::Errno(libc::ENOSYS as c_long)
+        }
+    };
+    match outcome {
         DispatchResult::Handled(syscall_result) => {
             *result = syscall_result;
             InterceptResult::Hook
