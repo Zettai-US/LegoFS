@@ -322,29 +322,65 @@ impl BadfsClient {
     }
 
     fn get_inner_path<'a>(&self, path: &'a str) -> Option<&'a str> {
-        if path.len() >= self.base_path.len() {
-            if path
-                .chars()
-                .take(self.base_path.len())
-                .zip(self.base_path.chars())
-                .fold(true, |b, (c1, c2)| b && c1 == c2)
-            {
-                let mut inner = path.split_at(self.base_path.len()).1;
-                // Strip a trailing slash so the path used as a server-side key
-                // and the path passed through get_parent_path agrees regardless
-                // of whether the caller wrote "/dir" or "/dir/".
-                while inner.len() > 1 && inner.ends_with('/') {
-                    inner = &inner[..inner.len() - 1];
+        let mut inner = path.strip_prefix(&self.base_path)?;
+        if !inner.is_empty() && !inner.starts_with('/') {
+            return None;
+        }
+        // Strip a trailing slash so the path used as a server-side key and the
+        // path passed through get_parent_path agrees regardless of whether the
+        // caller wrote "/dir" or "/dir/".
+        while inner.len() > 1 && inner.ends_with('/') {
+            inner = &inner[..inner.len() - 1];
+        }
+        // Map empty (caller path == base path exactly) to "/" so the server's
+        // root metadata is referenced.
+        if inner.is_empty() {
+            inner = "/";
+        }
+        Some(inner)
+    }
+
+    fn convert_cstr_to_path_at(&self, dirfd: c_long, path: *const c_char) -> Result<String> {
+        let path = unsafe { CStr::from_ptr(path).to_str().map_err(|_| ForwardToKernel)? };
+        if path.starts_with('/') {
+            return self
+                .get_inner_path(path)
+                .map(Self::normalize_inner_path)
+                .ok_or(Error::ForwardToKernel);
+        }
+        if dirfd == libc::AT_FDCWD as c_long {
+            return Err(Error::ForwardToKernel);
+        }
+        let dir = self.fd_table.get(dirfd).ok_or(Error::ForwardToKernel)?;
+        let base = dir.access_ref(|file| file.path().to_owned());
+        if path.is_empty() {
+            return Ok(base);
+        }
+        let rel = path.trim_start_matches('/');
+        let combined = if base == "/" {
+            format!("/{}", rel)
+        } else {
+            format!("{}/{}", base.trim_end_matches('/'), rel)
+        };
+        Ok(Self::normalize_inner_path(&combined))
+    }
+
+    fn normalize_inner_path(path: &str) -> String {
+        let mut parts = Vec::new();
+        for part in path.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
                 }
-                // Map empty (caller path == base path exactly) to "/" so the
-                // server's root metadata is referenced.
-                if inner.is_empty() {
-                    inner = "/";
-                }
-                return Some(inner);
+                _ => parts.push(part),
             }
         }
-        None
+        if parts.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("/{}", parts.join("/"))
+        }
     }
 
     fn is_syscall(num: c_long, syscall: Option<c_long>) -> bool {
@@ -418,6 +454,16 @@ impl BadfsClient {
 
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
     fn legacy_sys_lstat() -> Option<c_long> {
+        None
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    fn legacy_sys_fstat() -> Option<c_long> {
+        Some(libc::SYS_fstat as c_long)
+    }
+
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    fn legacy_sys_fstat() -> Option<c_long> {
         None
     }
 
@@ -503,9 +549,8 @@ impl BadfsClient {
                 .await;
         }
         if num == libc::SYS_openat as c_long {
-            return self
-                .open_at(self.convert_cstr_to_path(a1 as _)?, a2 as _, a3 as _)
-                .await;
+            let path = self.convert_cstr_to_path_at(a0 as _, a1 as _)?;
+            return self.open_at(&path, a2 as _, a3 as _).await;
         }
         if num == libc::SYS_close as c_long {
             return self.close(a0 as _).await;
@@ -535,7 +580,8 @@ impl BadfsClient {
             return self.unlink_at(self.convert_cstr_to_path(a0 as _)?).await;
         }
         if num == libc::SYS_unlinkat as c_long {
-            return self.unlink_at(self.convert_cstr_to_path(a1 as _)?).await;
+            let path = self.convert_cstr_to_path_at(a0 as _, a1 as _)?;
+            return self.unlink_at(&path).await;
         }
         if Self::is_syscall(num, Self::legacy_sys_rmdir()) {
             return self.unlink_at(self.convert_cstr_to_path(a0 as _)?).await;
@@ -546,9 +592,8 @@ impl BadfsClient {
                 .await;
         }
         if num == libc::SYS_mkdirat as c_long {
-            return self
-                .mkdir(self.convert_cstr_to_path(a1 as _)?, a2 as _)
-                .await;
+            let path = self.convert_cstr_to_path_at(a0 as _, a1 as _)?;
+            return self.mkdir(&path, a2 as _).await;
         }
         if num == libc::SYS_lseek as c_long {
             return self.lseek(a0 as _, a1 as _, a2 as _).await;
@@ -563,10 +608,20 @@ impl BadfsClient {
                 .fstatat(self.convert_cstr_to_path(a0 as _)?, a1 as _)
                 .await;
         }
+        if Self::is_syscall(num, Self::legacy_sys_fstat()) {
+            return self.fstat_by_fd(a0 as _, a1 as _).await;
+        }
         if num == libc::SYS_newfstatat as c_long {
-            return self
-                .fstatat(self.convert_cstr_to_path(a1 as _)?, a2 as _)
-                .await;
+            let raw_path = unsafe {
+                CStr::from_ptr(a1 as *const c_char)
+                    .to_str()
+                    .map_err(|_| ForwardToKernel)?
+            };
+            if raw_path.is_empty() && (a3 as c_int & libc::AT_EMPTY_PATH) != 0 {
+                return self.fstat_by_fd(a0 as _, a2 as _).await;
+            }
+            let path = self.convert_cstr_to_path_at(a0 as _, a1 as _)?;
+            return self.fstatat(&path, a2 as _).await;
         }
         if Self::is_syscall(num, Self::legacy_sys_access()) {
             return self
@@ -574,9 +629,8 @@ impl BadfsClient {
                 .await;
         }
         if num == libc::SYS_faccessat as c_long {
-            return self
-                .faccessat(self.convert_cstr_to_path(a1 as _)?, a2 as _)
-                .await;
+            let path = self.convert_cstr_to_path_at(a0 as _, a1 as _)?;
+            return self.faccessat(&path, a2 as _).await;
         }
         if Self::is_syscall(num, Self::legacy_sys_getdents())
             || num == libc::SYS_getdents64 as c_long
@@ -589,9 +643,8 @@ impl BadfsClient {
                 .await;
         }
         if num == libc::SYS_readlinkat as c_long {
-            return self
-                .readlinkat(self.convert_cstr_to_path(a1 as _)?, a2 as _, a3 as _)
-                .await;
+            let path = self.convert_cstr_to_path_at(a0 as _, a1 as _)?;
+            return self.readlinkat(&path, a2 as _, a3 as _).await;
         }
         if Self::is_syscall(num, Self::legacy_sys_rename()) {
             return self
@@ -602,20 +655,14 @@ impl BadfsClient {
                 .await;
         }
         if num == libc::SYS_renameat as c_long {
-            return self
-                .rename(
-                    self.convert_cstr_to_path(a1 as _)?,
-                    self.convert_cstr_to_path(a3 as _)?,
-                )
-                .await;
+            let from = self.convert_cstr_to_path_at(a0 as _, a1 as _)?;
+            let to = self.convert_cstr_to_path_at(a2 as _, a3 as _)?;
+            return self.rename(&from, &to).await;
         }
         if num == libc::SYS_renameat2 as c_long {
-            return self
-                .rename(
-                    self.convert_cstr_to_path(a1 as _)?,
-                    self.convert_cstr_to_path(a3 as _)?,
-                )
-                .await;
+            let from = self.convert_cstr_to_path_at(a0 as _, a1 as _)?;
+            let to = self.convert_cstr_to_path_at(a2 as _, a3 as _)?;
+            return self.rename(&from, &to).await;
         }
         if Self::is_syscall(num, Self::legacy_sys_truncate()) {
             return self
@@ -634,9 +681,8 @@ impl BadfsClient {
             return self.fchmod(a0 as _, a1 as _).await;
         }
         if num == libc::SYS_fchmodat as c_long {
-            return self
-                .chmod(self.convert_cstr_to_path(a1 as _)?, a2 as _)
-                .await;
+            let path = self.convert_cstr_to_path_at(a0 as _, a1 as _)?;
+            return self.chmod(&path, a2 as _).await;
         }
         if Self::is_syscall(num, Self::legacy_sys_chown()) {
             return self
@@ -647,14 +693,12 @@ impl BadfsClient {
             return self.fchown(a0 as _, a1 as _, a2 as _).await;
         }
         if num == libc::SYS_fchownat as c_long {
-            return self
-                .chown(self.convert_cstr_to_path(a1 as _)?, a2 as _, a3 as _)
-                .await;
+            let path = self.convert_cstr_to_path_at(a0 as _, a1 as _)?;
+            return self.chown(&path, a2 as _, a3 as _).await;
         }
         if num == libc::SYS_utimensat as c_long {
-            return self
-                .utimensat(self.convert_cstr_to_path(a1 as _)?, a2 as _)
-                .await;
+            let path = self.convert_cstr_to_path_at(a0 as _, a1 as _)?;
+            return self.utimensat(&path, a2 as _).await;
         }
         if num == libc::SYS_fsync as c_long || num == libc::SYS_fdatasync as c_long {
             return self.fsync(a0 as _).await;
@@ -727,11 +771,18 @@ impl BadfsClient {
     }
 
     async fn fcntl(&self, fd: c_long, cmd: c_int, arg: c_long) -> Result<c_long> {
+        let file = self.fd_table.get(fd).ok_or(Error::ForwardToKernel)?;
         match cmd {
             libc::F_SETLK | libc::F_SETLKW | libc::F_GETLK => {}
+            libc::F_GETFD => return Ok(0),
+            libc::F_SETFD => return Ok(0),
+            libc::F_GETFL => return Ok(file.access_ref(|f| f.flags() as c_long)),
+            libc::F_SETFL => {
+                file.access_mut(|f| f.set_flags(arg as i32));
+                return Ok(0);
+            }
             _ => return Err(Error::ForwardToKernel),
         }
-        let file = self.fd_table.get(fd).ok_or(Error::ForwardToKernel)?;
         let path = file.access_ref(|f| f.path().to_owned());
         let host = self.distributor.locate_data(&path);
         let lock_ptr = arg as *mut libc::flock;
@@ -960,7 +1011,7 @@ impl BadfsClient {
 
     async fn close(&self, fd: c_long) -> Result<c_long> {
         let fd_wrapper = self.fd_table.get(fd).ok_or(ForwardToKernel)?;
-        let (is_file, file_size, metadata_host_id, file_path) = fd_wrapper.access_ref(|file| {
+        let (is_file, dirty_size, metadata_host_id, file_path) = fd_wrapper.access_ref(|file| {
             (
                 {
                     match file {
@@ -968,20 +1019,22 @@ impl BadfsClient {
                         SomethingOpen::OpenDir(_) => false,
                     }
                 },
-                file.offset(),
+                file.dirty_size(),
                 self.distributor.locate_data(file.path()),
                 file.path().to_owned(),
             )
         });
         if is_file {
-            let _ = self.clients[metadata_host_id]
-                .update_file_metadata_size(
-                    self.context(),
-                    self.cred(),
-                    file_path.clone(),
-                    file_size,
-                )
-                .await;
+            if let Some(file_size) = dirty_size {
+                let _ = self.clients[metadata_host_id]
+                    .update_file_metadata_size(
+                        self.context(),
+                        self.cred(),
+                        file_path.clone(),
+                        file_size,
+                    )
+                    .await;
+            }
             // Best-effort fsync so close() durably commits.
             let _ = self.clients[metadata_host_id]
                 .fsync(self.context(), self.cred(), file_path.clone())
@@ -1030,7 +1083,14 @@ impl BadfsClient {
             }
             Some(metadata) => {
                 let open = match metadata.get_file_type() {
-                    FileType::Regular => SomethingOpen::OpenFile(OpenFile::new(path, flags)),
+                    FileType::Regular => {
+                        if flags & libc::O_TRUNC != 0
+                            && (flags & libc::O_ACCMODE) != libc::O_RDONLY
+                        {
+                            self.truncate(path, 0).await?;
+                        }
+                        SomethingOpen::OpenFile(OpenFile::new(path, flags))
+                    }
                     FileType::Directory => {
                         let dirents: Blob = client
                             .read_dirents(self.context(), path.to_owned())
@@ -1109,6 +1169,12 @@ impl BadfsClient {
             .ok_or(Error::NotFound)?;
         metadata.set_stat(unsafe { &mut *buf });
         Ok(0)
+    }
+
+    async fn fstat_by_fd(&self, fd: c_long, buf: *mut libc::stat) -> Result<c_long> {
+        let file = self.fd_table.get(fd).ok_or(Error::ForwardToKernel)?;
+        let path = file.access_ref(|file| file.path().to_owned());
+        self.fstatat(&path, buf).await
     }
 
     async fn faccessat(&self, path: &str, mode: libc::mode_t) -> Result<c_long> {
@@ -1198,7 +1264,11 @@ impl BadfsClient {
 
     async fn read_by_fd(&self, fd: c_long, buf: *mut u8, count: usize) -> Result<c_long> {
         let file = self.fd_table.get(fd).ok_or(Error::ForwardToKernel)?;
-        let (path, offset) = file.access_ref(|file| (file.path().to_owned(), file.offset()));
+        let (path, offset, readable) =
+            file.access_ref(|file| (file.path().to_owned(), file.offset(), file.is_readable()));
+        if !readable {
+            return Err(Error::Errno(libc::EBADF));
+        }
         let buf = unsafe { std::slice::from_raw_parts_mut(buf, count) };
         let len = self.read_at(&path, offset, buf).await?;
         file.access_mut(|file| file.add_offset(len as isize));
@@ -1207,14 +1277,21 @@ impl BadfsClient {
 
     async fn write_by_fd(&self, fd: c_long, buf: *const u8, count: usize) -> Result<c_long> {
         let file = self.fd_table.get(fd).ok_or(Error::ForwardToKernel)?;
-        let (path, offset) = file.access_ref(|file| (file.path().to_owned(), file.offset()));
+        let (path, offset, writable) =
+            file.access_ref(|file| (file.path().to_owned(), file.offset(), file.is_writable()));
+        if !writable {
+            return Err(Error::Errno(libc::EBADF));
+        }
         let buf = unsafe {
             // this is safe because we do not change buf
             let buf = buf as *mut u8;
             std::slice::from_raw_parts_mut(buf, count)
         };
         let len = self.write_at(&path, offset, buf).await?;
-        file.access_mut(|file| file.add_offset(len as isize));
+        file.access_mut(|file| {
+            file.add_offset(len as isize);
+            file.record_write_end(offset + len as usize);
+        });
         Ok(len)
     }
 
@@ -1222,268 +1299,127 @@ impl BadfsClient {
         if buf.is_empty() {
             return Ok(0);
         }
-        let buf_len = buf.len();
-        let client_count = self.clients.len();
-        let client_start = self.distributor.locate_data(path);
-        let client_index_iter: Vec<_> = (0..client_count)
-            .cycle()
-            .skip(client_start + offset / BLOCK_SIZE)
-            .take(client_count)
-            .collect();
-        let result = self.prepare_access_at(buf_len, offset);
-        log::trace!("read schedule len={buf_len} offset={offset} clients={client_count} block_size={BLOCK_SIZE} {result:?}");
-        let schedule: Vec<_> = result
-            .into_iter()
-            .zip(client_index_iter.into_iter())
-            .filter(|(param, _)| param.length > 0)
-            .collect();
-        let promises: Vec<(usize, Vec<FabricBlockHandle>)> =
-            futures::future::join_all(schedule.iter().map(|(param, client_id)| {
-                self.clients[*client_id].read_file_block(
+        let pieces = self.access_pieces(path, buf.len(), offset);
+        log::trace!("read pieces path={path} offset={offset} len={} {pieces:?}", buf.len());
+        let mut bytes_read = 0;
+        for piece in pieces {
+            if piece.buf_offset != bytes_read {
+                break;
+            }
+            let (available, handles) = self.clients[piece.client_id]
+                .read_file_block(
                     self.context(),
                     path.into(),
-                    param.server_offset,
-                    param.length,
+                    piece.server_offset,
+                    piece.length,
                 )
-            }))
-            .await
-            .into_iter()
-            .map(|x| x.unwrap())
-            .collect();
-
-        let mut bytes_read = 0;
-        let mut first_block_local_end = 0;
-        for ((bytes_able_to_read_length, requests), mut param, client_id) in promises
-            .into_iter()
-            .zip(schedule.into_iter())
-            .map(|(promise, (param, client_id))| (promise, param, client_id))
-        {
-            bytes_read += bytes_able_to_read_length;
-            param.length = bytes_able_to_read_length;
-            let first_block_local_start = if first_block_local_end == 0 {
-                first_block_local_end = BLOCK_SIZE - param.server_offset % BLOCK_SIZE;
-                0
-            } else {
-                first_block_local_end += BLOCK_SIZE;
-                first_block_local_end - BLOCK_SIZE
+                .await
+                .map_err(|_| Error::Io)?;
+            let read_length = available.min(piece.length);
+            let Some(handle) = handles.into_iter().next() else {
+                break;
             };
-            let mut current_block_local_start = first_block_local_start;
-            let mut current_block_local_end = first_block_local_end;
-
-            for handle in requests {
-                if param.length == 0 {
-                    break;
-                }
-                let server_offset = param.server_offset % BLOCK_SIZE;
-                param.server_offset = 0;
-                let read_length = if param.length + server_offset > BLOCK_SIZE {
-                    BLOCK_SIZE - server_offset
-                } else {
-                    param.length
-                };
-                param.length -= read_length;
-                if current_block_local_end - current_block_local_start != read_length {
-                    current_block_local_end = current_block_local_start + read_length;
-                }
-                log::trace!(
-                    "read block client={client_id} server_offset={server_offset} len={read_length} remaining={} local={}..{}",
-                    param.length,
-                    current_block_local_start,
-                    current_block_local_end
-                );
-
-                let data: Vec<u8> =
-                    if let Some(mapping) = self.fabric_mapping_for(client_id, &handle) {
-                        let abs_off = handle.device_offset + server_offset as u64;
-                        unsafe { mapping.read(abs_off, read_length).unwrap_or_default() }
-                    } else {
-                        self.clients[client_id]
-                            .read_fabric_block(self.context(), handle, server_offset, read_length)
-                            .await
-                            .unwrap()
-                            .into()
-                    };
-                let local_end = current_block_local_end.min(buf.len());
-                let copy_len = data
-                    .len()
-                    .min(local_end.saturating_sub(current_block_local_start));
-                if copy_len > 0 {
-                    buf[current_block_local_start..current_block_local_start + copy_len]
-                        .copy_from_slice(&data[..copy_len]);
-                }
-
-                current_block_local_start =
-                    current_block_local_end + (client_count - 1) * BLOCK_SIZE;
-                current_block_local_end = current_block_local_start + BLOCK_SIZE;
+            if read_length == 0 {
+                break;
+            }
+            let block_offset = piece.server_offset % BLOCK_SIZE;
+            let data: Vec<u8> = if let Some(mapping) = self.fabric_mapping_for(piece.client_id, &handle) {
+                let abs_off = handle.device_offset + block_offset as u64;
+                unsafe { mapping.read(abs_off, read_length).unwrap_or_default() }
+            } else {
+                self.clients[piece.client_id]
+                    .read_fabric_block(self.context(), handle, block_offset, read_length)
+                    .await
+                    .map_err(|_| Error::Io)?
+                    .into()
+            };
+            let copy_len = data.len().min(read_length);
+            if copy_len == 0 {
+                break;
+            }
+            let end = piece.buf_offset + copy_len;
+            buf[piece.buf_offset..end].copy_from_slice(&data[..copy_len]);
+            bytes_read = end;
+            if copy_len < piece.length {
+                break;
             }
         }
-
-        return Ok(bytes_read as _);
+        Ok(bytes_read as _)
     }
 
     pub async fn write_at(&self, path: &str, offset: usize, buf: &mut [u8]) -> Result<c_long> {
         if buf.is_empty() {
             return Ok(0);
         }
-        let buf_len = buf.len();
-        let client_count = self.clients.len();
-        let client_start = self.distributor.locate_data(path);
-        let client_index_iter: Vec<_> = (0..client_count)
-            .cycle()
-            .skip(client_start + offset / BLOCK_SIZE)
-            .take(client_count)
-            .collect();
-        let result = self.prepare_access_at(buf_len, offset);
-        log::trace!("write schedule len={buf_len} offset={offset} clients={client_count} block_size={BLOCK_SIZE} {result:?}");
-        let schedule: Vec<_> = result
-            .into_iter()
-            .zip(client_index_iter.into_iter())
-            .filter(|(param, _)| param.length > 0)
-            .collect();
-        let promises: Vec<Vec<FabricBlockHandle>> =
-            futures::future::join_all(schedule.iter().map(|(param, client_id)| {
-                self.clients[*client_id].write_file_block(
+        let pieces = self.access_pieces(path, buf.len(), offset);
+        log::trace!("write pieces path={path} offset={offset} len={} {pieces:?}", buf.len());
+        for piece in pieces {
+            let handles = self.clients[piece.client_id]
+                .write_file_block(
                     self.context(),
                     self.cred(),
                     path.into(),
-                    param.server_offset,
-                    param.length,
+                    piece.server_offset,
+                    piece.length,
                 )
-            }))
-            .await
-            .into_iter()
-            .map(|x| x.unwrap().unwrap_or_default())
-            .collect();
-
-        let mut first_block_local_end = 0;
-        for (requests, mut param, client_id) in promises
-            .into_iter()
-            .zip(schedule.into_iter())
-            .map(|(promise, (param, client_id))| (promise, param, client_id))
-        {
-            let first_block_local_start = if first_block_local_end == 0 {
-                first_block_local_end = BLOCK_SIZE - param.server_offset % BLOCK_SIZE;
-                0
-            } else {
-                first_block_local_end += BLOCK_SIZE;
-                first_block_local_end - BLOCK_SIZE
+                .await
+                .map_err(|_| Error::Io)??;
+            let Some(handle) = handles.into_iter().next() else {
+                return Err(Error::Io);
             };
-            let mut current_block_local_start = first_block_local_start;
-            let mut current_block_local_end = first_block_local_end;
-            for handle in requests {
-                if param.length == 0 {
-                    break;
+            let block_offset = piece.server_offset % BLOCK_SIZE;
+            let end = piece.buf_offset + piece.length;
+            let slice = &buf[piece.buf_offset..end];
+            if let Some(mapping) = self.fabric_mapping_for(piece.client_id, &handle) {
+                let abs_off = handle.device_offset + block_offset as u64;
+                unsafe {
+                    mapping.write(abs_off, slice).ok_or(Error::Io)?;
                 }
-                let server_offset = param.server_offset % BLOCK_SIZE;
-                param.server_offset = 0;
-                let write_length = if param.length + server_offset > BLOCK_SIZE {
-                    BLOCK_SIZE - server_offset
-                } else {
-                    param.length
-                };
-                debug_assert_ne!(write_length, 0);
-                param.length -= write_length;
-                if current_block_local_end - current_block_local_start != write_length {
-                    current_block_local_end = current_block_local_start + write_length;
-                }
-                log::trace!(
-                    "write block client={client_id} server_offset={server_offset} len={write_length} remaining={} local={}..{}",
-                    param.length,
-                    current_block_local_start,
-                    current_block_local_end
-                );
-
-                let local_end = current_block_local_end.min(buf.len());
-                if current_block_local_start < local_end {
-                    let slice = &buf[current_block_local_start..local_end];
-                    if let Some(mapping) = self.fabric_mapping_for(client_id, &handle) {
-                        let abs_off = handle.device_offset + server_offset as u64;
-                        unsafe {
-                            let _ = mapping.write(abs_off, slice);
-                        }
-                    } else {
-                        let data = Blob::new(slice.to_vec());
-                        self.clients[client_id]
-                            .write_fabric_block(self.context(), handle, server_offset, data)
-                            .await
-                            .unwrap();
-                    }
-                }
-
-                current_block_local_start =
-                    current_block_local_end + (client_count - 1) * BLOCK_SIZE;
-                current_block_local_end = current_block_local_start + BLOCK_SIZE;
+            } else {
+                let data = Blob::new(slice.to_vec());
+                self.clients[piece.client_id]
+                    .write_fabric_block(self.context(), handle, block_offset, data)
+                    .await
+                    .map_err(|_| Error::Io)?;
             }
         }
-
-        return Ok(buf_len as _);
+        Ok(buf.len() as _)
     }
 
-    fn prepare_access_at(&self, data_length: usize, offset: usize) -> Vec<ReadWriteParam> {
-        prepare_access_at_for(self.clients.len(), data_length, offset)
+    fn access_pieces(&self, path: &str, data_length: usize, offset: usize) -> Vec<AccessPiece> {
+        access_pieces_for(
+            self.clients.len(),
+            self.distributor.locate_data(path),
+            data_length,
+            offset,
+        )
     }
 }
 
-fn prepare_access_at_for(
+fn access_pieces_for(
     client_count: usize,
+    client_start: usize,
     data_length: usize,
-    mut offset: usize,
-) -> Vec<ReadWriteParam> {
-    {
-        let block_size = BLOCK_SIZE;
-        let base_block_offset_count = (offset / (client_count * block_size)) * block_size;
-        offset = offset % block_size;
-        let length_padding_start = offset % block_size + data_length;
-        let length_padding_start_end =
-            (length_padding_start + block_size - 1) / block_size * block_size;
-
-        let result = (0..client_count)
-            .map(|client_id| {
-                let mut length_at_least =
-                    length_padding_start_end / (client_count * block_size) * block_size;
-                if (length_at_least + block_size) * client_id
-                    + length_at_least * (client_count - client_id)
-                    < length_padding_start_end
-                {
-                    length_at_least += block_size;
-                }
-                let mut length_without_header = length_at_least;
-                if client_id == 0 {
-                    length_without_header -= offset;
-                    log::trace!(
-                        "offset: {} length_without_header: {}",
-                        offset,
-                        length_without_header
-                    );
-                }
-                let mut length_without_tail = length_without_header;
-                if client_id == (length_padding_start_end / block_size - 1) % client_count {
-                    length_without_tail -=
-                        (BLOCK_SIZE - length_padding_start % BLOCK_SIZE) % BLOCK_SIZE;
-                }
-                let length = length_without_tail;
-                let server_offset = if offset != 0 {
-                    let server_offset = base_block_offset_count + offset;
-                    offset = 0;
-                    log::trace!("offset: {}", offset);
-                    server_offset
-                } else {
-                    log::trace!(
-                        "base_block_offset_count: {}",
-                        base_block_offset_count + block_size
-                    );
-                    base_block_offset_count
-                };
-                ReadWriteParam {
-                    server_offset,
-                    length,
-                }
-            })
-            .collect();
-        log::trace!("{:?}", result);
-
-        result
+    offset: usize,
+) -> Vec<AccessPiece> {
+    let mut pieces = Vec::new();
+    let mut pos = offset;
+    let end = offset.saturating_add(data_length);
+    while pos < end {
+        let global_block = pos / BLOCK_SIZE;
+        let block_offset = pos % BLOCK_SIZE;
+        let length = (end - pos).min(BLOCK_SIZE - block_offset);
+        let client_id = (client_start + global_block) % client_count;
+        let local_block = global_block / client_count;
+        pieces.push(AccessPiece {
+            client_id,
+            server_offset: local_block * BLOCK_SIZE + block_offset,
+            buf_offset: pos - offset,
+            length,
+        });
+        pos += length;
     }
+    pieces
 }
 
 impl BadfsClient {
@@ -1519,10 +1455,12 @@ impl BadfsClient {
     }
 }
 
-#[derive(Copy, Clone, Debug)]
-struct ReadWriteParam {
-    pub server_offset: usize,
-    pub length: usize,
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct AccessPiece {
+    client_id: usize,
+    server_offset: usize,
+    buf_offset: usize,
+    length: usize,
 }
 
 #[cfg(test)]
@@ -1594,19 +1532,49 @@ mod test {
         // assert_eq!(&vector, &buf);
     }
 
-    /// Synthetic test for the address arithmetic in `prepare_access_at`. Does
-    /// not hit the network — calls the standalone helper directly.
-    #[tokio::test]
-    async fn test_access() {
-        let client_count = 3;
-        let del = 47008;
-        let mut last = None;
-        for i in 0..1000 {
-            let ac = prepare_access_at_for(client_count, 47008, i * del);
-            assert_eq!(ac.len(), client_count);
-            last = Some(ac);
-        }
-        // Smoke check: at least one slot has length > 0 in the final round.
-        assert!(last.unwrap().iter().any(|p| p.length > 0));
+    #[test]
+    fn normalizes_inner_paths_for_directory_walkers() {
+        assert_eq!(
+            BadfsClient::normalize_inner_path("/io500//ior-easy/./file"),
+            "/io500/ior-easy/file"
+        );
+        assert_eq!(
+            BadfsClient::normalize_inner_path("/io500/a/../b/"),
+            "/io500/b"
+        );
+    }
+
+    #[test]
+    fn access_pieces_map_global_blocks_to_server_local_offsets() {
+        let pieces = access_pieces_for(2, 1, BLOCK_SIZE * 2 + 16, BLOCK_SIZE - 8);
+        assert_eq!(
+            pieces,
+            vec![
+                AccessPiece {
+                    client_id: 1,
+                    server_offset: BLOCK_SIZE - 8,
+                    buf_offset: 0,
+                    length: 8,
+                },
+                AccessPiece {
+                    client_id: 0,
+                    server_offset: 0,
+                    buf_offset: 8,
+                    length: BLOCK_SIZE,
+                },
+                AccessPiece {
+                    client_id: 1,
+                    server_offset: BLOCK_SIZE,
+                    buf_offset: BLOCK_SIZE + 8,
+                    length: BLOCK_SIZE,
+                },
+                AccessPiece {
+                    client_id: 0,
+                    server_offset: BLOCK_SIZE,
+                    buf_offset: BLOCK_SIZE * 2 + 8,
+                    length: 8,
+                },
+            ]
+        );
     }
 }
