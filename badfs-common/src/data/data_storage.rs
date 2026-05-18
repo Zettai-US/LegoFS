@@ -87,6 +87,17 @@ impl DataStorage for DashMapDataStorage {
         let start_block_id = offset / BLOCK_SIZE;
         let stop_block_id = block_count_for(offset + length).saturating_sub(1);
         self.backend.ensure_window(window_id, stop_block_id + 1);
+        // Stamp the per-block used length so a client that writes via the
+        // one-sided fast path can still be read back by anyone who only goes
+        // through the server. The expected used length is computed from the
+        // (offset, length) span the client asked for.
+        for block_index in start_block_id..=stop_block_id {
+            let block_start = block_index * BLOCK_SIZE;
+            let block_end = block_start + BLOCK_SIZE;
+            let used_end = std::cmp::min(offset + length, block_end) - block_start;
+            self.backend
+                .set_block_used(window_id, block_index, used_end);
+        }
         (start_block_id..=stop_block_id)
             .map(|i| self.backend.make_handle(window_id, i))
             .collect()

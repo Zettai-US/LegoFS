@@ -2,8 +2,10 @@ use badfs_common::backend::{BlockBackend, CxlDaxBackend, InMemoryBackend, MmapFi
 use badfs_common::cred::Cred;
 use badfs_common::error::Error;
 use badfs_common::fabric::{FabricEndpoint, FabricSession};
+use badfs_common::locks::{LockError, LockKind, LockManager, LockScope};
 use badfs_common::metadata::metadata_storage::{DashMapMetadataStorage, MetadataStorage};
 use badfs_common::metadata::metadata_wrapper::RWLockMetadataWrapper;
+use badfs_common::openset::OpenSet;
 use badfs_common::persistence::{
     read_snapshot, read_wal, write_snapshot, WalWriter,
 };
@@ -106,6 +108,8 @@ struct BadfsServerInner {
     op_counter: AtomicUsize,
     snapshot_after: usize,
     data_dir: Option<PathBuf>,
+    locks: LockManager,
+    opens: OpenSet,
 }
 
 impl BadfsServerInner {
@@ -180,6 +184,8 @@ impl BadfsServerInner {
             op_counter: AtomicUsize::new(0),
             snapshot_after: cfg.snapshot_after,
             data_dir,
+            locks: LockManager::new(),
+            opens: OpenSet::new(),
         }
     }
 
@@ -344,8 +350,16 @@ impl BadfsService for BadfsServer {
             if !entries.is_empty() {
                 return Err(Error::NotEmpty);
             }
+            self.data.metadata_storage.remove_logged(&path);
+        } else {
+            // Detach from the namespace immediately, but only evict data
+            // when the last opener closes (unlink-while-open semantics).
+            self.data.metadata_storage.remove_logged(&path);
+            let no_holders = self.data.opens.unlink(&path);
+            if no_holders {
+                self.data.data_storage.remove(&path);
+            }
         }
-        self.data.metadata_storage.remove_logged(&path);
         self.data.bump_and_maybe_snapshot();
         Ok(())
     }
@@ -546,13 +560,84 @@ impl BadfsService for BadfsServer {
 
     async fn remove_file_block(self, _: Context, _cred: Cred, path: String) -> RPCResult<()> {
         trace!("remove_file_block");
-        self.data.data_storage.remove(&path);
+        // Defer to the open-set: an active opener keeps the data live.
+        if self.data.opens.open_count(&path) == 0 {
+            self.data.data_storage.remove(&path);
+        } else {
+            self.data.opens.unlink(&path);
+        }
         Ok(())
     }
 
     async fn read_dirents(self, _: Context, father_path: String) -> Blob {
         trace!("read_dirents");
         Blob::new(self.data.metadata_storage.read_dirents(&father_path))
+    }
+
+    /* ----- open-set tracking ----- */
+    async fn open_path(
+        self,
+        _: Context,
+        _cred: Cred,
+        owner: u64,
+        fd: i64,
+        path: String,
+    ) -> RPCResult<()> {
+        self.data.opens.open(&path, owner, fd);
+        Ok(())
+    }
+
+    async fn close_path(
+        self,
+        _: Context,
+        _cred: Cred,
+        owner: u64,
+        fd: i64,
+        path: String,
+    ) -> RPCResult<()> {
+        if self.data.opens.close(&path, owner, fd) {
+            // Last opener of an unlinked file: actually free the data.
+            self.data.data_storage.remove(&path);
+        }
+        Ok(())
+    }
+
+    async fn release_owner(self, _: Context, owner: u64) -> RPCResult<()> {
+        self.data.locks.release_owner(owner);
+        for path in self.data.opens.release_owner(owner) {
+            self.data.data_storage.remove(&path);
+        }
+        Ok(())
+    }
+
+    /* ----- advisory locks ----- */
+    async fn lock_acquire(
+        self,
+        _: Context,
+        _cred: Cred,
+        owner: u64,
+        path: String,
+        kind: LockKind,
+        scope: LockScope,
+        nonblock: bool,
+    ) -> RPCResult<()> {
+        match self.data.locks.acquire(&path, owner, kind, scope, nonblock) {
+            Ok(()) => Ok(()),
+            Err(LockError::WouldBlock) => Err(Error::Errno(libc::EWOULDBLOCK)),
+            Err(LockError::NotFound) => Err(Error::NotFound),
+        }
+    }
+
+    async fn lock_probe(
+        self,
+        _: Context,
+        _cred: Cred,
+        owner: u64,
+        path: String,
+        kind: LockKind,
+        scope: LockScope,
+    ) -> RPCResult<Option<(LockKind, LockScope, u64)>> {
+        Ok(self.data.locks.probe(&path, owner, kind, scope))
     }
 }
 

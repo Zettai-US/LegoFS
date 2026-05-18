@@ -34,6 +34,10 @@ pub trait BlockBackend: Send + Sync {
     fn block_count(&self, window_id: u64) -> usize;
     /// Used byte length of a single block.
     fn block_len(&self, window_id: u64, block_index: usize) -> usize;
+    /// Reserve `used` bytes at the start of a block. Clients that bypass
+    /// `write()` (e.g. one-sided CXL writes) call this so subsequent reads
+    /// can see the correct block length without a server round-trip per byte.
+    fn set_block_used(&self, window_id: u64, block_index: usize, used: usize);
     fn read(&self, window_id: u64, block_index: usize, offset: usize, length: usize) -> Vec<u8>;
     fn write(&self, window_id: u64, block_index: usize, offset: usize, data: &[u8]) -> usize;
     fn release(&self, window_id: u64);
@@ -99,6 +103,16 @@ impl BlockBackend for InMemoryBackend {
             .get(&window_id)
             .and_then(|w| w.blocks.read().unwrap().get(block_index).map(|b| b.len()))
             .unwrap_or(0)
+    }
+
+    fn set_block_used(&self, window_id: u64, block_index: usize, used: usize) {
+        let used = used.min(BLOCK_SIZE);
+        self.ensure_window(window_id, block_index + 1);
+        let window = self.windows.get(&window_id).unwrap();
+        let mut blocks = window.blocks.write().unwrap();
+        if blocks[block_index].len() < used {
+            blocks[block_index].resize(used, 0);
+        }
     }
 
     fn read(&self, window_id: u64, block_index: usize, offset: usize, length: usize) -> Vec<u8> {
@@ -286,6 +300,19 @@ impl BlockBackend for MmapFileBackend {
                 w.block_used_len.get(block_index).copied()
             })
             .unwrap_or(0)
+    }
+
+    fn set_block_used(&self, window_id: u64, block_index: usize, used: usize) {
+        let used = used.min(BLOCK_SIZE);
+        self.ensure_window(window_id, block_index + 1);
+        let window = self.windows.get(&window_id).unwrap();
+        let mut window = window.lock().unwrap();
+        if window.block_used_len.len() <= block_index {
+            window.block_used_len.resize(block_index + 1, 0);
+        }
+        if window.block_used_len[block_index] < used {
+            window.block_used_len[block_index] = used;
+        }
     }
 
     fn read(&self, window_id: u64, block_index: usize, offset: usize, length: usize) -> Vec<u8> {
@@ -609,6 +636,27 @@ impl BlockBackend for CxlDaxBackend {
             .get(slot)
             .and_then(|v| v.get(block_index).copied())
             .unwrap_or(0)
+    }
+
+    fn set_block_used(&self, window_id: u64, block_index: usize, used: usize) {
+        if block_index >= self.window_size_blocks {
+            return;
+        }
+        let used = used.min(BLOCK_SIZE);
+        let slot = {
+            let mut state = self.state.lock().unwrap();
+            self.allocate_slot(&mut state, window_id)
+        };
+        let mut state = self.state.lock().unwrap();
+        if state.block_used_len[slot][block_index] < used {
+            state.block_used_len[slot][block_index] = used;
+            unsafe {
+                self.write_u32(
+                    self.entry_offset(slot) + 4 + block_index * 4,
+                    used as u32,
+                );
+            }
+        }
     }
 
     fn read(&self, window_id: u64, block_index: usize, offset: usize, length: usize) -> Vec<u8> {
