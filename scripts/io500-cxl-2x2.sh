@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+#
+# IO500 on local CXL, 2 servers + 2 clients, all four processes sharing the
+# CXL fabric.
+#
+#   server A  ←mmap→  /tmp/badfs-cxl/poolA.bin  ←mmap→  client 1 (rank 0)
+#   server B  ←mmap→  /tmp/badfs-cxl/poolB.bin  ←mmap→  client 2 (rank 1)
+#
+# Both clients see both servers (BADFS_SERVERS) and both pools (each server
+# advertises its device_path in FabricSession; the client mmaps both for the
+# one-sided fast path).
+#
+# Usage:
+#   scripts/io500-cxl-2x2.sh [io500-config.ini]
+# Defaults to a small debug config.
+#
+# Environment overrides:
+#   IO500_DIR             path to a built io500 checkout (default /tmp/io500-src)
+#   BADFS_POOL_SIZE       per-server CXL pool, in bytes  (default 1G)
+#   BADFS_WINDOW_BLOCKS   blocks per window              (default 64)
+#   BADFS_MAX_WINDOWS     windows per pool               (default 64)
+#   BADFS_BASE_PATH       intercept prefix               (default /badfs)
+#   IO500_NP              MPI ranks (clients)            (default 2)
+#   MIMI                  set to 1 for memory backend (skip CXL pool setup)
+
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+IO500_DIR=${IO500_DIR:-/tmp/io500-src}
+BADFS_POOL_SIZE=${BADFS_POOL_SIZE:-$((1024 * 1024 * 1024))}
+BADFS_WINDOW_BLOCKS=${BADFS_WINDOW_BLOCKS:-64}
+BADFS_MAX_WINDOWS=${BADFS_MAX_WINDOWS:-64}
+BADFS_BASE_PATH=${BADFS_BASE_PATH:-/badfs}
+IO500_NP=${IO500_NP:-2}
+CONFIG=${1:-"$ROOT/scripts/io500-cxl-2x2.ini"}
+
+PORT_A=3345
+PORT_B=3346
+RUN_DIR=$(mktemp -d /tmp/badfs-io500-XXXXXX)
+DATA_DIR_A=$RUN_DIR/server-a
+DATA_DIR_B=$RUN_DIR/server-b
+POOL_A=$RUN_DIR/poolA.bin
+POOL_B=$RUN_DIR/poolB.bin
+LOG_A=$RUN_DIR/server-a.log
+LOG_B=$RUN_DIR/server-b.log
+RESULTS=$RUN_DIR/io500-results
+
+mkdir -p "$DATA_DIR_A" "$DATA_DIR_B" "$RESULTS"
+
+cleanup() {
+    set +e
+    if [[ -n "${PID_A:-}" ]]; then kill "$PID_A" 2>/dev/null; fi
+    if [[ -n "${PID_B:-}" ]]; then kill "$PID_B" 2>/dev/null; fi
+    sleep 1
+    pkill -f 'badfs-server'  2>/dev/null
+}
+trap cleanup EXIT
+
+echo "==> Building badfs (release)"
+(cd "$ROOT" && cargo build --release -p badfs-server -p badfs-intercept -p badfs-bench >/dev/null)
+
+INTERCEPT_SO=$ROOT/target/release/libbadfs_intercept.so
+SERVER_BIN=$ROOT/target/release/badfs-server
+[[ -f "$INTERCEPT_SO" ]] || { echo "missing $INTERCEPT_SO"; exit 1; }
+[[ -f "$SERVER_BIN"   ]] || { echo "missing $SERVER_BIN";   exit 1; }
+
+echo "==> Allocating CXL pools ($((BADFS_POOL_SIZE/1024/1024)) MiB each)"
+fallocate -l "$BADFS_POOL_SIZE" "$POOL_A"
+fallocate -l "$BADFS_POOL_SIZE" "$POOL_B"
+
+start_server() {
+    local label=$1 port=$2 pool=$3 data_dir=$4 log=$5
+    BADFS_BACKEND=cxl \
+    BADFS_CXL_DEVICE="$pool" \
+    BADFS_CXL_POOL_SIZE="$BADFS_POOL_SIZE" \
+    BADFS_CXL_WINDOW_BLOCKS="$BADFS_WINDOW_BLOCKS" \
+    BADFS_CXL_MAX_WINDOWS="$BADFS_MAX_WINDOWS" \
+    BADFS_DATA_DIR="$data_dir" \
+    BADFS_SERVER_ADDR="0.0.0.0:$port" \
+    RUST_LOG=info \
+    nohup "$SERVER_BIN" >"$log" 2>&1 </dev/null &
+    eval "PID_$label=$!"
+    echo "    server $label pid=$(eval echo \$PID_$label) on :$port pool=$pool"
+}
+
+echo "==> Starting BadFS servers"
+start_server A "$PORT_A" "$POOL_A" "$DATA_DIR_A" "$LOG_A"
+start_server B "$PORT_B" "$POOL_B" "$DATA_DIR_B" "$LOG_B"
+
+# Wait for both ports to accept.
+for port in "$PORT_A" "$PORT_B"; do
+    until (echo >/dev/tcp/127.0.0.1/"$port") >/dev/null 2>&1; do sleep 0.2; done
+done
+echo "    both servers ready"
+
+# Write the io500 config the wrapper will run, if not provided.
+if [[ ! -f "$CONFIG" ]]; then
+    CONFIG=$RUN_DIR/io500-config.ini
+    cat >"$CONFIG" <<EOF
+[global]
+datadir = $BADFS_BASE_PATH/io500
+timestamp-datadir = FALSE
+timestamp-resultdir = TRUE
+resultdir = $RESULTS
+verbosity = 1
+
+[debug]
+stonewall-time = 5
+
+[ior-easy]
+API = POSIX
+transferSize = 1m
+blockSize = 32m
+
+[ior-easy-write]
+
+[mdtest-easy]
+n = 100
+
+[ior-hard]
+
+[mdtest-hard]
+n = 100
+
+[find]
+
+[ior-easy-read]
+
+[mdtest-easy-stat]
+
+[ior-hard-read]
+
+[mdtest-hard-stat]
+
+[mdtest-easy-delete]
+
+[mdtest-hard-read]
+
+[mdtest-hard-delete]
+EOF
+fi
+
+# Make sure the intercept "real path" exists in the kernel — io500 will
+# create datadir before mounting the bench. Our intercept treats any path
+# under BADFS_BASE_PATH as BadFS; everything else is forwarded.
+mkdir -p "$BADFS_BASE_PATH/io500" 2>/dev/null || true
+
+echo "==> Running IO500 ($IO500_NP MPI ranks, both ranks use the badfs intercept)"
+echo "    pools: $POOL_A , $POOL_B"
+echo "    results: $RESULTS"
+
+mpirun --allow-run-as-root --oversubscribe -np "$IO500_NP" \
+    -x BADFS_SERVERS="127.0.0.1:$PORT_A,127.0.0.1:$PORT_B" \
+    -x BADFS_BASE_PATH="$BADFS_BASE_PATH" \
+    -x BADFS_DISTRIBUTOR=consistent \
+    -x LD_PRELOAD="$INTERCEPT_SO" \
+    -x RUST_LOG=warn \
+    "$IO500_DIR/io500" "$CONFIG" || true
+
+echo
+echo "==> Server A log tail:"; tail -20 "$LOG_A"
+echo
+echo "==> Server B log tail:"; tail -20 "$LOG_B"
+echo
+echo "==> Results dir: $RESULTS"
+ls -la "$RESULTS" || true

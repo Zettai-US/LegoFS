@@ -329,7 +329,19 @@ impl BadfsClient {
                 .zip(self.base_path.chars())
                 .fold(true, |b, (c1, c2)| b && c1 == c2)
             {
-                return Some(path.split_at(self.base_path.len()).1);
+                let mut inner = path.split_at(self.base_path.len()).1;
+                // Strip a trailing slash so the path used as a server-side key
+                // and the path passed through get_parent_path agrees regardless
+                // of whether the caller wrote "/dir" or "/dir/".
+                while inner.len() > 1 && inner.ends_with('/') {
+                    inner = &inner[..inner.len() - 1];
+                }
+                // Map empty (caller path == base path exactly) to "/" so the
+                // server's root metadata is referenced.
+                if inner.is_empty() {
+                    inner = "/";
+                }
+                return Some(inner);
             }
         }
         None
@@ -892,19 +904,13 @@ impl BadfsClient {
 
     async fn stat(&self, path: &str, buf: *mut libc::stat) -> Result<c_long> {
         let client = &self.clients[self.distributor.locate_data(path)];
-        match client
+        let metadata = client
             .read_metadata(self.context(), path.to_owned())
             .await
-            .unwrap()
-        {
-            Some(metadata) => {
-                metadata.set_stat(unsafe { &mut *buf });
-                Ok(0)
-            }
-            None => {
-                return Ok(0);
-            }
-        }
+            .map_err(|_| Error::Io)?
+            .ok_or(Error::NotFound)?;
+        metadata.set_stat(unsafe { &mut *buf });
+        Ok(0)
     }
 
     async fn close(&self, fd: c_long) -> Result<c_long> {
@@ -1025,22 +1031,29 @@ impl BadfsClient {
 
     async fn fstatat(&self, path: &str, buf: *mut libc::stat) -> Result<c_long> {
         let client = &self.clients[self.distributor.locate_data(path)];
-        let metadata: Metadata = client
+        let metadata = client
             .read_metadata(self.context(), path.to_owned())
             .await
-            .unwrap()
-            .unwrap();
+            .map_err(|_| Error::Io)?
+            .ok_or(Error::NotFound)?;
         metadata.set_stat(unsafe { &mut *buf });
         Ok(0)
     }
 
-    async fn faccessat(&self, _path: &str, _mode: libc::mode_t) -> Result<c_long> {
-        // let client = &self.clients[self.distributor.locate_data(path)];
-        // let metadata: Metadata = client
-        //     .read_metadata(self.context(), path.to_owned())
-        //     .await
-        //     .unwrap()
-        //     .unwrap();
+    async fn faccessat(&self, path: &str, mode: libc::mode_t) -> Result<c_long> {
+        let client = &self.clients[self.distributor.locate_data(path)];
+        let meta = client
+            .read_metadata(self.context(), path.to_owned())
+            .await
+            .map_err(|_| Error::Io)?
+            .ok_or(Error::NotFound)?;
+        let want = mode as u32 & (libc::R_OK | libc::W_OK | libc::X_OK) as u32;
+        if want == libc::F_OK as u32 {
+            return Ok(0);
+        }
+        if !self.cred.check_access(meta.mode, meta.uid, meta.gid, want) {
+            return Err(Error::PermissionDenied);
+        }
         Ok(0)
     }
 
@@ -1102,12 +1115,14 @@ impl BadfsClient {
     }
     async fn readlinkat(&self, path: &str, _buf: *mut u8, _bufsize: usize) -> Result<c_long> {
         let client = &self.clients[self.distributor.locate_data(path)];
-        let _metadata: Metadata = client
+        let _metadata = client
             .read_metadata(self.context(), path.to_owned())
             .await
-            .unwrap()
-            .unwrap();
-        Err(Error::NotSupported.into())
+            .map_err(|_| Error::Io)?
+            .ok_or(Error::NotFound)?;
+        // BadFS does not store symlink targets; report EINVAL like a regular
+        // file would, matching readlink(2) on non-symlinks.
+        Err(Error::Errno(libc::EINVAL))
     }
 
     async fn read_by_fd(&self, fd: c_long, buf: *mut u8, count: usize) -> Result<c_long> {
