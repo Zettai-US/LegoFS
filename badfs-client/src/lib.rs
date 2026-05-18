@@ -1323,8 +1323,17 @@ impl BadfsClient {
         return Ok(buf_len as _);
     }
 
-    fn prepare_access_at(&self, data_length: usize, mut offset: usize) -> Vec<ReadWriteParam> {
-        let client_count = self.clients.len();
+    fn prepare_access_at(&self, data_length: usize, offset: usize) -> Vec<ReadWriteParam> {
+        prepare_access_at_for(self.clients.len(), data_length, offset)
+    }
+}
+
+fn prepare_access_at_for(
+    client_count: usize,
+    data_length: usize,
+    mut offset: usize,
+) -> Vec<ReadWriteParam> {
+    {
         let block_size = BLOCK_SIZE;
         let base_block_offset_count = (offset / (client_count * block_size)) * block_size;
         offset = offset % block_size;
@@ -1379,7 +1388,9 @@ impl BadfsClient {
 
         result
     }
+}
 
+impl BadfsClient {
     pub async fn unlink_at(&self, path: &str) -> Result<c_long> {
         let cred = self.cred();
         let txn_id = self
@@ -1432,26 +1443,32 @@ mod test {
         client.write_at(filename, offset, &mut *vec).await.unwrap();
     }
 
+    /// Integration test: needs a running BadFS server at BADFS_SERVERS.
+    /// Run with `cargo test -p badfs-client -- --ignored test_read`.
     #[tokio::test]
+    #[ignore]
     async fn test_read() {
         let client = BadfsClient::new().await.unwrap();
-        write(&client, "/filename", 1000, 0);
-        write(&client, "/", 5, 36237);
-        read(&client, "/", 10000, 36237);
-        write(&client, "/", 5, 36237);
-        read(&client, "/", 10000, 36237);
-        write(&client, "/", 11, 0);
-        read(&client, "/", 10000, 0);
-        write(&client, "/", 11, 0);
-        read(&client, "/", 10000, 0);
-        write(&client, "/", 6, 5155);
-        read(&client, "/", 10000, 5155);
-        write(&client, "/", 6, 5155);
-        read(&client, "/", 10000, 5155);
-        read(&client, "/", 10000, 13107);
+        write(&client, "/filename", 1000, 0).await;
+        write(&client, "/", 5, 36237).await;
+        read(&client, "/", 10000, 36237).await;
+        write(&client, "/", 5, 36237).await;
+        read(&client, "/", 10000, 36237).await;
+        write(&client, "/", 11, 0).await;
+        read(&client, "/", 10000, 0).await;
+        write(&client, "/", 11, 0).await;
+        read(&client, "/", 10000, 0).await;
+        write(&client, "/", 6, 5155).await;
+        read(&client, "/", 10000, 5155).await;
+        write(&client, "/", 6, 5155).await;
+        read(&client, "/", 10000, 5155).await;
+        read(&client, "/", 10000, 13107).await;
     }
 
+    /// Integration test: needs a running BadFS server at BADFS_SERVERS.
+    /// Run with `cargo test -p badfs-client -- --ignored test_write`.
     #[tokio::test]
+    #[ignore]
     async fn test_write() {
         let client = BadfsClient::new().await.unwrap();
         const LEN: usize = 47008;
@@ -1481,31 +1498,19 @@ mod test {
         // assert_eq!(&vector, &buf);
     }
 
+    /// Synthetic test for the address arithmetic in `prepare_access_at`. Does
+    /// not hit the network — calls the standalone helper directly.
     #[tokio::test]
     async fn test_access() {
-        let mut client = BadfsClient {
-            clients: vec![],
-            fabric_sessions: vec![],
-            fabric_mappings: vec![],
-            base_path: "".to_string(),
-            fd_table: HashmapFDTable::new(),
-            distributor: Box::new(SimpleHashDistributor { host_num: 3 }),
-            cred: Cred::root(),
-            owner: todo!(),
-            txnlog: todo!(),
-        };
-        unsafe { client.clients.set_len(3) };
+        let client_count = 3;
         let del = 47008;
+        let mut last = None;
         for i in 0..1000 {
-            let ac = client.prepare_access_at(47008, i * del);
-            for (id, d) in ac.iter().enumerate() {
-                print!(
-                    "{}->length:{}, server_offset:{}\t",
-                    id, d.length, d.server_offset
-                )
-            }
-            println!()
+            let ac = prepare_access_at_for(client_count, 47008, i * del);
+            assert_eq!(ac.len(), client_count);
+            last = Some(ac);
         }
-        unsafe { client.clients.set_len(0) };
+        // Smoke check: at least one slot has length > 0 in the final round.
+        assert!(last.unwrap().iter().any(|p| p.length > 0));
     }
 }
