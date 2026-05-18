@@ -16,7 +16,7 @@
 #
 # Environment overrides:
 #   IO500_DIR             path to a built io500 checkout (default /tmp/io500-src)
-#   BADFS_POOL_SIZE       per-server CXL pool, in bytes  (default 1G)
+#   BADFS_POOL_SIZE       per-server CXL pool, in bytes  (default: derived)
 #   BADFS_WINDOW_BLOCKS   blocks per window              (default 64)
 #   BADFS_MAX_WINDOWS     windows per pool               (default 64)
 #   BADFS_BASE_PATH       intercept prefix               (default /badfs)
@@ -27,9 +27,11 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 IO500_DIR=${IO500_DIR:-/tmp/io500-src}
-BADFS_POOL_SIZE=${BADFS_POOL_SIZE:-$((1024 * 1024 * 1024))}
 BADFS_WINDOW_BLOCKS=${BADFS_WINDOW_BLOCKS:-64}
 BADFS_MAX_WINDOWS=${BADFS_MAX_WINDOWS:-64}
+BADFS_CXL_HEADER_BYTES=$(( ((24 + (4 + 4 * BADFS_WINDOW_BLOCKS) * BADFS_MAX_WINDOWS + 4095) / 4096) * 4096 ))
+BADFS_DEFAULT_POOL_SIZE=$((BADFS_CXL_HEADER_BYTES + BADFS_WINDOW_BLOCKS * BADFS_MAX_WINDOWS * 1024 * 1024))
+BADFS_POOL_SIZE=${BADFS_POOL_SIZE:-$BADFS_DEFAULT_POOL_SIZE}
 BADFS_BASE_PATH=${BADFS_BASE_PATH:-/badfs}
 IO500_NP=${IO500_NP:-2}
 CONFIG=${1:-"$ROOT/scripts/io500-cxl-2x2.ini"}
@@ -77,7 +79,7 @@ start_server() {
         BADFS_BACKEND=memory \
         BADFS_DATA_DIR="$data_dir" \
         BADFS_SERVER_ADDR="0.0.0.0:$port" \
-        RUST_LOG=info \
+        RUST_LOG=warn,tarpc=error \
         nohup "$SERVER_BIN" >"$log" 2>&1 </dev/null &
     else
         BADFS_BACKEND=cxl \
@@ -87,7 +89,7 @@ start_server() {
         BADFS_CXL_MAX_WINDOWS="$BADFS_MAX_WINDOWS" \
         BADFS_DATA_DIR="$data_dir" \
         BADFS_SERVER_ADDR="0.0.0.0:$port" \
-        RUST_LOG=info \
+        RUST_LOG=warn,tarpc=error \
         nohup "$SERVER_BIN" >"$log" 2>&1 </dev/null &
     fi
     eval "PID_$label=$!"
@@ -165,7 +167,7 @@ mpirun --allow-run-as-root --oversubscribe -np "$IO500_NP" \
     -x BADFS_BASE_PATH="$BADFS_BASE_PATH" \
     -x BADFS_DISTRIBUTOR=consistent \
     -x LD_PRELOAD="$INTERCEPT_SO" \
-    -x RUST_LOG=warn \
+    -x RUST_LOG=warn,tarpc=error \
     "$IO500_DIR/io500" "$CONFIG" || true
 
 echo

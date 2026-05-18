@@ -38,6 +38,18 @@ impl SomethingOpen {
             SomethingOpen::OpenDir(d) => d.path(),
         }
     }
+    pub fn flags(&self) -> i32 {
+        match self {
+            SomethingOpen::OpenFile(f) => f.flags(),
+            SomethingOpen::OpenDir(d) => d.flags(),
+        }
+    }
+    pub fn set_flags(&mut self, flags: i32) {
+        match self {
+            SomethingOpen::OpenFile(f) => f.set_flags(flags),
+            SomethingOpen::OpenDir(d) => d.set_flags(flags),
+        }
+    }
     pub fn set_offset(&mut self, offset: usize) {
         match self {
             SomethingOpen::OpenFile(f) => f.offset = offset,
@@ -148,6 +160,12 @@ impl OpenDir {
     pub fn path(&self) -> &str {
         &self.path
     }
+    pub fn flags(&self) -> i32 {
+        self.flags
+    }
+    pub fn set_flags(&mut self, flags: i32) {
+        self.flags |= flags;
+    }
     pub fn is_readable(&self) -> bool {
         matches!(self.flags & libc::O_ACCMODE, libc::O_RDONLY | libc::O_RDWR)
     }
@@ -196,7 +214,7 @@ impl DirEntries {
     pub unsafe fn iter_at(&mut self, offset: usize) -> DirEntriesIterator<'_> {
         self.offset = offset;
         DirEntriesIterator {
-            buf: &self.buf[offset..],
+            buf: &self.buf,
             offset: &mut self.offset,
         }
     }
@@ -227,16 +245,42 @@ impl<'a> Iterator for DirEntriesIterator<'a> {
     type Item = (FileType, &'a str);
 
     fn next(&mut self) -> Option<Self::Item> {
-        if *self.offset >= self.buf.len() {
+        if *self.offset + 2 > self.buf.len() {
             return None;
         }
-        let file_type = unsafe { std::mem::transmute::<u8, FileType>(self.buf[*self.offset]) };
+        let file_type = match self.buf[*self.offset] {
+            x if x == FileType::Regular as u8 => FileType::Regular,
+            x if x == FileType::Directory as u8 => FileType::Directory,
+            _ => return None,
+        };
         *self.offset += 1;
         let file_name_length = self.buf[*self.offset] as usize;
         *self.offset += 1;
-        let name = unsafe {
-            std::str::from_utf8_unchecked(&self.buf[*self.offset..*self.offset + file_name_length])
-        };
+        let end = (*self.offset).saturating_add(file_name_length);
+        if end > self.buf.len() {
+            *self.offset = self.buf.len();
+            return None;
+        }
+        let name = std::str::from_utf8(&self.buf[*self.offset..end]).ok()?;
+        *self.offset = end;
         Some((file_type, name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dir_entries_iter_advances_by_entry_size() {
+        let mut entries = DirEntries::new();
+        entries.push("alpha", FileType::Regular);
+        entries.push("beta", FileType::Directory);
+
+        let first = entries.iter().next().unwrap();
+        assert_eq!(first, (FileType::Regular, "alpha"));
+        let second = entries.iter().next().unwrap();
+        assert_eq!(second, (FileType::Directory, "beta"));
+        assert!(entries.iter().next().is_none());
     }
 }

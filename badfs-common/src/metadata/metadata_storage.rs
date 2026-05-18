@@ -14,8 +14,13 @@ where
     type MetadataWrapper: MetadataWrapperTrait;
     fn new() -> Self;
     fn get_parent_path(self_path: &str) -> Option<(&str, &str)> {
-        match self_path.rfind('/') {
-            Some(value) => Some(self_path.split_at(value)),
+        let path = self_path.trim_end_matches('/');
+        if path.is_empty() || path == "/" {
+            return None;
+        }
+        match path.rfind('/') {
+            Some(0) => Some(("/", &path[1..])),
+            Some(value) => Some((&path[..value], &path[value + 1..])),
             None => None,
         }
     }
@@ -150,6 +155,16 @@ mod tests {
         assert!(s2.read("/a").is_some());
         let b = s2.read("/b").expect("/b should be present after replay");
         assert_eq!(b.size, 99);
+    }
+
+    #[test]
+    fn root_children_are_listed_without_leading_slash() {
+        let s = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
+        s.create("/io500", Metadata::new_dir(0o755, 0, 0, 1));
+        let entries = s.inner_dirent_read("/");
+        assert!(entries
+            .iter()
+            .any(|(name, file_type)| name == "io500" && *file_type == FileType::Directory));
     }
 }
 
