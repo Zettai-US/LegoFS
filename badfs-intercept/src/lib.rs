@@ -147,11 +147,10 @@ impl Drop for InterceptGuard {
 }
 
 fn errno_for_error(error: Error) -> c_long {
-    match error {
-        Error::NotFound => libc::ENOENT as c_long,
-        Error::NotDir => libc::ENOTDIR as c_long,
-        Error::NotSupported => libc::ENOTSUP as c_long,
-        Error::ForwardToKernel => 0,
+    if matches!(error, Error::ForwardToKernel) {
+        0
+    } else {
+        error.to_errno() as c_long
     }
 }
 

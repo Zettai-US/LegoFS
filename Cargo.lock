@@ -184,8 +184,10 @@ name = "badfs-server"
 version = "0.1.0"
 dependencies = [
  "badfs-common",
+ "bincode",
  "env_logger 0.9.3",
  "futures 0.3.32",
+ "libc",
  "log",
  "serde",
  "tarpc",

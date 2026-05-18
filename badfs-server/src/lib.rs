@@ -6,12 +6,17 @@ use tokio_serde::formats::Bincode;
 
 use badfs_common::rpc::BadfsService;
 
-use rpc::*;
+pub use rpc::{snapshot_loop, BackendKind, BadfsServer, ServerConfig};
 
 pub async fn start_server(server_address: &str) {
-    env_logger::init();
+    let _ = env_logger::try_init();
+    let cfg = ServerConfig::from_env();
+    let rpc_handler = BadfsServer::new(&cfg);
 
-    let rpc_handler = BadfsServer::new();
+    // Periodic snapshot in the background; the loop exits when the server
+    // task terminates the runtime.
+    tokio::spawn(snapshot_loop(rpc_handler.clone()));
+
     let listener = tokio::net::TcpListener::bind(server_address).await.unwrap();
     loop {
         let (stream, _) = listener.accept().await.unwrap();

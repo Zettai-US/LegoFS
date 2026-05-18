@@ -1,11 +1,12 @@
 mod rpc;
 
-use badfs_common::fabric::{FabricBlockHandle, FabricEndpoint, FabricSession};
+use badfs_common::cred::Cred;
+use badfs_common::fabric::{FabricBlockHandle, FabricEndpoint, FabricKind, FabricSession};
 use badfs_common::rpc::*;
 use libc::c_long;
 use tarpc::tokio_serde::formats::Bincode;
 
-use badfs_common::distributor::{Distributor, SimpleHashDistributor};
+use badfs_common::distributor::{ConsistentHashDistributor, Distributor, SimpleHashDistributor};
 
 use badfs_common::data::data::BLOCK_SIZE;
 use badfs_common::error::Error;
@@ -16,9 +17,81 @@ use badfs_common::file::{FileType, OpenDir, OpenFile, SomethingOpen};
 use badfs_common::metadata::metadata::Metadata;
 use libc::{c_char, c_int, mode_t};
 use std::ffi::CStr;
+use std::os::unix::io::AsRawFd;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 type Result<U> = std::result::Result<U, badfs_common::error::Error>;
+
+/// Optional client-side mapping of a fabric device. When the server is backed
+/// by a real CXL/DAX device, the client maps the same device once and serves
+/// fabric block I/O locally instead of round-tripping through RPC.
+struct FabricMapping {
+    ptr: *mut u8,
+    len: usize,
+}
+
+unsafe impl Send for FabricMapping {}
+unsafe impl Sync for FabricMapping {}
+
+impl FabricMapping {
+    fn try_open(path: &str, len: u64) -> Option<Self> {
+        if len == 0 {
+            return None;
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .ok()?;
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return None;
+        }
+        // Mapping outlives the File handle.
+        drop(file);
+        Some(Self {
+            ptr: ptr as *mut u8,
+            len: len as usize,
+        })
+    }
+
+    unsafe fn read(&self, offset: u64, length: usize) -> Option<Vec<u8>> {
+        let off = offset as usize;
+        if off + length > self.len {
+            return None;
+        }
+        let mut out = vec![0u8; length];
+        std::ptr::copy_nonoverlapping(self.ptr.add(off), out.as_mut_ptr(), length);
+        Some(out)
+    }
+
+    unsafe fn write(&self, offset: u64, data: &[u8]) -> Option<()> {
+        let off = offset as usize;
+        if off + data.len() > self.len {
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.add(off), data.len());
+        Some(())
+    }
+}
+
+impl Drop for FabricMapping {
+    fn drop(&mut self) {
+        unsafe {
+            libc::munmap(self.ptr as *mut libc::c_void, self.len);
+        }
+    }
+}
 
 pub struct BadfsConfig {
     pub server_address: Vec<String>,
@@ -55,10 +128,13 @@ impl BadfsConfig {
 
 pub struct BadfsClient {
     clients: Vec<BadfsServiceClient>,
-    _fabric_sessions: Vec<FabricSession>,
+    #[allow(dead_code)]
+    fabric_sessions: Vec<FabricSession>,
+    fabric_mappings: Vec<Option<Arc<FabricMapping>>>,
     base_path: String,
     fd_table: HashmapFDTable,
-    distributor: SimpleHashDistributor,
+    distributor: Box<dyn Distributor>,
+    cred: Cred,
 }
 
 impl BadfsClient {
@@ -78,7 +154,7 @@ impl BadfsClient {
                 .push(BadfsServiceClient::new(tarpc::client::Config::default(), transport).spawn());
         }
 
-        let fabric_sessions = futures::future::join_all(
+        let fabric_sessions: Vec<FabricSession> = futures::future::join_all(
             result
                 .iter()
                 .map(|client| client.connect_fabric(Self::new_context(), FabricEndpoint::cxl())),
@@ -88,13 +164,51 @@ impl BadfsClient {
         .map(|session| session.unwrap())
         .collect();
 
+        let fabric_mappings: Vec<Option<Arc<FabricMapping>>> = fabric_sessions
+            .iter()
+            .map(|s| match (&s.device_path, s.device_size) {
+                (Some(path), size) if size > 0 => {
+                    FabricMapping::try_open(path, size).map(Arc::new)
+                }
+                _ => None,
+            })
+            .collect();
+
+        let distributor: Box<dyn Distributor> = match std::env::var("BADFS_DISTRIBUTOR")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "consistent" | "ring" => Box::new(ConsistentHashDistributor::with_default_replication(
+                config.server_address.len(),
+            )),
+            _ => Box::new(SimpleHashDistributor::new(config.server_address.len())),
+        };
+
         Ok(BadfsClient {
             clients: result,
-            _fabric_sessions: fabric_sessions,
+            fabric_sessions,
+            fabric_mappings,
             base_path: config.base_path.to_owned(),
             fd_table: HashmapFDTable::new(),
-            distributor: SimpleHashDistributor::new(config.server_address.len()),
+            distributor,
+            cred: Cred::from_current_process(),
         })
+    }
+
+    fn cred(&self) -> Cred {
+        self.cred.clone()
+    }
+
+    fn fabric_mapping_for(
+        &self,
+        client_id: usize,
+        handle: &FabricBlockHandle,
+    ) -> Option<Arc<FabricMapping>> {
+        if handle.kind != FabricKind::Cxl {
+            return None;
+        }
+        self.fabric_mappings.get(client_id).and_then(|m| m.clone())
     }
 
     fn new_context() -> tarpc::context::Context {
@@ -225,6 +339,42 @@ impl BadfsClient {
         None
     }
 
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    fn legacy_sys_rename() -> Option<c_long> {
+        Some(libc::SYS_rename as c_long)
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    fn legacy_sys_rename() -> Option<c_long> {
+        None
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    fn legacy_sys_truncate() -> Option<c_long> {
+        Some(libc::SYS_truncate as c_long)
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    fn legacy_sys_truncate() -> Option<c_long> {
+        None
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    fn legacy_sys_chmod() -> Option<c_long> {
+        Some(libc::SYS_chmod as c_long)
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    fn legacy_sys_chmod() -> Option<c_long> {
+        None
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    fn legacy_sys_chown() -> Option<c_long> {
+        Some(libc::SYS_chown as c_long)
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    fn legacy_sys_chown() -> Option<c_long> {
+        None
+    }
+
     pub async fn syscall(
         &self,
         num: c_long,
@@ -331,7 +481,162 @@ impl BadfsClient {
                 .readlinkat(self.convert_cstr_to_path(a1 as _)?, a2 as _, a3 as _)
                 .await;
         }
+        if Self::is_syscall(num, Self::legacy_sys_rename()) {
+            return self
+                .rename(
+                    self.convert_cstr_to_path(a0 as _)?,
+                    self.convert_cstr_to_path(a1 as _)?,
+                )
+                .await;
+        }
+        if num == libc::SYS_renameat as c_long {
+            return self
+                .rename(
+                    self.convert_cstr_to_path(a1 as _)?,
+                    self.convert_cstr_to_path(a3 as _)?,
+                )
+                .await;
+        }
+        if num == libc::SYS_renameat2 as c_long {
+            return self
+                .rename(
+                    self.convert_cstr_to_path(a1 as _)?,
+                    self.convert_cstr_to_path(a3 as _)?,
+                )
+                .await;
+        }
+        if Self::is_syscall(num, Self::legacy_sys_truncate()) {
+            return self
+                .truncate(self.convert_cstr_to_path(a0 as _)?, a1 as _)
+                .await;
+        }
+        if num == libc::SYS_ftruncate as c_long {
+            return self.ftruncate(a0 as _, a1 as _).await;
+        }
+        if Self::is_syscall(num, Self::legacy_sys_chmod()) {
+            return self
+                .chmod(self.convert_cstr_to_path(a0 as _)?, a1 as _)
+                .await;
+        }
+        if num == libc::SYS_fchmod as c_long {
+            return self.fchmod(a0 as _, a1 as _).await;
+        }
+        if num == libc::SYS_fchmodat as c_long {
+            return self
+                .chmod(self.convert_cstr_to_path(a1 as _)?, a2 as _)
+                .await;
+        }
+        if Self::is_syscall(num, Self::legacy_sys_chown()) {
+            return self
+                .chown(self.convert_cstr_to_path(a0 as _)?, a1 as _, a2 as _)
+                .await;
+        }
+        if num == libc::SYS_fchown as c_long {
+            return self.fchown(a0 as _, a1 as _, a2 as _).await;
+        }
+        if num == libc::SYS_fchownat as c_long {
+            return self
+                .chown(self.convert_cstr_to_path(a1 as _)?, a2 as _, a3 as _)
+                .await;
+        }
+        if num == libc::SYS_utimensat as c_long {
+            return self
+                .utimensat(self.convert_cstr_to_path(a1 as _)?, a2 as _)
+                .await;
+        }
+        if num == libc::SYS_fsync as c_long || num == libc::SYS_fdatasync as c_long {
+            return self.fsync(a0 as _).await;
+        }
         Err(Error::ForwardToKernel)
+    }
+
+    async fn rename(&self, from: &str, to: &str) -> Result<c_long> {
+        let host = self.distributor.locate_data(from);
+        self.clients[host]
+            .rename(self.context(), self.cred(), from.into(), to.into())
+            .await
+            .unwrap()?;
+        Ok(0)
+    }
+
+    async fn truncate(&self, path: &str, new_size: i64) -> Result<c_long> {
+        if new_size < 0 {
+            return Err(Error::Invalid);
+        }
+        let host = self.distributor.locate_data(path);
+        self.clients[host]
+            .truncate(self.context(), self.cred(), path.into(), new_size as usize)
+            .await
+            .unwrap()?;
+        Ok(0)
+    }
+
+    async fn ftruncate(&self, fd: c_long, new_size: i64) -> Result<c_long> {
+        let file = self.fd_table.get(fd).ok_or(Error::ForwardToKernel)?;
+        let path = file.access_ref(|f| f.path().to_owned());
+        self.truncate(&path, new_size).await
+    }
+
+    async fn chmod(&self, path: &str, mode: mode_t) -> Result<c_long> {
+        let host = self.distributor.locate_data(path);
+        self.clients[host]
+            .chmod(self.context(), self.cred(), path.into(), mode as u32)
+            .await
+            .unwrap()?;
+        Ok(0)
+    }
+
+    async fn fchmod(&self, fd: c_long, mode: mode_t) -> Result<c_long> {
+        let file = self.fd_table.get(fd).ok_or(Error::ForwardToKernel)?;
+        let path = file.access_ref(|f| f.path().to_owned());
+        self.chmod(&path, mode).await
+    }
+
+    async fn chown(&self, path: &str, uid: u32, gid: u32) -> Result<c_long> {
+        let host = self.distributor.locate_data(path);
+        self.clients[host]
+            .chown(self.context(), self.cred(), path.into(), uid, gid)
+            .await
+            .unwrap()?;
+        Ok(0)
+    }
+
+    async fn fchown(&self, fd: c_long, uid: u32, gid: u32) -> Result<c_long> {
+        let file = self.fd_table.get(fd).ok_or(Error::ForwardToKernel)?;
+        let path = file.access_ref(|f| f.path().to_owned());
+        self.chown(&path, uid, gid).await
+    }
+
+    async fn utimensat(&self, path: &str, times_ptr: *const libc::timespec) -> Result<c_long> {
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let (atime, mtime) = if times_ptr.is_null() {
+            (now, now)
+        } else {
+            unsafe {
+                let times = std::slice::from_raw_parts(times_ptr, 2);
+                (times[0].tv_sec as i64, times[1].tv_sec as i64)
+            }
+        };
+        let host = self.distributor.locate_data(path);
+        self.clients[host]
+            .utimens(self.context(), self.cred(), path.into(), atime, mtime)
+            .await
+            .unwrap()?;
+        Ok(0)
+    }
+
+    async fn fsync(&self, fd: c_long) -> Result<c_long> {
+        let file = self.fd_table.get(fd).ok_or(Error::ForwardToKernel)?;
+        let path = file.access_ref(|f| f.path().to_owned());
+        let host = self.distributor.locate_data(&path);
+        self.clients[host]
+            .fsync(self.context(), self.cred(), path)
+            .await
+            .unwrap()?;
+        Ok(0)
     }
 
     async fn mkdir(&self, path: &str, mode: mode_t) -> Result<c_long> {
@@ -397,7 +702,11 @@ impl BadfsClient {
         });
         if is_file {
             let _ = self.clients[metadata_host_id]
-                .update_file_metadata_size(self.context(), file_path, file_size)
+                .update_file_metadata_size(self.context(), self.cred(), file_path.clone(), file_size)
+                .await;
+            // Best-effort fsync so close() durably commits.
+            let _ = self.clients[metadata_host_id]
+                .fsync(self.context(), self.cred(), file_path)
                 .await;
         }
         self.fd_table.remove(fd);
@@ -416,15 +725,11 @@ impl BadfsClient {
             .as_secs() as i64;
         return match result {
             None => {
-                let metadata = Metadata {
-                    mode: mode | libc::S_IFREG,
-                    size: 0,
-                    time: time,
-                };
+                let _metadata = Metadata::new_file(mode, self.cred.uid, self.cred.gid, time);
                 if flags & libc::O_CREAT == 0 {
                     return Err(Error::NotFound);
                 }
-                let _ = self.mknod(path, metadata.mode).await;
+                let _ = self.mknod(path, mode | libc::S_IFREG).await;
                 let fd = self
                     .fd_table
                     .add(SomethingOpen::OpenFile(OpenFile::new(path, flags)));
@@ -453,18 +758,17 @@ impl BadfsClient {
             .duration_since(SystemTime::UNIX_EPOCH)
             .expect("failed to get time")
             .as_secs() as i64;
+        let metadata = if mode & libc::S_IFDIR != 0 {
+            Metadata::new_dir(mode & 0o7777, self.cred.uid, self.cred.gid, time)
+        } else {
+            let mut m = Metadata::new_file(mode & 0o7777, self.cred.uid, self.cred.gid, time);
+            m.mode = mode;
+            m
+        };
         self.clients[host]
-            .create_metadata(
-                self.context(),
-                path.into(),
-                Metadata {
-                    mode,
-                    size: 0,
-                    time: time,
-                },
-            )
+            .create_metadata(self.context(), self.cred(), path.into(), metadata)
             .await
-            .unwrap();
+            .unwrap()?;
         Ok(())
     }
 
@@ -646,11 +950,22 @@ impl BadfsClient {
                 }
                 log::warn!("Reading...\nclient id: {}\nlength: {}\nserver read start: {}\nmemory offset: {}\nlocal read length: {}\nremaining param length: {}\ncurrent block local start: {}\ncurrent block local end: {}",client_id,read_length,client_start,server_offset,read_length,param.length,current_block_local_start,current_block_local_end);
 
-                let data: Vec<u8> = self.clients[client_id]
-                    .read_fabric_block(self.context(), handle, server_offset, read_length)
-                    .await
-                    .unwrap()
-                    .into();
+                let data: Vec<u8> = if let Some(mapping) =
+                    self.fabric_mapping_for(client_id, &handle)
+                {
+                    let abs_off = handle.device_offset + server_offset as u64;
+                    unsafe {
+                        mapping
+                            .read(abs_off, read_length)
+                            .unwrap_or_default()
+                    }
+                } else {
+                    self.clients[client_id]
+                        .read_fabric_block(self.context(), handle, server_offset, read_length)
+                        .await
+                        .unwrap()
+                        .into()
+                };
                 let local_end = current_block_local_end.min(buf.len());
                 let copy_len = data
                     .len()
@@ -692,6 +1007,7 @@ impl BadfsClient {
             futures::future::join_all(schedule.iter().map(|(param, client_id)| {
                 self.clients[*client_id].write_file_block(
                     self.context(),
+                    self.cred(),
                     path.into(),
                     param.server_offset,
                     param.length,
@@ -699,7 +1015,7 @@ impl BadfsClient {
             }))
             .await
             .into_iter()
-            .map(|x| x.unwrap())
+            .map(|x| x.unwrap().unwrap_or_default())
             .collect();
 
         let mut first_block_local_end = 0;
@@ -737,11 +1053,19 @@ impl BadfsClient {
 
                 let local_end = current_block_local_end.min(buf.len());
                 if current_block_local_start < local_end {
-                    let data = Blob::new(buf[current_block_local_start..local_end].to_vec());
-                    self.clients[client_id]
-                        .write_fabric_block(self.context(), handle, server_offset, data)
-                        .await
-                        .unwrap();
+                    let slice = &buf[current_block_local_start..local_end];
+                    if let Some(mapping) = self.fabric_mapping_for(client_id, &handle) {
+                        let abs_off = handle.device_offset + server_offset as u64;
+                        unsafe {
+                            let _ = mapping.write(abs_off, slice);
+                        }
+                    } else {
+                        let data = Blob::new(slice.to_vec());
+                        self.clients[client_id]
+                            .write_fabric_block(self.context(), handle, server_offset, data)
+                            .await
+                            .unwrap();
+                    }
                 }
 
                 current_block_local_start =
@@ -811,14 +1135,13 @@ impl BadfsClient {
     }
 
     pub async fn unlink_at(&self, path: &str) -> Result<c_long> {
+        let cred = self.cred();
         let _ = futures::join!(
-            futures::future::join_all(
-                self.clients
-                    .iter()
-                    .map(|client| { client.remove_file_block(self.context(), path.into()) })
-            ),
+            futures::future::join_all(self.clients.iter().map(|client| {
+                client.remove_file_block(self.context(), cred.clone(), path.into())
+            })),
             self.clients[self.distributor.locate_data(path)]
-                .remove_metadata(self.context(), path.into())
+                .remove_metadata(self.context(), cred.clone(), path.into())
         );
         Ok(0)
     }
@@ -906,10 +1229,12 @@ mod test {
     async fn test_access() {
         let mut client = BadfsClient {
             clients: vec![],
-            _fabric_sessions: vec![],
+            fabric_sessions: vec![],
+            fabric_mappings: vec![],
             base_path: "".to_string(),
             fd_table: HashmapFDTable::new(),
-            distributor: SimpleHashDistributor { host_num: 3 },
+            distributor: Box::new(SimpleHashDistributor { host_num: 3 }),
+            cred: Cred::root(),
         };
         unsafe { client.clients.set_len(3) };
         let del = 47008;
