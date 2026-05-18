@@ -24,6 +24,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 type Result<U> = std::result::Result<U, badfs_common::error::Error>;
+const BADFS_IOV_MAX: usize = 1024;
 
 /// Optional client-side mapping of a fabric device. When the server is backed
 /// by a real CXL/DAX device, the client maps the same device once and serves
@@ -560,6 +561,18 @@ impl BadfsClient {
         }
         if num == libc::SYS_write as c_long {
             return self.write_by_fd(a0 as _, a1 as _, a2 as _).await;
+        }
+        if num == libc::SYS_pread64 as c_long {
+            return self.pread_by_fd(a0 as _, a1 as _, a2 as _, a3 as _).await;
+        }
+        if num == libc::SYS_pwrite64 as c_long {
+            return self.pwrite_by_fd(a0 as _, a1 as _, a2 as _, a3 as _).await;
+        }
+        if num == libc::SYS_readv as c_long {
+            return self.readv_by_fd(a0 as _, a1 as _, a2 as _).await;
+        }
+        if num == libc::SYS_writev as c_long {
+            return self.writev_by_fd(a0 as _, a1 as _, a2 as _).await;
         }
         if num == libc::SYS_dup as c_long {
             return self.dup(a0 as _);
@@ -1275,6 +1288,26 @@ impl BadfsClient {
         Ok(len)
     }
 
+    async fn pread_by_fd(
+        &self,
+        fd: c_long,
+        buf: *mut u8,
+        count: usize,
+        offset: i64,
+    ) -> Result<c_long> {
+        if offset < 0 {
+            return Err(Error::Invalid);
+        }
+        let file = self.fd_table.get(fd).ok_or(Error::ForwardToKernel)?;
+        let (path, readable) =
+            file.access_ref(|file| (file.path().to_owned(), file.is_readable()));
+        if !readable {
+            return Err(Error::Errno(libc::EBADF));
+        }
+        let buf = unsafe { std::slice::from_raw_parts_mut(buf, count) };
+        self.read_at(&path, offset as usize, buf).await
+    }
+
     async fn write_by_fd(&self, fd: c_long, buf: *const u8, count: usize) -> Result<c_long> {
         let file = self.fd_table.get(fd).ok_or(Error::ForwardToKernel)?;
         let (path, offset, writable) =
@@ -1293,6 +1326,80 @@ impl BadfsClient {
             file.record_write_end(offset + len as usize);
         });
         Ok(len)
+    }
+
+    async fn pwrite_by_fd(
+        &self,
+        fd: c_long,
+        buf: *const u8,
+        count: usize,
+        offset: i64,
+    ) -> Result<c_long> {
+        if offset < 0 {
+            return Err(Error::Invalid);
+        }
+        let file = self.fd_table.get(fd).ok_or(Error::ForwardToKernel)?;
+        let (path, writable) =
+            file.access_ref(|file| (file.path().to_owned(), file.is_writable()));
+        if !writable {
+            return Err(Error::Errno(libc::EBADF));
+        }
+        let buf = unsafe { std::slice::from_raw_parts_mut(buf as *mut u8, count) };
+        let len = self.write_at(&path, offset as usize, buf).await?;
+        file.access_mut(|file| file.record_write_end(offset as usize + len as usize));
+        Ok(len)
+    }
+
+    async fn readv_by_fd(
+        &self,
+        fd: c_long,
+        iov: *const libc::iovec,
+        iovcnt: usize,
+    ) -> Result<c_long> {
+        if iovcnt > BADFS_IOV_MAX {
+            return Err(Error::Invalid);
+        }
+        let mut total = 0;
+        for i in 0..iovcnt {
+            let entry = unsafe { *iov.add(i) };
+            if entry.iov_len == 0 {
+                continue;
+            }
+            let n = self
+                .read_by_fd(fd, entry.iov_base as *mut u8, entry.iov_len)
+                .await?;
+            total += n;
+            if n < entry.iov_len as c_long {
+                break;
+            }
+        }
+        Ok(total)
+    }
+
+    async fn writev_by_fd(
+        &self,
+        fd: c_long,
+        iov: *const libc::iovec,
+        iovcnt: usize,
+    ) -> Result<c_long> {
+        if iovcnt > BADFS_IOV_MAX {
+            return Err(Error::Invalid);
+        }
+        let mut total = 0;
+        for i in 0..iovcnt {
+            let entry = unsafe { *iov.add(i) };
+            if entry.iov_len == 0 {
+                continue;
+            }
+            let n = self
+                .write_by_fd(fd, entry.iov_base as *const u8, entry.iov_len)
+                .await?;
+            total += n;
+            if n < entry.iov_len as c_long {
+                break;
+            }
+        }
+        Ok(total)
     }
 
     pub async fn read_at(&self, path: &str, offset: usize, buf: &mut [u8]) -> Result<c_long> {
