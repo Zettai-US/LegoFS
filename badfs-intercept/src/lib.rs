@@ -41,18 +41,32 @@ fn init() {
     //create a new client in a really thread-safe way
     let mut guard = CLIENT.write().unwrap();
     if let None = *guard {
-        *guard = Some({
-            TOKIO_RUNTIME.with(|tokio| {
-                tokio.block_on(async {
-                    let client = BadfsClient::new().await.expect("failed to create client");
-                    info!(
-                        "Badfs Client has initialized.(thread_id: {:?})",
-                        std::thread::current().id()
-                    );
-                    client
-                })
+        let connected = TOKIO_RUNTIME.with(|tokio| {
+            tokio.block_on(async {
+                match BadfsClient::new().await {
+                    Ok(client) => {
+                        info!(
+                            "Badfs Client has initialized.(thread_id: {:?})",
+                            std::thread::current().id()
+                        );
+                        Some(client)
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "badfs: client init failed ({:?}); intercept disabled, syscalls forwarded to kernel",
+                            e
+                        );
+                        None
+                    }
+                }
             })
         });
+        if let Some(client) = connected {
+            *guard = Some(client);
+        } else {
+            // No client → no intercept. Don't take down the host process.
+            return;
+        }
     }
 
     install_backend();
