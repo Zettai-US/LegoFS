@@ -2,7 +2,7 @@ use bytes::BufMut;
 use serde::{Deserialize, Serialize};
 
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, Ord, PartialOrd, Eq, PartialEq)]
+#[derive(Debug, Clone, Copy, Ord, PartialOrd, Eq, PartialEq, Serialize, Deserialize)]
 pub enum FileType {
     Regular = libc::DT_REG,
     Directory = libc::DT_DIR,

@@ -1,12 +1,10 @@
+use crate::cred::Cred;
+use crate::error::Error;
 use crate::fabric::{FabricBlockHandle, FabricEndpoint, FabricSession};
 use crate::metadata::metadata::Metadata;
 use serde::{Deserialize, Serialize};
 
-pub enum RPCError {
-    Internal,
-}
-
-pub type Result<U> = std::result::Result<U, RPCError>;
+pub type RPCResult<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct Blob {
@@ -44,23 +42,53 @@ impl From<Vec<u8>> for Blob {
     }
 }
 
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct StatFs {
+    pub blocks: u64,
+    pub bfree: u64,
+    pub bavail: u64,
+    pub files: u64,
+    pub ffree: u64,
+    pub block_size: u64,
+    pub max_name_len: u64,
+}
+
 #[tarpc::service]
 pub trait BadfsService {
-    async fn create_metadata(path: String, metadata: Metadata) -> ();
+    /* ----- metadata ----- */
+    async fn create_metadata(cred: Cred, path: String, metadata: Metadata) -> RPCResult<()>;
     async fn read_metadata(path: String) -> Option<Metadata>;
-    async fn update_file_metadata_size(path: String, new_file_size: usize) -> ();
-    async fn remove_metadata(path: String) -> ();
+    async fn update_file_metadata_size(
+        cred: Cred,
+        path: String,
+        new_file_size: usize,
+    ) -> RPCResult<()>;
+    async fn remove_metadata(cred: Cred, path: String) -> RPCResult<()>;
+    async fn rename(cred: Cred, from: String, to: String) -> RPCResult<()>;
+    async fn chmod(cred: Cred, path: String, mode: u32) -> RPCResult<()>;
+    async fn chown(cred: Cred, path: String, uid: u32, gid: u32) -> RPCResult<()>;
+    async fn utimens(cred: Cred, path: String, atime: i64, mtime: i64) -> RPCResult<()>;
+    async fn truncate(cred: Cred, path: String, new_size: usize) -> RPCResult<()>;
+    async fn fsync(cred: Cred, path: String) -> RPCResult<()>;
+    async fn access_check(cred: Cred, path: String, want: u32) -> RPCResult<()>;
+    async fn statfs() -> StatFs;
+
+    /* ----- fabric / data ----- */
     async fn connect_fabric(endpoint: FabricEndpoint) -> FabricSession;
-    // actual size that we can write
+    /// Returns (bytes_readable, handles).
     async fn read_file_block(
         path: String,
         offset: usize,
         length: usize,
     ) -> (usize, Vec<FabricBlockHandle>);
-    async fn write_file_block(path: String, offset: usize, length: usize)
-        -> Vec<FabricBlockHandle>;
+    async fn write_file_block(
+        cred: Cred,
+        path: String,
+        offset: usize,
+        length: usize,
+    ) -> RPCResult<Vec<FabricBlockHandle>>;
     async fn read_fabric_block(handle: FabricBlockHandle, offset: usize, length: usize) -> Blob;
     async fn write_fabric_block(handle: FabricBlockHandle, offset: usize, data: Blob) -> usize;
-    async fn remove_file_block(path: String) -> ();
+    async fn remove_file_block(cred: Cred, path: String) -> RPCResult<()>;
     async fn read_dirents(father_path: String) -> Blob;
 }

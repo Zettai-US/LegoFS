@@ -16,15 +16,21 @@ This repository is a research prototype, not a production file system.
 
 Current tree:
 
-- Metadata/control path uses `tarpc` over TCP.
-- Data is striped across configured servers in 1 MiB blocks.
-- The server stores metadata in `DashMap` structures and file data in
-  fabric-addressable block windows.
+- Metadata/control path uses `tarpc` over TCP and carries caller credentials
+  (`Cred { uid, gid, groups }`) on every mutating RPC.
+- Data is striped across configured servers in 1 MiB blocks via either a
+  simple-hash distributor (default) or a consistent-hash ring
+  (`BADFS_DISTRIBUTOR=consistent`).
+- The server keeps an in-memory metadata index and routes block I/O through a
+  pluggable `BlockBackend`: in-memory, sparse-`mmap` files, or a real CXL/DAX
+  device pool.
+- Metadata mutations are written to a CRC-32-framed append-only WAL with
+  periodic snapshots; the server replays the WAL on startup so persisted state
+  survives a crash.
 - The client asks servers for `FabricBlockHandle`s and performs reads/writes
-  through fabric RPC calls.
-- The current CXL path is a portable RPC fallback for CXL-style handles. A real
-  CXL memory mapping backend can replace those RPC block operations without
-  changing the file striping scheduler.
+  through fabric RPC calls. When the server is backed by CXL/DAX and exports a
+  device path through `FabricSession`, the client can `mmap` the same device
+  locally and bypass RPC for the data plane.
 - The code builds on the host without vendored RDMA or Corundum dependencies.
 
 ## Workspace Layout
@@ -218,14 +224,39 @@ The client currently intercepts a subset of common file-system syscalls:
 
 Unsupported operations are forwarded back to the kernel when possible.
 
+## Backends
+
+The server picks its data backend from `BADFS_BACKEND`:
+
+- `memory` (default): the original in-memory model. Not durable.
+- `mmap`: each window is a sparse memory-mapped file under
+  `BADFS_DATA_DIR/blocks/`. `close(2)` triggers `msync`; metadata WAL +
+  snapshot recovery happens on startup.
+- `cxl`: opens a CXL/DAX device (`BADFS_CXL_DEVICE`, e.g. `/dev/dax0.0` or any
+  pre-allocated file) and partitions it into fixed-size windows. The window
+  directory is stored in the pool header so windows survive restarts.
+  `connect_fabric` returns the device path; clients that can map it gain a
+  one-sided data plane.
+
+```bash
+BADFS_BACKEND=cxl
+BADFS_CXL_DEVICE=/dev/dax0.0
+BADFS_CXL_POOL_SIZE=4G
+BADFS_CXL_WINDOW_BLOCKS=64
+BADFS_CXL_MAX_WINDOWS=1024
+BADFS_DATA_DIR=/var/lib/badfs       # holds metadata WAL + snapshot
+BADFS_DISTRIBUTOR=consistent        # ring placement, or "simple" (default)
+```
+
 ## Known Limitations
 
-- The checked-in CXL path is an RPC-backed fabric fallback, not a hardware CXL
-  mapping backend yet.
-- Configuration is environment-only and does not yet have a config file format.
-- The implementation is Linux-specific.
-- Persistence, crash recovery, permissions, and full POSIX semantics are not
-  complete.
+- Configuration is environment-only; no config file format yet.
+- The implementation is Linux-specific (POSIX syscalls and `mmap`).
+- Permission checks are uid/gid/mode-based; xattrs, ACLs, and file locking are
+  not implemented.
+- Hard-link refcount survival across `unlink` of an open file is not modeled.
+- Recovery is per-server: a crashed server replays its own WAL, but the client
+  does not write a cross-server transaction log.
 
 ## Development Notes
 

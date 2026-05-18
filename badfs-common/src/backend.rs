@@ -1,0 +1,811 @@
+//! Server-side block storage backends.
+//!
+//! Three implementations live behind one trait so the server picks at startup
+//! between an in-memory model (the original behaviour), a memory-mapped file
+//! pool (durable), or a real CXL/DAX memory device (one-sided when the client
+//! maps the same device).
+
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, RwLock};
+
+use dashmap::DashMap;
+
+use crate::data::data::BLOCK_SIZE;
+use crate::fabric::{FabricBlockHandle, FabricKind};
+
+/// Snapshot of a window's location in a fabric pool. Recorded so a client that
+/// has mapped the same fabric device can talk to it directly.
+pub trait BlockBackend: Send + Sync {
+    /// Optional fabric device path. Returned to clients on `connect_fabric`.
+    fn device_path(&self) -> Option<&str> {
+        None
+    }
+    fn device_size(&self) -> u64 {
+        0
+    }
+
+    /// Ensure a window exists with at least `block_count` blocks.
+    fn ensure_window(&self, window_id: u64, block_count: usize);
+    /// Number of currently-allocated blocks in this window.
+    fn block_count(&self, window_id: u64) -> usize;
+    /// Used byte length of a single block.
+    fn block_len(&self, window_id: u64, block_index: usize) -> usize;
+    fn read(&self, window_id: u64, block_index: usize, offset: usize, length: usize) -> Vec<u8>;
+    fn write(&self, window_id: u64, block_index: usize, offset: usize, data: &[u8]) -> usize;
+    fn release(&self, window_id: u64);
+    /// Force durability (msync, fsync, or no-op).
+    fn flush(&self, window_id: u64);
+    /// Byte offset of this block within the fabric device, when applicable.
+    fn device_offset(&self, window_id: u64, block_index: usize) -> u64;
+
+    fn make_handle(&self, window_id: u64, block_index: usize) -> FabricBlockHandle {
+        FabricBlockHandle {
+            kind: FabricKind::Cxl,
+            window_id,
+            block_index,
+            block_len: self.block_len(window_id, block_index),
+            device_offset: self.device_offset(window_id, block_index),
+        }
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/* In-memory                                                                  */
+/* -------------------------------------------------------------------------- */
+
+struct InMemoryWindow {
+    blocks: RwLock<Vec<Vec<u8>>>,
+}
+
+pub struct InMemoryBackend {
+    windows: DashMap<u64, InMemoryWindow>,
+}
+
+impl InMemoryBackend {
+    pub fn new() -> Self {
+        Self {
+            windows: DashMap::new(),
+        }
+    }
+}
+
+impl BlockBackend for InMemoryBackend {
+    fn ensure_window(&self, window_id: u64, block_count: usize) {
+        let entry = self
+            .windows
+            .entry(window_id)
+            .or_insert_with(|| InMemoryWindow {
+                blocks: RwLock::new(Vec::new()),
+            });
+        let mut blocks = entry.blocks.write().unwrap();
+        if blocks.len() < block_count {
+            blocks.resize_with(block_count, Vec::new);
+        }
+    }
+
+    fn block_count(&self, window_id: u64) -> usize {
+        self.windows
+            .get(&window_id)
+            .map(|w| w.blocks.read().unwrap().len())
+            .unwrap_or(0)
+    }
+
+    fn block_len(&self, window_id: u64, block_index: usize) -> usize {
+        self.windows
+            .get(&window_id)
+            .and_then(|w| w.blocks.read().unwrap().get(block_index).map(|b| b.len()))
+            .unwrap_or(0)
+    }
+
+    fn read(&self, window_id: u64, block_index: usize, offset: usize, length: usize) -> Vec<u8> {
+        let window = match self.windows.get(&window_id) {
+            None => return Vec::new(),
+            Some(w) => w,
+        };
+        let blocks = window.blocks.read().unwrap();
+        let block = match blocks.get(block_index) {
+            None => return Vec::new(),
+            Some(b) => b,
+        };
+        if offset >= block.len() {
+            return Vec::new();
+        }
+        let end = std::cmp::min(block.len(), offset + length);
+        block[offset..end].to_vec()
+    }
+
+    fn write(&self, window_id: u64, block_index: usize, offset: usize, data: &[u8]) -> usize {
+        if offset >= BLOCK_SIZE {
+            return 0;
+        }
+        self.ensure_window(window_id, block_index + 1);
+        let window = self.windows.get(&window_id).unwrap();
+        let mut blocks = window.blocks.write().unwrap();
+        let block = &mut blocks[block_index];
+        let length = std::cmp::min(data.len(), BLOCK_SIZE - offset);
+        let end = offset + length;
+        if block.len() < end {
+            block.resize(end, 0);
+        }
+        block[offset..end].copy_from_slice(&data[..length]);
+        length
+    }
+
+    fn release(&self, window_id: u64) {
+        self.windows.remove(&window_id);
+    }
+
+    fn flush(&self, _window_id: u64) {}
+
+    fn device_offset(&self, _window_id: u64, _block_index: usize) -> u64 {
+        0
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Mmap-backed file pool                                                      */
+/* -------------------------------------------------------------------------- */
+
+/// Each window is a single sparse file at `<root>/window-<id>.dat`. Blocks
+/// live at fixed offsets within that file (block_i lives at i * BLOCK_SIZE).
+pub struct MmapFileBackend {
+    root: PathBuf,
+    windows: DashMap<u64, Mutex<MmapWindow>>,
+}
+
+struct MmapWindow {
+    file: File,
+    map_ptr: *mut u8,
+    map_len: usize,
+    used_block_count: usize,
+    block_used_len: Vec<usize>,
+}
+
+unsafe impl Send for MmapWindow {}
+unsafe impl Sync for MmapWindow {}
+
+impl MmapFileBackend {
+    pub fn new<P: AsRef<Path>>(root: P) -> std::io::Result<Self> {
+        let root = root.as_ref().to_path_buf();
+        std::fs::create_dir_all(&root)?;
+        Ok(Self {
+            root,
+            windows: DashMap::new(),
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn window_path(&self, window_id: u64) -> PathBuf {
+        self.root.join(format!("window-{}.dat", window_id))
+    }
+
+    fn open_or_create(&self, window_id: u64, blocks: usize) -> std::io::Result<MmapWindow> {
+        let path = self.window_path(window_id);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(&path)?;
+        let want_len = (blocks.max(1) * BLOCK_SIZE) as u64;
+        let existing = file.metadata()?.len();
+        if existing < want_len {
+            file.set_len(want_len)?;
+        }
+        let map_len = std::cmp::max(want_len, existing) as usize;
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                map_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error());
+        }
+        let used_block_count = (existing as usize) / BLOCK_SIZE;
+        let mut block_used_len = vec![0usize; blocks.max(used_block_count)];
+        for i in 0..used_block_count.min(block_used_len.len()) {
+            block_used_len[i] = BLOCK_SIZE;
+        }
+        Ok(MmapWindow {
+            file,
+            map_ptr: ptr as *mut u8,
+            map_len,
+            used_block_count: used_block_count.max(blocks),
+            block_used_len,
+        })
+    }
+}
+
+impl BlockBackend for MmapFileBackend {
+    fn device_path(&self) -> Option<&str> {
+        None
+    }
+
+    fn device_size(&self) -> u64 {
+        0
+    }
+
+    fn ensure_window(&self, window_id: u64, block_count: usize) {
+        if let Some(window) = self.windows.get(&window_id) {
+            let mut window = window.lock().unwrap();
+            if window.used_block_count < block_count {
+                let want_len = (block_count * BLOCK_SIZE) as u64;
+                window.file.set_len(want_len).unwrap();
+                if (window.map_len as u64) < want_len {
+                    unsafe {
+                        libc::munmap(window.map_ptr as *mut libc::c_void, window.map_len);
+                    }
+                    let ptr = unsafe {
+                        libc::mmap(
+                            std::ptr::null_mut(),
+                            want_len as usize,
+                            libc::PROT_READ | libc::PROT_WRITE,
+                            libc::MAP_SHARED,
+                            window.file.as_raw_fd(),
+                            0,
+                        )
+                    };
+                    assert!(ptr != libc::MAP_FAILED);
+                    window.map_ptr = ptr as *mut u8;
+                    window.map_len = want_len as usize;
+                }
+                if window.block_used_len.len() < block_count {
+                    window.block_used_len.resize(block_count, 0);
+                }
+                window.used_block_count = block_count;
+            }
+            return;
+        }
+        let window = self.open_or_create(window_id, block_count).unwrap();
+        self.windows.insert(window_id, Mutex::new(window));
+    }
+
+    fn block_count(&self, window_id: u64) -> usize {
+        self.windows
+            .get(&window_id)
+            .map(|w| w.lock().unwrap().used_block_count)
+            .unwrap_or(0)
+    }
+
+    fn block_len(&self, window_id: u64, block_index: usize) -> usize {
+        self.windows
+            .get(&window_id)
+            .and_then(|w| {
+                let w = w.lock().unwrap();
+                w.block_used_len.get(block_index).copied()
+            })
+            .unwrap_or(0)
+    }
+
+    fn read(&self, window_id: u64, block_index: usize, offset: usize, length: usize) -> Vec<u8> {
+        let window = match self.windows.get(&window_id) {
+            None => return Vec::new(),
+            Some(w) => w,
+        };
+        let window = window.lock().unwrap();
+        if block_index >= window.used_block_count {
+            return Vec::new();
+        }
+        let used = window
+            .block_used_len
+            .get(block_index)
+            .copied()
+            .unwrap_or(0);
+        if offset >= used {
+            return Vec::new();
+        }
+        let end = std::cmp::min(used, offset + length);
+        let base = block_index * BLOCK_SIZE + offset;
+        let n = end - offset;
+        let mut out = vec![0u8; n];
+        unsafe {
+            std::ptr::copy_nonoverlapping(window.map_ptr.add(base), out.as_mut_ptr(), n);
+        }
+        out
+    }
+
+    fn write(&self, window_id: u64, block_index: usize, offset: usize, data: &[u8]) -> usize {
+        if offset >= BLOCK_SIZE {
+            return 0;
+        }
+        self.ensure_window(window_id, block_index + 1);
+        let window = self.windows.get(&window_id).unwrap();
+        let mut window = window.lock().unwrap();
+        let length = std::cmp::min(data.len(), BLOCK_SIZE - offset);
+        let base = block_index * BLOCK_SIZE + offset;
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), window.map_ptr.add(base), length);
+        }
+        let used = window
+            .block_used_len
+            .get(block_index)
+            .copied()
+            .unwrap_or(0);
+        let new_used = std::cmp::max(used, offset + length);
+        if window.block_used_len.len() <= block_index {
+            window.block_used_len.resize(block_index + 1, 0);
+        }
+        window.block_used_len[block_index] = new_used;
+        length
+    }
+
+    fn release(&self, window_id: u64) {
+        if let Some((_, w)) = self.windows.remove(&window_id) {
+            let w = w.into_inner().unwrap();
+            unsafe {
+                libc::munmap(w.map_ptr as *mut libc::c_void, w.map_len);
+            }
+            let _ = std::fs::remove_file(self.window_path(window_id));
+        }
+    }
+
+    fn flush(&self, window_id: u64) {
+        if let Some(w) = self.windows.get(&window_id) {
+            let w = w.lock().unwrap();
+            unsafe {
+                libc::msync(w.map_ptr as *mut libc::c_void, w.map_len, libc::MS_SYNC);
+            }
+        }
+    }
+
+    fn device_offset(&self, _window_id: u64, _block_index: usize) -> u64 {
+        0
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/* CXL / DAX device pool                                                      */
+/* -------------------------------------------------------------------------- */
+
+/// One contiguous CXL pool, partitioned into fixed-size windows.
+///
+/// The first `HEADER_BYTES` of the pool hold a directory describing live
+/// windows so the layout survives restarts.
+///
+/// Layout:
+///
+/// ```text
+/// 0           : u32 magic (0xBADF5CX1)
+/// 4           : u32 version
+/// 8           : u32 window_size_blocks
+/// 12          : u32 max_windows
+/// 16          : u32 next_window_id
+/// 20          : u32 used_windows
+/// 24...       : repeated WindowDirEntry { id:u32, block_used_len[window_size_blocks]:u32 }
+/// HEADER_BYTES: window 0
+/// ...
+/// ```
+pub struct CxlDaxBackend {
+    device_path: String,
+    map_ptr: *mut u8,
+    map_len: usize,
+    window_size_blocks: usize,
+    max_windows: usize,
+    header_bytes: usize,
+    state: Mutex<CxlState>,
+    next_window_id: AtomicU64,
+}
+
+struct CxlState {
+    /// `slot[i] = Some(window_id)` when slot i is in use.
+    slot_to_window: Vec<Option<u64>>,
+    window_to_slot: DashMap<u64, usize>,
+    block_used_len: Vec<Vec<usize>>,
+}
+
+const CXL_MAGIC: u32 = 0xBADF_5C01u32;
+const CXL_VERSION: u32 = 1;
+
+unsafe impl Send for CxlDaxBackend {}
+unsafe impl Sync for CxlDaxBackend {}
+
+impl CxlDaxBackend {
+    /// Open a CXL or DAX-backed pool. `pool_size` must be at least
+    /// `max_windows * window_size_blocks * BLOCK_SIZE + header_bytes`. Pass
+    /// `pool_size = 0` to use the existing device length (DAX devices have a
+    /// fixed size).
+    pub fn open(
+        device_path: &str,
+        pool_size: u64,
+        window_size_blocks: usize,
+        max_windows: usize,
+    ) -> std::io::Result<Self> {
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true);
+        if !Path::new(device_path).exists() {
+            opts.create(true);
+        }
+        let file = opts.open(device_path)?;
+        if pool_size > 0 {
+            // Only grow regular files; ignore EINVAL from device files.
+            let _ = file.set_len(pool_size);
+        }
+        let len = if pool_size > 0 {
+            pool_size as usize
+        } else {
+            file.metadata()?.len() as usize
+        };
+
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error());
+        }
+        // The File can be dropped after mmap; the mapping owns the fd.
+        drop(file);
+
+        let per_entry_bytes = 4 + 4 * window_size_blocks;
+        let header_bytes = ((24 + per_entry_bytes * max_windows + 4095) / 4096) * 4096;
+
+        let backend = Self {
+            device_path: device_path.to_owned(),
+            map_ptr: ptr as *mut u8,
+            map_len: len,
+            window_size_blocks,
+            max_windows,
+            header_bytes,
+            state: Mutex::new(CxlState {
+                slot_to_window: vec![None; max_windows],
+                window_to_slot: DashMap::new(),
+                block_used_len: vec![vec![0; window_size_blocks]; max_windows],
+            }),
+            next_window_id: AtomicU64::new(1),
+        };
+
+        unsafe {
+            backend.load_or_init_header();
+        }
+        Ok(backend)
+    }
+
+    unsafe fn read_u32(&self, off: usize) -> u32 {
+        let mut v: u32 = 0;
+        std::ptr::copy_nonoverlapping(self.map_ptr.add(off), &mut v as *mut u32 as *mut u8, 4);
+        v
+    }
+    unsafe fn write_u32(&self, off: usize, v: u32) {
+        std::ptr::copy_nonoverlapping(&v as *const u32 as *const u8, self.map_ptr.add(off), 4);
+    }
+
+    unsafe fn load_or_init_header(&self) {
+        let magic = self.read_u32(0);
+        if magic != CXL_MAGIC {
+            // Fresh pool: stamp the header.
+            self.write_u32(0, CXL_MAGIC);
+            self.write_u32(4, CXL_VERSION);
+            self.write_u32(8, self.window_size_blocks as u32);
+            self.write_u32(12, self.max_windows as u32);
+            self.write_u32(16, 1); // next_window_id
+            self.write_u32(20, 0); // used_windows
+            for slot in 0..self.max_windows {
+                let entry_off = self.entry_offset(slot);
+                self.write_u32(entry_off, 0); // id=0 means empty
+            }
+            return;
+        }
+        let version = self.read_u32(4);
+        assert_eq!(version, CXL_VERSION, "unsupported CXL pool version");
+        let saved_ws = self.read_u32(8) as usize;
+        let saved_max = self.read_u32(12) as usize;
+        assert_eq!(saved_ws, self.window_size_blocks);
+        assert_eq!(saved_max, self.max_windows);
+        let next_id = self.read_u32(16) as u64;
+        self.next_window_id.store(next_id.max(1), Ordering::Relaxed);
+
+        let mut state = self.state.lock().unwrap();
+        for slot in 0..self.max_windows {
+            let entry_off = self.entry_offset(slot);
+            let id = self.read_u32(entry_off);
+            if id == 0 {
+                continue;
+            }
+            state.slot_to_window[slot] = Some(id as u64);
+            state.window_to_slot.insert(id as u64, slot);
+            for b in 0..self.window_size_blocks {
+                let used = self.read_u32(entry_off + 4 + b * 4) as usize;
+                state.block_used_len[slot][b] = used;
+            }
+        }
+    }
+
+    fn entry_offset(&self, slot: usize) -> usize {
+        let per_entry_bytes = 4 + 4 * self.window_size_blocks;
+        24 + slot * per_entry_bytes
+    }
+
+    fn window_byte_offset(&self, slot: usize) -> usize {
+        self.header_bytes + slot * self.window_size_blocks * BLOCK_SIZE
+    }
+
+    fn allocate_slot(&self, state: &mut CxlState, window_id: u64) -> usize {
+        if let Some(s) = state.window_to_slot.get(&window_id) {
+            return *s;
+        }
+        let slot = state
+            .slot_to_window
+            .iter()
+            .position(|s| s.is_none())
+            .expect("CXL pool exhausted");
+        state.slot_to_window[slot] = Some(window_id);
+        state.window_to_slot.insert(window_id, slot);
+        for b in 0..self.window_size_blocks {
+            state.block_used_len[slot][b] = 0;
+        }
+        unsafe {
+            let entry_off = self.entry_offset(slot);
+            self.write_u32(entry_off, window_id as u32);
+            for b in 0..self.window_size_blocks {
+                self.write_u32(entry_off + 4 + b * 4, 0);
+            }
+            // Bump next_window_id when needed.
+            let cur_next = self.read_u32(16) as u64;
+            if window_id + 1 > cur_next {
+                self.write_u32(16, (window_id + 1) as u32);
+            }
+        }
+        slot
+    }
+
+    fn slot_for(&self, window_id: u64) -> Option<usize> {
+        let state = self.state.lock().unwrap();
+        state.window_to_slot.get(&window_id).map(|v| *v)
+    }
+}
+
+impl BlockBackend for CxlDaxBackend {
+    fn device_path(&self) -> Option<&str> {
+        Some(&self.device_path)
+    }
+
+    fn device_size(&self) -> u64 {
+        self.map_len as u64
+    }
+
+    fn ensure_window(&self, window_id: u64, block_count: usize) {
+        assert!(
+            block_count <= self.window_size_blocks,
+            "block_count {} exceeds CXL window size {}",
+            block_count,
+            self.window_size_blocks
+        );
+        let mut state = self.state.lock().unwrap();
+        self.allocate_slot(&mut state, window_id);
+    }
+
+    fn block_count(&self, window_id: u64) -> usize {
+        match self.slot_for(window_id) {
+            None => 0,
+            Some(_) => self.window_size_blocks,
+        }
+    }
+
+    fn block_len(&self, window_id: u64, block_index: usize) -> usize {
+        let slot = match self.slot_for(window_id) {
+            None => return 0,
+            Some(s) => s,
+        };
+        let state = self.state.lock().unwrap();
+        state
+            .block_used_len
+            .get(slot)
+            .and_then(|v| v.get(block_index).copied())
+            .unwrap_or(0)
+    }
+
+    fn read(&self, window_id: u64, block_index: usize, offset: usize, length: usize) -> Vec<u8> {
+        let slot = match self.slot_for(window_id) {
+            None => return Vec::new(),
+            Some(s) => s,
+        };
+        let used = {
+            let state = self.state.lock().unwrap();
+            state.block_used_len[slot]
+                .get(block_index)
+                .copied()
+                .unwrap_or(0)
+        };
+        if offset >= used {
+            return Vec::new();
+        }
+        let end = std::cmp::min(used, offset + length);
+        let block_byte_offset =
+            self.window_byte_offset(slot) + block_index * BLOCK_SIZE + offset;
+        let n = end - offset;
+        let mut out = vec![0u8; n];
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.map_ptr.add(block_byte_offset), out.as_mut_ptr(), n);
+        }
+        out
+    }
+
+    fn write(&self, window_id: u64, block_index: usize, offset: usize, data: &[u8]) -> usize {
+        if offset >= BLOCK_SIZE || block_index >= self.window_size_blocks {
+            return 0;
+        }
+        let slot = {
+            let mut state = self.state.lock().unwrap();
+            self.allocate_slot(&mut state, window_id)
+        };
+        let length = std::cmp::min(data.len(), BLOCK_SIZE - offset);
+        let block_byte_offset =
+            self.window_byte_offset(slot) + block_index * BLOCK_SIZE + offset;
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), self.map_ptr.add(block_byte_offset), length);
+        }
+        let mut state = self.state.lock().unwrap();
+        let new_used = std::cmp::max(state.block_used_len[slot][block_index], offset + length);
+        state.block_used_len[slot][block_index] = new_used;
+        unsafe {
+            self.write_u32(
+                self.entry_offset(slot) + 4 + block_index * 4,
+                new_used as u32,
+            );
+        }
+        length
+    }
+
+    fn release(&self, window_id: u64) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(slot) = state.window_to_slot.remove(&window_id) {
+            let slot = slot.1;
+            state.slot_to_window[slot] = None;
+            for b in 0..self.window_size_blocks {
+                state.block_used_len[slot][b] = 0;
+            }
+            unsafe {
+                self.write_u32(self.entry_offset(slot), 0);
+            }
+        }
+    }
+
+    fn flush(&self, _window_id: u64) {
+        unsafe {
+            libc::msync(self.map_ptr as *mut libc::c_void, self.map_len, libc::MS_SYNC);
+        }
+    }
+
+    fn device_offset(&self, window_id: u64, block_index: usize) -> u64 {
+        match self.slot_for(window_id) {
+            None => 0,
+            Some(slot) => (self.window_byte_offset(slot) + block_index * BLOCK_SIZE) as u64,
+        }
+    }
+}
+
+impl Drop for CxlDaxBackend {
+    fn drop(&mut self) {
+        unsafe {
+            libc::munmap(self.map_ptr as *mut libc::c_void, self.map_len);
+        }
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Helpers                                                                    */
+/* -------------------------------------------------------------------------- */
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tempdir() -> std::path::PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!(
+            "badfs-backend-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn in_memory_roundtrip() {
+        let b = InMemoryBackend::new();
+        b.ensure_window(1, 1);
+        let written = b.write(1, 0, 16, b"hello world!");
+        assert_eq!(written, 12);
+        let got = b.read(1, 0, 16, 12);
+        assert_eq!(&got, b"hello world!");
+    }
+
+    #[test]
+    fn mmap_persists_across_reopen() {
+        let dir = tempdir();
+        {
+            let b = MmapFileBackend::new(&dir).unwrap();
+            b.ensure_window(42, 1);
+            let written = b.write(42, 0, 0, b"persistent");
+            assert_eq!(written, 10);
+            b.flush(42);
+        }
+        {
+            let b = MmapFileBackend::new(&dir).unwrap();
+            // Touch the same window id so the backend opens its file.
+            b.ensure_window(42, 1);
+            let got = b.read(42, 0, 0, 10);
+            assert_eq!(&got, b"persistent");
+        }
+    }
+
+    #[test]
+    fn cxl_pool_persists() {
+        let dir = tempdir();
+        let pool = dir.join("pool.bin");
+        let window_size_blocks = 2;
+        let max_windows = 4;
+        let pool_size = 64 * 1024 * 1024u64;
+        {
+            let b =
+                CxlDaxBackend::open(pool.to_str().unwrap(), pool_size, window_size_blocks, max_windows)
+                    .unwrap();
+            b.ensure_window(7, 1);
+            assert_eq!(b.write(7, 0, 0, b"cxl-data"), 8);
+            b.flush(7);
+        }
+        {
+            let b =
+                CxlDaxBackend::open(pool.to_str().unwrap(), pool_size, window_size_blocks, max_windows)
+                    .unwrap();
+            assert_eq!(b.read(7, 0, 0, 8), b"cxl-data");
+        }
+    }
+}
+
+/// Round size up to the next BLOCK_SIZE multiple, returning block count.
+pub fn block_count_for(size: usize) -> usize {
+    if size == 0 {
+        0
+    } else {
+        (size - 1) / BLOCK_SIZE + 1
+    }
+}
+
+/// Fsync helper used by the WAL.
+pub fn fsync_file(file: &File) -> std::io::Result<()> {
+    let rc = unsafe { libc::fsync(file.as_raw_fd()) };
+    if rc != 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Atomic write to a file then fsync, used for snapshots.
+pub fn atomic_write<P: AsRef<Path>>(path: P, bytes: &[u8]) -> std::io::Result<()> {
+    let path = path.as_ref();
+    let tmp = path.with_extension("tmp");
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        fsync_file(&f)?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
