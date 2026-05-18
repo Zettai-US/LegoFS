@@ -248,15 +248,48 @@ BADFS_DATA_DIR=/var/lib/badfs       # holds metadata WAL + snapshot
 BADFS_DISTRIBUTOR=consistent        # ring placement, or "simple" (default)
 ```
 
+## File locking, unlink-while-open, and cross-server transactions
+
+- `flock(2)` (`LOCK_SH`/`LOCK_EX`/`LOCK_UN`, with `LOCK_NB`) and `fcntl(F_SETLK
+  | F_SETLKW | F_GETLK)` byte-range advisory locks are forwarded to a
+  server-side lock manager. Conflicting blocking requests currently surface
+  `EWOULDBLOCK` to the client (no server-side queue); the client can retry.
+- Open fds are tracked per `(owner, fd, path)` on every server. `unlink(2)`
+  detaches the path from the namespace immediately but defers data eviction
+  until the last `close(2)`, matching POSIX unlink-while-open semantics.
+- The client opens `BADFS_TXN_LOG` (if set) and writes a `Begin`/`Commit`
+  intent record around each multi-server operation (`unlink`, `rename`),
+  fsync'd. On the next client startup, any `Begin` without a matching
+  `Commit` is retried — the server-side ops are idempotent. Compact the log
+  periodically when it grows.
+
+```bash
+BADFS_TXN_LOG=/var/lib/badfs-client/txn.log
+```
+
+## Benchmark
+
+Local single-server runs over loopback (64 MiB, 3 iterations, 1 MiB block):
+
+| Backend | Write (MiB/s) | Read (MiB/s) |
+|---------|---------------|--------------|
+| memory  | ~455          | ~670         |
+| mmap    | ~456          | ~545         |
+| cxl     | ~1700         | ~1580        |
+
+The cxl backend is faster because the client `mmap`s the same pool the server
+exports through `FabricSession.device_path` and bypasses RPC on the data
+plane. Numbers vary with hardware; the table above is from a development
+machine running `BADFS_BENCH_FILE_SIZE=$((64*1024*1024))`.
+
 ## Known Limitations
 
 - Configuration is environment-only; no config file format yet.
 - The implementation is Linux-specific (POSIX syscalls and `mmap`).
-- Permission checks are uid/gid/mode-based; xattrs, ACLs, and file locking are
-  not implemented.
-- Hard-link refcount survival across `unlink` of an open file is not modeled.
-- Recovery is per-server: a crashed server replays its own WAL, but the client
-  does not write a cross-server transaction log.
+- xattrs and ACLs are not implemented.
+- Blocking lock requests surface `EWOULDBLOCK` and require client retry.
+- The transaction log gives durable retry-on-restart, not full two-phase
+  commit across the cluster.
 
 ## Development Notes
 

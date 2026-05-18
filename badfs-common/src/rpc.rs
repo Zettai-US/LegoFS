@@ -1,6 +1,7 @@
 use crate::cred::Cred;
 use crate::error::Error;
 use crate::fabric::{FabricBlockHandle, FabricEndpoint, FabricSession};
+use crate::locks::{LockKind, LockScope};
 use crate::metadata::metadata::Metadata;
 use serde::{Deserialize, Serialize};
 
@@ -91,4 +92,28 @@ pub trait BadfsService {
     async fn write_fabric_block(handle: FabricBlockHandle, offset: usize, data: Blob) -> usize;
     async fn remove_file_block(cred: Cred, path: String) -> RPCResult<()>;
     async fn read_dirents(father_path: String) -> Blob;
+
+    /* ----- open-set tracking ----- */
+    async fn open_path(cred: Cred, owner: u64, fd: i64, path: String) -> RPCResult<()>;
+    async fn close_path(cred: Cred, owner: u64, fd: i64, path: String) -> RPCResult<()>;
+    /// Drop everything (locks + opens) for an owner. Called when a client
+    /// process disappears.
+    async fn release_owner(owner: u64) -> RPCResult<()>;
+
+    /* ----- advisory locks ----- */
+    async fn lock_acquire(
+        cred: Cred,
+        owner: u64,
+        path: String,
+        kind: LockKind,
+        scope: LockScope,
+        nonblock: bool,
+    ) -> RPCResult<()>;
+    async fn lock_probe(
+        cred: Cred,
+        owner: u64,
+        path: String,
+        kind: LockKind,
+        scope: LockScope,
+    ) -> RPCResult<Option<(LockKind, LockScope, u64)>>;
 }

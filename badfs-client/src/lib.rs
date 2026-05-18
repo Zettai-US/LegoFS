@@ -2,7 +2,9 @@ mod rpc;
 
 use badfs_common::cred::Cred;
 use badfs_common::fabric::{FabricBlockHandle, FabricEndpoint, FabricKind, FabricSession};
+use badfs_common::locks::{LockKind, LockScope};
 use badfs_common::rpc::*;
+use badfs_common::txnlog::{TxnLog, TxnOp};
 use libc::c_long;
 use tarpc::tokio_serde::formats::Bincode;
 
@@ -135,6 +137,23 @@ pub struct BadfsClient {
     fd_table: HashmapFDTable,
     distributor: Box<dyn Distributor>,
     cred: Cred,
+    owner: u64,
+    txnlog: Option<Arc<TxnLog>>,
+}
+
+/// Client identity used by the server's lock manager and open-set. Combines
+/// the host pid with a random per-process nonce so two badfs clients on the
+/// same machine don't share lock state.
+fn make_owner_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering as O};
+    static NONCE: AtomicU64 = AtomicU64::new(0);
+    let nonce = NONCE.fetch_add(1, O::Relaxed);
+    let pid = std::process::id() as u64;
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    (pid << 32) ^ (t.rotate_left(7)) ^ nonce
 }
 
 impl BadfsClient {
@@ -167,9 +186,7 @@ impl BadfsClient {
         let fabric_mappings: Vec<Option<Arc<FabricMapping>>> = fabric_sessions
             .iter()
             .map(|s| match (&s.device_path, s.device_size) {
-                (Some(path), size) if size > 0 => {
-                    FabricMapping::try_open(path, size).map(Arc::new)
-                }
+                (Some(path), size) if size > 0 => FabricMapping::try_open(path, size).map(Arc::new),
                 _ => None,
             })
             .collect();
@@ -185,6 +202,30 @@ impl BadfsClient {
             _ => Box::new(SimpleHashDistributor::new(config.server_address.len())),
         };
 
+        let owner = make_owner_id();
+        let txnlog =
+            std::env::var("BADFS_TXN_LOG")
+                .ok()
+                .and_then(|path| match TxnLog::open(path.into()) {
+                    Ok((log, pending)) => {
+                        let log = Arc::new(log);
+                        if !pending.is_empty() {
+                            Self::replay_pending(
+                                &result,
+                                &distributor,
+                                &Cred::from_current_process(),
+                                &log,
+                                pending,
+                            );
+                        }
+                        Some(log)
+                    }
+                    Err(e) => {
+                        log::warn!("could not open transaction log: {}", e);
+                        None
+                    }
+                });
+
         Ok(BadfsClient {
             clients: result,
             fabric_sessions,
@@ -193,7 +234,58 @@ impl BadfsClient {
             fd_table: HashmapFDTable::new(),
             distributor,
             cred: Cred::from_current_process(),
+            owner,
+            txnlog,
         })
+    }
+
+    /// Best-effort: drive every uncommitted transaction to completion. We
+    /// reuse the live client connections; if the call fails the next replay
+    /// will retry. Idempotency: `remove_metadata` and `rename` both succeed
+    /// silently if the source already moved.
+    fn replay_pending(
+        clients: &Vec<BadfsServiceClient>,
+        distributor: &Box<dyn Distributor>,
+        cred: &Cred,
+        log: &Arc<TxnLog>,
+        pending: Vec<(u64, TxnOp)>,
+    ) {
+        let rt = match tokio::runtime::Handle::try_current() {
+            Ok(h) => h,
+            Err(_) => return,
+        };
+        for (txn_id, op) in pending {
+            let log = log.clone();
+            let clients = clients.clone();
+            let host = match &op {
+                TxnOp::UnlinkAll { path } => distributor.locate_data(path),
+                TxnOp::Rename { from, .. } => distributor.locate_data(from),
+            };
+            let cred = cred.clone();
+            rt.spawn(async move {
+                let mut cx = tarpc::context::current();
+                cx.deadline = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+                let ok = match op {
+                    TxnOp::UnlinkAll { path } => {
+                        let _ = futures::future::join_all(clients.iter().map(|client| {
+                            client.remove_file_block(cx, cred.clone(), path.clone())
+                        }))
+                        .await;
+                        clients[host]
+                            .remove_metadata(cx, cred.clone(), path.clone())
+                            .await
+                            .is_ok()
+                    }
+                    TxnOp::Rename { from, to } => clients[host]
+                        .rename(cx, cred.clone(), from.clone(), to.clone())
+                        .await
+                        .is_ok(),
+                };
+                if ok {
+                    let _ = log.commit(txn_id);
+                }
+            });
+        }
     }
 
     fn cred(&self) -> Cred {
@@ -547,15 +639,137 @@ impl BadfsClient {
         if num == libc::SYS_fsync as c_long || num == libc::SYS_fdatasync as c_long {
             return self.fsync(a0 as _).await;
         }
+        if num == libc::SYS_flock as c_long {
+            return self.flock(a0 as _, a1 as _).await;
+        }
+        if num == libc::SYS_fcntl as c_long {
+            return self.fcntl(a0 as _, a1 as _, a2 as _).await;
+        }
         Err(Error::ForwardToKernel)
+    }
+
+    async fn flock(&self, fd: c_long, op: c_int) -> Result<c_long> {
+        let file = self.fd_table.get(fd).ok_or(Error::ForwardToKernel)?;
+        let path = file.access_ref(|f| f.path().to_owned());
+        let host = self.distributor.locate_data(&path);
+        let nonblock = (op & libc::LOCK_NB) != 0;
+        let kind = match op & !libc::LOCK_NB {
+            libc::LOCK_SH => LockKind::Shared,
+            libc::LOCK_EX => LockKind::Exclusive,
+            libc::LOCK_UN => LockKind::Unlock,
+            _ => return Err(Error::Invalid),
+        };
+        self.clients[host]
+            .lock_acquire(
+                self.context(),
+                self.cred(),
+                self.owner,
+                path,
+                kind,
+                LockScope::Whole,
+                nonblock,
+            )
+            .await
+            .unwrap()?;
+        Ok(0)
+    }
+
+    async fn fcntl(&self, fd: c_long, cmd: c_int, arg: c_long) -> Result<c_long> {
+        match cmd {
+            libc::F_SETLK | libc::F_SETLKW | libc::F_GETLK => {}
+            _ => return Err(Error::ForwardToKernel),
+        }
+        let file = self.fd_table.get(fd).ok_or(Error::ForwardToKernel)?;
+        let path = file.access_ref(|f| f.path().to_owned());
+        let host = self.distributor.locate_data(&path);
+        let lock_ptr = arg as *mut libc::flock;
+        let mut lock = unsafe { std::ptr::read_unaligned(lock_ptr) };
+        let kind = match lock.l_type as i32 {
+            x if x == libc::F_RDLCK as i32 => LockKind::Shared,
+            x if x == libc::F_WRLCK as i32 => LockKind::Exclusive,
+            x if x == libc::F_UNLCK as i32 => LockKind::Unlock,
+            _ => return Err(Error::Invalid),
+        };
+        let start = lock.l_start as u64;
+        let end = if lock.l_len == 0 {
+            u64::MAX
+        } else {
+            start.saturating_add(lock.l_len as u64)
+        };
+        let scope = LockScope::Range { start, end };
+        match cmd {
+            libc::F_SETLK | libc::F_SETLKW => {
+                let nonblock = cmd == libc::F_SETLK;
+                self.clients[host]
+                    .lock_acquire(
+                        self.context(),
+                        self.cred(),
+                        self.owner,
+                        path,
+                        kind,
+                        scope,
+                        nonblock,
+                    )
+                    .await
+                    .unwrap()?;
+                Ok(0)
+            }
+            libc::F_GETLK => {
+                let conflict = self.clients[host]
+                    .lock_probe(self.context(), self.cred(), self.owner, path, kind, scope)
+                    .await
+                    .unwrap()?;
+                match conflict {
+                    None => {
+                        lock.l_type = libc::F_UNLCK as _;
+                    }
+                    Some((k, s, _owner)) => {
+                        lock.l_type = match k {
+                            LockKind::Shared => libc::F_RDLCK as _,
+                            LockKind::Exclusive => libc::F_WRLCK as _,
+                            LockKind::Unlock => libc::F_UNLCK as _,
+                        };
+                        match s {
+                            LockScope::Whole => {
+                                lock.l_start = 0;
+                                lock.l_len = 0;
+                            }
+                            LockScope::Range { start, end } => {
+                                lock.l_start = start as _;
+                                lock.l_len = if end == u64::MAX {
+                                    0
+                                } else {
+                                    (end - start) as _
+                                };
+                            }
+                        }
+                    }
+                }
+                unsafe {
+                    std::ptr::write_unaligned(lock_ptr, lock);
+                }
+                Ok(0)
+            }
+            _ => unreachable!(),
+        }
     }
 
     async fn rename(&self, from: &str, to: &str) -> Result<c_long> {
         let host = self.distributor.locate_data(from);
+        let txn_id = self.txnlog.as_ref().and_then(|log| {
+            log.begin(TxnOp::Rename {
+                from: from.into(),
+                to: to.into(),
+            })
+            .ok()
+        });
         self.clients[host]
             .rename(self.context(), self.cred(), from.into(), to.into())
             .await
             .unwrap()?;
+        if let (Some(log), Some(id)) = (&self.txnlog, txn_id) {
+            let _ = log.commit(id);
+        }
         Ok(0)
     }
 
@@ -702,11 +916,25 @@ impl BadfsClient {
         });
         if is_file {
             let _ = self.clients[metadata_host_id]
-                .update_file_metadata_size(self.context(), self.cred(), file_path.clone(), file_size)
+                .update_file_metadata_size(
+                    self.context(),
+                    self.cred(),
+                    file_path.clone(),
+                    file_size,
+                )
                 .await;
             // Best-effort fsync so close() durably commits.
             let _ = self.clients[metadata_host_id]
-                .fsync(self.context(), self.cred(), file_path)
+                .fsync(self.context(), self.cred(), file_path.clone())
+                .await;
+            // Notify every server we are no longer holding the fd open so the
+            // open-set / lock manager can free unlink-deferred state.
+            let cred = self.cred();
+            let owner = self.owner;
+            let _ =
+                futures::future::join_all(self.clients.iter().map(|c| {
+                    c.close_path(self.context(), cred.clone(), owner, fd, file_path.clone())
+                }))
                 .await;
         }
         self.fd_table.remove(fd);
@@ -733,6 +961,12 @@ impl BadfsClient {
                 let fd = self
                     .fd_table
                     .add(SomethingOpen::OpenFile(OpenFile::new(path, flags)));
+                let cred = self.cred();
+                let owner = self.owner;
+                let _ = futures::future::join_all(self.clients.iter().map(|c| {
+                    c.open_path(self.context(), cred.clone(), owner, fd, path.to_owned())
+                }))
+                .await;
                 Ok(fd)
             }
             Some(metadata) => {
@@ -747,7 +981,16 @@ impl BadfsClient {
                         SomethingOpen::OpenDir(OpenDir::new(path, flags, tmp.into()))
                     }
                 };
-                Ok(self.fd_table.add(open))
+                let fd = self.fd_table.add(open);
+                // Record open on every server so unlink-while-open works
+                // regardless of which server stripes the data.
+                let cred = self.cred();
+                let owner = self.owner;
+                let _ = futures::future::join_all(self.clients.iter().map(|c| {
+                    c.open_path(self.context(), cred.clone(), owner, fd, path.to_owned())
+                }))
+                .await;
+                Ok(fd)
             }
         };
     }
@@ -950,22 +1193,17 @@ impl BadfsClient {
                 }
                 log::warn!("Reading...\nclient id: {}\nlength: {}\nserver read start: {}\nmemory offset: {}\nlocal read length: {}\nremaining param length: {}\ncurrent block local start: {}\ncurrent block local end: {}",client_id,read_length,client_start,server_offset,read_length,param.length,current_block_local_start,current_block_local_end);
 
-                let data: Vec<u8> = if let Some(mapping) =
-                    self.fabric_mapping_for(client_id, &handle)
-                {
-                    let abs_off = handle.device_offset + server_offset as u64;
-                    unsafe {
-                        mapping
-                            .read(abs_off, read_length)
-                            .unwrap_or_default()
-                    }
-                } else {
-                    self.clients[client_id]
-                        .read_fabric_block(self.context(), handle, server_offset, read_length)
-                        .await
-                        .unwrap()
-                        .into()
-                };
+                let data: Vec<u8> =
+                    if let Some(mapping) = self.fabric_mapping_for(client_id, &handle) {
+                        let abs_off = handle.device_offset + server_offset as u64;
+                        unsafe { mapping.read(abs_off, read_length).unwrap_or_default() }
+                    } else {
+                        self.clients[client_id]
+                            .read_fabric_block(self.context(), handle, server_offset, read_length)
+                            .await
+                            .unwrap()
+                            .into()
+                    };
                 let local_end = current_block_local_end.min(buf.len());
                 let copy_len = data
                     .len()
@@ -1136,13 +1374,23 @@ impl BadfsClient {
 
     pub async fn unlink_at(&self, path: &str) -> Result<c_long> {
         let cred = self.cred();
+        let txn_id = self
+            .txnlog
+            .as_ref()
+            .and_then(|log| log.begin(TxnOp::UnlinkAll { path: path.into() }).ok());
         let _ = futures::join!(
             futures::future::join_all(self.clients.iter().map(|client| {
                 client.remove_file_block(self.context(), cred.clone(), path.into())
             })),
-            self.clients[self.distributor.locate_data(path)]
-                .remove_metadata(self.context(), cred.clone(), path.into())
+            self.clients[self.distributor.locate_data(path)].remove_metadata(
+                self.context(),
+                cred.clone(),
+                path.into()
+            )
         );
+        if let (Some(log), Some(id)) = (&self.txnlog, txn_id) {
+            let _ = log.commit(id);
+        }
         Ok(0)
     }
 
@@ -1235,6 +1483,8 @@ mod test {
             fd_table: HashmapFDTable::new(),
             distributor: Box::new(SimpleHashDistributor { host_num: 3 }),
             cred: Cred::root(),
+            owner: todo!(),
+            txnlog: todo!(),
         };
         unsafe { client.clients.set_len(3) };
         let del = 47008;

@@ -79,6 +79,80 @@ pub struct DashMapMetadataStorage<MetadataWrapper> {
     wal: Option<Arc<WalWriter>>,
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::persistence::{read_snapshot, read_wal, write_snapshot, WalWriter};
+
+    fn tempdir() -> std::path::PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!(
+            "badfs-meta-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn metadata_recovery_via_wal() {
+        let dir = tempdir();
+        let wal_path = dir.join("metadata.wal");
+
+        // Stage 1: simulate a running server.
+        let mut s1 = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
+        s1.attach_wal(Arc::new(WalWriter::open(&wal_path).unwrap()));
+        s1.create_logged("/x", Metadata::new_file(0o644, 100, 200, 42));
+        s1.update_size_logged("/x", 17);
+        s1.chmod_logged("/x", 0o755);
+        drop(s1);
+
+        // Stage 2: a new instance replays the WAL.
+        let s2 = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
+        for op in read_wal(&wal_path).unwrap() {
+            s2.replay_op(&op);
+        }
+        let m = s2.read("/x").expect("path should reappear after replay");
+        assert_eq!(m.uid, 100);
+        assert_eq!(m.size, 17);
+        assert_eq!(m.mode & 0o777, 0o755);
+    }
+
+    #[test]
+    fn snapshot_then_wal_replay() {
+        let dir = tempdir();
+        let snap_path = dir.join("metadata.snap");
+        let wal_path = dir.join("metadata.wal");
+
+        let mut s1 = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
+        s1.attach_wal(Arc::new(WalWriter::open(&wal_path).unwrap()));
+        s1.create_logged("/a", Metadata::new_file(0o644, 0, 0, 1));
+        // Promote everything so far to a snapshot, then keep writing.
+        let snap = s1.snapshot();
+        write_snapshot(&snap_path, &snap).unwrap();
+        s1.wal().unwrap().truncate().unwrap();
+        s1.create_logged("/b", Metadata::new_file(0o600, 0, 0, 2));
+        s1.update_size_logged("/b", 99);
+        drop(s1);
+
+        // Recover.
+        let s2 = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
+        if let Some(snap) = read_snapshot(&snap_path).unwrap() {
+            s2.restore_snapshot(&snap);
+        }
+        for op in read_wal(&wal_path).unwrap() {
+            s2.replay_op(&op);
+        }
+        assert!(s2.read("/a").is_some());
+        let b = s2.read("/b").expect("/b should be present after replay");
+        assert_eq!(b.size, 99);
+    }
+}
+
 impl MetadataStorage for DashMapMetadataStorage<RWLockMetadataWrapper> {
     type MetadataWrapper = RWLockMetadataWrapper;
 
