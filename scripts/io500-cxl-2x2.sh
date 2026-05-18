@@ -51,8 +51,7 @@ cleanup() {
     set +e
     if [[ -n "${PID_A:-}" ]]; then kill "$PID_A" 2>/dev/null; fi
     if [[ -n "${PID_B:-}" ]]; then kill "$PID_B" 2>/dev/null; fi
-    sleep 1
-    pkill -f 'badfs-server'  2>/dev/null
+    wait "${PID_A:-}" "${PID_B:-}" 2>/dev/null
 }
 trap cleanup EXIT
 
@@ -64,21 +63,33 @@ SERVER_BIN=$ROOT/target/release/badfs-server
 [[ -f "$INTERCEPT_SO" ]] || { echo "missing $INTERCEPT_SO"; exit 1; }
 [[ -f "$SERVER_BIN"   ]] || { echo "missing $SERVER_BIN";   exit 1; }
 
-echo "==> Allocating CXL pools ($((BADFS_POOL_SIZE/1024/1024)) MiB each)"
-fallocate -l "$BADFS_POOL_SIZE" "$POOL_A"
-fallocate -l "$BADFS_POOL_SIZE" "$POOL_B"
+if [[ "${MIMI:-0}" == "1" ]]; then
+    echo "==> Using memory backend (MIMI=1), skipping CXL pool allocation"
+else
+    echo "==> Allocating CXL pools ($((BADFS_POOL_SIZE/1024/1024)) MiB each)"
+    fallocate -l "$BADFS_POOL_SIZE" "$POOL_A"
+    fallocate -l "$BADFS_POOL_SIZE" "$POOL_B"
+fi
 
 start_server() {
     local label=$1 port=$2 pool=$3 data_dir=$4 log=$5
-    BADFS_BACKEND=cxl \
-    BADFS_CXL_DEVICE="$pool" \
-    BADFS_CXL_POOL_SIZE="$BADFS_POOL_SIZE" \
-    BADFS_CXL_WINDOW_BLOCKS="$BADFS_WINDOW_BLOCKS" \
-    BADFS_CXL_MAX_WINDOWS="$BADFS_MAX_WINDOWS" \
-    BADFS_DATA_DIR="$data_dir" \
-    BADFS_SERVER_ADDR="0.0.0.0:$port" \
-    RUST_LOG=info \
-    nohup "$SERVER_BIN" >"$log" 2>&1 </dev/null &
+    if [[ "${MIMI:-0}" == "1" ]]; then
+        BADFS_BACKEND=memory \
+        BADFS_DATA_DIR="$data_dir" \
+        BADFS_SERVER_ADDR="0.0.0.0:$port" \
+        RUST_LOG=info \
+        nohup "$SERVER_BIN" >"$log" 2>&1 </dev/null &
+    else
+        BADFS_BACKEND=cxl \
+        BADFS_CXL_DEVICE="$pool" \
+        BADFS_CXL_POOL_SIZE="$BADFS_POOL_SIZE" \
+        BADFS_CXL_WINDOW_BLOCKS="$BADFS_WINDOW_BLOCKS" \
+        BADFS_CXL_MAX_WINDOWS="$BADFS_MAX_WINDOWS" \
+        BADFS_DATA_DIR="$data_dir" \
+        BADFS_SERVER_ADDR="0.0.0.0:$port" \
+        RUST_LOG=info \
+        nohup "$SERVER_BIN" >"$log" 2>&1 </dev/null &
+    fi
     eval "PID_$label=$!"
     echo "    server $label pid=$(eval echo \$PID_$label) on :$port pool=$pool"
 }

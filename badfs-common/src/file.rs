@@ -50,6 +50,17 @@ impl SomethingOpen {
             SomethingOpen::OpenDir(d) => d.add_offset(delta),
         }
     }
+    pub fn record_write_end(&mut self, end: usize) {
+        if let SomethingOpen::OpenFile(f) = self {
+            f.record_write_end(end);
+        }
+    }
+    pub fn dirty_size(&self) -> Option<usize> {
+        match self {
+            SomethingOpen::OpenFile(f) => f.dirty_size(),
+            SomethingOpen::OpenDir(_) => None,
+        }
+    }
     pub fn as_dir<'x>(&mut self) -> &mut OpenDir {
         match self {
             SomethingOpen::OpenFile(_) => todo!(),
@@ -67,6 +78,8 @@ pub struct OpenFile {
     path: String,
     flags: i32,
     offset: usize,
+    dirty: bool,
+    max_written_offset: usize,
 }
 
 /// OpenDir
@@ -85,6 +98,8 @@ impl OpenFile {
             path: path.to_owned(),
             flags,
             offset: 0,
+            dirty: false,
+            max_written_offset: 0,
         }
     }
     pub fn path(&self) -> &str {
@@ -97,10 +112,10 @@ impl OpenFile {
         self.flags |= flags;
     }
     pub fn is_readable(&self) -> bool {
-        self.flags & 0b11 == libc::O_RDONLY | libc::O_RDWR
+        matches!(self.flags & libc::O_ACCMODE, libc::O_RDONLY | libc::O_RDWR)
     }
     pub fn is_writable(&self) -> bool {
-        self.flags & 0b11 == libc::O_WRONLY | libc::O_RDWR
+        matches!(self.flags & libc::O_ACCMODE, libc::O_WRONLY | libc::O_RDWR)
     }
     pub fn offset(&self) -> usize {
         self.offset
@@ -110,6 +125,13 @@ impl OpenFile {
     }
     pub fn add_offset(&mut self, delta: isize) {
         self.offset = (self.offset as isize + delta) as usize
+    }
+    pub fn record_write_end(&mut self, end: usize) {
+        self.dirty = true;
+        self.max_written_offset = self.max_written_offset.max(end);
+    }
+    pub fn dirty_size(&self) -> Option<usize> {
+        self.dirty.then_some(self.max_written_offset)
     }
 }
 
@@ -127,10 +149,10 @@ impl OpenDir {
         &self.path
     }
     pub fn is_readable(&self) -> bool {
-        self.flags & 0b11 == libc::O_RDONLY | libc::O_RDWR
+        matches!(self.flags & libc::O_ACCMODE, libc::O_RDONLY | libc::O_RDWR)
     }
     pub fn is_writable(&self) -> bool {
-        self.flags & 0b11 == libc::O_WRONLY | libc::O_RDWR
+        matches!(self.flags & libc::O_ACCMODE, libc::O_WRONLY | libc::O_RDWR)
     }
     pub fn offset(&self) -> usize {
         self.entries.offset

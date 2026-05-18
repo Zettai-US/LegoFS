@@ -40,6 +40,7 @@ pub trait BlockBackend: Send + Sync {
     fn set_block_used(&self, window_id: u64, block_index: usize, used: usize);
     fn read(&self, window_id: u64, block_index: usize, offset: usize, length: usize) -> Vec<u8>;
     fn write(&self, window_id: u64, block_index: usize, offset: usize, data: &[u8]) -> usize;
+    fn truncate(&self, window_id: u64, new_size: usize);
     fn release(&self, window_id: u64);
     /// Force durability (msync, fsync, or no-op).
     fn flush(&self, window_id: u64);
@@ -147,6 +148,31 @@ impl BlockBackend for InMemoryBackend {
         }
         block[offset..end].copy_from_slice(&data[..length]);
         length
+    }
+
+    fn truncate(&self, window_id: u64, new_size: usize) {
+        if new_size == 0 {
+            self.release(window_id);
+            return;
+        }
+        let want_blocks = block_count_for(new_size);
+        self.ensure_window(window_id, want_blocks);
+        let window = self.windows.get(&window_id).unwrap();
+        let mut blocks = window.blocks.write().unwrap();
+        blocks.truncate(want_blocks);
+        blocks.resize_with(want_blocks, Vec::new);
+        let full_blocks = new_size / BLOCK_SIZE;
+        let tail = new_size % BLOCK_SIZE;
+        for (idx, block) in blocks.iter_mut().enumerate() {
+            let used = if idx < full_blocks {
+                BLOCK_SIZE
+            } else if idx == full_blocks {
+                tail
+            } else {
+                0
+            };
+            block.resize(used, 0);
+        }
     }
 
     fn release(&self, window_id: u64) {
@@ -367,6 +393,30 @@ impl BlockBackend for MmapFileBackend {
         length
     }
 
+    fn truncate(&self, window_id: u64, new_size: usize) {
+        if new_size == 0 {
+            self.release(window_id);
+            return;
+        }
+        let want_blocks = block_count_for(new_size);
+        self.ensure_window(window_id, want_blocks);
+        let window = self.windows.get(&window_id).unwrap();
+        let mut window = window.lock().unwrap();
+        window.used_block_count = want_blocks;
+        window.block_used_len.resize(want_blocks, 0);
+        let full_blocks = new_size / BLOCK_SIZE;
+        let tail = new_size % BLOCK_SIZE;
+        for idx in 0..want_blocks {
+            window.block_used_len[idx] = if idx < full_blocks {
+                BLOCK_SIZE
+            } else if idx == full_blocks {
+                tail
+            } else {
+                0
+            };
+        }
+    }
+
     fn release(&self, window_id: u64) {
         if let Some((_, w)) = self.windows.remove(&window_id) {
             let w = w.into_inner().unwrap();
@@ -464,6 +514,33 @@ impl CxlDaxBackend {
             file.metadata()?.len() as usize
         };
 
+        let per_entry_bytes = 4 + 4 * window_size_blocks;
+        let header_bytes = ((24 + per_entry_bytes * max_windows + 4095) / 4096) * 4096;
+        let data_bytes = max_windows
+            .checked_mul(window_size_blocks)
+            .and_then(|blocks| blocks.checked_mul(BLOCK_SIZE))
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "CXL pool layout overflows usize",
+                )
+            })?;
+        let required_len = header_bytes.checked_add(data_bytes).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "CXL pool layout overflows usize",
+            )
+        })?;
+        if len < required_len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "CXL pool too small: {} bytes, need at least {} bytes for {} windows of {} blocks",
+                    len, required_len, max_windows, window_size_blocks
+                ),
+            ));
+        }
+
         let ptr = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -479,9 +556,6 @@ impl CxlDaxBackend {
         }
         // The File can be dropped after mmap; the mapping owns the fd.
         drop(file);
-
-        let per_entry_bytes = 4 + 4 * window_size_blocks;
-        let header_bytes = ((24 + per_entry_bytes * max_windows + 4095) / 4096) * 4096;
 
         let backend = Self {
             device_path: device_path.to_owned(),
@@ -709,6 +783,35 @@ impl BlockBackend for CxlDaxBackend {
             );
         }
         length
+    }
+
+    fn truncate(&self, window_id: u64, new_size: usize) {
+        if new_size == 0 {
+            self.release(window_id);
+            return;
+        }
+        let want_blocks = block_count_for(new_size);
+        self.ensure_window(window_id, want_blocks);
+        let slot = match self.slot_for(window_id) {
+            Some(slot) => slot,
+            None => return,
+        };
+        let full_blocks = new_size / BLOCK_SIZE;
+        let tail = new_size % BLOCK_SIZE;
+        let mut state = self.state.lock().unwrap();
+        for idx in 0..self.window_size_blocks {
+            let used = if idx < full_blocks {
+                BLOCK_SIZE
+            } else if idx == full_blocks {
+                tail
+            } else {
+                0
+            };
+            state.block_used_len[slot][idx] = used;
+            unsafe {
+                self.write_u32(self.entry_offset(slot) + 4 + idx * 4, used as u32);
+            }
+        }
     }
 
     fn release(&self, window_id: u64) {

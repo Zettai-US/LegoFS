@@ -178,12 +178,12 @@ impl DashMapDataStorage {
     }
 
     pub fn truncate(&self, filename: &str, new_size: usize) {
-        let window_id = match self.path_windows.get(filename) {
-            None => return,
-            Some(w) => *w,
-        };
-        let want_blocks = block_count_for(new_size);
-        self.backend.ensure_window(window_id, want_blocks);
+        if new_size == 0 {
+            self.remove(filename);
+            return;
+        }
+        let window_id = self.window_id_for(filename);
+        self.backend.truncate(window_id, new_size);
     }
 
     pub fn flush(&self, filename: &str) {

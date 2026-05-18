@@ -1231,7 +1231,7 @@ impl BadfsClient {
             .take(client_count)
             .collect();
         let result = self.prepare_access_at(buf_len, offset);
-        log::warn!("Here is schedule for\nbuffer length: {}\noffset: {}\nclient count: {}\nblock size: {}\n{:?}",buf_len,offset,client_count,BLOCK_SIZE,result);
+        log::trace!("read schedule len={buf_len} offset={offset} clients={client_count} block_size={BLOCK_SIZE} {result:?}");
         let schedule: Vec<_> = result
             .into_iter()
             .zip(client_index_iter.into_iter())
@@ -1285,7 +1285,12 @@ impl BadfsClient {
                 if current_block_local_end - current_block_local_start != read_length {
                     current_block_local_end = current_block_local_start + read_length;
                 }
-                log::warn!("Reading...\nclient id: {}\nlength: {}\nserver read start: {}\nmemory offset: {}\nlocal read length: {}\nremaining param length: {}\ncurrent block local start: {}\ncurrent block local end: {}",client_id,read_length,client_start,server_offset,read_length,param.length,current_block_local_start,current_block_local_end);
+                log::trace!(
+                    "read block client={client_id} server_offset={server_offset} len={read_length} remaining={} local={}..{}",
+                    param.length,
+                    current_block_local_start,
+                    current_block_local_end
+                );
 
                 let data: Vec<u8> =
                     if let Some(mapping) = self.fabric_mapping_for(client_id, &handle) {
@@ -1329,7 +1334,7 @@ impl BadfsClient {
             .take(client_count)
             .collect();
         let result = self.prepare_access_at(buf_len, offset);
-        log::warn!("Here is schedule for\nbuffer length: {}\noffset: {}\nclient count: {}\nblock size: {}\n{:?}",buf_len,offset,client_count,BLOCK_SIZE,result);
+        log::trace!("write schedule len={buf_len} offset={offset} clients={client_count} block_size={BLOCK_SIZE} {result:?}");
         let schedule: Vec<_> = result
             .into_iter()
             .zip(client_index_iter.into_iter())
@@ -1381,7 +1386,12 @@ impl BadfsClient {
                 if current_block_local_end - current_block_local_start != write_length {
                     current_block_local_end = current_block_local_start + write_length;
                 }
-                log::warn!("Writing...\nclient id: {}\nlength: {}\nserver write start: {}\nmemory offset: {}\nlocal write length: {}\nremaining param length: {}\ncurrent block local start: {}\ncurrent block local end: {}",client_id,write_length,client_start,server_offset,write_length,param.length,current_block_local_start,current_block_local_end);
+                log::trace!(
+                    "write block client={client_id} server_offset={server_offset} len={write_length} remaining={} local={}..{}",
+                    param.length,
+                    current_block_local_start,
+                    current_block_local_end
+                );
 
                 let local_end = current_block_local_end.min(buf.len());
                 if current_block_local_start < local_end {
@@ -1440,7 +1450,7 @@ fn prepare_access_at_for(
                 let mut length_without_header = length_at_least;
                 if client_id == 0 {
                     length_without_header -= offset;
-                    log::warn!(
+                    log::trace!(
                         "offset: {} length_without_header: {}",
                         offset,
                         length_without_header
@@ -1455,10 +1465,10 @@ fn prepare_access_at_for(
                 let server_offset = if offset != 0 {
                     let server_offset = base_block_offset_count + offset;
                     offset = 0;
-                    log::warn!("offset: {}", offset);
+                    log::trace!("offset: {}", offset);
                     server_offset
                 } else {
-                    log::warn!(
+                    log::trace!(
                         "base_block_offset_count: {}",
                         base_block_offset_count + block_size
                     );
@@ -1470,7 +1480,7 @@ fn prepare_access_at_for(
                 }
             })
             .collect();
-        log::warn!("{:?}", result);
+        log::trace!("{:?}", result);
 
         result
     }
