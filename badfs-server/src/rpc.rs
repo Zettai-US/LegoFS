@@ -485,7 +485,8 @@ impl BadfsService for BadfsServer {
     }
 
     async fn statfs(self, _: Context) -> StatFs {
-        let blocks = self.data.backend.device_size() / 4096;
+        let capacity = self.data.backend.device_size().max(1u64 << 40);
+        let blocks = capacity / 4096;
         StatFs {
             blocks,
             bfree: blocks,

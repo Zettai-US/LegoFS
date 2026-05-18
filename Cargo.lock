@@ -159,6 +159,7 @@ dependencies = [
  "log",
  "once_cell",
  "opentelemetry",
+ "regex",
  "serde",
  "serde_bytes",
  "sharded-slab",
