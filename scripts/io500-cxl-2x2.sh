@@ -24,6 +24,10 @@
 #   BADFS_SERVER_COUNT    BadFS/CXL server processes     (default 2)
 #   BADFS_SERVER_BASE_PORT first server TCP port          (default 3345)
 #   BADFS_RUN_ROOT        parent for pools/results        (default /tmp)
+#   BADFS_WAL             server metadata WAL             (default 0)
+#   BADFS_SNAPSHOT_EVERY  server snapshot operation count (default 1000000000)
+#   BADFS_FSYNC_ON_CLOSE  fsync each close in client      (default 0)
+#   BADFS_TRACK_OPEN_SET  broadcast open/close tracking   (default 0)
 #   IO500_NP              MPI ranks (clients)            (default 2)
 #   MIMI                  set to 1 for memory backend (skip CXL pool setup)
 #   HWLOC_COMPONENTS      hwloc components for MPI       (default -opencl)
@@ -47,6 +51,10 @@ BADFS_BASE_PATH=${BADFS_BASE_PATH:-/badfs}
 BADFS_SERVER_COUNT=${BADFS_SERVER_COUNT:-2}
 BADFS_SERVER_BASE_PORT=${BADFS_SERVER_BASE_PORT:-3345}
 BADFS_RUN_ROOT=${BADFS_RUN_ROOT:-/tmp}
+BADFS_WAL=${BADFS_WAL:-0}
+BADFS_SNAPSHOT_EVERY=${BADFS_SNAPSHOT_EVERY:-1000000000}
+BADFS_FSYNC_ON_CLOSE=${BADFS_FSYNC_ON_CLOSE:-0}
+BADFS_TRACK_OPEN_SET=${BADFS_TRACK_OPEN_SET:-0}
 IO500_NP=${IO500_NP:-2}
 IO500_MDTEST_N=${IO500_MDTEST_N:-1000000}
 IO500_IOR_TRANSFER_SIZE=${IO500_IOR_TRANSFER_SIZE:-2m}
@@ -144,6 +152,8 @@ start_server() {
     if [[ "${MIMI:-0}" == "1" ]]; then
         BADFS_BACKEND=memory \
         BADFS_DATA_DIR="$data_dir" \
+        BADFS_WAL="$BADFS_WAL" \
+        BADFS_SNAPSHOT_EVERY="$BADFS_SNAPSHOT_EVERY" \
         BADFS_SERVER_ADDR="0.0.0.0:$port" \
         RUST_LOG=warn,tarpc=error \
         nohup "$SERVER_BIN" >"$log" 2>&1 </dev/null &
@@ -154,6 +164,8 @@ start_server() {
         BADFS_CXL_WINDOW_BLOCKS="$BADFS_WINDOW_BLOCKS" \
         BADFS_CXL_MAX_WINDOWS="$BADFS_MAX_WINDOWS" \
         BADFS_DATA_DIR="$data_dir" \
+        BADFS_WAL="$BADFS_WAL" \
+        BADFS_SNAPSHOT_EVERY="$BADFS_SNAPSHOT_EVERY" \
         BADFS_SERVER_ADDR="0.0.0.0:$port" \
         RUST_LOG=warn,tarpc=error \
         nohup "$SERVER_BIN" >"$log" 2>&1 </dev/null &
@@ -264,6 +276,8 @@ mpirun --allow-run-as-root --oversubscribe --wdir "$RUN_DIR" -np "$IO500_NP" \
     BADFS_SERVERS="$BADFS_SERVERS_LIST" \
     BADFS_BASE_PATH="$BADFS_BASE_PATH" \
     BADFS_DISTRIBUTOR=consistent \
+    BADFS_FSYNC_ON_CLOSE="$BADFS_FSYNC_ON_CLOSE" \
+    BADFS_TRACK_OPEN_SET="$BADFS_TRACK_OPEN_SET" \
     LD_PRELOAD="$INTERCEPT_SO" \
     RUST_LOG=warn,tarpc=error \
     "$IO500_DIR/io500" "$CONFIG"

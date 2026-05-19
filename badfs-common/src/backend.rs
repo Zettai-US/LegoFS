@@ -7,10 +7,13 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::cell::UnsafeCell;
+use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dashmap::DashMap;
 
@@ -680,6 +683,24 @@ impl CxlDaxBackend {
         let state = self.state.lock().unwrap();
         state.window_to_slot.get(&window_id).map(|v| *v)
     }
+
+    unsafe fn msync_range(&self, offset: usize, len: usize) {
+        if len == 0 || offset >= self.map_len {
+            return;
+        }
+        let page = libc::sysconf(libc::_SC_PAGESIZE).max(1) as usize;
+        let start = offset / page * page;
+        let end = offset.saturating_add(len).min(self.map_len);
+        let end = (end + page - 1) / page * page;
+        let end = end.min(self.map_len);
+        if end > start {
+            libc::msync(
+                self.map_ptr.add(start) as *mut libc::c_void,
+                end - start,
+                libc::MS_SYNC,
+            );
+        }
+    }
 }
 
 impl BlockBackend for CxlDaxBackend {
@@ -841,12 +862,17 @@ impl BlockBackend for CxlDaxBackend {
         }
     }
 
-    fn flush(&self, _window_id: u64) {
+    fn flush(&self, window_id: u64) {
+        let slot = match self.slot_for(window_id) {
+            Some(slot) => slot,
+            None => return,
+        };
+        let entry_len = 4 + 4 * self.window_size_blocks;
         unsafe {
-            libc::msync(
-                self.map_ptr as *mut libc::c_void,
-                self.map_len,
-                libc::MS_SYNC,
+            self.msync_range(self.entry_offset(slot), entry_len);
+            self.msync_range(
+                self.window_byte_offset(slot),
+                self.window_size_blocks * BLOCK_SIZE,
             );
         }
     }
@@ -865,6 +891,506 @@ impl Drop for CxlDaxBackend {
             libc::munmap(self.map_ptr as *mut libc::c_void, self.map_len);
         }
     }
+}
+
+/* -------------------------------------------------------------------------- */
+/* CXLMemSim PGAS shared-memory protocol                                      */
+/* -------------------------------------------------------------------------- */
+
+/// Server-side CXLMemSim PGAS backend. This uses the request slots exported by
+/// `cxlmemsim_server --comm-mode pgas-shm`; each BadFS block read/write is
+/// translated into cache-line PGAS read/write requests so CXLMemSim's counters
+/// and latency model are exercised.
+pub struct CxlPgasBackend {
+    map_ptr: *mut u8,
+    map_len: usize,
+    memory_size: usize,
+    slot_index: usize,
+    window_size_blocks: usize,
+    state: Mutex<CxlPgasState>,
+    op_lock: Mutex<()>,
+}
+
+struct CxlPgasState {
+    slot_to_window: Vec<Option<u64>>,
+    window_to_slot: DashMap<u64, usize>,
+    block_used_len: Vec<Vec<usize>>,
+}
+
+const CXL_SHM_MAGIC: u64 = 0x4358_4C53_484D_454D;
+const CXL_SHM_RESP_NONE: u32 = 0;
+const CXL_SHM_RESP_OK: u32 = 1;
+const CXL_SHM_REQ_NONE: u32 = 0;
+const CXL_SHM_REQ_READ: u32 = 1;
+const CXL_SHM_REQ_WRITE: u32 = 2;
+const CXL_SHM_REQ_FENCE: u32 = 5;
+const CXL_SHM_CACHELINE_SIZE: usize = 64;
+const CXL_SHM_SLOT_BYTES: usize = 256;
+const CXL_SHM_HEADER_BYTES: usize = 64;
+const CXL_SHM_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[repr(C)]
+struct CxlShmHeader {
+    magic: u64,
+    version: u32,
+    num_slots: u32,
+    server_ready: AtomicU32,
+    flags: u32,
+    memory_base: u64,
+    memory_size: u64,
+    num_cachelines: u64,
+    metadata_enabled: u32,
+    entry_size: u32,
+    padding: [u8; 8],
+}
+
+#[repr(C, align(256))]
+struct CxlShmSlot {
+    req_type: AtomicU32,
+    resp_status: AtomicU32,
+    addr: UnsafeCell<u64>,
+    size: UnsafeCell<u64>,
+    value: UnsafeCell<u64>,
+    expected: UnsafeCell<u64>,
+    latency_ns: UnsafeCell<u64>,
+    timestamp: UnsafeCell<u64>,
+    data: UnsafeCell<[u8; CXL_SHM_CACHELINE_SIZE]>,
+    metadata: UnsafeCell<[u8; CXL_SHM_CACHELINE_SIZE]>,
+    padding: [u8; 136],
+}
+
+unsafe impl Send for CxlPgasBackend {}
+unsafe impl Sync for CxlPgasBackend {}
+unsafe impl Sync for CxlShmSlot {}
+
+impl CxlPgasBackend {
+    pub fn open(
+        device_path: &str,
+        map_size: u64,
+        window_size_blocks: usize,
+        max_windows: usize,
+    ) -> std::io::Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_SYNC)
+            .open(device_path)?;
+        let len = if map_size > 0 {
+            map_size as usize
+        } else {
+            file.metadata()?.len() as usize
+        };
+        if len < CXL_SHM_HEADER_BYTES + CXL_SHM_SLOT_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("CXLMemSim PGAS mapping too small: {len} bytes"),
+            ));
+        }
+
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error());
+        }
+        drop(file);
+
+        let header = ptr as *mut CxlShmHeader;
+        let start = Instant::now();
+        loop {
+            let ready = unsafe { (*header).server_ready.load(Ordering::Acquire) };
+            let magic = unsafe { std::ptr::read_volatile(&(*header).magic) };
+            if magic == CXL_SHM_MAGIC && ready != 0 {
+                break;
+            }
+            if start.elapsed() > CXL_SHM_TIMEOUT {
+                unsafe {
+                    libc::munmap(ptr, len);
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "CXLMemSim PGAS server not ready: magic=0x{magic:016x} ready={ready}"
+                    ),
+                ));
+            }
+            std::thread::yield_now();
+        }
+
+        let num_slots = unsafe { std::ptr::read_volatile(&(*header).num_slots) as usize };
+        let memory_size = unsafe { std::ptr::read_volatile(&(*header).memory_size) as usize };
+        if num_slots == 0 {
+            unsafe {
+                libc::munmap(ptr, len);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "CXLMemSim PGAS header has zero slots",
+            ));
+        }
+        let slots_bytes = CXL_SHM_HEADER_BYTES + num_slots * CXL_SHM_SLOT_BYTES;
+        if len < slots_bytes {
+            unsafe {
+                libc::munmap(ptr, len);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("CXLMemSim PGAS mapping too small for {num_slots} slots: {len} bytes"),
+            ));
+        }
+
+        let required = max_windows
+            .checked_mul(window_size_blocks)
+            .and_then(|blocks| blocks.checked_mul(BLOCK_SIZE))
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "CXLMemSim PGAS pool layout overflows usize",
+                )
+            })?;
+        if memory_size < required {
+            unsafe {
+                libc::munmap(ptr, len);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "CXLMemSim PGAS memory too small: {} bytes, need at least {} bytes for {} windows of {} blocks",
+                    memory_size, required, max_windows, window_size_blocks
+                ),
+            ));
+        }
+
+        let slot_index = std::process::id() as usize % num_slots;
+        Ok(Self {
+            map_ptr: ptr as *mut u8,
+            map_len: len,
+            memory_size,
+            slot_index,
+            window_size_blocks,
+            state: Mutex::new(CxlPgasState {
+                slot_to_window: vec![None; max_windows],
+                window_to_slot: DashMap::new(),
+                block_used_len: vec![vec![0; window_size_blocks]; max_windows],
+            }),
+            op_lock: Mutex::new(()),
+        })
+    }
+
+    fn slot(&self) -> &CxlShmSlot {
+        unsafe {
+            &*(self
+                .map_ptr
+                .add(CXL_SHM_HEADER_BYTES + self.slot_index * CXL_SHM_SLOT_BYTES)
+                as *const CxlShmSlot)
+        }
+    }
+
+    fn window_byte_offset(&self, slot: usize) -> usize {
+        slot * self.window_size_blocks * BLOCK_SIZE
+    }
+
+    fn allocate_slot(&self, state: &mut CxlPgasState, window_id: u64) -> usize {
+        if let Some(s) = state.window_to_slot.get(&window_id) {
+            return *s;
+        }
+        let slot = state
+            .slot_to_window
+            .iter()
+            .position(|s| s.is_none())
+            .expect("CXLMemSim PGAS pool exhausted");
+        state.slot_to_window[slot] = Some(window_id);
+        state.window_to_slot.insert(window_id, slot);
+        for b in 0..self.window_size_blocks {
+            state.block_used_len[slot][b] = 0;
+        }
+        slot
+    }
+
+    fn slot_for(&self, window_id: u64) -> Option<usize> {
+        let state = self.state.lock().unwrap();
+        state.window_to_slot.get(&window_id).map(|v| *v)
+    }
+
+    fn submit(&self, req: u32, addr: u64, data: Option<&[u8]>, out: Option<&mut [u8]>) -> bool {
+        let _guard = self.op_lock.lock().unwrap();
+        let slot = self.slot();
+        let start = Instant::now();
+        while slot.req_type.load(Ordering::Acquire) != CXL_SHM_REQ_NONE {
+            if start.elapsed() > CXL_SHM_TIMEOUT {
+                return false;
+            }
+            std::thread::yield_now();
+        }
+
+        let size = data
+            .as_ref()
+            .map(|d| d.len())
+            .or_else(|| out.as_ref().map(|d| d.len()))
+            .unwrap_or(0)
+            .min(CXL_SHM_CACHELINE_SIZE);
+        slot.resp_status
+            .store(CXL_SHM_RESP_NONE, Ordering::Release);
+        unsafe {
+            std::ptr::write_volatile(slot.addr.get(), addr);
+            std::ptr::write_volatile(slot.size.get(), size as u64);
+            std::ptr::write_volatile(slot.value.get(), 0);
+            std::ptr::write_volatile(slot.expected.get(), 0);
+            std::ptr::write_volatile(slot.timestamp.get(), timestamp_ns());
+            if let Some(src) = data {
+                let dst = (*slot.data.get()).as_mut_ptr();
+                for (idx, byte) in src.iter().take(size).enumerate() {
+                    std::ptr::write_volatile(dst.add(idx), *byte);
+                }
+            }
+        }
+        fence(Ordering::Release);
+        slot.req_type.store(req, Ordering::Release);
+
+        let start = Instant::now();
+        loop {
+            match slot.resp_status.load(Ordering::Acquire) {
+                CXL_SHM_RESP_OK => {
+                    if let Some(dst) = out {
+                        unsafe {
+                            let src = (*slot.data.get()).as_ptr();
+                            for (idx, byte) in dst.iter_mut().take(size).enumerate() {
+                                *byte = std::ptr::read_volatile(src.add(idx));
+                            }
+                        }
+                    }
+                    slot.resp_status
+                        .store(CXL_SHM_RESP_NONE, Ordering::Release);
+                    return true;
+                }
+                CXL_SHM_RESP_NONE => {
+                    if start.elapsed() > CXL_SHM_TIMEOUT {
+                        return false;
+                    }
+                    std::thread::yield_now();
+                }
+                _ => {
+                    slot.resp_status
+                        .store(CXL_SHM_RESP_NONE, Ordering::Release);
+                    return false;
+                }
+            }
+        }
+    }
+
+    fn pgas_read(&self, addr: usize, out: &mut [u8]) -> usize {
+        let mut done = 0;
+        while done < out.len() {
+            let absolute = addr + done;
+            if absolute >= self.memory_size {
+                break;
+            }
+            let line_remaining = CXL_SHM_CACHELINE_SIZE - (absolute % CXL_SHM_CACHELINE_SIZE);
+            let len = (out.len() - done)
+                .min(line_remaining)
+                .min(self.memory_size - absolute);
+            if !self.submit(
+                CXL_SHM_REQ_READ,
+                absolute as u64,
+                None,
+                Some(&mut out[done..done + len]),
+            ) {
+                break;
+            }
+            done += len;
+        }
+        done
+    }
+
+    fn pgas_write(&self, addr: usize, data: &[u8]) -> usize {
+        let mut done = 0;
+        while done < data.len() {
+            let absolute = addr + done;
+            if absolute >= self.memory_size {
+                break;
+            }
+            let line_remaining = CXL_SHM_CACHELINE_SIZE - (absolute % CXL_SHM_CACHELINE_SIZE);
+            let len = (data.len() - done)
+                .min(line_remaining)
+                .min(self.memory_size - absolute);
+            if !self.submit(
+                CXL_SHM_REQ_WRITE,
+                absolute as u64,
+                Some(&data[done..done + len]),
+                None,
+            ) {
+                break;
+            }
+            done += len;
+        }
+        done
+    }
+}
+
+impl BlockBackend for CxlPgasBackend {
+    fn device_size(&self) -> u64 {
+        self.memory_size as u64
+    }
+
+    fn ensure_window(&self, window_id: u64, block_count: usize) {
+        assert!(
+            block_count <= self.window_size_blocks,
+            "block_count {} exceeds CXLMemSim PGAS window size {}",
+            block_count,
+            self.window_size_blocks
+        );
+        let mut state = self.state.lock().unwrap();
+        self.allocate_slot(&mut state, window_id);
+    }
+
+    fn max_blocks_per_window(&self) -> usize {
+        self.window_size_blocks
+    }
+
+    fn block_count(&self, window_id: u64) -> usize {
+        match self.slot_for(window_id) {
+            None => 0,
+            Some(_) => self.window_size_blocks,
+        }
+    }
+
+    fn block_len(&self, window_id: u64, block_index: usize) -> usize {
+        let slot = match self.slot_for(window_id) {
+            None => return 0,
+            Some(s) => s,
+        };
+        let state = self.state.lock().unwrap();
+        state
+            .block_used_len
+            .get(slot)
+            .and_then(|v| v.get(block_index).copied())
+            .unwrap_or(0)
+    }
+
+    fn set_block_used(&self, window_id: u64, block_index: usize, used: usize) {
+        if block_index >= self.window_size_blocks {
+            return;
+        }
+        let used = used.min(BLOCK_SIZE);
+        let mut state = self.state.lock().unwrap();
+        let slot = self.allocate_slot(&mut state, window_id);
+        if state.block_used_len[slot][block_index] < used {
+            state.block_used_len[slot][block_index] = used;
+        }
+    }
+
+    fn read(&self, window_id: u64, block_index: usize, offset: usize, length: usize) -> Vec<u8> {
+        let slot = match self.slot_for(window_id) {
+            None => return Vec::new(),
+            Some(s) => s,
+        };
+        let used = {
+            let state = self.state.lock().unwrap();
+            state.block_used_len[slot]
+                .get(block_index)
+                .copied()
+                .unwrap_or(0)
+        };
+        if offset >= used {
+            return Vec::new();
+        }
+        let end = std::cmp::min(used, offset + length);
+        let block_byte_offset = self.window_byte_offset(slot) + block_index * BLOCK_SIZE + offset;
+        let n = end - offset;
+        let mut out = vec![0u8; n];
+        let got = self.pgas_read(block_byte_offset, &mut out);
+        out.truncate(got);
+        out
+    }
+
+    fn write(&self, window_id: u64, block_index: usize, offset: usize, data: &[u8]) -> usize {
+        if offset >= BLOCK_SIZE || block_index >= self.window_size_blocks {
+            return 0;
+        }
+        let slot = {
+            let mut state = self.state.lock().unwrap();
+            self.allocate_slot(&mut state, window_id)
+        };
+        let length = std::cmp::min(data.len(), BLOCK_SIZE - offset);
+        let block_byte_offset = self.window_byte_offset(slot) + block_index * BLOCK_SIZE + offset;
+        let written = self.pgas_write(block_byte_offset, &data[..length]);
+        if written > 0 {
+            let mut state = self.state.lock().unwrap();
+            let new_used =
+                std::cmp::max(state.block_used_len[slot][block_index], offset + written);
+            state.block_used_len[slot][block_index] = new_used;
+        }
+        written
+    }
+
+    fn truncate(&self, window_id: u64, new_size: usize) {
+        if new_size == 0 {
+            self.release(window_id);
+            return;
+        }
+        let want_blocks = block_count_for(new_size);
+        self.ensure_window(window_id, want_blocks);
+        let slot = match self.slot_for(window_id) {
+            Some(slot) => slot,
+            None => return,
+        };
+        let full_blocks = new_size / BLOCK_SIZE;
+        let tail = new_size % BLOCK_SIZE;
+        let mut state = self.state.lock().unwrap();
+        for idx in 0..self.window_size_blocks {
+            state.block_used_len[slot][idx] = if idx < full_blocks {
+                BLOCK_SIZE
+            } else if idx == full_blocks {
+                tail
+            } else {
+                0
+            };
+        }
+    }
+
+    fn release(&self, window_id: u64) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(slot) = state.window_to_slot.remove(&window_id) {
+            let slot = slot.1;
+            state.slot_to_window[slot] = None;
+            for b in 0..self.window_size_blocks {
+                state.block_used_len[slot][b] = 0;
+            }
+        }
+    }
+
+    fn flush(&self, _window_id: u64) {
+        let _ = self.submit(CXL_SHM_REQ_FENCE, 0, None, None);
+    }
+
+    fn device_offset(&self, window_id: u64, block_index: usize) -> u64 {
+        match self.slot_for(window_id) {
+            None => 0,
+            Some(slot) => (self.window_byte_offset(slot) + block_index * BLOCK_SIZE) as u64,
+        }
+    }
+}
+
+impl Drop for CxlPgasBackend {
+    fn drop(&mut self) {
+        unsafe {
+            libc::munmap(self.map_ptr as *mut libc::c_void, self.map_len);
+        }
+    }
+}
+
+fn timestamp_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64
 }
 
 /* -------------------------------------------------------------------------- */
