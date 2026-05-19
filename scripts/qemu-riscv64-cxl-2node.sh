@@ -28,6 +28,9 @@ SERVER_FWD_PORT="${SERVER_FWD_PORT:-13345}"
 CXL_SIZE_MB="${CXL_SIZE_MB:-512}"
 CXL_SHM="${CXL_SHM:-/dev/shm/cxlmemsim_shared}"
 CXLMEMSIM_TOPOLOGY="${CXLMEMSIM_TOPOLOGY:-$CXLMEMSIM_ROOT/qemu_integration/topology_simple.txt}"
+CXLMEMSIM_COMM_MODE="${CXLMEMSIM_COMM_MODE:-}"
+CXLMEMSIM_PGAS_NAME="${CXLMEMSIM_PGAS_NAME:-/cxlmemsim_pgas}"
+CXLMEMSIM_PGAS_FILE="/dev/shm/${CXLMEMSIM_PGAS_NAME#/}"
 BADFS_CXL_POOL_SIZE="${BADFS_CXL_POOL_SIZE:-${CXL_SIZE_MB}M}"
 BADFS_CXL_WINDOW_BLOCKS="${BADFS_CXL_WINDOW_BLOCKS:-16}"
 BADFS_CXL_MAX_WINDOWS="${BADFS_CXL_MAX_WINDOWS:-16}"
@@ -36,6 +39,13 @@ BADFS_BENCH_BLOCK_SIZE="${BADFS_BENCH_BLOCK_SIZE:-1048576}"
 BADFS_BENCH_ITERATIONS="${BADFS_BENCH_ITERATIONS:-2}"
 BADFS_BENCH_PATH="${BADFS_BENCH_PATH:-/badfs/bench-node1.dat}"
 BADFS_WORKLOAD="${BADFS_WORKLOAD:-posix}"
+if [[ -z "$CXLMEMSIM_COMM_MODE" ]]; then
+    if [[ "$BADFS_WORKLOAD" == "pgas" ]]; then
+        CXLMEMSIM_COMM_MODE="pgas-shm"
+    else
+        CXLMEMSIM_COMM_MODE="shm"
+    fi
+fi
 BADFS_IO500_STONEWALL="${BADFS_IO500_STONEWALL:-1}"
 BADFS_IO500_IOR_EASY_BLOCK_SIZE="${BADFS_IO500_IOR_EASY_BLOCK_SIZE:-16m}"
 BADFS_IO500_IOR_HARD_SEGMENTS="${BADFS_IO500_IOR_HARD_SEGMENTS:-1}"
@@ -43,6 +53,17 @@ BADFS_IO500_MDTEST_N="${BADFS_IO500_MDTEST_N:-1000}"
 BADFS_IO500_RESULTDIR="${BADFS_IO500_RESULTDIR:-/tmp/io500-results}"
 IO500_SRC="${IO500_SRC:-/tmp/io500-src}"
 IO500_RISCV_DIR="${IO500_RISCV_DIR:-$WORKDIR/io500-riscv64-single/io500-src}"
+CXL_QEMU_MAP_SIZE="${CXL_QEMU_MAP_SIZE:-}"
+CXL_PGAS_SERVER_FILE_SIZE_BYTES="${CXL_PGAS_SERVER_FILE_SIZE_BYTES:-$((256 + (64 * 256) + ((CXL_SIZE_MB * 1024 * 1024 / 64) * 128)))}"
+CXL_PGAS_MAP_SIZE_BYTES="${CXL_PGAS_MAP_SIZE_BYTES:-$((((CXL_PGAS_SERVER_FILE_SIZE_BYTES + 4095) / 4096) * 4096))}"
+if [[ "$CXLMEMSIM_COMM_MODE" == "pgas" || "$CXLMEMSIM_COMM_MODE" == "pgas-shm" ]]; then
+    CXL_SHM="$CXLMEMSIM_PGAS_FILE"
+    CXL_QEMU_MAP_SIZE="${CXL_QEMU_MAP_SIZE:-$CXL_PGAS_MAP_SIZE_BYTES}"
+else
+    CXL_QEMU_MAP_SIZE="${CXL_QEMU_MAP_SIZE:-${CXL_SIZE_MB}M}"
+fi
+CXL_PGAS_OPS="${CXL_PGAS_OPS:-8192}"
+CXL_PGAS_BYTES="${CXL_PGAS_BYTES:-64}"
 BADFS_STATS_INTERVAL_SECS="${BADFS_STATS_INTERVAL_SECS:-1}"
 BADFS_RUST_LOG="${BADFS_RUST_LOG:-info,tarpc=error}"
 KEEP_VMS="${KEEP_VMS:-0}"
@@ -307,6 +328,225 @@ EOF
     "$LINKER" -O2 -Wall "$WORKDIR/posix_badfs_bench.c" -o "$WORKDIR/posix-bench"
 }
 
+write_pgas_bench() {
+    cat >"$WORKDIR/cxlmemsim_pgas_bench.c" <<'EOF'
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <sched.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#define CXL_SHM_MAGIC 0x43584C53484D454DULL
+#define CXL_SHM_MAX_SLOTS 64
+#define CXL_SHM_CACHELINE_SIZE 64
+#define CXL_SHM_REQ_NONE 0
+#define CXL_SHM_REQ_READ 1
+#define CXL_SHM_REQ_WRITE 2
+#define CXL_SHM_RESP_NONE 0
+#define CXL_SHM_RESP_OK 1
+
+typedef struct {
+    uint8_t cache_state;
+    uint8_t owner_id;
+    uint16_t sharers_bitmap;
+    uint32_t access_count;
+    uint64_t last_access_time;
+    uint64_t virtual_addr;
+    uint64_t physical_addr;
+    uint32_t version;
+    uint8_t flags;
+    uint8_t reserved[23];
+} __attribute__((packed)) cxl_cacheline_metadata_t;
+
+typedef struct {
+    volatile uint32_t req_type;
+    volatile uint32_t resp_status;
+    volatile uint64_t addr;
+    volatile uint64_t size;
+    volatile uint64_t value;
+    volatile uint64_t expected;
+    volatile uint64_t latency_ns;
+    volatile uint64_t timestamp;
+    uint8_t data[CXL_SHM_CACHELINE_SIZE];
+    cxl_cacheline_metadata_t metadata;
+} __attribute__((aligned(256))) cxl_shm_slot_t;
+
+typedef struct {
+    uint64_t magic;
+    uint32_t version;
+    uint32_t num_slots;
+    volatile uint32_t server_ready;
+    uint32_t flags;
+    uint64_t memory_base;
+    uint64_t memory_size;
+    uint64_t num_cachelines;
+    uint32_t metadata_enabled;
+    uint32_t entry_size;
+    uint8_t padding[64 - 56];
+    cxl_shm_slot_t slots[];
+} __attribute__((aligned(64))) cxl_shm_header_t;
+
+static uint64_t nsec_now(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static size_t env_size(const char *name, size_t fallback)
+{
+    const char *value = getenv(name);
+    if (!value || value[0] == '\0') return fallback;
+    char *end = NULL;
+    unsigned long long parsed = strtoull(value, &end, 0);
+    return end && *end == '\0' && parsed > 0 ? (size_t)parsed : fallback;
+}
+
+static void sleep_100us(void)
+{
+    struct timespec ts = {.tv_sec = 0, .tv_nsec = 100000L};
+    nanosleep(&ts, NULL);
+}
+
+static void die_errno(const char *what)
+{
+    fprintf(stderr, "%s: %s\n", what, strerror(errno));
+    exit(1);
+}
+
+static int wait_resp(cxl_shm_slot_t *slot, uint64_t timeout_ns)
+{
+    uint64_t deadline = nsec_now() + timeout_ns;
+    while (nsec_now() < deadline) {
+        uint32_t resp = __atomic_load_n(&slot->resp_status, __ATOMIC_ACQUIRE);
+        if (resp != CXL_SHM_RESP_NONE) return resp == CXL_SHM_RESP_OK ? 0 : -1;
+        sched_yield();
+    }
+    return -2;
+}
+
+static int wait_idle(cxl_shm_slot_t *slot, uint64_t timeout_ns)
+{
+    uint64_t deadline = nsec_now() + timeout_ns;
+    while (nsec_now() < deadline) {
+        if (__atomic_load_n(&slot->req_type, __ATOMIC_ACQUIRE) == CXL_SHM_REQ_NONE) return 0;
+        sched_yield();
+    }
+    return -1;
+}
+
+static int submit(cxl_shm_slot_t *slot, uint32_t req, uint64_t addr, size_t size)
+{
+    if (wait_idle(slot, 5000000000ULL) != 0) return -1;
+    __atomic_store_n(&slot->resp_status, CXL_SHM_RESP_NONE, __ATOMIC_RELEASE);
+    slot->addr = addr;
+    slot->size = size;
+    slot->timestamp = nsec_now();
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&slot->req_type, req, __ATOMIC_RELEASE);
+    int rc = wait_resp(slot, 5000000000ULL);
+    if (rc == 0) __atomic_store_n(&slot->resp_status, CXL_SHM_RESP_NONE, __ATOMIC_RELEASE);
+    return rc;
+}
+
+int main(void)
+{
+    const char *path = getenv("BADFS_CXL_DEVICE");
+    if (!path || path[0] == '\0') {
+        fprintf(stderr, "BADFS_CXL_DEVICE is not set\n");
+        return 2;
+    }
+
+    size_t map_size = env_size("CXL_PGAS_MAP_SIZE", 0);
+    size_t ops = env_size("CXL_PGAS_OPS", 8192);
+    size_t bytes = env_size("CXL_PGAS_BYTES", 64);
+    if (bytes > CXL_SHM_CACHELINE_SIZE) bytes = CXL_SHM_CACHELINE_SIZE;
+
+    int fd = open(path, O_RDWR | O_SYNC);
+    if (fd < 0) die_errno("open ivshmem resource");
+    if (map_size == 0) {
+        struct stat st;
+        if (fstat(fd, &st) == 0 && st.st_size > 0) map_size = (size_t)st.st_size;
+    }
+    if (map_size == 0) {
+        fprintf(stderr, "CXL_PGAS_MAP_SIZE is required for sysfs resource mmap\n");
+        return 2;
+    }
+
+    void *mapped = mmap(NULL, map_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (mapped == MAP_FAILED) die_errno("mmap ivshmem resource");
+    close(fd);
+
+    cxl_shm_header_t *header = (cxl_shm_header_t *)mapped;
+    for (int i = 0; i < 50000; i++) {
+        if (header->magic == CXL_SHM_MAGIC &&
+            __atomic_load_n(&header->server_ready, __ATOMIC_ACQUIRE) != 0) {
+            break;
+        }
+        sleep_100us();
+    }
+
+    if (header->magic != CXL_SHM_MAGIC) {
+        fprintf(stderr, "bad PGAS magic: 0x%016" PRIx64 "\n", header->magic);
+        return 2;
+    }
+    if (__atomic_load_n(&header->server_ready, __ATOMIC_ACQUIRE) == 0) {
+        fprintf(stderr, "PGAS server never became ready\n");
+        return 2;
+    }
+    if (header->num_slots == 0 || header->num_slots > CXL_SHM_MAX_SLOTS || header->memory_size < 64) {
+        fprintf(stderr, "bad PGAS header: slots=%u memory_size=%" PRIu64 "\n",
+                header->num_slots, header->memory_size);
+        return 2;
+    }
+
+    uint32_t slot_idx = (uint32_t)(getpid() % header->num_slots);
+    cxl_shm_slot_t *slot = &header->slots[slot_idx];
+    uint8_t write_pattern[CXL_SHM_CACHELINE_SIZE];
+    uint64_t checksum = 0;
+
+    uint64_t start = nsec_now();
+    for (size_t i = 0; i < ops; i++) {
+        uint64_t line = i % header->num_cachelines;
+        uint64_t addr = line * CXL_SHM_CACHELINE_SIZE;
+        for (size_t j = 0; j < bytes; j++) write_pattern[j] = (uint8_t)((i + j) & 0xff);
+        memcpy(slot->data, write_pattern, bytes);
+        if (submit(slot, CXL_SHM_REQ_WRITE, addr, bytes) != 0) {
+            fprintf(stderr, "PGAS write failed at op=%zu addr=%" PRIu64 "\n", i, addr);
+            return 1;
+        }
+        memset(slot->data, 0, CXL_SHM_CACHELINE_SIZE);
+        if (submit(slot, CXL_SHM_REQ_READ, addr, bytes) != 0) {
+            fprintf(stderr, "PGAS read failed at op=%zu addr=%" PRIu64 "\n", i, addr);
+            return 1;
+        }
+        for (size_t j = 0; j < bytes; j++) checksum += slot->data[j];
+    }
+    uint64_t elapsed = nsec_now() - start;
+
+    double secs = (double)elapsed / 1000000000.0;
+    double mib = (double)(ops * bytes * 2) / (1024.0 * 1024.0);
+    printf("cxlmemsim_pgas_bench slots=%u slot=%u memory_size=%" PRIu64
+           " ops=%zu writes=%zu reads=%zu bytes_per_op=%zu secs=%.6f mib_s=%.3f kops_s=%.3f checksum=%" PRIu64 "\n",
+           header->num_slots, slot_idx, header->memory_size, ops, ops, ops, bytes, secs,
+           secs > 0.0 ? mib / secs : 0.0,
+           secs > 0.0 ? ((double)ops * 2.0) / 1000.0 / secs : 0.0,
+           checksum);
+    munmap(mapped, map_size);
+    return 0;
+}
+EOF
+    "$LINKER" -static -O2 -Wall "$WORKDIR/cxlmemsim_pgas_bench.c" -o "$WORKDIR/pgas-bench"
+}
+
 copy_riscv_runtime_libs() {
     local root="$1"
     mkdir -p "$root/lib"
@@ -542,7 +782,13 @@ int main(void)
     printf("ivshmem resource: %s\n", resource);
 
     const char *role = getenv("NODE_ROLE");
+    const char *workload = getenv("BADFS_WORKLOAD");
     if (role && strcmp(role, "server") == 0) {
+        if (workload && strcmp(workload, "pgas") == 0) {
+            printf("NODE_READY pgas-server-idle\n");
+            fflush(stdout);
+            for (;;) pause();
+        }
         setenv("BADFS_BACKEND", "cxl", 1);
         setenv("BADFS_DATA_DIR", "/data", 1);
         setenv("BADFS_SERVER_ADDR", "0.0.0.0:3345", 1);
@@ -554,10 +800,21 @@ int main(void)
     }
 
     sleep_ms(4000);
+    if (workload && strcmp(workload, "pgas") == 0) {
+        printf("NODE_READY pgas-client\n");
+        fflush(stdout);
+        pid_t pgas = spawn("/bin/pgas-bench");
+        int rc = wait_child(pgas);
+        printf("badfs qemu-riscv64 cxl init: benchmark exited rc=%d, powering off\n", rc);
+        fflush(stdout);
+        sync();
+        reboot(RB_POWER_OFF);
+        return rc;
+    }
+
     setenv("LD_PRELOAD", "/lib/libbadfs_intercept.so", 1);
     printf("NODE_READY client\n");
     fflush(stdout);
-    const char *workload = getenv("BADFS_WORKLOAD");
     pid_t bench;
     if (workload && strcmp(workload, "io500") == 0) {
         mkdir_p("/badfs/io500");
@@ -622,6 +879,7 @@ make_root() {
     mkdir -p "$dest"/{bin,dev,etc,lib,proc,sys,tmp,run,data,badfs}
     cp "$WORKDIR/cargo-static/$TARGET/release/badfs-server" "$dest/bin/"
     cp "$WORKDIR/posix-bench" "$dest/bin/"
+    cp "$WORKDIR/pgas-bench" "$dest/bin/"
     cp "$WORKDIR/init" "$dest/init"
     cp "$WORKDIR/cargo-dynamic/$TARGET/release/libbadfs_intercept.so" "$dest/lib/"
     if [[ "$BADFS_WORKLOAD" == "io500" ]]; then
@@ -647,6 +905,9 @@ BADFS_BENCH_ITERATIONS=$BADFS_BENCH_ITERATIONS
 BADFS_BENCH_PATH=$BADFS_BENCH_PATH
 BADFS_WORKLOAD=$BADFS_WORKLOAD
 BADFS_IO500_RESULTDIR=$BADFS_IO500_RESULTDIR
+CXL_PGAS_MAP_SIZE=$CXL_PGAS_MAP_SIZE_BYTES
+CXL_PGAS_OPS=$CXL_PGAS_OPS
+CXL_PGAS_BYTES=$CXL_PGAS_BYTES
 BADFS_STATS_INTERVAL_SECS=$BADFS_STATS_INTERVAL_SECS
 BADFS_RUST_LOG=$BADFS_RUST_LOG
 EOF
@@ -668,11 +929,43 @@ start_cxlmemsim_server() {
         exit 2
     }
 
-    if pgrep -f "$server_bin" >/dev/null && [[ -e /dev/shm/cxlmemsim_comm ]]; then
+    if [[ "$CXLMEMSIM_COMM_MODE" == "shm" ]] && pgrep -f "$server_bin" >/dev/null && [[ -e /dev/shm/cxlmemsim_comm ]]; then
         echo "==> Reusing existing cxlmemsim_server shm instance"
         return
     fi
-    rm -f /dev/shm/cxlmemsim_comm /dev/shm/cxlmemsim_pgas
+    rm -f /dev/shm/cxlmemsim_comm "$CXLMEMSIM_PGAS_FILE"
+
+    if [[ "$CXLMEMSIM_COMM_MODE" == "pgas" || "$CXLMEMSIM_COMM_MODE" == "pgas-shm" ]]; then
+        echo "==> Starting CXLMemSim server in pgas-shm mode"
+        CXL_TRANSPORT_MODE=shm "$server_bin" \
+            --comm-mode pgas-shm \
+            --pgas-shm-name "$CXLMEMSIM_PGAS_NAME" \
+            --capacity "$CXL_SIZE_MB" \
+            --topology "$CXLMEMSIM_TOPOLOGY" \
+            >"$CXLMEMSIM_LOG" 2>&1 &
+        CXLMEMSIM_PID=$!
+
+        for _ in $(seq 1 100); do
+            if [[ -e "$CXLMEMSIM_PGAS_FILE" ]]; then
+                local actual_size
+                actual_size="$(stat -c%s "$CXLMEMSIM_PGAS_FILE" 2>/dev/null || echo 0)"
+                if [[ "$actual_size" != "$CXL_PGAS_SERVER_FILE_SIZE_BYTES" ]]; then
+                    echo "warning: PGAS shm size is $actual_size bytes; expected server file size $CXL_PGAS_SERVER_FILE_SIZE_BYTES bytes" >&2
+                fi
+                truncate -s "$CXL_PGAS_MAP_SIZE_BYTES" "$CXLMEMSIM_PGAS_FILE"
+                return
+            fi
+            if ! kill -0 "$CXLMEMSIM_PID" 2>/dev/null; then
+                echo "cxlmemsim_server exited during startup" >&2
+                tail -80 "$CXLMEMSIM_LOG" >&2 || true
+                exit 1
+            fi
+            sleep 0.1
+        done
+        echo "timeout waiting for $CXLMEMSIM_PGAS_FILE" >&2
+        tail -80 "$CXLMEMSIM_LOG" >&2 || true
+        exit 1
+    fi
 
     echo "==> Starting CXLMemSim server in shm mode"
     CXL_TRANSPORT_MODE=shm "$server_bin" \
@@ -698,6 +991,14 @@ start_cxlmemsim_server() {
     exit 1
 }
 
+stop_cxlmemsim_server() {
+    if [[ -n "$CXLMEMSIM_PID" ]]; then
+        kill "$CXLMEMSIM_PID" 2>/dev/null || true
+        wait "$CXLMEMSIM_PID" 2>/dev/null || true
+        CXLMEMSIM_PID=""
+    fi
+}
+
 qemu_common_args() {
     local initrd="$1"
     shift
@@ -712,7 +1013,7 @@ qemu_common_args() {
         -initrd "$initrd" \
         -no-reboot \
         -append "console=ttyS0 rdinit=/init panic=0" \
-        -object "memory-backend-file,id=ivshmem0,share=on,mem-path=$CXL_SHM,size=${CXL_SIZE_MB}M" \
+        -object "memory-backend-file,id=ivshmem0,share=on,mem-path=$CXL_SHM,size=$CXL_QEMU_MAP_SIZE" \
         -device "ivshmem-plain,memdev=ivshmem0" \
         "$@"
 }
@@ -748,33 +1049,51 @@ main() {
     build_badfs
     build_io500
     write_posix_bench
+    write_pgas_bench
     write_init
     make_root "$NODE0_DIR" server
     make_root "$NODE1_DIR" client
     pack_initramfs "$NODE0_DIR" "$NODE0_INITRAMFS"
     pack_initramfs "$NODE1_DIR" "$NODE1_INITRAMFS"
 
-    echo "==> Preparing shared CXL/ivshmem backing file: $CXL_SHM (${CXL_SIZE_MB}M)"
-    rm -f "$CXL_SHM"
-    truncate -s "${CXL_SIZE_MB}M" "$CXL_SHM"
+    if [[ "$CXLMEMSIM_COMM_MODE" == "pgas" || "$CXLMEMSIM_COMM_MODE" == "pgas-shm" ]]; then
+        echo "==> Preparing PGAS CXL/ivshmem backing file: $CXL_SHM ($CXL_QEMU_MAP_SIZE bytes)"
+        rm -f "$CXL_SHM"
+    else
+        echo "==> Preparing shared CXL/ivshmem backing file: $CXL_SHM (${CXL_SIZE_MB}M)"
+        rm -f "$CXL_SHM"
+        truncate -s "${CXL_SIZE_MB}M" "$CXL_SHM"
+    fi
     start_cxlmemsim_server
 
     : >"$NODE0_LOG"
     : >"$NODE1_LOG"
 
-    if (echo >/dev/tcp/127.0.0.1/"$SERVER_FWD_PORT") >/dev/null 2>&1; then
+    if [[ "$BADFS_WORKLOAD" != "pgas" ]] && (echo >/dev/tcp/127.0.0.1/"$SERVER_FWD_PORT") >/dev/null 2>&1; then
         echo "host TCP port $SERVER_FWD_PORT is already in use; set SERVER_FWD_PORT to a free port" >&2
         exit 1
     fi
 
     echo "==> Booting node0 server VM"
-    qemu_common_args "$NODE0_INITRAMFS" \
-        -netdev "user,id=net0,hostfwd=tcp::${SERVER_FWD_PORT}-:3345" \
-        -device "virtio-net-pci,netdev=net0" \
-        >"$NODE0_LOG" 2>&1 &
+    if [[ "$BADFS_WORKLOAD" == "pgas" ]]; then
+        qemu_common_args "$NODE0_INITRAMFS" \
+            -netdev "user,id=net0" \
+            -device "virtio-net-pci,netdev=net0" \
+            >"$NODE0_LOG" 2>&1 &
+    else
+        qemu_common_args "$NODE0_INITRAMFS" \
+            -netdev "user,id=net0,hostfwd=tcp::${SERVER_FWD_PORT}-:3345" \
+            -device "virtio-net-pci,netdev=net0" \
+            >"$NODE0_LOG" 2>&1 &
+    fi
     QEMU0_PID=$!
-    wait_for_server_port
-    echo "    node0 pid=$QEMU0_PID hostfwd=:$SERVER_FWD_PORT -> guest :3345"
+    if [[ "$BADFS_WORKLOAD" == "pgas" ]]; then
+        sleep 2
+        echo "    node0 pid=$QEMU0_PID pgas idle"
+    else
+        wait_for_server_port
+        echo "    node0 pid=$QEMU0_PID hostfwd=:$SERVER_FWD_PORT -> guest :3345"
+    fi
 
     echo "==> Booting node1 client VM and running benchmark"
     set +e
@@ -789,13 +1108,17 @@ main() {
     if [[ "$BADFS_STATS_INTERVAL_SECS" =~ ^[1-9][0-9]*$ ]]; then
         sleep "$BADFS_STATS_INTERVAL_SECS"
     fi
+    stop_cxlmemsim_server
 
     echo
     echo "==> node1 benchmark output"
-    rg -n "badfs_posix_bench|IO500 version|\\[RESULT\\]|\\[SCORE \\]|benchmark exited|ERROR|error|panic|FATAL|no ivshmem|cannot reach|failed" "$NODE1_LOG" || tail -120 "$NODE1_LOG"
+    rg -n "badfs_posix_bench|cxlmemsim_pgas_bench|IO500 version|\\[RESULT\\]|\\[SCORE \\]|benchmark exited|ERROR|error|panic|FATAL|no ivshmem|cannot reach|failed" "$NODE1_LOG" || tail -120 "$NODE1_LOG"
     echo
     echo "==> node0 BadFS stats"
     rg -n "badfs server stats|error|panic" "$NODE0_LOG" || tail -120 "$NODE0_LOG"
+    echo
+    echo "==> CXLMemSim server stats"
+    rg -n "Server Statistics|Total Reads|Total Writes|Atomic FAA|Atomic CAS|Fences|PGAS_|error|panic" "$CXLMEMSIM_LOG" || tail -120 "$CXLMEMSIM_LOG"
     echo
     echo "==> Logs"
     echo "    CXLMemSim: $CXLMEMSIM_LOG"
