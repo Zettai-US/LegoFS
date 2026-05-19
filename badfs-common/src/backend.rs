@@ -350,11 +350,7 @@ impl BlockBackend for MmapFileBackend {
         if block_index >= window.used_block_count {
             return Vec::new();
         }
-        let used = window
-            .block_used_len
-            .get(block_index)
-            .copied()
-            .unwrap_or(0);
+        let used = window.block_used_len.get(block_index).copied().unwrap_or(0);
         if offset >= used {
             return Vec::new();
         }
@@ -380,11 +376,7 @@ impl BlockBackend for MmapFileBackend {
         unsafe {
             std::ptr::copy_nonoverlapping(data.as_ptr(), window.map_ptr.add(base), length);
         }
-        let used = window
-            .block_used_len
-            .get(block_index)
-            .copied()
-            .unwrap_or(0);
+        let used = window.block_used_len.get(block_index).copied().unwrap_or(0);
         let new_used = std::cmp::max(used, offset + length);
         if window.block_used_len.len() <= block_index {
             window.block_used_len.resize(block_index + 1, 0);
@@ -725,10 +717,7 @@ impl BlockBackend for CxlDaxBackend {
         if state.block_used_len[slot][block_index] < used {
             state.block_used_len[slot][block_index] = used;
             unsafe {
-                self.write_u32(
-                    self.entry_offset(slot) + 4 + block_index * 4,
-                    used as u32,
-                );
+                self.write_u32(self.entry_offset(slot) + 4 + block_index * 4, used as u32);
             }
         }
     }
@@ -749,8 +738,7 @@ impl BlockBackend for CxlDaxBackend {
             return Vec::new();
         }
         let end = std::cmp::min(used, offset + length);
-        let block_byte_offset =
-            self.window_byte_offset(slot) + block_index * BLOCK_SIZE + offset;
+        let block_byte_offset = self.window_byte_offset(slot) + block_index * BLOCK_SIZE + offset;
         let n = end - offset;
         let mut out = vec![0u8; n];
         unsafe {
@@ -768,10 +756,13 @@ impl BlockBackend for CxlDaxBackend {
             self.allocate_slot(&mut state, window_id)
         };
         let length = std::cmp::min(data.len(), BLOCK_SIZE - offset);
-        let block_byte_offset =
-            self.window_byte_offset(slot) + block_index * BLOCK_SIZE + offset;
+        let block_byte_offset = self.window_byte_offset(slot) + block_index * BLOCK_SIZE + offset;
         unsafe {
-            std::ptr::copy_nonoverlapping(data.as_ptr(), self.map_ptr.add(block_byte_offset), length);
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                self.map_ptr.add(block_byte_offset),
+                length,
+            );
         }
         let mut state = self.state.lock().unwrap();
         let new_used = std::cmp::max(state.block_used_len[slot][block_index], offset + length);
@@ -830,7 +821,11 @@ impl BlockBackend for CxlDaxBackend {
 
     fn flush(&self, _window_id: u64) {
         unsafe {
-            libc::msync(self.map_ptr as *mut libc::c_void, self.map_len, libc::MS_SYNC);
+            libc::msync(
+                self.map_ptr as *mut libc::c_void,
+                self.map_len,
+                libc::MS_SYNC,
+            );
         }
     }
 
@@ -909,17 +904,25 @@ mod tests {
         let max_windows = 4;
         let pool_size = 64 * 1024 * 1024u64;
         {
-            let b =
-                CxlDaxBackend::open(pool.to_str().unwrap(), pool_size, window_size_blocks, max_windows)
-                    .unwrap();
+            let b = CxlDaxBackend::open(
+                pool.to_str().unwrap(),
+                pool_size,
+                window_size_blocks,
+                max_windows,
+            )
+            .unwrap();
             b.ensure_window(7, 1);
             assert_eq!(b.write(7, 0, 0, b"cxl-data"), 8);
             b.flush(7);
         }
         {
-            let b =
-                CxlDaxBackend::open(pool.to_str().unwrap(), pool_size, window_size_blocks, max_windows)
-                    .unwrap();
+            let b = CxlDaxBackend::open(
+                pool.to_str().unwrap(),
+                pool_size,
+                window_size_blocks,
+                max_windows,
+            )
+            .unwrap();
             assert_eq!(b.read(7, 0, 0, 8), b"cxl-data");
         }
     }

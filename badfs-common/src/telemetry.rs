@@ -22,8 +22,7 @@ static INIT: Once = Once::new();
 pub fn init(service_name: &'static str) {
     INIT.call_once(|| {
         let tracer: Tracer = make_tracer(service_name);
-        let filter =
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+        let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
         let otel = tracing_opentelemetry::layer().with_tracer(tracer);
         let fmt = tracing_subscriber::fmt::layer();
         let result = tracing_subscriber::registry()

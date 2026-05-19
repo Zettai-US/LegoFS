@@ -172,9 +172,8 @@ pub fn read_wal<P: AsRef<Path>>(path: P) -> std::io::Result<Vec<MetaOp>> {
 }
 
 pub fn write_snapshot<P: AsRef<Path>>(path: P, snap: &MetadataSnapshot) -> std::io::Result<()> {
-    let bytes = bincode::serialize(snap).map_err(|_| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, "bincode serialize")
-    })?;
+    let bytes = bincode::serialize(snap)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "bincode serialize"))?;
     crate::backend::atomic_write(path, &bytes)
 }
 
@@ -189,9 +188,8 @@ pub fn read_snapshot<P: AsRef<Path>>(path: P) -> std::io::Result<Option<Metadata
     if bytes.is_empty() {
         return Ok(None);
     }
-    let snap = bincode::deserialize(&bytes).map_err(|_| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, "bincode deserialize")
-    })?;
+    let snap = bincode::deserialize(&bytes)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "bincode deserialize"))?;
     Ok(Some(snap))
 }
 
@@ -271,7 +269,11 @@ fn crc32(data: &[u8]) -> u32 {
         for i in 0..256u32 {
             let mut c = i;
             for _ in 0..8 {
-                c = if c & 1 != 0 { 0xEDB88320 ^ (c >> 1) } else { c >> 1 };
+                c = if c & 1 != 0 {
+                    0xEDB88320 ^ (c >> 1)
+                } else {
+                    c >> 1
+                };
             }
             t[i as usize] = c;
         }

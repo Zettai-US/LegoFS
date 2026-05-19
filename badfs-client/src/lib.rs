@@ -15,9 +15,10 @@ use badfs_common::error::Error;
 use badfs_common::error::Error::ForwardToKernel;
 use badfs_common::fd_table::fd_table::HashmapFDTable;
 use badfs_common::fd_table::fd_wrapper::{FileDescriptorManager, FileDescriptorWrapper};
-use badfs_common::file::{FileType, OpenDir, OpenFile, SomethingOpen};
+use badfs_common::file::{DirEntries, FileType, OpenDir, OpenFile, SomethingOpen};
 use badfs_common::metadata::metadata::Metadata;
 use libc::{c_char, c_int, mode_t};
+use std::collections::HashSet;
 use std::ffi::CStr;
 use std::os::unix::io::AsRawFd;
 use std::sync::Arc;
@@ -1097,20 +1098,26 @@ impl BadfsClient {
             Some(metadata) => {
                 let open = match metadata.get_file_type() {
                     FileType::Regular => {
-                        if flags & libc::O_TRUNC != 0
-                            && (flags & libc::O_ACCMODE) != libc::O_RDONLY
+                        if flags & libc::O_TRUNC != 0 && (flags & libc::O_ACCMODE) != libc::O_RDONLY
                         {
                             self.truncate(path, 0).await?;
                         }
                         SomethingOpen::OpenFile(OpenFile::new(path, flags))
                     }
                     FileType::Directory => {
-                        let dirents: Blob = client
-                            .read_dirents(self.context(), path.to_owned())
-                            .await
-                            .unwrap();
-                        let tmp: Vec<u8> = dirents.into();
-                        SomethingOpen::OpenDir(OpenDir::new(path, flags, tmp.into()))
+                        let results =
+                            futures::future::join_all(self.clients.iter().map(|client| {
+                                client.read_dirents(self.context(), path.to_owned())
+                            }))
+                            .await;
+                        let mut dirents = DirEntries::new();
+                        let mut seen = HashSet::new();
+                        for result in results {
+                            let blob = result.map_err(|_| Error::Io)?;
+                            let tmp: Vec<u8> = blob.into();
+                            dirents.extend_from_encoded_unique(tmp, &mut seen);
+                        }
+                        SomethingOpen::OpenDir(OpenDir::new(path, flags, dirents))
                     }
                 };
                 let fd = self.fd_table.add(open);
@@ -1146,12 +1153,7 @@ impl BadfsClient {
             // EEXIST from a peer that already heard the create is fine.
             let cred = self.cred();
             let results = futures::future::join_all(self.clients.iter().map(|client| {
-                client.create_metadata(
-                    self.context(),
-                    cred.clone(),
-                    path.into(),
-                    metadata.clone(),
-                )
+                client.create_metadata(self.context(), cred.clone(), path.into(), metadata.clone())
             }))
             .await;
             for r in results {
@@ -1168,7 +1170,13 @@ impl BadfsClient {
                 .create_metadata(self.context(), self.cred(), path.into(), metadata)
                 .await
                 .map_err(|_| Error::Io)?
-                .or_else(|e| if matches!(e, Error::Exists) { Ok(()) } else { Err(e) })?;
+                .or_else(|e| {
+                    if matches!(e, Error::Exists) {
+                        Ok(())
+                    } else {
+                        Err(e)
+                    }
+                })?;
         }
         Ok(())
     }
@@ -1299,8 +1307,7 @@ impl BadfsClient {
             return Err(Error::Invalid);
         }
         let file = self.fd_table.get(fd).ok_or(Error::ForwardToKernel)?;
-        let (path, readable) =
-            file.access_ref(|file| (file.path().to_owned(), file.is_readable()));
+        let (path, readable) = file.access_ref(|file| (file.path().to_owned(), file.is_readable()));
         if !readable {
             return Err(Error::Errno(libc::EBADF));
         }
@@ -1339,8 +1346,7 @@ impl BadfsClient {
             return Err(Error::Invalid);
         }
         let file = self.fd_table.get(fd).ok_or(Error::ForwardToKernel)?;
-        let (path, writable) =
-            file.access_ref(|file| (file.path().to_owned(), file.is_writable()));
+        let (path, writable) = file.access_ref(|file| (file.path().to_owned(), file.is_writable()));
         if !writable {
             return Err(Error::Errno(libc::EBADF));
         }
@@ -1407,7 +1413,10 @@ impl BadfsClient {
             return Ok(0);
         }
         let pieces = self.access_pieces(path, buf.len(), offset);
-        log::trace!("read pieces path={path} offset={offset} len={} {pieces:?}", buf.len());
+        log::trace!(
+            "read pieces path={path} offset={offset} len={} {pieces:?}",
+            buf.len()
+        );
         let mut bytes_read = 0;
         for piece in pieces {
             if piece.buf_offset != bytes_read {
@@ -1430,16 +1439,17 @@ impl BadfsClient {
                 break;
             }
             let block_offset = piece.server_offset % BLOCK_SIZE;
-            let data: Vec<u8> = if let Some(mapping) = self.fabric_mapping_for(piece.client_id, &handle) {
-                let abs_off = handle.device_offset + block_offset as u64;
-                unsafe { mapping.read(abs_off, read_length).unwrap_or_default() }
-            } else {
-                self.clients[piece.client_id]
-                    .read_fabric_block(self.context(), handle, block_offset, read_length)
-                    .await
-                    .map_err(|_| Error::Io)?
-                    .into()
-            };
+            let data: Vec<u8> =
+                if let Some(mapping) = self.fabric_mapping_for(piece.client_id, &handle) {
+                    let abs_off = handle.device_offset + block_offset as u64;
+                    unsafe { mapping.read(abs_off, read_length).unwrap_or_default() }
+                } else {
+                    self.clients[piece.client_id]
+                        .read_fabric_block(self.context(), handle, block_offset, read_length)
+                        .await
+                        .map_err(|_| Error::Io)?
+                        .into()
+                };
             let copy_len = data.len().min(read_length);
             if copy_len == 0 {
                 break;
@@ -1459,7 +1469,10 @@ impl BadfsClient {
             return Ok(0);
         }
         let pieces = self.access_pieces(path, buf.len(), offset);
-        log::trace!("write pieces path={path} offset={offset} len={} {pieces:?}", buf.len());
+        log::trace!(
+            "write pieces path={path} offset={offset} len={} {pieces:?}",
+            buf.len()
+        );
         for piece in pieces {
             let handles = self.clients[piece.client_id]
                 .write_file_block(

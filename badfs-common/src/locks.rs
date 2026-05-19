@@ -72,7 +72,9 @@ impl LockManager {
         let entry = map.entry(path.to_owned()).or_default();
         match kind {
             LockKind::Unlock => {
-                entry.locks.retain(|l| !(l.owner == owner && Self::overlaps(l.scope, scope)));
+                entry
+                    .locks
+                    .retain(|l| !(l.owner == owner && Self::overlaps(l.scope, scope)));
                 Ok(())
             }
             LockKind::Shared | LockKind::Exclusive => {
@@ -83,8 +85,7 @@ impl LockManager {
                     if !Self::overlaps(l.scope, scope) {
                         return false;
                     }
-                    matches!(kind, LockKind::Exclusive)
-                        || matches!(l.kind, LockKind::Exclusive)
+                    matches!(kind, LockKind::Exclusive) || matches!(l.kind, LockKind::Exclusive)
                 });
                 if conflict {
                     if nonblock {
@@ -145,16 +146,9 @@ impl LockManager {
     fn overlaps(a: LockScope, b: LockScope) -> bool {
         match (a, b) {
             (LockScope::Whole, _) | (_, LockScope::Whole) => true,
-            (
-                LockScope::Range {
-                    start: s1,
-                    end: e1,
-                },
-                LockScope::Range {
-                    start: s2,
-                    end: e2,
-                },
-            ) => s1 < e2 && s2 < e1,
+            (LockScope::Range { start: s1, end: e1 }, LockScope::Range { start: s2, end: e2 }) => {
+                s1 < e2 && s2 < e1
+            }
         }
     }
 }
@@ -209,7 +203,10 @@ mod tests {
                 "/y",
                 3,
                 LockKind::Shared,
-                LockScope::Range { start: 50, end: 150 },
+                LockScope::Range {
+                    start: 50,
+                    end: 150
+                },
                 true
             ),
             Err(LockError::WouldBlock)
