@@ -565,7 +565,7 @@ impl CxlDaxBackend {
         };
 
         unsafe {
-            backend.load_or_init_header();
+            backend.load_or_init_header()?;
         }
         Ok(backend)
     }
@@ -579,7 +579,7 @@ impl CxlDaxBackend {
         std::ptr::copy_nonoverlapping(&v as *const u32 as *const u8, self.map_ptr.add(off), 4);
     }
 
-    unsafe fn load_or_init_header(&self) {
+    unsafe fn load_or_init_header(&self) -> std::io::Result<()> {
         let magic = self.read_u32(0);
         if magic != CXL_MAGIC {
             // Fresh pool: stamp the header.
@@ -593,14 +593,26 @@ impl CxlDaxBackend {
                 let entry_off = self.entry_offset(slot);
                 self.write_u32(entry_off, 0); // id=0 means empty
             }
-            return;
+            return Ok(());
         }
         let version = self.read_u32(4);
-        assert_eq!(version, CXL_VERSION, "unsupported CXL pool version");
+        if version != CXL_VERSION {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unsupported CXL pool version {version}"),
+            ));
+        }
         let saved_ws = self.read_u32(8) as usize;
         let saved_max = self.read_u32(12) as usize;
-        assert_eq!(saved_ws, self.window_size_blocks);
-        assert_eq!(saved_max, self.max_windows);
+        if saved_ws != self.window_size_blocks || saved_max != self.max_windows {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "CXL pool layout mismatch: existing {} blocks/window and {} windows, requested {} blocks/window and {} windows",
+                    saved_ws, saved_max, self.window_size_blocks, self.max_windows
+                ),
+            ));
+        }
         let next_id = self.read_u32(16) as u64;
         self.next_window_id.store(next_id.max(1), Ordering::Relaxed);
 
@@ -618,6 +630,7 @@ impl CxlDaxBackend {
                 state.block_used_len[slot][b] = used;
             }
         }
+        Ok(())
     }
 
     fn entry_offset(&self, slot: usize) -> usize {

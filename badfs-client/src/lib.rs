@@ -183,15 +183,26 @@ impl BadfsClient {
                 .push(BadfsServiceClient::new(tarpc::client::Config::default(), transport).spawn());
         }
 
-        let fabric_sessions: Vec<FabricSession> = futures::future::join_all(
+        let fabric_replies = futures::future::join_all(
             result
                 .iter()
                 .map(|client| client.connect_fabric(Self::new_context(), FabricEndpoint::cxl())),
         )
-        .await
-        .into_iter()
-        .map(|session| session.unwrap())
-        .collect();
+        .await;
+        let mut fabric_sessions = Vec::with_capacity(fabric_replies.len());
+        for (server_address, session) in config.server_address.iter().zip(fabric_replies) {
+            match session {
+                Ok(session) => fabric_sessions.push(session),
+                Err(err) => {
+                    log::warn!(
+                        "badfs: connect_fabric failed for {}: {:?}; declining intercept",
+                        server_address,
+                        err
+                    );
+                    return Err(Error::Errno(libc::EIO));
+                }
+            }
+        }
 
         let fabric_mappings: Vec<Option<Arc<FabricMapping>>> = fabric_sessions
             .iter()
@@ -509,6 +520,16 @@ impl BadfsClient {
     }
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    fn sys_renameat() -> Option<c_long> {
+        Some(libc::SYS_renameat as c_long)
+    }
+
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    fn sys_renameat() -> Option<c_long> {
+        None
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     fn legacy_sys_truncate() -> Option<c_long> {
         Some(libc::SYS_truncate as c_long)
     }
@@ -673,7 +694,7 @@ impl BadfsClient {
                 )
                 .await;
         }
-        if num == libc::SYS_renameat as c_long {
+        if Self::is_syscall(num, Self::sys_renameat()) {
             let from = self.convert_cstr_to_path_at(a0 as _, a1 as _)?;
             let to = self.convert_cstr_to_path_at(a2 as _, a3 as _)?;
             return self.rename(&from, &to).await;

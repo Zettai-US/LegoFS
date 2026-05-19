@@ -81,14 +81,17 @@ fn init() {
 
 #[dtor]
 fn destroy() {
-    info!("entering dtor.");
-    ENABLE_INTERCEPT.with(|enable| enable.set(false));
+    let _ = ENABLE_INTERCEPT.try_with(|enable| enable.set(false));
     uninstall_backend();
     let mut guard = CLIENT.write().unwrap();
     *guard = None;
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "riscv64", feature = "syscall-intercept-backend")
+))]
 fn install_backend() {
     unsafe {
         intercept_hook_point = Some(intercept_hook);
@@ -99,7 +102,7 @@ fn install_backend() {
     }
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(all(target_arch = "riscv64", not(feature = "syscall-intercept-backend")))]
 fn install_backend() {
     info!(
         "using RISC-V libc symbol interposition backend.(thread_id: {:?})",
@@ -115,19 +118,30 @@ fn install_backend() {
     );
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "riscv64", feature = "syscall-intercept-backend")
+))]
 fn uninstall_backend() {
     // set intercept_hook_point to nullptr so that it will not access to the dropped variables
     unsafe {
         intercept_hook_point = None;
-        info!("intercept_hook_point uninstalled.");
     }
 }
 
-#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+#[cfg(not(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "riscv64", feature = "syscall-intercept-backend")
+)))]
 fn uninstall_backend() {}
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "riscv64", feature = "syscall-intercept-backend")
+))]
 #[repr(usize)]
 enum InterceptResult {
     Hook = 0,
@@ -156,7 +170,7 @@ impl InterceptGuard {
 impl Drop for InterceptGuard {
     fn drop(&mut self) {
         TASK_COUNT.fetch_sub(1, Ordering::SeqCst);
-        INTERCEPTED.with(|f| f.set(false));
+        let _ = INTERCEPTED.try_with(|f| f.set(false));
     }
 }
 
@@ -199,7 +213,11 @@ fn dispatch_syscall(
     }
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "riscv64", feature = "syscall-intercept-backend")
+))]
 #[link(name = "syscall_intercept")]
 extern "C" {
     static mut intercept_hook_point: Option<
@@ -216,7 +234,11 @@ extern "C" {
     >;
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "riscv64", feature = "syscall-intercept-backend")
+))]
 extern "C" fn intercept_hook(
     num: c_long,
     a0: c_long,
@@ -253,7 +275,7 @@ extern "C" fn intercept_hook(
     }
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(all(target_arch = "riscv64", not(feature = "syscall-intercept-backend")))]
 mod riscv64_preload {
     use super::{dispatch_syscall, DispatchResult};
     use libc::{c_char, c_int, c_long, c_void, mode_t, off_t, size_t, ssize_t};
