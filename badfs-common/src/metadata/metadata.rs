@@ -75,4 +75,20 @@ impl Metadata {
         stat.st_ctime = self.ctime as _;
         stat.st_ctime_nsec = 0;
     }
+
+    pub fn set_statx(&self, statx: &mut libc::statx) {
+        *statx = unsafe { std::mem::zeroed() };
+        statx.stx_mask = libc::STATX_BASIC_STATS;
+        statx.stx_blksize = CHUNK_SIZE as _;
+        statx.stx_nlink = self.nlink as _;
+        statx.stx_uid = self.uid as _;
+        statx.stx_gid = self.gid as _;
+        statx.stx_mode = self.mode as _;
+        statx.stx_ino = 1;
+        statx.stx_size = self.size as _;
+        statx.stx_blocks = ((self.size + 511) / 512) as _;
+        statx.stx_atime.tv_sec = self.atime as _;
+        statx.stx_mtime.tv_sec = self.mtime as _;
+        statx.stx_ctime.tv_sec = self.ctime as _;
+    }
 }

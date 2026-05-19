@@ -542,7 +542,7 @@ impl BadfsClient {
         a1: c_long,
         a2: c_long,
         a3: c_long,
-        _a4: c_long,
+        a4: c_long,
         _a5: c_long,
     ) -> Result<c_long> {
         if Self::is_syscall(num, Self::legacy_sys_open()) {
@@ -636,6 +636,11 @@ impl BadfsClient {
             }
             let path = self.convert_cstr_to_path_at(a0 as _, a1 as _)?;
             return self.fstatat(&path, a2 as _).await;
+        }
+        if num == libc::SYS_statx as c_long {
+            return self
+                .statx_at(a0 as _, a1 as _, a2 as _, a3 as _, a4 as _)
+                .await;
         }
         if Self::is_syscall(num, Self::legacy_sys_access()) {
             return self
@@ -1196,6 +1201,46 @@ impl BadfsClient {
         let file = self.fd_table.get(fd).ok_or(Error::ForwardToKernel)?;
         let path = file.access_ref(|file| file.path().to_owned());
         self.fstatat(&path, buf).await
+    }
+
+    async fn statx_at(
+        &self,
+        dirfd: c_long,
+        path_ptr: *const c_char,
+        flags: c_int,
+        _mask: u32,
+        buf: *mut libc::statx,
+    ) -> Result<c_long> {
+        if buf.is_null() {
+            return Err(Error::Invalid);
+        }
+        let path = if path_ptr.is_null() {
+            if flags & libc::AT_EMPTY_PATH == 0 {
+                return Err(Error::Invalid);
+            }
+            let file = self.fd_table.get(dirfd).ok_or(Error::ForwardToKernel)?;
+            file.access_ref(|file| file.path().to_owned())
+        } else {
+            let raw_path = unsafe {
+                CStr::from_ptr(path_ptr)
+                    .to_str()
+                    .map_err(|_| ForwardToKernel)?
+            };
+            if raw_path.is_empty() && flags & libc::AT_EMPTY_PATH != 0 {
+                let file = self.fd_table.get(dirfd).ok_or(Error::ForwardToKernel)?;
+                file.access_ref(|file| file.path().to_owned())
+            } else {
+                self.convert_cstr_to_path_at(dirfd, path_ptr)?
+            }
+        };
+        let client = &self.clients[self.distributor.locate_data(&path)];
+        let metadata = client
+            .read_metadata(self.context(), path)
+            .await
+            .map_err(|_| Error::Io)?
+            .ok_or(Error::NotFound)?;
+        metadata.set_statx(unsafe { &mut *buf });
+        Ok(0)
     }
 
     async fn faccessat(&self, path: &str, mode: libc::mode_t) -> Result<c_long> {
