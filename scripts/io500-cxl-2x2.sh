@@ -23,6 +23,7 @@
 #   BADFS_BASE_PATH       intercept prefix               (default /badfs)
 #   BADFS_SERVER_COUNT    BadFS/CXL server processes     (default 2)
 #   BADFS_SERVER_BASE_PORT first server TCP port          (default 3345)
+#   BADFS_RUN_ROOT        parent for pools/results        (default /tmp)
 #   IO500_NP              MPI ranks (clients)            (default 2)
 #   MIMI                  set to 1 for memory backend (skip CXL pool setup)
 #   HWLOC_COMPONENTS      hwloc components for MPI       (default -opencl)
@@ -45,6 +46,7 @@ BADFS_POOL_SIZE=${BADFS_POOL_SIZE:-$BADFS_DEFAULT_POOL_SIZE}
 BADFS_BASE_PATH=${BADFS_BASE_PATH:-/badfs}
 BADFS_SERVER_COUNT=${BADFS_SERVER_COUNT:-2}
 BADFS_SERVER_BASE_PORT=${BADFS_SERVER_BASE_PORT:-3345}
+BADFS_RUN_ROOT=${BADFS_RUN_ROOT:-/tmp}
 IO500_NP=${IO500_NP:-2}
 IO500_MDTEST_N=${IO500_MDTEST_N:-1000000}
 IO500_IOR_TRANSFER_SIZE=${IO500_IOR_TRANSFER_SIZE:-2m}
@@ -70,7 +72,8 @@ case "$CONFIG_INPUT" in
     *) CONFIG=$PWD/$CONFIG_INPUT ;;
 esac
 
-RUN_DIR=$(mktemp -d /tmp/badfs-io500-XXXXXX)
+mkdir -p "$BADFS_RUN_ROOT"
+RUN_DIR=$(mktemp -d "$BADFS_RUN_ROOT/badfs-io500-XXXXXX")
 RESULTS=$RUN_DIR/io500-results
 
 mkdir -p "$RESULTS"
