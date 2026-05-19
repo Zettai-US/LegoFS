@@ -1,4 +1,6 @@
-use badfs_common::backend::{BlockBackend, CxlDaxBackend, InMemoryBackend, MmapFileBackend};
+use badfs_common::backend::{
+    BlockBackend, CxlDaxBackend, CxlPgasBackend, InMemoryBackend, MmapFileBackend,
+};
 use badfs_common::cred::Cred;
 use badfs_common::error::Error;
 use badfs_common::fabric::{FabricEndpoint, FabricSession};
@@ -31,6 +33,7 @@ pub struct ServerConfig {
     pub cxl_window_size_blocks: usize,
     pub cxl_max_windows: usize,
     pub snapshot_after: usize,
+    pub wal_enabled: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -38,6 +41,7 @@ pub enum BackendKind {
     Memory,
     Mmap,
     Cxl,
+    CxlPgas,
 }
 
 impl ServerConfig {
@@ -49,6 +53,7 @@ impl ServerConfig {
         {
             "mmap" => BackendKind::Mmap,
             "cxl" => BackendKind::Cxl,
+            "cxl-pgas" | "cxl_pgas" | "pgas" => BackendKind::CxlPgas,
             _ => BackendKind::Memory,
         };
         let data_dir = std::env::var("BADFS_DATA_DIR").ok().map(PathBuf::from);
@@ -67,6 +72,7 @@ impl ServerConfig {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(10_000);
+        let wal_enabled = env_bool("BADFS_WAL", true) && !env_bool("BADFS_DISABLE_WAL", false);
         Self {
             backend_kind,
             data_dir,
@@ -75,7 +81,19 @@ impl ServerConfig {
             cxl_window_size_blocks,
             cxl_max_windows,
             snapshot_after,
+            wal_enabled,
         }
+    }
+}
+
+fn env_bool(name: &str, default: bool) -> bool {
+    match std::env::var(name) {
+        Ok(value) => match value.to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            _ => default,
+        },
+        Err(_) => default,
     }
 }
 
@@ -139,6 +157,20 @@ impl BadfsServerInner {
                 .expect("cxl backend init");
                 (Arc::new(backend), cfg.data_dir.clone())
             }
+            BackendKind::CxlPgas => {
+                let dev = cfg
+                    .cxl_device
+                    .clone()
+                    .expect("BADFS_CXL_DEVICE must be set for cxl-pgas backend");
+                let backend = CxlPgasBackend::open(
+                    &dev,
+                    cfg.cxl_pool_size,
+                    cfg.cxl_window_size_blocks,
+                    cfg.cxl_max_windows,
+                )
+                .expect("cxl-pgas backend init");
+                (Arc::new(backend), cfg.data_dir.clone())
+            }
         };
 
         let mut metadata_storage = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
@@ -158,11 +190,13 @@ impl BadfsServerInner {
                 );
                 metadata_storage.restore_snapshot(&snap);
             }
-            let tail = read_wal(&wal_path).unwrap_or_default();
-            if !tail.is_empty() {
-                info!("replaying {} WAL records", tail.len());
-                for op in &tail {
-                    metadata_storage.replay_op(op);
+            if cfg.wal_enabled {
+                let tail = read_wal(&wal_path).unwrap_or_default();
+                if !tail.is_empty() {
+                    info!("replaying {} WAL records", tail.len());
+                    for op in &tail {
+                        metadata_storage.replay_op(op);
+                    }
                 }
             }
             if let Some(pairs) = load_window_table(&windows_path) {
@@ -171,8 +205,10 @@ impl BadfsServerInner {
                 }
             }
 
-            let wal = Arc::new(WalWriter::open(&wal_path).expect("wal open"));
-            metadata_storage.attach_wal(wal);
+            if cfg.wal_enabled {
+                let wal = Arc::new(WalWriter::open(&wal_path).expect("wal open"));
+                metadata_storage.attach_wal(wal);
+            }
         }
 
         Self {

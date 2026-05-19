@@ -100,6 +100,8 @@ impl Drop for FabricMapping {
 pub struct BadfsConfig {
     pub server_address: Vec<String>,
     pub base_path: String,
+    pub fsync_on_close: bool,
+    pub track_open_set: bool,
 }
 
 impl BadfsConfig {
@@ -123,10 +125,25 @@ impl BadfsConfig {
             .unwrap_or_else(|| vec!["127.0.0.1:3345".into()]);
         let base_path =
             std::env::var("BADFS_BASE_PATH").unwrap_or_else(|_| "/storage/io500-test".to_string());
+        let fsync_on_close = env_bool("BADFS_FSYNC_ON_CLOSE", false);
+        let track_open_set = env_bool("BADFS_TRACK_OPEN_SET", true);
         BadfsConfig {
             server_address,
             base_path,
+            fsync_on_close,
+            track_open_set,
         }
+    }
+}
+
+fn env_bool(name: &str, default: bool) -> bool {
+    match std::env::var(name) {
+        Ok(value) => match value.to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            _ => default,
+        },
+        Err(_) => default,
     }
 }
 
@@ -141,6 +158,8 @@ pub struct BadfsClient {
     cred: Cred,
     owner: u64,
     txnlog: Option<Arc<TxnLog>>,
+    fsync_on_close: bool,
+    track_open_set: bool,
 }
 
 /// Client identity used by the server's lock manager and open-set. Combines
@@ -257,6 +276,8 @@ impl BadfsClient {
             cred: Cred::from_current_process(),
             owner,
             txnlog,
+            fsync_on_close: config.fsync_on_close,
+            track_open_set: config.track_open_set,
         })
     }
 
@@ -1075,19 +1096,21 @@ impl BadfsClient {
                     )
                     .await;
             }
-            // Best-effort fsync so close() durably commits.
-            let _ = self.clients[metadata_host_id]
-                .fsync(self.context(), self.cred(), file_path.clone())
-                .await;
-            // Notify every server we are no longer holding the fd open so the
-            // open-set / lock manager can free unlink-deferred state.
-            let cred = self.cred();
-            let owner = self.owner;
-            let _ =
-                futures::future::join_all(self.clients.iter().map(|c| {
+            if self.fsync_on_close {
+                let _ = self.clients[metadata_host_id]
+                    .fsync(self.context(), self.cred(), file_path.clone())
+                    .await;
+            }
+            if self.track_open_set {
+                // Notify every server we are no longer holding the fd open so the
+                // open-set / lock manager can free unlink-deferred state.
+                let cred = self.cred();
+                let owner = self.owner;
+                let _ = futures::future::join_all(self.clients.iter().map(|c| {
                     c.close_path(self.context(), cred.clone(), owner, fd, file_path.clone())
                 }))
                 .await;
+            }
         }
         self.fd_table.remove(fd);
         Ok(0)
@@ -1113,12 +1136,14 @@ impl BadfsClient {
                 let fd = self
                     .fd_table
                     .add(SomethingOpen::OpenFile(OpenFile::new(path, flags)));
-                let cred = self.cred();
-                let owner = self.owner;
-                let _ = futures::future::join_all(self.clients.iter().map(|c| {
-                    c.open_path(self.context(), cred.clone(), owner, fd, path.to_owned())
-                }))
-                .await;
+                if self.track_open_set {
+                    let cred = self.cred();
+                    let owner = self.owner;
+                    let _ = futures::future::join_all(self.clients.iter().map(|c| {
+                        c.open_path(self.context(), cred.clone(), owner, fd, path.to_owned())
+                    }))
+                    .await;
+                }
                 Ok(fd)
             }
             Some(metadata) => {
@@ -1147,14 +1172,16 @@ impl BadfsClient {
                     }
                 };
                 let fd = self.fd_table.add(open);
-                // Record open on every server so unlink-while-open works
-                // regardless of which server stripes the data.
-                let cred = self.cred();
-                let owner = self.owner;
-                let _ = futures::future::join_all(self.clients.iter().map(|c| {
-                    c.open_path(self.context(), cred.clone(), owner, fd, path.to_owned())
-                }))
-                .await;
+                if self.track_open_set {
+                    // Record open on every server so unlink-while-open works
+                    // regardless of which server stripes the data.
+                    let cred = self.cred();
+                    let owner = self.owner;
+                    let _ = futures::future::join_all(self.clients.iter().map(|c| {
+                        c.open_path(self.context(), cred.clone(), owner, fd, path.to_owned())
+                    }))
+                    .await;
+                }
                 Ok(fd)
             }
         };
