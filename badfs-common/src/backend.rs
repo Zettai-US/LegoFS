@@ -30,6 +30,11 @@ pub trait BlockBackend: Send + Sync {
 
     /// Ensure a window exists with at least `block_count` blocks.
     fn ensure_window(&self, window_id: u64, block_count: usize);
+    /// Maximum blocks a single backend window can hold. Unbounded backends use
+    /// a large safe value so the data layer does not need to chunk files.
+    fn max_blocks_per_window(&self) -> usize {
+        usize::MAX / BLOCK_SIZE
+    }
     /// Number of currently-allocated blocks in this window.
     fn block_count(&self, window_id: u64) -> usize;
     /// Used byte length of a single block.
@@ -702,6 +707,10 @@ impl BlockBackend for CxlDaxBackend {
             None => 0,
             Some(_) => self.window_size_blocks,
         }
+    }
+
+    fn max_blocks_per_window(&self) -> usize {
+        self.window_size_blocks
     }
 
     fn block_len(&self, window_id: u64, block_index: usize) -> usize {

@@ -3,3 +3,5 @@
 *.ko
 *.symvers
 target/
+.io500-runs/
+io500.*.btr
