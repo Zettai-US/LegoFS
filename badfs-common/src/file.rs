@@ -180,15 +180,14 @@ impl OpenDir {
         self.entries.offset = (self.entries.offset as isize + delta) as usize
     }
 
-    pub fn peek_entry(&mut self) -> Option<(FileType, &str)> {
-        let mut iter = unsafe { self.entries.iter_at(self.entries.offset) };
-        iter.next()
+    pub fn peek_entry(&self) -> Option<(FileType, &str)> {
+        self.entries
+            .entry_at(self.entries.offset)
+            .map(|(file_type, name, _)| (file_type, name))
     }
 
     pub fn move_next(&mut self) {
-        let mut iter = unsafe { self.entries.iter_at(self.entries.offset) };
-        iter.next();
-        self.entries.offset = *iter.offset;
+        self.entries.advance_current();
     }
 }
 
@@ -218,6 +217,30 @@ impl DirEntries {
             buf: &self.buf,
             offset: &mut self.offset,
         }
+    }
+    pub fn entry_at(&self, offset: usize) -> Option<(FileType, &str, usize)> {
+        if offset + 2 > self.buf.len() {
+            return None;
+        }
+        let file_type = match self.buf[offset] {
+            x if x == FileType::Regular as u8 => FileType::Regular,
+            x if x == FileType::Directory as u8 => FileType::Directory,
+            _ => return None,
+        };
+        let name_start = offset + 2;
+        let name_len = self.buf[offset + 1] as usize;
+        let name_end = name_start.saturating_add(name_len);
+        if name_end > self.buf.len() {
+            return None;
+        }
+        let name = std::str::from_utf8(&self.buf[name_start..name_end]).ok()?;
+        Some((file_type, name, name_end))
+    }
+    pub fn advance_current(&mut self) {
+        self.offset = self
+            .entry_at(self.offset)
+            .map(|(_, _, next_offset)| next_offset)
+            .unwrap_or(self.buf.len());
     }
     /// Push a directory entry.
     pub fn push(&mut self, name: &str, file_type: FileType) {
@@ -321,5 +344,23 @@ mod tests {
                 (FileType::Directory, "beta".to_owned())
             ]
         );
+    }
+
+    #[test]
+    fn open_dir_peek_does_not_skip_entries() {
+        let mut entries = DirEntries::new();
+        entries.push("alpha", FileType::Regular);
+        entries.push("beta", FileType::Directory);
+        entries.push("gamma", FileType::Regular);
+
+        let mut dir = OpenDir::new("/", libc::O_RDONLY, entries);
+        assert_eq!(dir.peek_entry(), Some((FileType::Regular, "alpha")));
+        assert_eq!(dir.peek_entry(), Some((FileType::Regular, "alpha")));
+        dir.move_next();
+        assert_eq!(dir.peek_entry(), Some((FileType::Directory, "beta")));
+        dir.move_next();
+        assert_eq!(dir.peek_entry(), Some((FileType::Regular, "gamma")));
+        dir.move_next();
+        assert!(dir.peek_entry().is_none());
     }
 }
