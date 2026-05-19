@@ -10,6 +10,7 @@ crate-type = ["cdylib"]
 
 [features]
 mimalloc = ["mimalloc-rust"]
+syscall-intercept-backend = []
 
 [dependencies]
 badfs-common = { path = "../badfs-common" }

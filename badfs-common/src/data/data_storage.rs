@@ -27,6 +27,18 @@ pub trait DataStorage {
     fn remove(&self, filename: &str);
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DataStorageStats {
+    pub read_access_ops: u64,
+    pub read_access_bytes: u64,
+    pub write_access_ops: u64,
+    pub write_access_bytes: u64,
+    pub read_fabric_ops: u64,
+    pub read_fabric_bytes: u64,
+    pub write_fabric_ops: u64,
+    pub write_fabric_bytes: u64,
+}
+
 /// Concurrent index keyed by file path; the actual bytes live in the
 /// [`BlockBackend`].
 pub struct DashMapDataStorage {
@@ -34,6 +46,14 @@ pub struct DashMapDataStorage {
     path_windows: DashMap<String, u64>,
     window_paths: DashMap<u64, String>,
     next_window_id: AtomicU64,
+    read_access_ops: AtomicU64,
+    read_access_bytes: AtomicU64,
+    write_access_ops: AtomicU64,
+    write_access_bytes: AtomicU64,
+    read_fabric_ops: AtomicU64,
+    read_fabric_bytes: AtomicU64,
+    write_fabric_ops: AtomicU64,
+    write_fabric_bytes: AtomicU64,
 }
 
 impl DataStorage for DashMapDataStorage {
@@ -48,12 +68,16 @@ impl DataStorage for DashMapDataStorage {
         length: usize,
     ) -> (usize, Vec<FabricBlockHandle>) {
         let window_id = match self.path_windows.get(filename) {
-            None => return (0, vec![]),
+            None => {
+                self.read_access_ops.fetch_add(1, Ordering::Relaxed);
+                return (0, vec![]);
+            }
             Some(w) => *w,
         };
         let total_blocks = self.backend.block_count(window_id);
         let start_block_id = offset / BLOCK_SIZE;
         if start_block_id >= total_blocks {
+            self.read_access_ops.fetch_add(1, Ordering::Relaxed);
             return (0, vec![]);
         }
         let requested_stop_block = block_count_for(offset + length).saturating_sub(1);
@@ -78,10 +102,14 @@ impl DataStorage for DashMapDataStorage {
             handles.push(self.backend.make_handle(window_id, block_index));
         }
         bytes_able_to_read = min(bytes_able_to_read, length);
+        self.read_access_ops.fetch_add(1, Ordering::Relaxed);
+        add_usize(&self.read_access_bytes, bytes_able_to_read);
         (bytes_able_to_read, handles)
     }
 
     fn write_access(&self, filename: &str, offset: usize, length: usize) -> Vec<FabricBlockHandle> {
+        self.write_access_ops.fetch_add(1, Ordering::Relaxed);
+        add_usize(&self.write_access_bytes, length);
         let window_id = self.window_id_for(filename);
         let start_block_id = offset / BLOCK_SIZE;
         let stop_block_id = block_count_for(offset + length).saturating_sub(1);
@@ -111,16 +139,24 @@ impl DataStorage for DashMapDataStorage {
         if handle.kind != FabricKind::Cxl {
             return Vec::new();
         }
-        self.backend
-            .read(handle.window_id, handle.block_index, offset, length)
+        let out = self
+            .backend
+            .read(handle.window_id, handle.block_index, offset, length);
+        self.read_fabric_ops.fetch_add(1, Ordering::Relaxed);
+        add_usize(&self.read_fabric_bytes, out.len());
+        out
     }
 
     fn write_fabric_block(&self, handle: &FabricBlockHandle, offset: usize, data: &[u8]) -> usize {
         if handle.kind != FabricKind::Cxl {
             return 0;
         }
-        self.backend
-            .write(handle.window_id, handle.block_index, offset, data)
+        let written = self
+            .backend
+            .write(handle.window_id, handle.block_index, offset, data);
+        self.write_fabric_ops.fetch_add(1, Ordering::Relaxed);
+        add_usize(&self.write_fabric_bytes, written);
+        written
     }
 
     fn remove(&self, filename: &str) {
@@ -138,6 +174,14 @@ impl DashMapDataStorage {
             path_windows: DashMap::new(),
             window_paths: DashMap::new(),
             next_window_id: AtomicU64::new(1),
+            read_access_ops: AtomicU64::new(0),
+            read_access_bytes: AtomicU64::new(0),
+            write_access_ops: AtomicU64::new(0),
+            write_access_bytes: AtomicU64::new(0),
+            read_fabric_ops: AtomicU64::new(0),
+            read_fabric_bytes: AtomicU64::new(0),
+            write_fabric_ops: AtomicU64::new(0),
+            write_fabric_bytes: AtomicU64::new(0),
         }
     }
 
@@ -189,4 +233,21 @@ impl DashMapDataStorage {
             self.backend.flush(*w);
         }
     }
+
+    pub fn stats(&self) -> DataStorageStats {
+        DataStorageStats {
+            read_access_ops: self.read_access_ops.load(Ordering::Relaxed),
+            read_access_bytes: self.read_access_bytes.load(Ordering::Relaxed),
+            write_access_ops: self.write_access_ops.load(Ordering::Relaxed),
+            write_access_bytes: self.write_access_bytes.load(Ordering::Relaxed),
+            read_fabric_ops: self.read_fabric_ops.load(Ordering::Relaxed),
+            read_fabric_bytes: self.read_fabric_bytes.load(Ordering::Relaxed),
+            write_fabric_ops: self.write_fabric_ops.load(Ordering::Relaxed),
+            write_fabric_bytes: self.write_fabric_bytes.load(Ordering::Relaxed),
+        }
+    }
+}
+
+fn add_usize(counter: &AtomicU64, value: usize) {
+    counter.fetch_add(value as u64, Ordering::Relaxed);
 }

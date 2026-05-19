@@ -282,6 +282,21 @@ impl BadfsServer {
             data: Arc::new(BadfsServerInner::new(cfg)),
         }
     }
+
+    pub fn log_stats(&self) {
+        let stats = self.data.data_storage.stats();
+        info!(
+            "badfs server stats: read_access_ops={} read_access_bytes={} write_access_ops={} write_access_bytes={} read_fabric_ops={} read_fabric_bytes={} write_fabric_ops={} write_fabric_bytes={}",
+            stats.read_access_ops,
+            stats.read_access_bytes,
+            stats.write_access_ops,
+            stats.write_access_bytes,
+            stats.read_fabric_ops,
+            stats.read_fabric_bytes,
+            stats.write_fabric_ops,
+            stats.write_fabric_bytes,
+        );
+    }
 }
 
 #[tarpc::server]
@@ -643,5 +658,23 @@ pub async fn snapshot_loop(server: BadfsServer) {
         server.data.do_snapshot();
         let elapsed = started.elapsed().unwrap_or_default();
         log::debug!("snapshot took {:?}", elapsed);
+    }
+}
+
+/// Optional periodic data-path stats task. Disabled unless
+/// `BADFS_STATS_INTERVAL_SECS` is set to a nonzero value.
+pub async fn stats_loop(server: BadfsServer) {
+    let interval = std::env::var("BADFS_STATS_INTERVAL_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    if interval == 0 {
+        return;
+    }
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(interval));
+    tick.tick().await;
+    loop {
+        tick.tick().await;
+        server.log_stats();
     }
 }

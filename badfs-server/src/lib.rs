@@ -6,7 +6,7 @@ use tokio_serde::formats::Bincode;
 
 use badfs_common::rpc::BadfsService;
 
-pub use rpc::{snapshot_loop, BackendKind, BadfsServer, ServerConfig};
+pub use rpc::{snapshot_loop, stats_loop, BackendKind, BadfsServer, ServerConfig};
 
 pub async fn start_server(server_address: &str) {
     badfs_common::telemetry::init("badfs-server");
@@ -16,6 +16,7 @@ pub async fn start_server(server_address: &str) {
     // Periodic snapshot in the background; the loop exits when the server
     // task terminates the runtime.
     tokio::spawn(snapshot_loop(rpc_handler.clone()));
+    tokio::spawn(stats_loop(rpc_handler.clone()));
 
     let listener = tokio::net::TcpListener::bind(server_address).await.unwrap();
     loop {
