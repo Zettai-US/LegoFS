@@ -1,5 +1,6 @@
 use bytes::BufMut;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, Ord, PartialOrd, Eq, PartialEq, Serialize, Deserialize)]
@@ -225,6 +226,15 @@ impl DirEntries {
         self.buf.put_u8(name.len() as u8);
         self.buf.put_slice(name.as_bytes());
     }
+
+    pub fn extend_from_encoded_unique(&mut self, encoded: Vec<u8>, seen: &mut HashSet<String>) {
+        let mut entries: DirEntries = encoded.into();
+        for (file_type, name) in entries.iter() {
+            if seen.insert(name.to_owned()) {
+                self.push(name, file_type);
+            }
+        }
+    }
 }
 
 impl From<Vec<u8>> for DirEntries {
@@ -282,5 +292,34 @@ mod tests {
         let second = entries.iter().next().unwrap();
         assert_eq!(second, (FileType::Directory, "beta"));
         assert!(entries.iter().next().is_none());
+    }
+
+    #[test]
+    fn dir_entries_extend_from_encoded_unique_deduplicates_names() {
+        let mut first = DirEntries::new();
+        first.push("alpha", FileType::Regular);
+        first.push("shared", FileType::Regular);
+
+        let mut second = DirEntries::new();
+        second.push("shared", FileType::Directory);
+        second.push("beta", FileType::Directory);
+
+        let mut merged = DirEntries::new();
+        let mut seen = HashSet::new();
+        merged.extend_from_encoded_unique(first.buf, &mut seen);
+        merged.extend_from_encoded_unique(second.buf, &mut seen);
+
+        let got: Vec<_> = merged
+            .iter()
+            .map(|(file_type, name)| (file_type, name.to_owned()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (FileType::Regular, "alpha".to_owned()),
+                (FileType::Regular, "shared".to_owned()),
+                (FileType::Directory, "beta".to_owned())
+            ]
+        );
     }
 }

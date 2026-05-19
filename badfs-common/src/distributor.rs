@@ -106,6 +106,11 @@ mod tests {
         }
         // With ideal virtual nodes ~1/5 of keys move (i.e. 20%). Allow up
         // to 40% to absorb hash collisions on small samples.
-        assert!(moved < path_count * 4 / 10, "moved {} of {}", moved, path_count);
+        assert!(
+            moved < path_count * 4 / 10,
+            "moved {} of {}",
+            moved,
+            path_count
+        );
     }
 }

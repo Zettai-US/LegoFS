@@ -6,9 +6,7 @@ use badfs_common::locks::{LockError, LockKind, LockManager, LockScope};
 use badfs_common::metadata::metadata_storage::{DashMapMetadataStorage, MetadataStorage};
 use badfs_common::metadata::metadata_wrapper::RWLockMetadataWrapper;
 use badfs_common::openset::OpenSet;
-use badfs_common::persistence::{
-    read_snapshot, read_wal, write_snapshot, WalWriter,
-};
+use badfs_common::persistence::{read_snapshot, read_wal, write_snapshot, WalWriter};
 
 use badfs_common::data::data_storage::{DashMapDataStorage, DataStorage};
 use badfs_common::metadata::metadata::Metadata;
@@ -55,9 +53,8 @@ impl ServerConfig {
         };
         let data_dir = std::env::var("BADFS_DATA_DIR").ok().map(PathBuf::from);
         let cxl_device = std::env::var("BADFS_CXL_DEVICE").ok();
-        let cxl_pool_size = parse_size(
-            &std::env::var("BADFS_CXL_POOL_SIZE").unwrap_or_else(|_| "1G".into()),
-        );
+        let cxl_pool_size =
+            parse_size(&std::env::var("BADFS_CXL_POOL_SIZE").unwrap_or_else(|_| "1G".into()));
         let cxl_window_size_blocks = std::env::var("BADFS_CXL_WINDOW_BLOCKS")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -124,9 +121,7 @@ impl BadfsServerInner {
                 let blocks_dir = dir.join("blocks");
                 std::fs::create_dir_all(&blocks_dir).expect("create blocks dir");
                 (
-                    Arc::new(
-                        MmapFileBackend::new(&blocks_dir).expect("mmap backend init"),
-                    ),
+                    Arc::new(MmapFileBackend::new(&blocks_dir).expect("mmap backend init")),
                     Some(dir),
                 )
             }
@@ -157,7 +152,10 @@ impl BadfsServerInner {
             let windows_path = dir.join("windows.bin");
 
             if let Some(snap) = read_snapshot(&snap_path).unwrap_or(None) {
-                info!("recovering metadata snapshot ({} entries)", snap.entries.len());
+                info!(
+                    "recovering metadata snapshot ({} entries)",
+                    snap.entries.len()
+                );
                 metadata_storage.restore_snapshot(&snap);
             }
             let tail = read_wal(&wal_path).unwrap_or_default();
@@ -200,10 +198,7 @@ impl BadfsServerInner {
     }
 
     fn check(&self, path: &str, cred: &Cred, want: u32) -> Result<Metadata, Error> {
-        let meta = self
-            .metadata_storage
-            .read(path)
-            .ok_or(Error::NotFound)?;
+        let meta = self.metadata_storage.read(path).ok_or(Error::NotFound)?;
         if !cred.check_access(meta.mode, meta.uid, meta.gid, want) {
             return Err(Error::PermissionDenied);
         }
@@ -215,10 +210,7 @@ impl BadfsServerInner {
             DashMapMetadataStorage::<RWLockMetadataWrapper>::get_parent_path(path)
         {
             let parent = if parent.is_empty() { "/" } else { parent };
-            let meta = self
-                .metadata_storage
-                .read(parent)
-                .ok_or(Error::NotFound)?;
+            let meta = self.metadata_storage.read(parent).ok_or(Error::NotFound)?;
             if !cred.check_access(
                 meta.mode,
                 meta.uid,
@@ -453,9 +445,7 @@ impl BadfsService for BadfsServer {
     ) -> RPCResult<()> {
         trace!("truncate {} {}", path, new_size);
         self.data.check(&path, &cred, libc::W_OK as u32)?;
-        self.data
-            .metadata_storage
-            .truncate_logged(&path, new_size);
+        self.data.metadata_storage.truncate_logged(&path, new_size);
         self.data.data_storage.truncate(&path, new_size);
         self.data.bump_and_maybe_snapshot();
         Ok(())
@@ -466,13 +456,7 @@ impl BadfsService for BadfsServer {
         Ok(())
     }
 
-    async fn access_check(
-        self,
-        _: Context,
-        cred: Cred,
-        path: String,
-        want: u32,
-    ) -> RPCResult<()> {
+    async fn access_check(self, _: Context, cred: Cred, path: String, want: u32) -> RPCResult<()> {
         let meta = self
             .data
             .metadata_storage

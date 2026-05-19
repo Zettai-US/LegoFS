@@ -56,8 +56,7 @@ impl DataStorage for DashMapDataStorage {
         if start_block_id >= total_blocks {
             return (0, vec![]);
         }
-        let requested_stop_block =
-            block_count_for(offset + length).saturating_sub(1);
+        let requested_stop_block = block_count_for(offset + length).saturating_sub(1);
         let stop_block_id = min(requested_stop_block, total_blocks - 1);
 
         let mut bytes_able_to_read = 0;
@@ -165,8 +164,7 @@ impl DashMapDataStorage {
         self.window_paths.insert(window_id, filename.to_owned());
         let cur = self.next_window_id.load(Ordering::Relaxed);
         if window_id >= cur {
-            self.next_window_id
-                .store(window_id + 1, Ordering::Relaxed);
+            self.next_window_id.store(window_id + 1, Ordering::Relaxed);
         }
     }
 

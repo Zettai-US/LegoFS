@@ -200,11 +200,7 @@ mod tests {
         let path = dir.join("txn.log");
         let (log, pending) = TxnLog::open(path.clone()).unwrap();
         assert!(pending.is_empty());
-        let id = log
-            .begin(TxnOp::UnlinkAll {
-                path: "/a".into(),
-            })
-            .unwrap();
+        let id = log.begin(TxnOp::UnlinkAll { path: "/a".into() }).unwrap();
         log.commit(id).unwrap();
         drop(log);
         let (_, pending) = TxnLog::open(path).unwrap();
@@ -216,10 +212,7 @@ mod tests {
         let dir = tempdir();
         let path = dir.join("txn.log");
         let (log, _) = TxnLog::open(path.clone()).unwrap();
-        log.begin(TxnOp::UnlinkAll {
-            path: "/x".into(),
-        })
-        .unwrap();
+        log.begin(TxnOp::UnlinkAll { path: "/x".into() }).unwrap();
         log.begin(TxnOp::Rename {
             from: "/y".into(),
             to: "/z".into(),
@@ -239,16 +232,9 @@ mod tests {
         let dir = tempdir();
         let path = dir.join("txn.log");
         let (log, _) = TxnLog::open(path.clone()).unwrap();
-        let a = log
-            .begin(TxnOp::UnlinkAll {
-                path: "/a".into(),
-            })
-            .unwrap();
+        let a = log.begin(TxnOp::UnlinkAll { path: "/a".into() }).unwrap();
         log.commit(a).unwrap();
-        log.begin(TxnOp::UnlinkAll {
-            path: "/b".into(),
-        })
-        .unwrap();
+        log.begin(TxnOp::UnlinkAll { path: "/b".into() }).unwrap();
         log.compact().unwrap();
         let len_after = std::fs::metadata(&path).unwrap().len();
         // Should contain only the /b record + frame header (4 bytes).
