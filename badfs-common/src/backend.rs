@@ -926,7 +926,7 @@ const CXL_SHM_REQ_WRITE: u32 = 2;
 const CXL_SHM_REQ_FENCE: u32 = 5;
 const CXL_SHM_CACHELINE_SIZE: usize = 64;
 const CXL_SHM_SLOT_BYTES: usize = 256;
-const CXL_SHM_HEADER_BYTES: usize = 64;
+const CXL_SHM_HEADER_BYTES: usize = 256;
 const CXL_SHM_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[repr(C)]
@@ -956,7 +956,7 @@ struct CxlShmSlot {
     timestamp: UnsafeCell<u64>,
     data: UnsafeCell<[u8; CXL_SHM_CACHELINE_SIZE]>,
     metadata: UnsafeCell<[u8; CXL_SHM_CACHELINE_SIZE]>,
-    padding: [u8; 136],
+    padding: [u8; 72],
 }
 
 unsafe impl Send for CxlPgasBackend {}
@@ -1473,6 +1473,12 @@ mod tests {
             .unwrap();
             assert_eq!(b.read(7, 0, 0, 8), b"cxl-data");
         }
+    }
+
+    #[test]
+    fn cxl_pgas_protocol_layout_matches_cxlmemsim() {
+        assert_eq!(CXL_SHM_HEADER_BYTES, 256);
+        assert_eq!(std::mem::size_of::<CxlShmSlot>(), CXL_SHM_SLOT_BYTES);
     }
 }
 
