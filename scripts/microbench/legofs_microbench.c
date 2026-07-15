@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -30,6 +31,11 @@
 #define DEFAULT_TIMEOUT_SECONDS 10U
 #define SMALL_FILE_BYTES 3901ULL
 
+typedef int (*worker_interception_api_fn)(void);
+
+static worker_interception_api_fn worker_interception_api;
+static void *worker_interception_handle;
+
 enum scenario {
     SCENARIO_UNSET = 0,
     SCENARIO_SEQ_WRITE,
@@ -53,6 +59,7 @@ struct config {
     unsigned fanout;
     uint64_t seed;
     bool fsync_each;
+    bool require_thread_intercept;
 };
 
 struct result {
@@ -167,6 +174,7 @@ static void print_usage(FILE *stream, const char *program)
             "  --fanout N                  walk fanout\n"
             "  --seed N                    deterministic random seed\n"
             "  --fsync-each                 fsync after each write\n"
+            "  --require-thread-intercept   require BadFS worker opt-in API\n"
             "  --help                       show this help\n"
             "\n"
             "Hard limits: 32 MiB live data, 4,096 files, 65,536 latency "
@@ -418,6 +426,7 @@ int parse_config(int argc, char **argv, struct config *out)
         .fanout = 2,
         .seed = 1,
         .fsync_each = false,
+        .require_thread_intercept = false,
     };
 
     for (index = 1; index < argc; ++index) {
@@ -430,6 +439,10 @@ int parse_config(int argc, char **argv, struct config *out)
         }
         if (strcmp(option, "--fsync-each") == 0) {
             out->fsync_each = true;
+            continue;
+        }
+        if (strcmp(option, "--require-thread-intercept") == 0) {
+            out->require_thread_intercept = true;
             continue;
         }
         if (!consume_value(argc, argv, &index, option, &value)) {
@@ -779,16 +792,45 @@ static void run_random_worker(struct worker_context *worker,
     }
 }
 
+static bool worker_interception_api_available(void)
+{
+    return worker_interception_api != NULL;
+}
+
+static void resolve_worker_interception_api(void)
+{
+    worker_interception_handle = dlopen(NULL, RTLD_NOW);
+    if (worker_interception_handle == NULL) {
+        return;
+    }
+    worker_interception_api = (worker_interception_api_fn)dlsym(
+        worker_interception_handle,
+        "badfs_enable_intercept_for_current_thread");
+}
+
+static bool enable_worker_interception(const struct config *config)
+{
+    if (!config->require_thread_intercept) {
+        return true;
+    }
+    return worker_interception_api_available() &&
+           worker_interception_api() != 0;
+}
+
 static void *data_worker_main(void *argument)
 {
     struct worker_context *worker = argument;
     unsigned char *buffer = malloc(worker->config->transfer_bytes);
+    bool interception_ready = enable_worker_interception(worker->config);
 
     if (buffer == NULL) {
         ++worker->failures;
     }
+    if (!interception_ready) {
+        ++worker->failures;
+    }
     wait_for_start(worker);
-    if (buffer != NULL) {
+    if (buffer != NULL && interception_ready) {
         if (worker->config->scenario == SCENARIO_SEQ_WRITE ||
             worker->config->scenario == SCENARIO_SEQ_READ) {
             run_sequential_worker(worker, buffer);
@@ -1651,8 +1693,15 @@ static void run_walk_worker(struct worker_context *worker)
 static void *metadata_worker_main(void *argument)
 {
     struct worker_context *worker = argument;
+    bool interception_ready = enable_worker_interception(worker->config);
 
+    if (!interception_ready) {
+        ++worker->failures;
+    }
     wait_for_start(worker);
+    if (!interception_ready) {
+        return NULL;
+    }
     switch (worker->config->scenario) {
     case SCENARIO_MD_PRIVATE:
         run_private_metadata_worker(worker);
@@ -1948,6 +1997,14 @@ int main(int argc, char **argv)
         return 0;
     }
     if (parsed < 0) {
+        return 2;
+    }
+    if (config.require_thread_intercept) {
+        resolve_worker_interception_api();
+    }
+    if (config.require_thread_intercept &&
+        !worker_interception_api_available()) {
+        fprintf(stderr, "worker interception API is unavailable\n");
         return 2;
     }
 

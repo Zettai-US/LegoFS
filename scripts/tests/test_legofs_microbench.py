@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -9,6 +10,7 @@ import unittest
 
 REPO = Path(__file__).resolve().parents[2]
 SOURCE = REPO / "scripts" / "microbench" / "legofs_microbench.c"
+RUNNER = REPO / "scripts" / "run_legofs_microbench.sh"
 
 
 class LegoFSMicrobenchTest(unittest.TestCase):
@@ -18,6 +20,9 @@ class LegoFSMicrobenchTest(unittest.TestCase):
             prefix="legofs-microbench-build-"
         )
         cls.binary = Path(cls.build_dir.name) / "legofs_microbench"
+        cls.thread_api_binary = (
+            Path(cls.build_dir.name) / "legofs_microbench_thread_api"
+        )
         subprocess.run(
             [
                 "cc",
@@ -30,6 +35,30 @@ class LegoFSMicrobenchTest(unittest.TestCase):
                 str(SOURCE),
                 "-o",
                 str(cls.binary),
+                "-ldl",
+            ],
+            check=True,
+        )
+        thread_api_source = Path(cls.build_dir.name) / "thread_api.c"
+        thread_api_source.write_text(
+            "int badfs_enable_intercept_for_current_thread(void) { return 1; }\n",
+            encoding="utf-8",
+        )
+        subprocess.run(
+            [
+                "cc",
+                "-std=c11",
+                "-O2",
+                "-pthread",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-rdynamic",
+                str(SOURCE),
+                str(thread_api_source),
+                "-o",
+                str(cls.thread_api_binary),
+                "-ldl",
             ],
             check=True,
         )
@@ -48,8 +77,13 @@ class LegoFSMicrobenchTest(unittest.TestCase):
         self.root_dir.cleanup()
 
     def run_bench(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return self.run_binary(self.binary, *args)
+
+    def run_binary(
+        self, binary: Path, *args: str
+    ) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [str(self.binary), *args],
+            [str(binary), *args],
             check=False,
             capture_output=True,
             text=True,
@@ -61,6 +95,20 @@ class LegoFSMicrobenchTest(unittest.TestCase):
         lines = result.stdout.splitlines()
         self.assertEqual(len(lines), 1, result.stdout)
         return json.loads(lines[0])
+
+    def run_runner(
+        self, *args: str, environment: dict[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        env = os.environ.copy()
+        if environment is not None:
+            env.update(environment)
+        return subprocess.run(
+            ["bash", str(RUNNER), *args],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
 
     def assert_success_metrics(
         self, payload: dict[str, object], scenario: str
@@ -251,6 +299,88 @@ class LegoFSMicrobenchTest(unittest.TestCase):
         self.assertEqual(payload["operations"], 2 * 29)
         self.assertEqual(payload["bytes"], 0)
         self.assertNotEqual(payload["checksum"], 0)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_runner_help_documents_scope_and_limits(self) -> None:
+        result = self.run_runner("--help")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for value in (
+            "seq-write",
+            "seq-read",
+            "rand-write",
+            "rand-read",
+            "md-private",
+            "small-shared",
+            "walk",
+            "--suite",
+            "CARGO_TARGET_DIR",
+            "BADFS_MICROBENCH_RUN_ROOT",
+            "BADFS_MICROBENCH_POOL_DATA_BYTES",
+            "128 MiB",
+            "32 MiB",
+            "8 workers",
+            "10 seconds",
+            "IO500 is not invoked",
+        ):
+            self.assertIn(value, result.stdout)
+
+    def test_runner_rejects_caps_before_creating_state(self) -> None:
+        cases = (
+            (
+                ("--scenario", "seq-write", "--workers", "9"),
+                {},
+                "workers must be between 1 and 8",
+            ),
+            (
+                ("--scenario", "seq-write"),
+                {"BADFS_MICROBENCH_POOL_DATA_BYTES": str(128 * 1024 * 1024 + 1)},
+                "pool data capacity exceeds 134217728 bytes",
+            ),
+            (
+                ("--scenario", "seq-write"),
+                {"BADFS_MICROBENCH_TIMEOUT_SECONDS": "11"},
+                "timeout must be between 1 and 10 seconds",
+            ),
+        )
+
+        for arguments, environment, message in cases:
+            with self.subTest(message=message):
+                run_root = self.root / "runner-state"
+                result = self.run_runner(
+                    *arguments,
+                    environment={
+                        "CARGO_TARGET_DIR": str(self.root / "missing-target"),
+                        "BADFS_MICROBENCH_RUN_ROOT": str(run_root),
+                        **environment,
+                    },
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertFalse(run_root.exists())
+
+    def test_required_worker_interception_api_is_explicit(self) -> None:
+        arguments = (
+            "--scenario",
+            "seq-write",
+            "--root",
+            str(self.root),
+            "--workers",
+            "2",
+            "--bytes-per-worker",
+            "8192",
+            "--transfer-bytes",
+            "4096",
+            "--require-thread-intercept",
+        )
+
+        missing = self.run_bench(*arguments)
+        present = self.run_binary(self.thread_api_binary, *arguments)
+
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("worker interception API is unavailable", missing.stderr)
+        self.assertEqual(present.returncode, 0, present.stderr)
+        self.assertEqual(json.loads(present.stdout)["failures"], 0)
         self.assertEqual(list(self.root.iterdir()), [])
 
 

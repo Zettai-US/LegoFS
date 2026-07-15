@@ -87,6 +87,21 @@ fn destroy() {
     *guard = None;
 }
 
+/// Opt an application-created thread into interception after the preload
+/// constructor has initialized the process-wide client and backend hook.
+#[no_mangle]
+pub extern "C" fn badfs_enable_intercept_for_current_thread() -> libc::c_int {
+    let client_ready = CLIENT
+        .read()
+        .map(|client| client.is_some())
+        .unwrap_or(false);
+    if !client_ready {
+        return 0;
+    }
+    ENABLE_INTERCEPT.with(|enabled| enabled.set(true));
+    1
+}
+
 #[cfg(any(
     target_arch = "x86",
     target_arch = "x86_64",
@@ -666,6 +681,62 @@ mod riscv64_preload {
             0,
             0,
         ) as ssize_t
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn pread(
+        fd: c_int,
+        buf: *mut c_void,
+        count: size_t,
+        offset: off_t,
+    ) -> ssize_t {
+        dispatch_or_raw(
+            libc::SYS_pread64,
+            fd as c_long,
+            buf as c_long,
+            count as c_long,
+            offset as c_long,
+            0,
+            0,
+        ) as ssize_t
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn pread64(
+        fd: c_int,
+        buf: *mut c_void,
+        count: size_t,
+        offset: off_t,
+    ) -> ssize_t {
+        pread(fd, buf, count, offset)
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn pwrite(
+        fd: c_int,
+        buf: *const c_void,
+        count: size_t,
+        offset: off_t,
+    ) -> ssize_t {
+        dispatch_or_raw(
+            libc::SYS_pwrite64,
+            fd as c_long,
+            buf as c_long,
+            count as c_long,
+            offset as c_long,
+            0,
+            0,
+        ) as ssize_t
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn pwrite64(
+        fd: c_int,
+        buf: *const c_void,
+        count: size_t,
+        offset: off_t,
+    ) -> ssize_t {
+        pwrite(fd, buf, count, offset)
     }
 
     #[no_mangle]
