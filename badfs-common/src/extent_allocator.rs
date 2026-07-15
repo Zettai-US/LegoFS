@@ -174,13 +174,17 @@ impl ExtentAllocator {
 
     fn insert_free_run(&mut self, start_page: usize, page_count: usize) {
         debug_assert!(page_count > 0);
-        debug_assert!(self.free_by_start.insert(start_page, page_count).is_none());
-        debug_assert!(self.free_by_size.insert((page_count, start_page)));
+        let previous = self.free_by_start.insert(start_page, page_count);
+        let inserted = self.free_by_size.insert((page_count, start_page));
+        debug_assert!(previous.is_none());
+        debug_assert!(inserted);
     }
 
     fn remove_free_run(&mut self, start_page: usize, page_count: usize) {
-        debug_assert_eq!(self.free_by_start.remove(&start_page), Some(page_count));
-        debug_assert!(self.free_by_size.remove(&(page_count, start_page)));
+        let removed = self.free_by_start.remove(&start_page);
+        let removed_size = self.free_by_size.remove(&(page_count, start_page));
+        debug_assert_eq!(removed, Some(page_count));
+        debug_assert!(removed_size);
     }
 }
 
