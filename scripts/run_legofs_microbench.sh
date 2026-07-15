@@ -348,7 +348,7 @@ readonly SERVER_HOST=${SERVER_ADDR%:*}
 readonly SERVER_PORT=${SERVER_ADDR##*:}
 (( SERVER_PORT >= 1 && SERVER_PORT <= 65535 )) || fail "invalid server port"
 
-for command in cc fallocate python3 readelf sha256sum timeout; do
+for command in cc fallocate ldd python3 readelf sha256sum timeout; do
     command -v "$command" >/dev/null || fail "required command is missing: $command"
 done
 
@@ -374,11 +374,13 @@ INTERCEPT_BACKEND=libc
 CLIENT_LIBRARY_ENV=()
 if readelf -d "$INTERCEPT_SO" | grep -Fq 'libsyscall_intercept.so.0'; then
     INTERCEPT_BACKEND=syscall
-    [[ -e "$RELEASE_DIR/libsyscall_intercept.so.0" ]] ||
-        fail "missing syscall-intercept loader name"
-    CLIENT_LIBRARY_ENV+=(
-        "LD_LIBRARY_PATH=$RELEASE_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-    )
+    if [[ -e "$RELEASE_DIR/libsyscall_intercept.so.0" ]]; then
+        CLIENT_LIBRARY_ENV+=(
+            "LD_LIBRARY_PATH=$RELEASE_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        )
+    elif ldd "$INTERCEPT_SO" | grep -Fq 'libsyscall_intercept.so.0 => not found'; then
+        fail "syscall-intercept companion is not loader-resolvable"
+    fi
 fi
 
 python3 - "$SERVER_HOST" "$SERVER_PORT" 2>/dev/null <<'PY' ||
@@ -483,6 +485,10 @@ cleanup() {
     set +e
     remove_benchmark_root >/dev/null 2>&1 || true
     stop_server
+    if (( rc != 0 )) && [[ -s "$SERVER_LOG" ]]; then
+        printf '%s\n' 'server log tail:' >&2
+        tail -n 40 "$SERVER_LOG" >&2 || true
+    fi
     if (( RUN_ROOT_OWNED )); then
         rm -rf -- "$RUN_ROOT"
     fi
