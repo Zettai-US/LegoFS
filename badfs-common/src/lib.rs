@@ -5,6 +5,7 @@ pub mod distributor;
 pub mod error;
 pub mod extent_allocator;
 pub mod fabric;
+pub mod fabric_mapping;
 pub mod fd_table;
 pub mod file;
 pub mod locks;

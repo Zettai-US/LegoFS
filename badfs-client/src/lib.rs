@@ -2,9 +2,10 @@ mod rpc;
 
 use badfs_common::cred::Cred;
 use badfs_common::fabric::{
-    FabricBlockHandle, FabricCapabilities, FabricEndpoint, FabricKind, FabricRegionId,
-    FabricSession, FABRIC_PROTOCOL_VERSION,
+    fabric_checksum, CxlBufferRef, FabricBlockHandle, FabricCapabilities, FabricEndpoint,
+    FabricKind, FabricPartition, FabricRegionId, FabricSession, FABRIC_PROTOCOL_VERSION,
 };
+use badfs_common::fabric_mapping::{FabricMapAccess, FabricRegionMapping};
 use badfs_common::locks::{LockKind, LockScope};
 use badfs_common::rpc::*;
 use badfs_common::txnlog::{TxnLog, TxnOp};
@@ -114,6 +115,94 @@ fn trusted_mapping_spec<'a>(
     Some((local_device?, session.region_size))
 }
 
+fn staged_mapping_spec<'a>(
+    session: &FabricSession,
+    local_region: Option<FabricRegionId>,
+    local_device: Option<&'a str>,
+    enabled: bool,
+) -> Option<(&'a str, FabricPartition, FabricPartition)> {
+    if !enabled
+        || session.protocol_version != FABRIC_PROTOCOL_VERSION
+        || !session.capabilities.contains(FabricCapabilities::STAGED_IO)
+        || session.selected_region != local_region
+        || session.staging_slot_size == 0
+    {
+        return None;
+    }
+    let client_partition = session.client_partition?;
+    let server_partition = session.server_partition?;
+    let region_id = local_region?;
+    if client_partition.region_id != region_id
+        || server_partition.region_id != region_id
+        || client_partition.owner != session.client_owner
+        || server_partition.owner != session.server_owner
+    {
+        return None;
+    }
+    Some((local_device?, client_partition, server_partition))
+}
+
+struct FabricStagingMappings {
+    client_write: FabricRegionMapping,
+    server_read: FabricRegionMapping,
+}
+
+impl FabricStagingMappings {
+    fn try_open(
+        path: &str,
+        client_partition: FabricPartition,
+        server_partition: FabricPartition,
+    ) -> Option<Self> {
+        let client_write = FabricRegionMapping::open(
+            path,
+            client_partition.offset,
+            client_partition.length,
+            FabricMapAccess::ReadWrite,
+        )
+        .ok()?;
+        let server_read = FabricRegionMapping::open(
+            path,
+            server_partition.offset,
+            server_partition.length,
+            FabricMapAccess::ReadOnly,
+        )
+        .ok()?;
+        Some(Self {
+            client_write,
+            server_read,
+        })
+    }
+
+    fn publish_client_write(
+        &self,
+        reference: &mut CxlBufferRef,
+        data: &[u8],
+    ) -> std::io::Result<()> {
+        if reference.length as usize != data.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "staged write length does not match its lease",
+            ));
+        }
+        self.client_write.write(reference.offset, data)?;
+        reference.checksum = fabric_checksum(data);
+        Ok(())
+    }
+
+    fn copy_server_read(&self, reference: &CxlBufferRef) -> std::io::Result<Vec<u8>> {
+        let private_copy = self
+            .server_read
+            .read(reference.offset, reference.length as usize)?;
+        if fabric_checksum(&private_copy) != reference.checksum {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "staged read checksum mismatch",
+            ));
+        }
+        Ok(private_copy)
+    }
+}
+
 impl Drop for FabricMapping {
     fn drop(&mut self) {
         unsafe {
@@ -129,6 +218,7 @@ pub struct BadfsConfig {
     pub track_open_set: bool,
     pub fabric_region_id: Option<FabricRegionId>,
     pub fabric_device: Option<String>,
+    pub staged_io: bool,
     pub trusted_direct_final: bool,
 }
 
@@ -160,8 +250,10 @@ impl BadfsConfig {
             .ok()
             .map(|path| path.trim().to_owned())
             .filter(|path| !path.is_empty());
-        let trusted_direct_final = env_bool("BADFS_TRUSTED_DIRECT_FINAL", false)
-            && !env_bool("BADFS_DISABLE_FABRIC_MMAP", false);
+        let fabric_mmap_enabled = !env_bool("BADFS_DISABLE_FABRIC_MMAP", false);
+        let staged_io = env_bool("BADFS_FABRIC_STAGED_IO", false) && fabric_mmap_enabled;
+        let trusted_direct_final =
+            env_bool("BADFS_TRUSTED_DIRECT_FINAL", false) && fabric_mmap_enabled;
         BadfsConfig {
             server_address,
             base_path,
@@ -169,6 +261,7 @@ impl BadfsConfig {
             track_open_set,
             fabric_region_id,
             fabric_device,
+            staged_io,
             trusted_direct_final,
         }
     }
@@ -180,6 +273,9 @@ impl BadfsConfig {
             capabilities = capabilities | FabricCapabilities::SHARED_REGION;
             if self.trusted_direct_final {
                 capabilities = capabilities | FabricCapabilities::TRUSTED_DIRECT_FINAL;
+            }
+            if self.staged_io {
+                capabilities = capabilities | FabricCapabilities::STAGED_IO;
             }
         }
         FabricEndpoint {
@@ -223,6 +319,7 @@ pub struct BadfsClient {
     #[allow(dead_code)]
     fabric_sessions: Vec<FabricSession>,
     fabric_mappings: Vec<Option<Arc<FabricMapping>>>,
+    fabric_staging_mappings: Vec<Option<Arc<FabricStagingMappings>>>,
     base_path: String,
     fd_table: HashmapFDTable,
     distributor: Box<dyn Distributor>,
@@ -309,6 +406,21 @@ impl BadfsClient {
                 .map(Arc::new)
             })
             .collect();
+        let fabric_staging_mappings: Vec<Option<Arc<FabricStagingMappings>>> = fabric_sessions
+            .iter()
+            .map(|session| {
+                staged_mapping_spec(
+                    session,
+                    config.fabric_region_id,
+                    config.fabric_device.as_deref(),
+                    config.staged_io,
+                )
+                .and_then(|(path, client_partition, server_partition)| {
+                    FabricStagingMappings::try_open(path, client_partition, server_partition)
+                })
+                .map(Arc::new)
+            })
+            .collect();
 
         let distributor: Box<dyn Distributor> = match std::env::var("BADFS_DISTRIBUTOR")
             .unwrap_or_default()
@@ -348,6 +460,7 @@ impl BadfsClient {
             clients: result,
             fabric_sessions,
             fabric_mappings,
+            fabric_staging_mappings,
             base_path: config.base_path.to_owned(),
             fd_table: HashmapFDTable::new(),
             distributor,
@@ -1593,6 +1706,20 @@ impl BadfsClient {
             if piece.buf_offset != bytes_read {
                 break;
             }
+            match self.try_staged_read(path, piece).await {
+                StagedReadOutcome::Data(data) => {
+                    let copy_len = data.len().min(piece.length);
+                    let end = piece.buf_offset + copy_len;
+                    buf[piece.buf_offset..end].copy_from_slice(&data[..copy_len]);
+                    bytes_read = end;
+                    if copy_len < piece.length {
+                        break;
+                    }
+                    continue;
+                }
+                StagedReadOutcome::Eof => break,
+                StagedReadOutcome::Fallback => {}
+            }
             let (available, handles) = self.clients[piece.client_id]
                 .read_file_block(
                     self.context(),
@@ -1645,6 +1772,11 @@ impl BadfsClient {
             buf.len()
         );
         for piece in pieces {
+            let end = piece.buf_offset + piece.length;
+            let slice = &buf[piece.buf_offset..end];
+            if self.try_staged_write(path, piece, slice).await {
+                continue;
+            }
             let handles = self.clients[piece.client_id]
                 .write_file_block(
                     self.context(),
@@ -1659,8 +1791,6 @@ impl BadfsClient {
                 return Err(Error::Io);
             };
             let block_offset = piece.server_offset % BLOCK_SIZE;
-            let end = piece.buf_offset + piece.length;
-            let slice = &buf[piece.buf_offset..end];
             if let Some(mapping) = self.fabric_mapping_for(piece.client_id, &handle) {
                 let abs_off = handle.device_offset + block_offset as u64;
                 unsafe {
@@ -1675,6 +1805,109 @@ impl BadfsClient {
             }
         }
         Ok(buf.len() as _)
+    }
+
+    async fn try_staged_write(&self, path: &str, piece: AccessPiece, data: &[u8]) -> bool {
+        let Some((session, mappings)) = self.fabric_staging_for(piece.client_id) else {
+            return false;
+        };
+        let Ok(length) = u32::try_from(data.len()) else {
+            return false;
+        };
+        let client = &self.clients[piece.client_id];
+        let mut reference = match client
+            .reserve_staged_write(self.context(), session.session_id, length)
+            .await
+        {
+            Ok(Ok(reference)) => reference,
+            _ => return false,
+        };
+        if mappings.publish_client_write(&mut reference, data).is_err() {
+            let _ = client
+                .quarantine_staged(self.context(), session.session_id, reference)
+                .await;
+            return false;
+        }
+        match client
+            .commit_staged_write(
+                self.context(),
+                session.session_id,
+                self.cred(),
+                path.to_owned(),
+                piece.server_offset,
+                reference,
+            )
+            .await
+        {
+            Ok(Ok(written)) if written == data.len() => true,
+            _ => {
+                let _ = client
+                    .quarantine_staged(self.context(), session.session_id, reference)
+                    .await;
+                false
+            }
+        }
+    }
+
+    async fn try_staged_read(&self, path: &str, piece: AccessPiece) -> StagedReadOutcome {
+        let Some((session, mappings)) = self.fabric_staging_for(piece.client_id) else {
+            return StagedReadOutcome::Fallback;
+        };
+        let Ok(length) = u32::try_from(piece.length) else {
+            return StagedReadOutcome::Fallback;
+        };
+        let client = &self.clients[piece.client_id];
+        let reference = match client
+            .read_to_staging(
+                self.context(),
+                session.session_id,
+                path.to_owned(),
+                piece.server_offset,
+                length,
+            )
+            .await
+        {
+            Ok(Ok(Some(reference))) => reference,
+            Ok(Ok(None)) => return StagedReadOutcome::Eof,
+            _ => return StagedReadOutcome::Fallback,
+        };
+        if reference.length as usize > piece.length {
+            let _ = client
+                .quarantine_staged(self.context(), session.session_id, reference)
+                .await;
+            return StagedReadOutcome::Fallback;
+        }
+        let private_copy = match mappings.copy_server_read(&reference) {
+            Ok(data) => data,
+            Err(_) => {
+                let _ = client
+                    .quarantine_staged(self.context(), session.session_id, reference)
+                    .await;
+                return StagedReadOutcome::Fallback;
+            }
+        };
+        match client
+            .release_staged_read(self.context(), session.session_id, reference)
+            .await
+        {
+            Ok(Ok(())) => StagedReadOutcome::Data(private_copy),
+            _ => {
+                let _ = client
+                    .quarantine_staged(self.context(), session.session_id, reference)
+                    .await;
+                StagedReadOutcome::Fallback
+            }
+        }
+    }
+
+    fn fabric_staging_for(
+        &self,
+        client_id: usize,
+    ) -> Option<(&FabricSession, &FabricStagingMappings)> {
+        Some((
+            self.fabric_sessions.get(client_id)?,
+            self.fabric_staging_mappings.get(client_id)?.as_deref()?,
+        ))
     }
 
     fn access_pieces(&self, path: &str, data_length: usize, offset: usize) -> Vec<AccessPiece> {
@@ -1752,6 +1985,12 @@ struct AccessPiece {
     server_offset: usize,
     buf_offset: usize,
     length: usize,
+}
+
+enum StagedReadOutcome {
+    Data(Vec<u8>),
+    Eof,
+    Fallback,
 }
 
 #[cfg(test)]
@@ -1885,6 +2124,10 @@ mod test {
                 | badfs_common::fabric::FabricCapabilities::TRUSTED_DIRECT_FINAL,
             region_size: 4096,
             trusted_local_path: Some("/server/path-must-not-be-opened".to_owned()),
+            lease_epoch: 5,
+            client_partition: None,
+            server_partition: None,
+            staging_slot_size: 0,
         };
 
         assert_eq!(
@@ -1914,5 +2157,145 @@ mod test {
             ),
             None
         );
+    }
+
+    #[test]
+    fn staged_mapping_uses_only_the_client_local_device_and_fixed_partitions() {
+        let region = badfs_common::fabric::FabricRegionId::from_u128(17);
+        let client_partition = badfs_common::fabric::FabricPartition {
+            region_id: region,
+            owner: 2,
+            offset: 4096,
+            length: 4096,
+        };
+        let server_partition = badfs_common::fabric::FabricPartition {
+            region_id: region,
+            owner: 3,
+            offset: 0,
+            length: 4096,
+        };
+        let session = FabricSession {
+            session_id: 11,
+            client_owner: 2,
+            server_owner: 3,
+            protocol_version: badfs_common::fabric::FABRIC_PROTOCOL_VERSION,
+            server_epoch: 4,
+            kind: FabricKind::Cxl,
+            selected_region: Some(region),
+            capabilities: badfs_common::fabric::FabricCapabilities::RPC_BLOB
+                | badfs_common::fabric::FabricCapabilities::SHARED_REGION
+                | badfs_common::fabric::FabricCapabilities::STAGED_IO,
+            region_size: 8192,
+            trusted_local_path: None,
+            lease_epoch: 5,
+            client_partition: Some(client_partition),
+            server_partition: Some(server_partition),
+            staging_slot_size: 4096,
+        };
+
+        assert_eq!(
+            staged_mapping_spec(&session, Some(region), Some("/client/staging-device"), true,),
+            Some(("/client/staging-device", client_partition, server_partition,))
+        );
+        assert_eq!(
+            staged_mapping_spec(
+                &session,
+                Some(badfs_common::fabric::FabricRegionId::from_u128(18)),
+                Some("/client/staging-device"),
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            staged_mapping_spec(
+                &session,
+                Some(region),
+                Some("/client/staging-device"),
+                false,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn staged_client_mapping_publishes_and_validates_private_copies() {
+        use badfs_common::fabric::{fabric_checksum, CxlBufferRef};
+        use std::fs::OpenOptions;
+
+        let nonce = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "badfs-client-staging-{}-{nonce}",
+            std::process::id()
+        ));
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(8192).unwrap();
+        let region = FabricRegionId::from_u128(19);
+        let mappings = FabricStagingMappings::try_open(
+            path.to_str().unwrap(),
+            FabricPartition {
+                region_id: region,
+                owner: 2,
+                offset: 4096,
+                length: 4096,
+            },
+            FabricPartition {
+                region_id: region,
+                owner: 3,
+                offset: 0,
+                length: 4096,
+            },
+        )
+        .unwrap();
+
+        let mut write_reference = CxlBufferRef {
+            region_id: region,
+            owner: 2,
+            lease_id: 1,
+            lease_epoch: 5,
+            generation: 1,
+            offset: 4096,
+            length: 7,
+            checksum: 0,
+        };
+        mappings
+            .publish_client_write(&mut write_reference, b"publish")
+            .unwrap();
+        assert_eq!(write_reference.checksum, fabric_checksum(b"publish"));
+
+        let server_write =
+            FabricRegionMapping::open(&path, 0, 4096, FabricMapAccess::ReadWrite).unwrap();
+        server_write.write(0, b"consume").unwrap();
+        let mut read_reference = CxlBufferRef {
+            region_id: region,
+            owner: 3,
+            lease_id: 2,
+            lease_epoch: 5,
+            generation: 1,
+            offset: 0,
+            length: 7,
+            checksum: fabric_checksum(b"consume"),
+        };
+        assert_eq!(
+            mappings.copy_server_read(&read_reference).unwrap(),
+            b"consume"
+        );
+        read_reference.checksum = read_reference.checksum.wrapping_add(1);
+        assert_eq!(
+            mappings
+                .copy_server_read(&read_reference)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        std::fs::remove_file(path).unwrap();
     }
 }
