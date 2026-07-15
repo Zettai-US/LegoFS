@@ -1,7 +1,10 @@
 mod rpc;
 
 use badfs_common::cred::Cred;
-use badfs_common::fabric::{FabricBlockHandle, FabricEndpoint, FabricKind, FabricSession};
+use badfs_common::fabric::{
+    FabricBlockHandle, FabricCapabilities, FabricEndpoint, FabricKind, FabricRegionId,
+    FabricSession, FABRIC_PROTOCOL_VERSION,
+};
 use badfs_common::locks::{LockKind, LockScope};
 use badfs_common::rpc::*;
 use badfs_common::txnlog::{TxnLog, TxnOp};
@@ -19,6 +22,7 @@ use badfs_common::file::{DirEntries, FileType, OpenDir, OpenFile, SomethingOpen}
 use badfs_common::metadata::metadata::Metadata;
 use libc::{c_char, c_int, mode_t};
 use std::collections::HashSet;
+use std::convert::TryFrom;
 use std::ffi::CStr;
 use std::os::unix::io::AsRawFd;
 use std::sync::Arc;
@@ -40,6 +44,7 @@ unsafe impl Sync for FabricMapping {}
 
 impl FabricMapping {
     fn try_open(path: &str, len: u64) -> Option<Self> {
+        let len = usize::try_from(len).ok()?;
         if len == 0 {
             return None;
         }
@@ -51,7 +56,7 @@ impl FabricMapping {
         let ptr = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
-                len as usize,
+                len,
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_SHARED,
                 file.as_raw_fd(),
@@ -65,13 +70,13 @@ impl FabricMapping {
         drop(file);
         Some(Self {
             ptr: ptr as *mut u8,
-            len: len as usize,
+            len,
         })
     }
 
     unsafe fn read(&self, offset: u64, length: usize) -> Option<Vec<u8>> {
-        let off = offset as usize;
-        if off + length > self.len {
+        let off = usize::try_from(offset).ok()?;
+        if off.checked_add(length)? > self.len {
             return None;
         }
         let mut out = vec![0u8; length];
@@ -80,13 +85,33 @@ impl FabricMapping {
     }
 
     unsafe fn write(&self, offset: u64, data: &[u8]) -> Option<()> {
-        let off = offset as usize;
-        if off + data.len() > self.len {
+        let off = usize::try_from(offset).ok()?;
+        if off.checked_add(data.len())? > self.len {
             return None;
         }
         std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.add(off), data.len());
         Some(())
     }
+}
+
+fn trusted_mapping_spec<'a>(
+    session: &FabricSession,
+    local_region: Option<FabricRegionId>,
+    local_device: Option<&'a str>,
+    enabled: bool,
+) -> Option<(&'a str, u64)> {
+    if !enabled
+        || session.protocol_version != FABRIC_PROTOCOL_VERSION
+        || !session
+            .capabilities
+            .contains(FabricCapabilities::TRUSTED_DIRECT_FINAL)
+        || session.selected_region != local_region
+        || session.trusted_local_path.is_none()
+        || session.region_size == 0
+    {
+        return None;
+    }
+    Some((local_device?, session.region_size))
 }
 
 impl Drop for FabricMapping {
@@ -102,6 +127,9 @@ pub struct BadfsConfig {
     pub base_path: String,
     pub fsync_on_close: bool,
     pub track_open_set: bool,
+    pub fabric_region_id: Option<FabricRegionId>,
+    pub fabric_device: Option<String>,
+    pub trusted_direct_final: bool,
 }
 
 impl BadfsConfig {
@@ -127,11 +155,43 @@ impl BadfsConfig {
             std::env::var("BADFS_BASE_PATH").unwrap_or_else(|_| "/storage/io500-test".to_string());
         let fsync_on_close = env_bool("BADFS_FSYNC_ON_CLOSE", false);
         let track_open_set = env_bool("BADFS_TRACK_OPEN_SET", true);
+        let fabric_region_id = env_region_id("BADFS_FABRIC_REGION_ID");
+        let fabric_device = std::env::var("BADFS_FABRIC_DEVICE")
+            .ok()
+            .map(|path| path.trim().to_owned())
+            .filter(|path| !path.is_empty());
+        let trusted_direct_final = env_bool("BADFS_TRUSTED_DIRECT_FINAL", false)
+            && !env_bool("BADFS_DISABLE_FABRIC_MMAP", false);
         BadfsConfig {
             server_address,
             base_path,
             fsync_on_close,
             track_open_set,
+            fabric_region_id,
+            fabric_device,
+            trusted_direct_final,
+        }
+    }
+
+    fn fabric_endpoint(&self, owner: u64) -> FabricEndpoint {
+        let has_local_region = self.fabric_region_id.is_some() && self.fabric_device.is_some();
+        let mut capabilities = FabricCapabilities::RPC_BLOB;
+        if has_local_region {
+            capabilities = capabilities | FabricCapabilities::SHARED_REGION;
+            if self.trusted_direct_final {
+                capabilities = capabilities | FabricCapabilities::TRUSTED_DIRECT_FINAL;
+            }
+        }
+        FabricEndpoint {
+            protocol_version: FABRIC_PROTOCOL_VERSION,
+            owner,
+            kind: FabricKind::Cxl,
+            supported_region_ids: if has_local_region {
+                vec![self.fabric_region_id.unwrap()]
+            } else {
+                Vec::new()
+            },
+            capabilities,
         }
     }
 }
@@ -144,6 +204,17 @@ fn env_bool(name: &str, default: bool) -> bool {
             _ => default,
         },
         Err(_) => default,
+    }
+}
+
+fn env_region_id(name: &str) -> Option<FabricRegionId> {
+    let value = std::env::var(name).ok()?;
+    match value.parse() {
+        Ok(region) => Some(region),
+        Err(error) => {
+            log::warn!("badfs: ignoring invalid {}: {}", name, error);
+            None
+        }
     }
 }
 
@@ -180,6 +251,7 @@ fn make_owner_id() -> u64 {
 impl BadfsClient {
     pub async fn new() -> Result<Self> {
         let config = BadfsConfig::new();
+        let owner = make_owner_id();
         // Connect to every configured server, surfacing the first failure as a
         // typed error rather than panicking. The intercept crate's library
         // ctor relies on this: a misconfigured BADFS_SERVERS environment must
@@ -202,10 +274,11 @@ impl BadfsClient {
                 .push(BadfsServiceClient::new(tarpc::client::Config::default(), transport).spawn());
         }
 
+        let fabric_endpoint = config.fabric_endpoint(owner);
         let fabric_replies = futures::future::join_all(
             result
                 .iter()
-                .map(|client| client.connect_fabric(Self::new_context(), FabricEndpoint::cxl())),
+                .map(|client| client.connect_fabric(Self::new_context(), fabric_endpoint.clone())),
         )
         .await;
         let mut fabric_sessions = Vec::with_capacity(fabric_replies.len());
@@ -225,9 +298,15 @@ impl BadfsClient {
 
         let fabric_mappings: Vec<Option<Arc<FabricMapping>>> = fabric_sessions
             .iter()
-            .map(|s| match (&s.device_path, s.device_size) {
-                (Some(path), size) if size > 0 => FabricMapping::try_open(path, size).map(Arc::new),
-                _ => None,
+            .map(|session| {
+                trusted_mapping_spec(
+                    session,
+                    config.fabric_region_id,
+                    config.fabric_device.as_deref(),
+                    config.trusted_direct_final,
+                )
+                .and_then(|(path, size)| FabricMapping::try_open(path, size))
+                .map(Arc::new)
             })
             .collect();
 
@@ -242,7 +321,6 @@ impl BadfsClient {
             _ => Box::new(SimpleHashDistributor::new(config.server_address.len())),
         };
 
-        let owner = make_owner_id();
         let txnlog =
             std::env::var("BADFS_TXN_LOG")
                 .ok()
@@ -1788,6 +1866,53 @@ mod test {
                     length: 8,
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn trusted_mapping_uses_only_the_client_local_device() {
+        let region = badfs_common::fabric::FabricRegionId::from_u128(7);
+        let session = FabricSession {
+            session_id: 1,
+            client_owner: 2,
+            server_owner: 3,
+            protocol_version: badfs_common::fabric::FABRIC_PROTOCOL_VERSION,
+            server_epoch: 4,
+            kind: FabricKind::Cxl,
+            selected_region: Some(region),
+            capabilities: badfs_common::fabric::FabricCapabilities::RPC_BLOB
+                | badfs_common::fabric::FabricCapabilities::SHARED_REGION
+                | badfs_common::fabric::FabricCapabilities::TRUSTED_DIRECT_FINAL,
+            region_size: 4096,
+            trusted_local_path: Some("/server/path-must-not-be-opened".to_owned()),
+        };
+
+        assert_eq!(
+            trusted_mapping_spec(
+                &session,
+                Some(region),
+                Some("/client/resolved-device"),
+                true,
+            ),
+            Some(("/client/resolved-device", 4096))
+        );
+        assert_eq!(
+            trusted_mapping_spec(
+                &session,
+                Some(badfs_common::fabric::FabricRegionId::from_u128(8)),
+                Some("/client/resolved-device"),
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            trusted_mapping_spec(
+                &session,
+                Some(region),
+                Some("/client/resolved-device"),
+                false,
+            ),
+            None
         );
     }
 }
