@@ -21,6 +21,8 @@ pub enum Error {
     Io,
     #[error("not supported")]
     NotSupported,
+    #[error("no space left on device")]
+    NoSpace,
     #[error("forward to kernel")]
     ForwardToKernel,
     #[error("errno {0}")]
@@ -40,6 +42,7 @@ impl Error {
             Error::Invalid => libc::EINVAL,
             Error::Io => libc::EIO,
             Error::NotSupported => libc::ENOTSUP,
+            Error::NoSpace => libc::ENOSPC,
             Error::ForwardToKernel => libc::ENOSYS,
             Error::Errno(e) => e,
         }

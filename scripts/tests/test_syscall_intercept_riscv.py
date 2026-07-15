@@ -3,6 +3,7 @@
 from pathlib import Path
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import textwrap
@@ -16,6 +17,12 @@ PROBE = PROBE_DIR / "abi_probe.c"
 PROBE_HOOK = PROBE_DIR / "abi_probe_hook.c"
 BUILD_SCRIPT = REPO / "scripts" / "build-syscall-intercept-riscv.sh"
 CHECK_SCRIPT = REPO / "scripts" / "check-syscall-intercept-riscv.sh"
+BUILD_LEGOFS = REPO / "scripts" / "build-legofs.sh"
+CHECK_ENV = REPO / "scripts" / "check_env.sh"
+CHECK_BASIC = REPO / "scripts" / "check_basic.sh"
+QEMU_SCRIPT = REPO / "scripts" / "qemu-riscv64-cxl-2node.sh"
+BUILD_RS = REPO / "badfs-intercept" / "build.rs"
+INTERCEPT_RS = REPO / "badfs-intercept" / "src" / "lib.rs"
 
 EXPECTED_REPOSITORY = "https://github.com/alpha-unito/syscall_intercept.git"
 EXPECTED_COMMIT = "7dbdf6ab9c576f96843ef2553b7efc7d15cf66b4"
@@ -284,6 +291,10 @@ class SyscallInterceptRiscvContractTest(unittest.TestCase):
             "${SYSINT_ROOT:-$SCRIPT_DIR/../../syscall_intercept-riscv}", script
         )
 
+    def test_git_source_copy_comes_from_the_pinned_commit(self) -> None:
+        script = BUILD_SCRIPT.read_text(encoding="ascii")
+        self.assertIn('archive --format=tar "$SYSINT_COMMIT"', script)
+
     def test_conformance_runner_declares_all_upstream_tests(self) -> None:
         self.assertTrue(CHECK_SCRIPT.is_file(), f"missing check script: {CHECK_SCRIPT}")
         script = CHECK_SCRIPT.read_text(encoding="ascii")
@@ -300,6 +311,8 @@ class SyscallInterceptRiscvContractTest(unittest.TestCase):
             self.assertRegex(script, rf"(?m)^\s+{test_name}$")
         self.assertIn("abi_probe.c", script)
         self.assertIn("abi_probe_hook.c", script)
+        self.assertIn("mkdirat_hook=PASS", script)
+        self.assertIn("testdir/testdirfile.txt", script)
         self.assertIn("syscall_intercept_check=PASS", script)
 
     def test_conformance_runner_help_and_invalid_mode(self) -> None:
@@ -327,6 +340,101 @@ class SyscallInterceptRiscvContractTest(unittest.TestCase):
         )
         self.assertNotEqual(invalid_result.returncode, 0, invalid_result.stdout)
         self.assertIn("must be native or qemu", invalid_result.stdout)
+
+    def test_legofs_scripts_expose_guarded_backend_selection(self) -> None:
+        build = BUILD_LEGOFS.read_text(encoding="ascii")
+        build_rs = BUILD_RS.read_text(encoding="ascii")
+        intercept_rs = INTERCEPT_RS.read_text(encoding="utf-8")
+        check_env = CHECK_ENV.read_text(encoding="ascii")
+        check_basic = CHECK_BASIC.read_text(encoding="ascii")
+        qemu = QEMU_SCRIPT.read_text(encoding="ascii")
+
+        self.assertIn("BADFS_RISCV_INTERCEPT_BACKEND:-libc", build)
+        self.assertIn("badfs-intercept/syscall-intercept-backend", build)
+        self.assertIn("build-syscall-intercept-riscv.sh", build)
+        self.assertIn("intercept_backend=%s", build)
+        self.assertIn("libsyscall_intercept.so.0.1.0", build)
+        self.assertIn("SYSINT_BUILD_DIR:-$SYSINT_BUILD_ROOT/build", build)
+        self.assertIn("LIBSYSCALL_INTERCEPT_LIB_DIR=$SYSINT_BUILD_DIR", build)
+        self.assertIn('readelf -d "$INTERCEPT_SO"', build)
+        self.assertIn("built preload does not match requested backend", build)
+
+        self.assertIn("CARGO_CFG_TARGET_ARCH", build_rs)
+        self.assertIn("CARGO_FEATURE_SYSCALL_INTERCEPT_BACKEND", build_rs)
+        self.assertIn("LIBSYSCALL_INTERCEPT_LIB_DIR is required", build_rs)
+        self.assertIn("alpha-unito syscall interception backend", intercept_rs)
+
+        self.assertIn("libsyscall_intercept.so.0", check_env)
+        self.assertIn('$RELEASE_DIR/libsyscall_intercept.so.0"', check_env)
+        self.assertIn("intercept_backend=%s", check_env)
+        self.assertIn("LD_LIBRARY_PATH", check_basic)
+        self.assertIn('$RELEASE_DIR/libsyscall_intercept.so.0"', check_basic)
+        self.assertIn('$ROOT/../syscall_intercept-riscv', qemu)
+        self.assertIn("build-syscall-intercept-riscv.sh", qemu)
+
+    @unittest.skipUnless(shutil.which("rustc"), "rustc is required")
+    def test_riscv_build_script_requires_explicit_linkable_library(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="badfs-build-rs-test-") as temp:
+            tempdir = Path(temp)
+            executable = tempdir / "build-script"
+            compile_result = subprocess.run(
+                ["rustc", str(BUILD_RS), "-o", str(executable)],
+                cwd=REPO,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                check=False,
+            )
+            self.assertEqual(compile_result.returncode, 0, compile_result.stdout)
+
+            env = os.environ.copy()
+            env.pop("LIBSYSCALL_INTERCEPT_LIB_DIR", None)
+            env.update(
+                {
+                    "CARGO_CFG_TARGET_ARCH": "riscv64",
+                    "CARGO_FEATURE_SYSCALL_INTERCEPT_BACKEND": "1",
+                }
+            )
+            missing = subprocess.run(
+                [str(executable)],
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                check=False,
+            )
+            self.assertNotEqual(missing.returncode, 0, missing.stdout)
+            self.assertIn("LIBSYSCALL_INTERCEPT_LIB_DIR is required", missing.stdout)
+
+            library_dir = tempdir / "lib"
+            library_dir.mkdir()
+            (library_dir / "libsyscall_intercept.so").write_bytes(b"test")
+            env["LIBSYSCALL_INTERCEPT_LIB_DIR"] = str(library_dir)
+            present = subprocess.run(
+                [str(executable)],
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                check=False,
+            )
+            self.assertEqual(present.returncode, 0, present.stdout)
+            self.assertIn(f"cargo:rustc-link-search=native={library_dir}", present.stdout)
+
+    def test_build_legofs_rejects_unknown_backend_before_building(self) -> None:
+        env = os.environ.copy()
+        env["BADFS_RISCV_INTERCEPT_BACKEND"] = "unknown"
+        result = subprocess.run(
+            ["bash", str(BUILD_LEGOFS)],
+            cwd=REPO,
+            env=env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 64, result.stdout)
+        self.assertIn("invalid BADFS_RISCV_INTERCEPT_BACKEND", result.stdout)
 
 
 if __name__ == "__main__":

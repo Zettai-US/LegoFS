@@ -157,10 +157,18 @@ run_program() {
 }
 
 for test_name in "${UPSTREAM_TESTS[@]}"; do
+    run_dir=$CHECK_ROOT/runs/$test_name
     run_program \
         "$TEST_DIR/libintercept_sys_${test_name}.so" \
         "$TEST_DIR/${test_name}_test" \
-        "$CHECK_ROOT/runs/$test_name" || fail "upstream test failed: $test_name"
+        "$run_dir" || fail "upstream test failed: $test_name"
+    if [[ "$test_name" == mkdirat ]]; then
+        [[ -f "$run_dir/testdir/testdirfile.txt" ]] ||
+            fail "mkdirat hook did not create the redirected file"
+        [[ ! -e "$run_dir/wrongdir" ]] ||
+            fail "mkdirat hook left the original directory behind"
+        printf '%s\n' 'mkdirat_hook=PASS'
+    fi
     printf 'test=%s rc=0\n' "$test_name"
 done
 

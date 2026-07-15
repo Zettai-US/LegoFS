@@ -13,12 +13,13 @@ QEMU="${QEMU:-qemu-system-riscv64}"
 LINKER="${CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER:-riscv64-linux-gnu-gcc}"
 CROSS_COMPILE="${CROSS_COMPILE:-riscv64-linux-gnu-}"
 CXLMEMSIM_ROOT="${CXLMEMSIM_ROOT:-/home/victoryang00/CXLMemSim}"
-SYSINT_ROOT="${SYSINT_ROOT:-$ROOT/../syscall_intercept}"
+SYSINT_ROOT="${SYSINT_ROOT:-$ROOT/../syscall_intercept-riscv}"
 LINUX_SRC="${LINUX_SRC:-/home/victoryang00/cxl}"
 CXL_KERNEL_TAR="${CXL_KERNEL_TAR:-/home/victoryang00/cxl_kernel.tar.gz}"
 WORKDIR="${WORKDIR:-$ROOT/target/qemu-riscv64-cxl-2node}"
-SYSINT_BUILD="${SYSINT_BUILD:-$WORKDIR/libsyscall_intercept-riscv}"
-SYSINT_SRC_COPY="${SYSINT_SRC_COPY:-$WORKDIR/syscall_intercept-src}"
+SYSINT_WORK_ROOT="${SYSINT_WORK_ROOT:-$WORKDIR/syscall-intercept-riscv}"
+SYSINT_BUILD="${SYSINT_BUILD:-$SYSINT_WORK_ROOT/build}"
+SYSINT_SRC_COPY="${SYSINT_SRC_COPY:-$SYSINT_WORK_ROOT/source}"
 KERNEL_BUILD="${KERNEL_BUILD:-/tmp/badfs-riscv-kernel}"
 QEMU_KERNEL="${QEMU_KERNEL:-$KERNEL_BUILD/arch/riscv/boot/Image}"
 QEMU_BIOS="${QEMU_BIOS:-/usr/lib/riscv64-linux-gnu/opensbi/generic/fw_jump.bin}"
@@ -163,33 +164,14 @@ build_kernel() {
 }
 
 build_libsyscall_intercept() {
-    if [[ -s "$SYSINT_BUILD/libsyscall_intercept.so.0.1.0" ]]; then
-        echo "==> Using RISC-V libsyscall_intercept: $SYSINT_BUILD/libsyscall_intercept.so.0.1.0"
-        return
-    fi
-
-    if [[ ! -f "$SYSINT_SRC_COPY/CMakeLists.txt" ]]; then
-        echo "==> Copying libsyscall_intercept source for cross-build patching"
-        rm -rf "$SYSINT_SRC_COPY"
-        cp -a "$SYSINT_ROOT" "$SYSINT_SRC_COPY"
-        perl -0pi -e 's/check_language\(CXX\)\nif\(CMAKE_CXX_COMPILER\).*?endif\(\)/# Cross-build wrapper: skip host CXX sanity binary.\n/s' "$SYSINT_SRC_COPY/CMakeLists.txt"
-    fi
-
-    if [[ -f "$SYSINT_BUILD/CMakeCache.txt" ]]; then
-        rm -rf "$SYSINT_BUILD"
-    fi
-
-    echo "==> Building RISC-V libsyscall_intercept under $SYSINT_BUILD"
-    CC="$LINKER" cmake -S "$SYSINT_SRC_COPY" -B "$SYSINT_BUILD" \
-        -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_SYSTEM_NAME=Linux \
-        -DCMAKE_SYSTEM_PROCESSOR=riscv64 \
-        -DCMAKE_C_COMPILER="$LINKER" \
-        -DBUILD_TESTS=OFF \
-        -DBUILD_EXAMPLES=OFF \
-        -DSTATIC_CAPSTONE=ON \
-        -DTREAT_WARNINGS_AS_ERRORS=OFF
-    cmake --build "$SYSINT_BUILD" -j"$(jobs_n)"
+    echo "==> Building pinned RISC-V libsyscall_intercept under $SYSINT_BUILD"
+    SYSINT_ROOT="$SYSINT_ROOT" \
+    SYSINT_BUILD_ROOT="$SYSINT_WORK_ROOT" \
+    SYSINT_SOURCE_COPY="$SYSINT_SRC_COPY" \
+    SYSINT_BUILD_DIR="$SYSINT_BUILD" \
+    SYSINT_JOBS="${SYSINT_JOBS:-2}" \
+    RISCV_CC="$LINKER" \
+        "$ROOT/scripts/build-syscall-intercept-riscv.sh"
 }
 
 build_badfs() {
