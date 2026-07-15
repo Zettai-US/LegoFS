@@ -3,7 +3,10 @@ use badfs_common::backend::{
 };
 use badfs_common::cred::Cred;
 use badfs_common::error::Error;
-use badfs_common::fabric::{FabricEndpoint, FabricSession};
+use badfs_common::fabric::{
+    negotiate_fabric, FabricCapabilities, FabricEndpoint, FabricKind, FabricRegionId,
+    FabricServerOffer, FabricSession, FABRIC_PROTOCOL_VERSION,
+};
 use badfs_common::locks::{LockError, LockKind, LockManager, LockScope};
 use badfs_common::metadata::metadata_storage::{DashMapMetadataStorage, MetadataStorage};
 use badfs_common::metadata::metadata_wrapper::RWLockMetadataWrapper;
@@ -15,14 +18,15 @@ use badfs_common::metadata::metadata::Metadata;
 use badfs_common::rpc::*;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::SystemTime;
 use tarpc::context::Context;
 
-use log::{info, trace};
+use log::{info, trace, warn};
 
-static CLIENT_ID: AtomicUsize = AtomicUsize::new(0);
+static SESSION_ID: AtomicU64 = AtomicU64::new(1);
+static SERVER_EPOCH_NONCE: AtomicU64 = AtomicU64::new(1);
 
 /// Configuration sourced from environment variables at server start time.
 pub struct ServerConfig {
@@ -32,6 +36,9 @@ pub struct ServerConfig {
     pub cxl_pool_size: u64,
     pub cxl_window_size_blocks: usize,
     pub cxl_max_windows: usize,
+    pub fabric_region_id: Option<FabricRegionId>,
+    pub fabric_region_size: u64,
+    pub trusted_direct_final: bool,
     pub snapshot_after: usize,
     pub wal_enabled: bool,
 }
@@ -68,6 +75,12 @@ impl ServerConfig {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(1024);
+        let fabric_region_id = env_region_id("BADFS_FABRIC_REGION_ID");
+        let fabric_region_size = std::env::var("BADFS_FABRIC_REGION_SIZE")
+            .ok()
+            .map(|value| parse_size(&value))
+            .unwrap_or(0);
+        let trusted_direct_final = env_bool("BADFS_TRUSTED_DIRECT_FINAL", false);
         let snapshot_after = std::env::var("BADFS_SNAPSHOT_EVERY")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -80,6 +93,9 @@ impl ServerConfig {
             cxl_pool_size,
             cxl_window_size_blocks,
             cxl_max_windows,
+            fabric_region_id,
+            fabric_region_size,
+            trusted_direct_final,
             snapshot_after,
             wal_enabled,
         }
@@ -94,6 +110,17 @@ fn env_bool(name: &str, default: bool) -> bool {
             _ => default,
         },
         Err(_) => default,
+    }
+}
+
+fn env_region_id(name: &str) -> Option<FabricRegionId> {
+    let value = std::env::var(name).ok()?;
+    match value.parse() {
+        Ok(region) => Some(region),
+        Err(error) => {
+            warn!("badfs: ignoring invalid {}: {}", name, error);
+            None
+        }
     }
 }
 
@@ -116,6 +143,16 @@ fn parse_size(s: &str) -> u64 {
     }
 }
 
+fn next_server_epoch() -> u64 {
+    let timestamp = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    let nonce = SERVER_EPOCH_NONCE.fetch_add(1, Ordering::Relaxed);
+    let epoch = timestamp ^ (u64::from(std::process::id()) << 32) ^ nonce;
+    epoch.max(1)
+}
+
 struct BadfsServerInner {
     metadata_storage: DashMapMetadataStorage<RWLockMetadataWrapper>,
     data_storage: DashMapDataStorage,
@@ -123,6 +160,7 @@ struct BadfsServerInner {
     op_counter: AtomicUsize,
     snapshot_after: usize,
     data_dir: Option<PathBuf>,
+    fabric_offer: FabricServerOffer,
     locks: LockManager,
     opens: OpenSet,
 }
@@ -211,6 +249,46 @@ impl BadfsServerInner {
             }
         }
 
+        let server_epoch = next_server_epoch();
+        let mut region_size = cfg.fabric_region_size;
+        let mut trusted_local_path = None;
+        let backend_size = backend.device_size();
+        if cfg.trusted_direct_final && cfg.fabric_region_id.is_some() && backend_size > 0 {
+            if region_size == 0 || region_size == backend_size {
+                region_size = backend_size;
+                trusted_local_path = backend.device_path().map(str::to_owned);
+            } else {
+                warn!(
+                    "badfs: trusted direct-final disabled because configured fabric size {} differs from backend size {}",
+                    region_size, backend_size
+                );
+            }
+        }
+        let has_shared_region = cfg.fabric_region_id.is_some() && region_size > 0;
+        let mut fabric_capabilities = FabricCapabilities::RPC_BLOB;
+        if has_shared_region {
+            fabric_capabilities = fabric_capabilities | FabricCapabilities::SHARED_REGION;
+        }
+        if has_shared_region && trusted_local_path.is_some() {
+            fabric_capabilities = fabric_capabilities | FabricCapabilities::TRUSTED_DIRECT_FINAL;
+        }
+        let fabric_offer = FabricServerOffer {
+            endpoint: FabricEndpoint {
+                protocol_version: FABRIC_PROTOCOL_VERSION,
+                owner: server_epoch,
+                kind: FabricKind::Cxl,
+                supported_region_ids: if has_shared_region {
+                    vec![cfg.fabric_region_id.unwrap()]
+                } else {
+                    Vec::new()
+                },
+                capabilities: fabric_capabilities,
+            },
+            server_epoch,
+            region_size: if has_shared_region { region_size } else { 0 },
+            trusted_local_path,
+        };
+
         Self {
             metadata_storage,
             data_storage,
@@ -218,19 +296,15 @@ impl BadfsServerInner {
             op_counter: AtomicUsize::new(0),
             snapshot_after: cfg.snapshot_after,
             data_dir,
+            fabric_offer,
             locks: LockManager::new(),
             opens: OpenSet::new(),
         }
     }
 
     pub fn connect_fabric(&self, endpoint: FabricEndpoint) -> FabricSession {
-        let client_id = CLIENT_ID.fetch_add(1, Ordering::Relaxed);
-        FabricSession {
-            client_id,
-            kind: endpoint.kind,
-            device_path: self.backend.device_path().map(|s| s.to_owned()),
-            device_size: self.backend.device_size(),
-        }
+        let session_id = SESSION_ID.fetch_add(1, Ordering::Relaxed);
+        negotiate_fabric(&endpoint, &self.fabric_offer, session_id)
     }
 
     fn check(&self, path: &str, cred: &Cred, want: u32) -> Result<Metadata, Error> {

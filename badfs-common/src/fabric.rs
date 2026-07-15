@@ -1,36 +1,169 @@
 use serde::{Deserialize, Serialize};
 use std::convert::TryFrom;
+use std::fmt;
+use std::ops::{BitAnd, BitOr};
+use std::str::FromStr;
 use std::sync::{Mutex, MutexGuard};
 use thiserror::Error;
+
+pub const FABRIC_PROTOCOL_VERSION: u16 = 1;
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
 pub enum FabricKind {
     Cxl,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
 pub struct FabricEndpoint {
+    pub protocol_version: u16,
+    pub owner: u64,
     pub kind: FabricKind,
+    pub supported_region_ids: Vec<FabricRegionId>,
+    pub capabilities: FabricCapabilities,
 }
 
 impl FabricEndpoint {
     pub fn cxl() -> Self {
         Self {
+            protocol_version: FABRIC_PROTOCOL_VERSION,
+            owner: 0,
             kind: FabricKind::Cxl,
+            supported_region_ids: Vec::new(),
+            capabilities: FabricCapabilities::RPC_BLOB,
         }
     }
 }
 
-/// Server reply for `connect_fabric`. If the server is serving its data
-/// plane out of a memory device (DAX/CXL) it surfaces the device path and
-/// the byte size of the mapping so an enlightened client can `mmap` the
-/// same device and serve fabric block I/O locally without RPC.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
+pub struct FabricCapabilities(u32);
+
+impl FabricCapabilities {
+    pub const NONE: Self = Self(0);
+    pub const RPC_BLOB: Self = Self(1 << 0);
+    pub const SHARED_REGION: Self = Self(1 << 1);
+    pub const STAGED_IO: Self = Self(1 << 2);
+    pub const TRUSTED_DIRECT_FINAL: Self = Self(1 << 3);
+    const KNOWN: Self = Self(
+        Self::RPC_BLOB.0 | Self::SHARED_REGION.0 | Self::STAGED_IO.0 | Self::TRUSTED_DIRECT_FINAL.0,
+    );
+
+    pub fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
+impl BitAnd for FabricCapabilities {
+    type Output = Self;
+
+    fn bitand(self, rhs: Self) -> Self::Output {
+        Self(self.0 & rhs.0)
+    }
+}
+
+impl BitOr for FabricCapabilities {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
+/// Server-local inputs to fabric negotiation. This type is not sent to the
+/// client; `negotiate_fabric` returns the bounded wire session.
+#[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
+pub struct FabricServerOffer {
+    pub endpoint: FabricEndpoint,
+    pub server_epoch: u64,
+    pub region_size: u64,
+    pub trusted_local_path: Option<String>,
+}
+
+/// Result of versioned capability and shared-region negotiation.
+///
+/// `trusted_local_path` is present only when both endpoints explicitly enable
+/// trusted direct-final access and resolve the same stable region ID. Normal
+/// cross-host operation never opens a server-provided path.
 #[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
 pub struct FabricSession {
-    pub client_id: usize,
+    pub session_id: u64,
+    pub client_owner: u64,
+    pub server_owner: u64,
+    pub protocol_version: u16,
+    pub server_epoch: u64,
     pub kind: FabricKind,
-    pub device_path: Option<String>,
-    pub device_size: u64,
+    pub selected_region: Option<FabricRegionId>,
+    pub capabilities: FabricCapabilities,
+    pub region_size: u64,
+    pub trusted_local_path: Option<String>,
+}
+
+pub fn negotiate_fabric(
+    client: &FabricEndpoint,
+    server: &FabricServerOffer,
+    session_id: u64,
+) -> FabricSession {
+    let rpc_fallback =
+        (client.capabilities & server.endpoint.capabilities) & FabricCapabilities::RPC_BLOB;
+    let compatible = client.protocol_version == FABRIC_PROTOCOL_VERSION
+        && server.endpoint.protocol_version == FABRIC_PROTOCOL_VERSION
+        && client.kind == server.endpoint.kind;
+
+    let mut capabilities = if compatible {
+        (client.capabilities & server.endpoint.capabilities) & FabricCapabilities::KNOWN
+    } else {
+        rpc_fallback
+    };
+    let selected_region = if compatible
+        && server.region_size > 0
+        && capabilities.contains(FabricCapabilities::SHARED_REGION)
+    {
+        server
+            .endpoint
+            .supported_region_ids
+            .iter()
+            .copied()
+            .find(|region| client.supported_region_ids.contains(region))
+    } else {
+        None
+    };
+
+    if selected_region.is_none() {
+        capabilities = rpc_fallback;
+    }
+    let trusted_local_path = if selected_region.is_some()
+        && capabilities.contains(FabricCapabilities::TRUSTED_DIRECT_FINAL)
+    {
+        server.trusted_local_path.clone()
+    } else {
+        None
+    };
+    if trusted_local_path.is_none() {
+        capabilities = capabilities
+            & (FabricCapabilities::RPC_BLOB
+                | FabricCapabilities::SHARED_REGION
+                | FabricCapabilities::STAGED_IO);
+    }
+
+    FabricSession {
+        session_id,
+        client_owner: client.owner,
+        server_owner: server.endpoint.owner,
+        protocol_version: if compatible {
+            FABRIC_PROTOCOL_VERSION
+        } else {
+            0
+        },
+        server_epoch: server.server_epoch,
+        kind: server.endpoint.kind,
+        selected_region,
+        capabilities,
+        region_size: if selected_region.is_some() {
+            server.region_size
+        } else {
+            0
+        },
+        trusted_local_path,
+    }
 }
 
 /// One server-side block within a window.
@@ -57,6 +190,73 @@ pub struct FabricRegionId([u8; 16]);
 impl FabricRegionId {
     pub fn from_u128(value: u128) -> Self {
         Self(value.to_be_bytes())
+    }
+
+    pub fn from_bytes(value: [u8; 16]) -> Self {
+        Self(value)
+    }
+
+    pub fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, Error, Eq, PartialEq)]
+#[error("fabric region ID must be 32 hexadecimal digits")]
+pub struct FabricRegionIdParseError;
+
+impl FromStr for FabricRegionId {
+    type Err = FabricRegionIdParseError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let bytes = value.as_bytes();
+        let canonical = bytes.len() == 36;
+        if bytes.len() != 32 && !canonical {
+            return Err(FabricRegionIdParseError);
+        }
+        if canonical && [8, 13, 18, 23].iter().any(|index| bytes[*index] != b'-') {
+            return Err(FabricRegionIdParseError);
+        }
+
+        let mut digits = [0u8; 32];
+        let mut digit_count = 0;
+        for (index, byte) in bytes.iter().copied().enumerate() {
+            if canonical && matches!(index, 8 | 13 | 18 | 23) {
+                continue;
+            }
+            digits[digit_count] = hex_value(byte).ok_or(FabricRegionIdParseError)?;
+            digit_count += 1;
+        }
+        if digit_count != digits.len() {
+            return Err(FabricRegionIdParseError);
+        }
+
+        let mut result = [0u8; 16];
+        for (index, byte) in result.iter_mut().enumerate() {
+            *byte = digits[index * 2] << 4 | digits[index * 2 + 1];
+        }
+        Ok(Self(result))
+    }
+}
+
+impl fmt::Display for FabricRegionId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, byte) in self.0.iter().enumerate() {
+            if matches!(index, 4 | 6 | 8 | 10) {
+                formatter.write_str("-")?;
+            }
+            write!(formatter, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+fn hex_value(value: u8) -> Option<u8> {
+    match value {
+        b'0'..=b'9' => Some(value - b'0'),
+        b'a'..=b'f' => Some(value - b'a' + 10),
+        b'A'..=b'F' => Some(value - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -701,5 +901,173 @@ mod lease_tests {
             FabricLeaseState::Consuming
         );
         assert_eq!(leases.active_leases(), 1);
+    }
+}
+
+#[cfg(test)]
+mod negotiation_tests {
+    use super::*;
+
+    const CLIENT_OWNER: u64 = 17;
+    const SERVER_OWNER: u64 = 29;
+
+    fn region(value: u128) -> FabricRegionId {
+        FabricRegionId::from_u128(value)
+    }
+
+    fn endpoint(
+        owner: u64,
+        regions: Vec<FabricRegionId>,
+        capabilities: FabricCapabilities,
+    ) -> FabricEndpoint {
+        FabricEndpoint {
+            protocol_version: FABRIC_PROTOCOL_VERSION,
+            owner,
+            kind: FabricKind::Cxl,
+            supported_region_ids: regions,
+            capabilities,
+        }
+    }
+
+    fn offer(
+        regions: Vec<FabricRegionId>,
+        capabilities: FabricCapabilities,
+        trusted_local_path: Option<&str>,
+    ) -> FabricServerOffer {
+        FabricServerOffer {
+            endpoint: endpoint(SERVER_OWNER, regions, capabilities),
+            server_epoch: 9,
+            region_size: 128 * 1024 * 1024,
+            trusted_local_path: trusted_local_path.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn negotiates_exact_region_and_capability_intersection() {
+        let first = region(1);
+        let second = region(2);
+        let client = endpoint(
+            CLIENT_OWNER,
+            vec![first, second],
+            FabricCapabilities::RPC_BLOB
+                | FabricCapabilities::SHARED_REGION
+                | FabricCapabilities::STAGED_IO,
+        );
+        let server = offer(
+            vec![second, first],
+            FabricCapabilities::RPC_BLOB
+                | FabricCapabilities::SHARED_REGION
+                | FabricCapabilities::TRUSTED_DIRECT_FINAL,
+            Some("/server/final-pool"),
+        );
+
+        let session = negotiate_fabric(&client, &server, 51);
+
+        assert_eq!(session.session_id, 51);
+        assert_eq!(session.client_owner, CLIENT_OWNER);
+        assert_eq!(session.server_owner, SERVER_OWNER);
+        assert_eq!(session.protocol_version, FABRIC_PROTOCOL_VERSION);
+        assert_eq!(session.selected_region, Some(second));
+        assert_eq!(
+            session.capabilities,
+            FabricCapabilities::RPC_BLOB | FabricCapabilities::SHARED_REGION
+        );
+        assert_eq!(session.region_size, 128 * 1024 * 1024);
+        assert_eq!(session.trusted_local_path, None);
+    }
+
+    #[test]
+    fn protocol_mismatch_falls_back_to_blob_rpc() {
+        let shared = region(3);
+        let mut client = endpoint(
+            CLIENT_OWNER,
+            vec![shared],
+            FabricCapabilities::RPC_BLOB | FabricCapabilities::SHARED_REGION,
+        );
+        client.protocol_version += 1;
+        let server = offer(
+            vec![shared],
+            FabricCapabilities::RPC_BLOB | FabricCapabilities::SHARED_REGION,
+            None,
+        );
+
+        let session = negotiate_fabric(&client, &server, 1);
+
+        assert_eq!(session.protocol_version, 0);
+        assert_eq!(session.selected_region, None);
+        assert_eq!(session.capabilities, FabricCapabilities::RPC_BLOB);
+        assert_eq!(session.region_size, 0);
+    }
+
+    #[test]
+    fn region_mismatch_falls_back_without_server_path() {
+        let client = endpoint(
+            CLIENT_OWNER,
+            vec![region(4)],
+            FabricCapabilities::RPC_BLOB
+                | FabricCapabilities::SHARED_REGION
+                | FabricCapabilities::TRUSTED_DIRECT_FINAL,
+        );
+        let server = offer(
+            vec![region(5)],
+            FabricCapabilities::RPC_BLOB
+                | FabricCapabilities::SHARED_REGION
+                | FabricCapabilities::TRUSTED_DIRECT_FINAL,
+            Some("/server/final-pool"),
+        );
+
+        let session = negotiate_fabric(&client, &server, 2);
+
+        assert_eq!(session.selected_region, None);
+        assert_eq!(session.capabilities, FabricCapabilities::RPC_BLOB);
+        assert_eq!(session.trusted_local_path, None);
+    }
+
+    #[test]
+    fn trusted_local_path_requires_bilateral_opt_in() {
+        let shared = region(6);
+        let all = FabricCapabilities::RPC_BLOB
+            | FabricCapabilities::SHARED_REGION
+            | FabricCapabilities::TRUSTED_DIRECT_FINAL;
+        let server = offer(vec![shared], all, Some("/server/final-pool"));
+
+        let trusted = negotiate_fabric(&endpoint(CLIENT_OWNER, vec![shared], all), &server, 3);
+        assert!(trusted
+            .capabilities
+            .contains(FabricCapabilities::TRUSTED_DIRECT_FINAL));
+        assert_eq!(
+            trusted.trusted_local_path.as_deref(),
+            Some("/server/final-pool")
+        );
+
+        let untrusted = negotiate_fabric(
+            &endpoint(
+                CLIENT_OWNER,
+                vec![shared],
+                FabricCapabilities::RPC_BLOB | FabricCapabilities::SHARED_REGION,
+            ),
+            &server,
+            4,
+        );
+        assert!(!untrusted
+            .capabilities
+            .contains(FabricCapabilities::TRUSTED_DIRECT_FINAL));
+        assert_eq!(untrusted.trusted_local_path, None);
+    }
+
+    #[test]
+    fn canonical_region_id_round_trips() {
+        let text = "00112233-4455-6677-8899-aabbccddeeff";
+        let parsed: FabricRegionId = text.parse().unwrap();
+
+        assert_eq!(parsed.to_string(), text);
+        assert_eq!(
+            parsed,
+            FabricRegionId::from_u128(0x00112233445566778899aabbccddeeff)
+        );
+        assert!("00112233-4455-6677-8899-aabbccddeezz"
+            .parse::<FabricRegionId>()
+            .is_err());
+        assert!("00112233".parse::<FabricRegionId>().is_err());
     }
 }

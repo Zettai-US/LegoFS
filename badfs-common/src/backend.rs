@@ -113,7 +113,8 @@ fn align_up_checked(value: usize, alignment: usize) -> std::io::Result<usize> {
 /// Snapshot of a window's location in a fabric pool. Recorded so a client that
 /// has mapped the same fabric device can talk to it directly.
 pub trait BlockBackend: Send + Sync {
-    /// Optional fabric device path. Returned to clients on `connect_fabric`.
+    /// Optional direct-final device path. It is advertised only after explicit
+    /// trusted-local negotiation and is never a cross-host region identity.
     fn device_path(&self) -> Option<&str> {
         None
     }
