@@ -95,6 +95,11 @@ fn destroy() {
 fn install_backend() {
     unsafe {
         intercept_hook_point = Some(intercept_hook);
+        #[cfg(all(target_arch = "riscv64", feature = "syscall-intercept-backend"))]
+        info!(
+            "using alpha-unito syscall interception backend.(thread_id: {:?})",
+            std::thread::current().id()
+        );
         info!(
             "intercept_hook_point has been set to our hook.(thread_id: {:?})",
             std::thread::current().id()
@@ -278,7 +283,23 @@ extern "C" fn intercept_hook(
 #[cfg(all(target_arch = "riscv64", not(feature = "syscall-intercept-backend")))]
 mod riscv64_preload {
     use super::{dispatch_syscall, DispatchResult};
-    use libc::{c_char, c_int, c_long, c_void, mode_t, off_t, size_t, ssize_t};
+    use libc::{c_char, c_int, c_long, c_uint, c_ulong, c_void, mode_t, off_t, size_t, ssize_t};
+    use once_cell::sync::Lazy;
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+
+    const BADFS_DIR_MAGIC: u64 = 0x4241_4446_5344_4952; // "BADFSDIR"
+
+    struct BadfsDir {
+        magic: u64,
+        fd: c_int,
+        buf: Vec<u8>,
+        pos: usize,
+        len: usize,
+        current: libc::dirent,
+    }
+
+    static BADFS_DIRS: Lazy<Mutex<HashSet<usize>>> = Lazy::new(|| Mutex::new(HashSet::new()));
 
     unsafe fn set_errno(errno: c_long) {
         *libc::__errno_location() = errno as c_int;
@@ -326,6 +347,211 @@ mod riscv64_preload {
     ) -> c_long {
         dispatch_or_errno(num, a0, a1, a2, a3, a4, a5)
             .unwrap_or_else(|| raw_syscall(num, a0, a1, a2, a3, a4, a5))
+    }
+
+    unsafe fn next_opendir(pathname: *const c_char) -> *mut libc::DIR {
+        type Next = unsafe extern "C" fn(*const c_char) -> *mut libc::DIR;
+        let sym = libc::dlsym(libc::RTLD_NEXT, b"opendir\0".as_ptr() as *const c_char);
+        if sym.is_null() {
+            set_errno(libc::ENOSYS as c_long);
+            return std::ptr::null_mut();
+        }
+        let func: Next = std::mem::transmute(sym);
+        func(pathname)
+    }
+
+    unsafe fn next_readdir(dirp: *mut libc::DIR) -> *mut libc::dirent {
+        type Next = unsafe extern "C" fn(*mut libc::DIR) -> *mut libc::dirent;
+        let sym = libc::dlsym(libc::RTLD_NEXT, b"readdir\0".as_ptr() as *const c_char);
+        if sym.is_null() {
+            set_errno(libc::ENOSYS as c_long);
+            return std::ptr::null_mut();
+        }
+        let func: Next = std::mem::transmute(sym);
+        func(dirp)
+    }
+
+    unsafe fn next_closedir(dirp: *mut libc::DIR) -> c_int {
+        type Next = unsafe extern "C" fn(*mut libc::DIR) -> c_int;
+        let sym = libc::dlsym(libc::RTLD_NEXT, b"closedir\0".as_ptr() as *const c_char);
+        if sym.is_null() {
+            set_errno(libc::ENOSYS as c_long);
+            return -1;
+        }
+        let func: Next = std::mem::transmute(sym);
+        func(dirp)
+    }
+
+    unsafe fn next_dirfd(dirp: *mut libc::DIR) -> c_int {
+        type Next = unsafe extern "C" fn(*mut libc::DIR) -> c_int;
+        let sym = libc::dlsym(libc::RTLD_NEXT, b"dirfd\0".as_ptr() as *const c_char);
+        if sym.is_null() {
+            set_errno(libc::ENOSYS as c_long);
+            return -1;
+        }
+        let func: Next = std::mem::transmute(sym);
+        func(dirp)
+    }
+
+    unsafe fn next_statvfs(pathname: *const c_char, statbuf: *mut libc::statvfs) -> c_int {
+        type Next = unsafe extern "C" fn(*const c_char, *mut libc::statvfs) -> c_int;
+        let sym = libc::dlsym(libc::RTLD_NEXT, b"statvfs\0".as_ptr() as *const c_char);
+        if sym.is_null() {
+            set_errno(libc::ENOSYS as c_long);
+            return -1;
+        }
+        let func: Next = std::mem::transmute(sym);
+        func(pathname, statbuf)
+    }
+
+    unsafe fn next_statvfs64(pathname: *const c_char, statbuf: *mut libc::statvfs64) -> c_int {
+        type Next = unsafe extern "C" fn(*const c_char, *mut libc::statvfs64) -> c_int;
+        let sym = libc::dlsym(libc::RTLD_NEXT, b"statvfs64\0".as_ptr() as *const c_char);
+        if sym.is_null() {
+            set_errno(libc::ENOSYS as c_long);
+            return -1;
+        }
+        let func: Next = std::mem::transmute(sym);
+        func(pathname, statbuf)
+    }
+
+    unsafe fn next_fstatvfs(fd: c_int, statbuf: *mut libc::statvfs) -> c_int {
+        type Next = unsafe extern "C" fn(c_int, *mut libc::statvfs) -> c_int;
+        let sym = libc::dlsym(libc::RTLD_NEXT, b"fstatvfs\0".as_ptr() as *const c_char);
+        if sym.is_null() {
+            set_errno(libc::ENOSYS as c_long);
+            return -1;
+        }
+        let func: Next = std::mem::transmute(sym);
+        func(fd, statbuf)
+    }
+
+    unsafe fn next_fstatvfs64(fd: c_int, statbuf: *mut libc::statvfs64) -> c_int {
+        type Next = unsafe extern "C" fn(c_int, *mut libc::statvfs64) -> c_int;
+        let sym = libc::dlsym(libc::RTLD_NEXT, b"fstatvfs64\0".as_ptr() as *const c_char);
+        if sym.is_null() {
+            set_errno(libc::ENOSYS as c_long);
+            return -1;
+        }
+        let func: Next = std::mem::transmute(sym);
+        func(fd, statbuf)
+    }
+
+    fn as_statfs64(source: &libc::statfs) -> libc::statfs64 {
+        let mut target = unsafe { std::mem::zeroed::<libc::statfs64>() };
+        target.f_type = source.f_type;
+        target.f_bsize = source.f_bsize;
+        target.f_blocks = source.f_blocks as _;
+        target.f_bfree = source.f_bfree as _;
+        target.f_bavail = source.f_bavail as _;
+        target.f_files = source.f_files as _;
+        target.f_ffree = source.f_ffree as _;
+        target.f_fsid = source.f_fsid;
+        target.f_namelen = source.f_namelen;
+        target.f_frsize = source.f_frsize;
+        target.f_flags = source.f_flags;
+        target.f_spare = source.f_spare;
+        target
+    }
+
+    fn as_statvfs(source: &libc::statfs) -> libc::statvfs {
+        let mut target = unsafe { std::mem::zeroed::<libc::statvfs>() };
+        target.f_bsize = source.f_bsize as c_ulong;
+        target.f_frsize = if source.f_frsize > 0 {
+            source.f_frsize as c_ulong
+        } else {
+            source.f_bsize as c_ulong
+        };
+        target.f_blocks = source.f_blocks as _;
+        target.f_bfree = source.f_bfree as _;
+        target.f_bavail = source.f_bavail as _;
+        target.f_files = source.f_files as _;
+        target.f_ffree = source.f_ffree as _;
+        target.f_favail = source.f_ffree as _;
+        target.f_flag = source.f_flags as c_ulong;
+        target.f_namemax = source.f_namelen as c_ulong;
+        target
+    }
+
+    fn as_statvfs64(source: &libc::statfs) -> libc::statvfs64 {
+        let mut target = unsafe { std::mem::zeroed::<libc::statvfs64>() };
+        target.f_bsize = source.f_bsize as c_ulong;
+        target.f_frsize = if source.f_frsize > 0 {
+            source.f_frsize as c_ulong
+        } else {
+            source.f_bsize as c_ulong
+        };
+        target.f_blocks = source.f_blocks as _;
+        target.f_bfree = source.f_bfree as _;
+        target.f_bavail = source.f_bavail as _;
+        target.f_files = source.f_files as _;
+        target.f_ffree = source.f_ffree as _;
+        target.f_favail = source.f_ffree as _;
+        target.f_flag = source.f_flags as c_ulong;
+        target.f_namemax = source.f_namelen as c_ulong;
+        target
+    }
+
+    fn is_badfs_dir(dirp: *mut libc::DIR) -> bool {
+        !dirp.is_null()
+            && BADFS_DIRS
+                .lock()
+                .map(|dirs| dirs.contains(&(dirp as usize)))
+                .unwrap_or(false)
+    }
+
+    unsafe fn decode_linux_dirent64(dir: &mut BadfsDir) -> Option<*mut libc::dirent> {
+        loop {
+            if dir.pos >= dir.len {
+                let n = dispatch_or_errno(
+                    libc::SYS_getdents64,
+                    dir.fd as c_long,
+                    dir.buf.as_mut_ptr() as c_long,
+                    dir.buf.len() as c_long,
+                    0,
+                    0,
+                    0,
+                )?;
+                if n < 0 {
+                    return None;
+                }
+                if n == 0 {
+                    return None;
+                }
+                dir.pos = 0;
+                dir.len = n as usize;
+            }
+
+            if dir.len.saturating_sub(dir.pos) < 19 {
+                return None;
+            }
+            let base = dir.buf.as_ptr().add(dir.pos);
+            let ino = std::ptr::read_unaligned(base as *const u64);
+            let off = std::ptr::read_unaligned(base.add(8) as *const i64);
+            let reclen = std::ptr::read_unaligned(base.add(16) as *const u16) as usize;
+            if reclen < 19 || dir.pos + reclen > dir.len {
+                return None;
+            }
+            let dtype = *base.add(18);
+            let name_src = base.add(19);
+            let name_room = reclen - 19;
+            let name_len = (0..name_room)
+                .find(|i| *name_src.add(*i) == 0)
+                .unwrap_or(name_room)
+                .min(dir.current.d_name.len().saturating_sub(1));
+
+            dir.current = std::mem::zeroed();
+            dir.current.d_ino = ino as _;
+            dir.current.d_off = off as _;
+            dir.current.d_reclen = reclen as _;
+            dir.current.d_type = dtype as _;
+            for i in 0..name_len {
+                dir.current.d_name[i] = *name_src.add(i) as c_char;
+            }
+
+            dir.pos += reclen;
+            return Some(&mut dir.current as *mut libc::dirent);
+        }
     }
 
     #[no_mangle]
@@ -443,6 +669,16 @@ mod riscv64_preload {
     }
 
     #[no_mangle]
+    pub unsafe extern "C" fn fsync(fd: c_int) -> c_int {
+        dispatch_or_raw(libc::SYS_fsync, fd as c_long, 0, 0, 0, 0, 0) as c_int
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn fdatasync(fd: c_int) -> c_int {
+        dispatch_or_raw(libc::SYS_fdatasync, fd as c_long, 0, 0, 0, 0, 0) as c_int
+    }
+
+    #[no_mangle]
     pub unsafe extern "C" fn lseek(fd: c_int, offset: off_t, whence: c_int) -> off_t {
         dispatch_or_raw(
             libc::SYS_lseek,
@@ -458,6 +694,197 @@ mod riscv64_preload {
     #[no_mangle]
     pub unsafe extern "C" fn lseek64(fd: c_int, offset: off_t, whence: c_int) -> off_t {
         lseek(fd, offset, whence)
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn statfs(pathname: *const c_char, statbuf: *mut libc::statfs) -> c_int {
+        if statbuf.is_null() {
+            set_errno(libc::EFAULT as c_long);
+            return -1;
+        }
+        dispatch_or_raw(
+            libc::SYS_statfs,
+            pathname as c_long,
+            statbuf as c_long,
+            0,
+            0,
+            0,
+            0,
+        ) as c_int
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn statfs64(
+        pathname: *const c_char,
+        statbuf: *mut libc::statfs64,
+    ) -> c_int {
+        if statbuf.is_null() {
+            set_errno(libc::EFAULT as c_long);
+            return -1;
+        }
+        let mut source = std::mem::zeroed::<libc::statfs>();
+        let rc = statfs(pathname, &mut source);
+        if rc == 0 {
+            std::ptr::write(statbuf, as_statfs64(&source));
+        }
+        rc
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn fstatfs(fd: c_int, statbuf: *mut libc::statfs) -> c_int {
+        if statbuf.is_null() {
+            set_errno(libc::EFAULT as c_long);
+            return -1;
+        }
+        dispatch_or_raw(
+            libc::SYS_fstatfs,
+            fd as c_long,
+            statbuf as c_long,
+            0,
+            0,
+            0,
+            0,
+        ) as c_int
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn fstatfs64(fd: c_int, statbuf: *mut libc::statfs64) -> c_int {
+        if statbuf.is_null() {
+            set_errno(libc::EFAULT as c_long);
+            return -1;
+        }
+        let mut source = std::mem::zeroed::<libc::statfs>();
+        let rc = fstatfs(fd, &mut source);
+        if rc == 0 {
+            std::ptr::write(statbuf, as_statfs64(&source));
+        }
+        rc
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn statvfs(
+        pathname: *const c_char,
+        statbuf: *mut libc::statvfs,
+    ) -> c_int {
+        if statbuf.is_null() {
+            set_errno(libc::EFAULT as c_long);
+            return -1;
+        }
+        let mut source = std::mem::zeroed::<libc::statfs>();
+        match dispatch_syscall(
+            libc::SYS_statfs,
+            pathname as c_long,
+            &mut source as *mut libc::statfs as c_long,
+            0,
+            0,
+            0,
+            0,
+        ) {
+            DispatchResult::Handled(result) => {
+                if result == 0 {
+                    std::ptr::write(statbuf, as_statvfs(&source));
+                }
+                result as c_int
+            }
+            DispatchResult::Forward => next_statvfs(pathname, statbuf),
+            DispatchResult::Errno(errno) => {
+                set_errno(errno);
+                -1
+            }
+        }
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn statvfs64(
+        pathname: *const c_char,
+        statbuf: *mut libc::statvfs64,
+    ) -> c_int {
+        if statbuf.is_null() {
+            set_errno(libc::EFAULT as c_long);
+            return -1;
+        }
+        let mut source = std::mem::zeroed::<libc::statfs>();
+        match dispatch_syscall(
+            libc::SYS_statfs,
+            pathname as c_long,
+            &mut source as *mut libc::statfs as c_long,
+            0,
+            0,
+            0,
+            0,
+        ) {
+            DispatchResult::Handled(result) => {
+                if result == 0 {
+                    std::ptr::write(statbuf, as_statvfs64(&source));
+                }
+                result as c_int
+            }
+            DispatchResult::Forward => next_statvfs64(pathname, statbuf),
+            DispatchResult::Errno(errno) => {
+                set_errno(errno);
+                -1
+            }
+        }
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn fstatvfs(fd: c_int, statbuf: *mut libc::statvfs) -> c_int {
+        if statbuf.is_null() {
+            set_errno(libc::EFAULT as c_long);
+            return -1;
+        }
+        let mut source = std::mem::zeroed::<libc::statfs>();
+        match dispatch_syscall(
+            libc::SYS_fstatfs,
+            fd as c_long,
+            &mut source as *mut libc::statfs as c_long,
+            0,
+            0,
+            0,
+            0,
+        ) {
+            DispatchResult::Handled(result) => {
+                if result == 0 {
+                    std::ptr::write(statbuf, as_statvfs(&source));
+                }
+                result as c_int
+            }
+            DispatchResult::Forward => next_fstatvfs(fd, statbuf),
+            DispatchResult::Errno(errno) => {
+                set_errno(errno);
+                -1
+            }
+        }
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn fstatvfs64(fd: c_int, statbuf: *mut libc::statvfs64) -> c_int {
+        if statbuf.is_null() {
+            set_errno(libc::EFAULT as c_long);
+            return -1;
+        }
+        let mut source = std::mem::zeroed::<libc::statfs>();
+        match dispatch_syscall(
+            libc::SYS_fstatfs,
+            fd as c_long,
+            &mut source as *mut libc::statfs as c_long,
+            0,
+            0,
+            0,
+            0,
+        ) {
+            DispatchResult::Handled(result) => {
+                if result == 0 {
+                    std::ptr::write(statbuf, as_statvfs64(&source));
+                }
+                result as c_int
+            }
+            DispatchResult::Forward => next_fstatvfs64(fd, statbuf),
+            DispatchResult::Errno(errno) => {
+                set_errno(errno);
+                -1
+            }
+        }
     }
 
     #[no_mangle]
@@ -680,5 +1107,103 @@ mod riscv64_preload {
             0,
             0,
         ) as c_int
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn statx(
+        dirfd: c_int,
+        pathname: *const c_char,
+        flags: c_int,
+        mask: c_uint,
+        statxbuf: *mut libc::statx,
+    ) -> c_int {
+        dispatch_or_raw(
+            libc::SYS_statx,
+            dirfd as c_long,
+            pathname as c_long,
+            flags as c_long,
+            mask as c_long,
+            statxbuf as c_long,
+            0,
+        ) as c_int
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn opendir(pathname: *const c_char) -> *mut libc::DIR {
+        match dispatch_syscall(
+            libc::SYS_openat,
+            libc::AT_FDCWD as c_long,
+            pathname as c_long,
+            (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) as c_long,
+            0,
+            0,
+            0,
+        ) {
+            DispatchResult::Handled(fd) => {
+                let dir = Box::new(BadfsDir {
+                    magic: BADFS_DIR_MAGIC,
+                    fd: fd as c_int,
+                    buf: vec![0u8; 8192],
+                    pos: 0,
+                    len: 0,
+                    current: std::mem::zeroed(),
+                });
+                let ptr = Box::into_raw(dir) as *mut libc::DIR;
+                if let Ok(mut dirs) = BADFS_DIRS.lock() {
+                    dirs.insert(ptr as usize);
+                }
+                ptr
+            }
+            DispatchResult::Forward => next_opendir(pathname),
+            DispatchResult::Errno(errno) => {
+                set_errno(errno);
+                std::ptr::null_mut()
+            }
+        }
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn readdir(dirp: *mut libc::DIR) -> *mut libc::dirent {
+        if !is_badfs_dir(dirp) {
+            return next_readdir(dirp);
+        }
+        let dir = &mut *(dirp as *mut BadfsDir);
+        if dir.magic != BADFS_DIR_MAGIC {
+            set_errno(libc::EBADF as c_long);
+            return std::ptr::null_mut();
+        }
+        decode_linux_dirent64(dir).unwrap_or(std::ptr::null_mut())
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn readdir64(dirp: *mut libc::DIR) -> *mut libc::dirent64 {
+        readdir(dirp) as *mut libc::dirent64
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn closedir(dirp: *mut libc::DIR) -> c_int {
+        if !is_badfs_dir(dirp) {
+            return next_closedir(dirp);
+        }
+        if let Ok(mut dirs) = BADFS_DIRS.lock() {
+            dirs.remove(&(dirp as usize));
+        }
+        let dir = Box::from_raw(dirp as *mut BadfsDir);
+        let rc = dispatch_or_raw(libc::SYS_close, dir.fd as c_long, 0, 0, 0, 0, 0);
+        drop(dir);
+        rc as c_int
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn dirfd(dirp: *mut libc::DIR) -> c_int {
+        if !is_badfs_dir(dirp) {
+            return next_dirfd(dirp);
+        }
+        let dir = &mut *(dirp as *mut BadfsDir);
+        if dir.magic != BADFS_DIR_MAGIC {
+            set_errno(libc::EBADF as c_long);
+            return -1;
+        }
+        dir.fd
     }
 }

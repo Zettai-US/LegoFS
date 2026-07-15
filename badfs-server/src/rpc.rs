@@ -496,8 +496,8 @@ impl BadfsService for BadfsServer {
     ) -> RPCResult<()> {
         trace!("truncate {} {}", path, new_size);
         self.data.check(&path, &cred, libc::W_OK as u32)?;
+        self.data.data_storage.truncate(&path, new_size)?;
         self.data.metadata_storage.truncate_logged(&path, new_size);
-        self.data.data_storage.truncate(&path, new_size);
         self.data.bump_and_maybe_snapshot();
         Ok(())
     }
@@ -520,12 +520,19 @@ impl BadfsService for BadfsServer {
     }
 
     async fn statfs(self, _: Context) -> StatFs {
-        let capacity = self.data.backend.device_size().max(1u64 << 40);
+        let reported_capacity = self.data.backend.data_capacity_bytes();
+        let capacity = if reported_capacity == 0 {
+            1u64 << 40
+        } else {
+            reported_capacity
+        };
+        let allocated = self.data.backend.allocated_bytes().min(capacity);
         let blocks = capacity / 4096;
+        let free_blocks = (capacity - allocated) / 4096;
         StatFs {
             blocks,
-            bfree: blocks,
-            bavail: blocks,
+            bfree: free_blocks,
+            bavail: free_blocks,
             files: 0,
             ffree: u64::MAX,
             block_size: 4096,
@@ -563,7 +570,7 @@ impl BadfsService for BadfsServer {
         if self.data.metadata_storage.read(&path).is_some() {
             self.data.check(&path, &cred, libc::W_OK as u32)?;
         }
-        Ok(self.data.data_storage.write_access(&path, offset, length))
+        self.data.data_storage.write_access(&path, offset, length)
     }
 
     async fn read_fabric_block(

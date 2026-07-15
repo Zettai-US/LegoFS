@@ -44,6 +44,8 @@ readonly SOURCE_COPY=${SYSINT_SOURCE_COPY:-$BUILD_ROOT/source}
 readonly BUILD_DIR=${SYSINT_BUILD_DIR:-$BUILD_ROOT/build}
 readonly MANIFEST=$BUILD_ROOT/manifest.txt
 SYSINT_JOBS=${SYSINT_JOBS:-2}
+SOURCE_KIND=
+SOURCE_REAL=
 
 fail() {
     printf 'syscall_intercept_build=FAIL reason=%s\n' "$*" >&2
@@ -57,18 +59,20 @@ manifest_value() {
 }
 
 validate_source() {
-    local actual_repository actual_commit manifest source_git_root source_real
-    source_real=$(cd "$SOURCE_ROOT" && pwd -P)
-    source_git_root=$(git -c "safe.directory=$source_real" -C "$source_real" \
+    local actual_repository actual_commit manifest source_git_root
+    SOURCE_REAL=$(cd "$SOURCE_ROOT" && pwd -P)
+    source_git_root=$(git -c "safe.directory=$SOURCE_REAL" -C "$SOURCE_REAL" \
         rev-parse --show-toplevel 2>/dev/null || true)
-    if [[ -n "$source_git_root" && "$source_git_root" == "$source_real" ]]; then
-        actual_repository=$(git -c "safe.directory=$source_real" -C "$source_real" \
+    if [[ -n "$source_git_root" && "$source_git_root" == "$SOURCE_REAL" ]]; then
+        SOURCE_KIND=git
+        actual_repository=$(git -c "safe.directory=$SOURCE_REAL" -C "$SOURCE_REAL" \
             remote get-url origin 2>/dev/null) ||
             fail "source has no origin remote: $SOURCE_ROOT"
-        actual_commit=$(git -c "safe.directory=$source_real" -C "$source_real" \
+        actual_commit=$(git -c "safe.directory=$SOURCE_REAL" -C "$SOURCE_REAL" \
             rev-parse HEAD)
     else
-        manifest=$SOURCE_ROOT/.badfs-source-manifest
+        SOURCE_KIND=manifest
+        manifest=$SOURCE_REAL/.badfs-source-manifest
         [[ -f "$manifest" ]] ||
             fail "source needs .git or .badfs-source-manifest: $SOURCE_ROOT"
         actual_repository=$(manifest_value SYSINT_REPOSITORY "$manifest") ||
@@ -91,7 +95,13 @@ prepare_source() {
     mkdir -p "$BUILD_ROOT"
     rm -rf -- "$SOURCE_COPY"
     mkdir -p "$SOURCE_COPY"
-    rsync -a --exclude .git "$SOURCE_ROOT/" "$SOURCE_COPY/"
+    if [[ "$SOURCE_KIND" == git ]]; then
+        git -c "safe.directory=$SOURCE_REAL" -C "$SOURCE_REAL" \
+            archive --format=tar "$SYSINT_COMMIT" | tar -xf - -C "$SOURCE_COPY" ||
+            fail "could not export pinned source commit"
+    else
+        rsync -a --exclude .git "$SOURCE_REAL/" "$SOURCE_COPY/"
+    fi
 
     local patch_file
     for patch_file in "$PATCH_DIR"/*.patch; do

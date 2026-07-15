@@ -3,6 +3,7 @@ pub mod cred;
 pub mod data;
 pub mod distributor;
 pub mod error;
+pub mod extent_allocator;
 pub mod fabric;
 pub mod fd_table;
 pub mod file;

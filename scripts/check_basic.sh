@@ -1,0 +1,385 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+usage() {
+    cat <<'EOF'
+Usage: check_basic.sh [--help]
+
+Run a minimal single-server LegoFS check with sequential fsync and fdatasync.
+The fixed run directory and all generated data are removed on exit.
+EOF
+}
+
+case "${1:-}" in
+    "") ;;
+    -h|--help)
+        usage
+        exit 0
+        ;;
+    *)
+        usage >&2
+        exit 64
+        ;;
+esac
+
+export PATH=/home/ubuntu/.cargo/bin:$PATH
+export RUSTUP_HOME=/home/ubuntu/.rustup
+export CARGO_HOME=/mnt/probe_nvme0n1p4/cxl/cargo-home
+export TMPDIR=/mnt/probe_nvme0n1p4/cxl/tmp
+export CARGO_TARGET_DIR=/mnt/probe_nvme0n1p4/cxl/build/legofs-riscv64
+
+readonly REPO=/mnt/probe_nvme0n1p4/cxl/ref-repo/LegoFS
+readonly RUN_ROOT=/mnt/probe_nvme0n1p4/cxl/.worktmp/legofs-basic-check
+readonly LOCK_DIR=${RUN_ROOT}.lock
+readonly SERVER_ADDR=127.0.0.1:3345
+readonly SERVER_BIN=$CARGO_TARGET_DIR/release/badfs-server
+readonly INTERCEPT_SO=$CARGO_TARGET_DIR/release/libbadfs_intercept.so
+readonly CLIENT_SRC=$RUN_ROOT/fsync_check.c
+readonly CLIENT_BIN=$RUN_ROOT/fsync_check
+readonly SERVER_LOG=$RUN_ROOT/server.log
+readonly POOL_FILE=$RUN_ROOT/pool0.bin
+readonly BASE_PATH=$RUN_ROOT/badfs
+readonly DATA_DIR=$RUN_ROOT/server-0
+readonly RELEASE_DIR=$CARGO_TARGET_DIR/release
+readonly WINDOW_BLOCKS=1
+readonly MAX_WINDOWS=32
+readonly DESCRIPTOR_COUNT=$((WINDOW_BLOCKS * MAX_WINDOWS * 256))
+readonly HEADER_BYTES=$(( ((4096 + DESCRIPTOR_COUNT * 32 + 4095) / 4096) * 4096 ))
+readonly POOL_SIZE=$((HEADER_BYTES + WINDOW_BLOCKS * MAX_WINDOWS * 1024 * 1024))
+
+SERVER_PID=
+LOCK_HELD=0
+RUN_ROOT_OWNED=0
+
+fail() {
+    printf 'check_basic=FAIL reason=%s\n' "$*" >&2
+    if [[ -s "$SERVER_LOG" ]]; then
+        tail -n 40 "$SERVER_LOG" >&2
+    fi
+    exit 1
+}
+
+stop_server() {
+    if [[ -n "$SERVER_PID" ]]; then
+        kill "$SERVER_PID" >/dev/null 2>&1 || true
+        wait "$SERVER_PID" >/dev/null 2>&1 || true
+        SERVER_PID=
+    fi
+}
+
+cleanup() {
+    local rc=$?
+    trap - EXIT
+    set +e
+    stop_server
+    if (( RUN_ROOT_OWNED )); then
+        rm -rf -- "$RUN_ROOT"
+    fi
+    if (( LOCK_HELD )); then
+        rmdir "$LOCK_DIR" >/dev/null 2>&1 || true
+    fi
+    exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+[[ "$(uname -m)" == riscv64 ]] || fail "expected riscv64, got $(uname -m)"
+[[ -x "$SERVER_BIN" ]] || fail "missing server: $SERVER_BIN"
+[[ -f "$INTERCEPT_SO" ]] || fail "missing preload library: $INTERCEPT_SO"
+command -v cc >/dev/null || fail "C compiler is not available"
+command -v fallocate >/dev/null || fail "fallocate is not available"
+command -v od >/dev/null || fail "od is not available"
+command -v readelf >/dev/null || fail "readelf is not available"
+
+CLIENT_LOADER_ENV=()
+INTERCEPT_BACKEND=libc
+if readelf -d "$INTERCEPT_SO" | grep -q 'libsyscall_intercept.so.0'; then
+    INTERCEPT_BACKEND=syscall
+    [[ -e "$RELEASE_DIR/libsyscall_intercept.so.0" ]] ||
+        fail "missing syscall-intercept loader name"
+    [[ -f "$RELEASE_DIR/libsyscall_intercept.so.0.1.0" ]] ||
+        fail "missing syscall-intercept companion library"
+    CLIENT_LOADER_ENV+=("LD_LIBRARY_PATH=$RELEASE_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}")
+fi
+
+if pgrep -af 'badfs-server|io500|mpirun|orted|prted' >/dev/null; then
+    fail "LegoFS or benchmark process is already running"
+fi
+if command -v ss >/dev/null && ss -H -ltn 2>/dev/null | awk '{print $4}' | grep -Eq ':3345$'; then
+    fail "service port is already in use: $SERVER_ADDR"
+fi
+
+mkdir "$LOCK_DIR" 2>/dev/null || fail "another basic check may be running: $LOCK_DIR"
+LOCK_HELD=1
+RUN_ROOT_OWNED=1
+rm -rf -- "$RUN_ROOT"
+mkdir -p "$RUN_ROOT" "$BASE_PATH" "$DATA_DIR"
+
+cat >"$CLIENT_SRC" <<'EOF'
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/statfs.h>
+#include <sys/statvfs.h>
+#include <unistd.h>
+
+#define EXPECTED_BLOCK_SIZE 4096ULL
+#define EXPECTED_BLOCKS 8192ULL
+#define EXPECTED_NAME_MAX 255ULL
+#define SMALL_FILE_COUNT 256
+#define SMALL_FILE_SIZE 3901
+
+static int run_sync(const char *mode, const char *path) {
+    static const char payload[] = "legofs-basic-check\n";
+    int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    if (fd < 0) {
+        perror("open");
+        return 2;
+    }
+    ssize_t written = write(fd, payload, sizeof(payload) - 1);
+    if (written != (ssize_t)(sizeof(payload) - 1)) {
+        perror("write");
+        close(fd);
+        return 3;
+    }
+    errno = 0;
+    int sync_rc = strcmp(mode, "fdatasync") == 0 ? fdatasync(fd) : fsync(fd);
+    int sync_errno = errno;
+    errno = 0;
+    int close_rc = close(fd);
+    int close_errno = errno;
+    printf("mode=%s sync_rc=%d sync_errno=%d close_rc=%d close_errno=%d\n",
+           mode, sync_rc, sync_errno, close_rc, close_errno);
+    return sync_rc == 0 && close_rc == 0 ? 0 : 1;
+}
+
+static int report_capacity(const char *api, int rc, int error,
+                           unsigned long long block_size,
+                           unsigned long long blocks,
+                           unsigned long long name_max) {
+    printf("api=%s rc=%d errno=%d bsize=%llu blocks=%llu namemax=%llu\n",
+           api, rc, error, block_size, blocks, name_max);
+    return rc == 0 && block_size == EXPECTED_BLOCK_SIZE &&
+                   blocks == EXPECTED_BLOCKS && name_max == EXPECTED_NAME_MAX
+               ? 0
+               : 1;
+}
+
+static int run_capacity(const char *base_path) {
+    int failed = 0;
+    char file_path[4096];
+    int length = snprintf(file_path, sizeof(file_path), "%s/statfs.bin", base_path);
+    if (length < 0 || (size_t)length >= sizeof(file_path)) {
+        fprintf(stderr, "statfs path is too long\n");
+        return 2;
+    }
+
+    int fd = open(file_path, O_CREAT | O_TRUNC | O_RDWR, 0644);
+    if (fd < 0) {
+        perror("open statfs file");
+        return 3;
+    }
+
+    struct statfs s = {0};
+    errno = 0;
+    int rc = statfs(base_path, &s);
+    failed |= report_capacity("statfs", rc, errno, s.f_bsize, s.f_blocks, s.f_namelen);
+
+    struct statfs64 s64 = {0};
+    errno = 0;
+    rc = statfs64(base_path, &s64);
+    failed |= report_capacity("statfs64", rc, errno, s64.f_bsize, s64.f_blocks, s64.f_namelen);
+
+    struct statvfs v = {0};
+    errno = 0;
+    rc = statvfs(base_path, &v);
+    failed |= report_capacity("statvfs", rc, errno, v.f_bsize, v.f_blocks, v.f_namemax);
+
+    struct statvfs64 v64 = {0};
+    errno = 0;
+    rc = statvfs64(base_path, &v64);
+    failed |= report_capacity("statvfs64", rc, errno, v64.f_bsize, v64.f_blocks, v64.f_namemax);
+
+    memset(&s, 0, sizeof(s));
+    errno = 0;
+    rc = fstatfs(fd, &s);
+    failed |= report_capacity("fstatfs", rc, errno, s.f_bsize, s.f_blocks, s.f_namelen);
+
+    memset(&s64, 0, sizeof(s64));
+    errno = 0;
+    rc = fstatfs64(fd, &s64);
+    failed |= report_capacity("fstatfs64", rc, errno, s64.f_bsize, s64.f_blocks, s64.f_namelen);
+
+    memset(&v, 0, sizeof(v));
+    errno = 0;
+    rc = fstatvfs(fd, &v);
+    failed |= report_capacity("fstatvfs", rc, errno, v.f_bsize, v.f_blocks, v.f_namemax);
+
+    memset(&v64, 0, sizeof(v64));
+    errno = 0;
+    rc = fstatvfs64(fd, &v64);
+    failed |= report_capacity("fstatvfs64", rc, errno, v64.f_bsize, v64.f_blocks, v64.f_namemax);
+
+    if (close(fd) != 0) {
+        perror("close statfs file");
+        failed = 1;
+    }
+    if (failed) {
+        printf("statfs_check=FAIL\n");
+        return 1;
+    }
+    printf("statfs_check=PASS\n");
+    return 0;
+}
+
+static int run_small_files(const char *base_path, int remove_only) {
+    char path[4096];
+    char payload[SMALL_FILE_SIZE];
+    memset(payload, 'x', sizeof(payload));
+
+    for (int index = 0; index < SMALL_FILE_COUNT; ++index) {
+        int length = snprintf(path, sizeof(path), "%s/small-%03d.bin", base_path, index);
+        if (length < 0 || (size_t)length >= sizeof(path)) {
+            fprintf(stderr, "small-file path is too long\n");
+            return 2;
+        }
+        if (remove_only) {
+            if (unlink(path) != 0) {
+                perror("unlink small file");
+                return 3;
+            }
+            continue;
+        }
+        int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+        if (fd < 0) {
+            perror("open small file");
+            return 4;
+        }
+        ssize_t written = write(fd, payload, sizeof(payload));
+        if (written != (ssize_t)sizeof(payload)) {
+            perror("write small file");
+            close(fd);
+            return 5;
+        }
+        if (close(fd) != 0) {
+            perror("close small file");
+            return 6;
+        }
+    }
+    printf("small_files=%s count=%d bytes_per_file=%d\n",
+           remove_only ? "deleted" : "created", SMALL_FILE_COUNT, SMALL_FILE_SIZE);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 3) {
+        fprintf(stderr, "usage: %s fsync|fdatasync|statfs|smallfiles|smallfiles-delete PATH\n", argv[0]);
+        return 64;
+    }
+    if (strcmp(argv[1], "statfs") == 0) {
+        return run_capacity(argv[2]);
+    }
+    if (strcmp(argv[1], "smallfiles") == 0) {
+        return run_small_files(argv[2], 0);
+    }
+    if (strcmp(argv[1], "smallfiles-delete") == 0) {
+        return run_small_files(argv[2], 1);
+    }
+    if (strcmp(argv[1], "fsync") != 0 && strcmp(argv[1], "fdatasync") != 0) {
+        fprintf(stderr, "usage: %s fsync|fdatasync|statfs|smallfiles|smallfiles-delete PATH\n", argv[0]);
+        return 64;
+    }
+    return run_sync(argv[1], argv[2]);
+}
+EOF
+
+cc -O2 -Wall -Wextra "$CLIENT_SRC" -o "$CLIENT_BIN"
+fallocate -l "$POOL_SIZE" "$POOL_FILE"
+
+BADFS_BACKEND=cxl \
+BADFS_CXL_DEVICE="$POOL_FILE" \
+BADFS_CXL_POOL_SIZE="$POOL_SIZE" \
+BADFS_CXL_WINDOW_BLOCKS="$WINDOW_BLOCKS" \
+BADFS_CXL_MAX_WINDOWS="$MAX_WINDOWS" \
+BADFS_DATA_DIR="$DATA_DIR" \
+BADFS_WAL=0 \
+BADFS_SNAPSHOT_EVERY=1000000000 \
+BADFS_SNAPSHOT_INTERVAL_SECS=0 \
+BADFS_SERVER_ADDR="$SERVER_ADDR" \
+RUST_LOG=warn,tarpc=error \
+"$SERVER_BIN" >"$SERVER_LOG" 2>&1 &
+SERVER_PID=$!
+
+ready=0
+for _ in $(seq 1 50); do
+    if ! kill -0 "$SERVER_PID" >/dev/null 2>&1; then
+        fail "server exited before becoming ready"
+    fi
+    if timeout 1 bash -c "cat < /dev/null > /dev/tcp/${SERVER_ADDR%:*}/${SERVER_ADDR##*:}" 2>/dev/null; then
+        ready=1
+        break
+    fi
+    sleep 0.1
+done
+(( ready )) || fail "server did not listen on $SERVER_ADDR"
+
+run_client() {
+    local mode=$1
+    local path=$BASE_PATH/$mode.bin
+    if [[ "$mode" == statfs ]]; then
+        path=$BASE_PATH
+    elif [[ "$mode" == smallfiles || "$mode" == smallfiles-delete ]]; then
+        path=$BASE_PATH
+    fi
+    sudo env \
+        "${CLIENT_LOADER_ENV[@]}" \
+        BADFS_SERVERS="$SERVER_ADDR" \
+        BADFS_BASE_PATH="$BASE_PATH" \
+        RUST_LOG=warn,tarpc::client=error \
+        LD_PRELOAD="$INTERCEPT_SO" \
+        "$CLIENT_BIN" "$mode" "$path"
+}
+
+printf 'server=%s\n' "$SERVER_ADDR"
+printf 'intercept_backend=%s\n' "$INTERCEPT_BACKEND"
+printf 'run_root=%s\n' "$RUN_ROOT"
+printf 'pool_bytes=%s\n' "$POOL_SIZE"
+run_client fsync || fail "fsync client failed"
+run_client fdatasync || fail "fdatasync client failed"
+run_client statfs || fail "statfs/statvfs validation failed"
+
+read_pool_counter() {
+    local offset=$1
+    od -An -tu8 -j "$offset" -N 8 "$POOL_FILE" | tr -d '[:space:]'
+}
+
+assert_pool_counters() {
+    local expected_pages=$1
+    local expected_extents=$2
+    local allocated_pages live_extents
+    allocated_pages=$(read_pool_counter 56)
+    live_extents=$(read_pool_counter 64)
+    printf 'allocated_pages=%s live_extents=%s\n' "$allocated_pages" "$live_extents"
+    [[ "$allocated_pages" == "$expected_pages" ]] || fail "expected $expected_pages allocated pages, got $allocated_pages"
+    [[ "$live_extents" == "$expected_extents" ]] || fail "expected $expected_extents live extents, got $live_extents"
+}
+
+run_client smallfiles || fail "small-file create check failed"
+assert_pool_counters 258 258
+run_client smallfiles-delete || fail "small-file delete check failed"
+assert_pool_counters 2 2
+run_client smallfiles || fail "small-file reuse check failed"
+assert_pool_counters 258 258
+run_client smallfiles-delete || fail "small-file reuse cleanup failed"
+assert_pool_counters 2 2
+
+stop_server
+if grep -Eiq 'panic|pool exhausted' "$SERVER_LOG"; then
+    fail "server reported panic or pool exhaustion"
+fi
+
+printf '%s\n' 'check_basic=PASS'
