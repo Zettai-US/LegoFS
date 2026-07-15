@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 from pathlib import Path
+import json
 import subprocess
 import tempfile
 import unittest
@@ -54,6 +55,25 @@ class LegoFSMicrobenchTest(unittest.TestCase):
             text=True,
         )
 
+    def run_json(self, *args: str) -> dict[str, object]:
+        result = self.run_bench(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = result.stdout.splitlines()
+        self.assertEqual(len(lines), 1, result.stdout)
+        return json.loads(lines[0])
+
+    def assert_success_metrics(
+        self, payload: dict[str, object], scenario: str
+    ) -> None:
+        self.assertEqual(payload["schema"], 1)
+        self.assertEqual(payload["scenario"], scenario)
+        self.assertEqual(payload["failures"], 0)
+        self.assertGreater(payload["operations"], 0)
+        self.assertGreater(payload["bytes"], 0)
+        self.assertGreater(payload["elapsed_seconds"], 0)
+        self.assertLessEqual(payload["latency_p50_us"], payload["latency_p95_us"])
+        self.assertLessEqual(payload["latency_p95_us"], payload["latency_p99_us"])
+
     def test_help_lists_all_scenarios(self) -> None:
         result = self.run_bench("--help")
 
@@ -99,6 +119,67 @@ class LegoFSMicrobenchTest(unittest.TestCase):
             "aggregate live data exceeds 33554432 bytes",
             result.stderr,
         )
+
+    def test_data_scenarios(self) -> None:
+        for scenario, transfer in (
+            ("seq-write", 4096),
+            ("seq-read", 4096),
+            ("rand-write", 47008),
+            ("rand-read", 47008),
+        ):
+            with self.subTest(scenario=scenario):
+                payload = self.run_json(
+                    "--scenario",
+                    scenario,
+                    "--root",
+                    str(self.root),
+                    "--workers",
+                    "2",
+                    "--bytes-per-worker",
+                    "1048576",
+                    "--transfer-bytes",
+                    str(transfer),
+                    "--operations-per-worker",
+                    "16",
+                    "--seed",
+                    "7",
+                )
+                self.assert_success_metrics(payload, scenario)
+                expected_operations = 512 if scenario.startswith("seq-") else 32
+                expected_bytes = (
+                    2 * 1048576
+                    if scenario.startswith("seq-")
+                    else 32 * transfer
+                )
+                self.assertEqual(payload["operations"], expected_operations)
+                self.assertEqual(payload["bytes"], expected_bytes)
+                self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_random_read_checksum_is_repeatable(self) -> None:
+        arguments = (
+            "--scenario",
+            "rand-read",
+            "--root",
+            str(self.root),
+            "--workers",
+            "2",
+            "--bytes-per-worker",
+            "1048576",
+            "--transfer-bytes",
+            "47008",
+            "--operations-per-worker",
+            "16",
+            "--seed",
+            "19",
+        )
+
+        first = self.run_json(*arguments)
+        second = self.run_json(*arguments)
+
+        self.assertEqual(first["operations"], second["operations"])
+        self.assertEqual(first["checksum"], second["checksum"])
+        self.assertNotEqual(first["checksum"], 0)
+        self.assertEqual(list(self.root.iterdir()), [])
 
 
 if __name__ == "__main__":
