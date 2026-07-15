@@ -1,15 +1,21 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <math.h>
+#include <pthread.h>
+#include <sched.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
@@ -60,6 +66,27 @@ struct result {
     double latency_p50_us;
     double latency_p95_us;
     double latency_p99_us;
+    uint64_t failures;
+    uint64_t checksum;
+};
+
+struct start_gate {
+    atomic_uint ready;
+    atomic_bool start;
+};
+
+struct worker_context {
+    const struct config *config;
+    struct start_gate *gate;
+    unsigned worker_id;
+    int fd;
+    uint64_t slots_per_worker;
+    uint64_t *last_random_write;
+    uint64_t *samples;
+    size_t sample_capacity;
+    size_t sample_count;
+    uint64_t operations;
+    uint64_t bytes;
     uint64_t failures;
     uint64_t checksum;
 };
@@ -280,6 +307,21 @@ static int validate_config(const struct config *config)
     case SCENARIO_SEQ_READ:
     case SCENARIO_RAND_WRITE:
     case SCENARIO_RAND_READ:
+        if (config->bytes_per_worker == 0 ||
+            config->transfer_bytes > config->bytes_per_worker) {
+            fprintf(stderr,
+                    "data scenarios require bytes per worker to be at least "
+                    "one transfer\n");
+            return -1;
+        }
+        if ((config->scenario == SCENARIO_RAND_WRITE ||
+             config->scenario == SCENARIO_RAND_READ) &&
+            config->operations_per_worker == 0) {
+            fprintf(stderr,
+                    "random scenarios require at least one operation per "
+                    "worker\n");
+            return -1;
+        }
         if (!checked_mul_u64(config->workers, config->bytes_per_worker,
                              &aggregate)) {
             aggregate = UINT64_MAX;
@@ -302,6 +344,10 @@ static int validate_config(const struct config *config)
         }
         break;
     case SCENARIO_MD_PRIVATE:
+        if (config->files_per_worker == 0) {
+            fprintf(stderr, "metadata scenarios require at least one file\n");
+            return -1;
+        }
         if (!checked_mul_u64(config->workers, config->files_per_worker,
                              &file_count) ||
             !checked_mul_u64(file_count, 4, &sample_count)) {
@@ -310,6 +356,10 @@ static int validate_config(const struct config *config)
         }
         break;
     case SCENARIO_SMALL_SHARED:
+        if (config->files_per_worker == 0) {
+            fprintf(stderr, "metadata scenarios require at least one file\n");
+            return -1;
+        }
         if (!checked_mul_u64(config->workers, config->files_per_worker,
                              &file_count) ||
             !checked_mul_u64(file_count, SMALL_FILE_BYTES, &aggregate) ||
@@ -320,6 +370,10 @@ static int validate_config(const struct config *config)
         }
         break;
     case SCENARIO_WALK:
+        if (config->depth > 0 && config->fanout == 0) {
+            fprintf(stderr, "walk fanout must be greater than zero\n");
+            return -1;
+        }
         if (!count_walk_entries(config, &file_count) ||
             !checked_mul_u64(file_count, config->workers, &sample_count)) {
             file_count = UINT64_MAX;
@@ -428,6 +482,816 @@ int parse_config(int argc, char **argv, struct config *out)
     return validate_config(out);
 }
 
+static int monotonic_ns(uint64_t *out)
+{
+    struct timespec now;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+        return -1;
+    }
+    *out = (uint64_t)now.tv_sec * 1000000000ULL + (uint64_t)now.tv_nsec;
+    return 0;
+}
+
+static uint64_t mix64(uint64_t value)
+{
+    value ^= value >> 30;
+    value *= 0xbf58476d1ce4e5b9ULL;
+    value ^= value >> 27;
+    value *= 0x94d049bb133111ebULL;
+    return value ^ (value >> 31);
+}
+
+static uint64_t pattern_word(uint64_t seed, unsigned worker,
+                             uint64_t operation, uint64_t offset)
+{
+    return mix64(seed ^ ((uint64_t)worker + 1) * 0x9e3779b97f4a7c15ULL ^
+                 (operation + 1) * 0xd1b54a32d192ed03ULL ^ offset);
+}
+
+static void fill_pattern(unsigned char *buffer, size_t length, uint64_t seed,
+                         unsigned worker, uint64_t operation, uint64_t offset)
+{
+    size_t index = 0;
+
+    while (index < length) {
+        uint64_t word =
+            pattern_word(seed, worker, operation, offset + (uint64_t)index);
+        unsigned byte;
+
+        for (byte = 0; byte < sizeof(word) && index < length;
+             ++byte, ++index) {
+            buffer[index] = (unsigned char)(word >> (byte * 8));
+        }
+    }
+}
+
+static bool verify_pattern(const unsigned char *buffer, size_t length,
+                           uint64_t seed, unsigned worker,
+                           uint64_t operation, uint64_t offset)
+{
+    size_t index = 0;
+
+    while (index < length) {
+        uint64_t word =
+            pattern_word(seed, worker, operation, offset + (uint64_t)index);
+        unsigned byte;
+
+        for (byte = 0; byte < sizeof(word) && index < length;
+             ++byte, ++index) {
+            if (buffer[index] != (unsigned char)(word >> (byte * 8))) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static uint64_t checksum_buffer(const unsigned char *buffer, size_t length,
+                                uint64_t tag)
+{
+    uint64_t hash = 1469598103934665603ULL ^ tag;
+    size_t index;
+
+    for (index = 0; index < length; ++index) {
+        hash ^= buffer[index];
+        hash *= 1099511628211ULL;
+    }
+    return mix64(hash);
+}
+
+static uint64_t xorshift64(uint64_t *state)
+{
+    uint64_t value = *state;
+
+    if (value == 0) {
+        value = 0x2545f4914f6cdd1dULL;
+    }
+    value ^= value << 13;
+    value ^= value >> 7;
+    value ^= value << 17;
+    *state = value;
+    return value;
+}
+
+static int full_pwrite(int fd, const void *buffer, size_t length, off_t offset)
+{
+    const unsigned char *cursor = buffer;
+    size_t completed = 0;
+
+    while (completed < length) {
+        ssize_t written = pwrite(fd, cursor + completed, length - completed,
+                                 offset + (off_t)completed);
+
+        if (written < 0 && errno == EINTR) {
+            continue;
+        }
+        if (written <= 0) {
+            return -1;
+        }
+        completed += (size_t)written;
+    }
+    return 0;
+}
+
+static int full_pread(int fd, void *buffer, size_t length, off_t offset)
+{
+    unsigned char *cursor = buffer;
+    size_t completed = 0;
+
+    while (completed < length) {
+        ssize_t read_bytes = pread(fd, cursor + completed, length - completed,
+                                   offset + (off_t)completed);
+
+        if (read_bytes < 0 && errno == EINTR) {
+            continue;
+        }
+        if (read_bytes <= 0) {
+            return -1;
+        }
+        completed += (size_t)read_bytes;
+    }
+    return 0;
+}
+
+static ssize_t timed_pwrite(int fd, const void *buffer, size_t length,
+                            off_t offset)
+{
+    ssize_t written;
+
+    do {
+        written = pwrite(fd, buffer, length, offset);
+    } while (written < 0 && errno == EINTR);
+    return written;
+}
+
+static ssize_t timed_pread(int fd, void *buffer, size_t length, off_t offset)
+{
+    ssize_t read_bytes;
+
+    do {
+        read_bytes = pread(fd, buffer, length, offset);
+    } while (read_bytes < 0 && errno == EINTR);
+    return read_bytes;
+}
+
+static void wait_for_start(struct worker_context *worker)
+{
+    atomic_fetch_add_explicit(&worker->gate->ready, 1, memory_order_release);
+    while (!atomic_load_explicit(&worker->gate->start,
+                                 memory_order_acquire)) {
+        sched_yield();
+    }
+}
+
+static void record_success(struct worker_context *worker, uint64_t started,
+                           uint64_t finished, size_t bytes, uint64_t tag,
+                           const unsigned char *buffer)
+{
+    if (finished < started || worker->sample_count >= worker->sample_capacity) {
+        ++worker->failures;
+        return;
+    }
+    worker->samples[worker->sample_count++] = finished - started;
+    ++worker->operations;
+    worker->bytes += bytes;
+    worker->checksum += checksum_buffer(buffer, bytes, tag);
+}
+
+static void run_sequential_worker(struct worker_context *worker,
+                                  unsigned char *buffer)
+{
+    const struct config *config = worker->config;
+    uint64_t remaining = config->bytes_per_worker;
+    uint64_t operation = 0;
+    uint64_t offset = 0;
+
+    while (remaining > 0) {
+        size_t length = remaining < config->transfer_bytes
+                            ? (size_t)remaining
+                            : config->transfer_bytes;
+        uint64_t started = 0;
+        uint64_t finished = 0;
+        ssize_t transferred;
+        bool success;
+
+        if (config->scenario == SCENARIO_SEQ_WRITE) {
+            fill_pattern(buffer, length, config->seed, worker->worker_id,
+                         operation, offset);
+        }
+        if (monotonic_ns(&started) != 0) {
+            ++worker->failures;
+            break;
+        }
+        if (config->scenario == SCENARIO_SEQ_WRITE) {
+            transferred = timed_pwrite(worker->fd, buffer, length,
+                                       (off_t)offset);
+            success = transferred == (ssize_t)length;
+            if (success && config->fsync_each && fsync(worker->fd) != 0) {
+                success = false;
+            }
+        } else {
+            transferred = timed_pread(worker->fd, buffer, length,
+                                      (off_t)offset);
+            success = transferred == (ssize_t)length;
+        }
+        if (monotonic_ns(&finished) != 0) {
+            ++worker->failures;
+            break;
+        }
+        if (success && config->scenario == SCENARIO_SEQ_READ) {
+            success = verify_pattern(buffer, length, config->seed,
+                                     worker->worker_id, operation, offset);
+        }
+        if (!success) {
+            ++worker->failures;
+        } else {
+            record_success(worker, started, finished, length,
+                           offset ^ operation, buffer);
+        }
+        remaining -= length;
+        offset += length;
+        ++operation;
+    }
+}
+
+static void run_random_worker(struct worker_context *worker,
+                              unsigned char *buffer)
+{
+    const struct config *config = worker->config;
+    uint64_t state =
+        config->seed ^ ((uint64_t)worker->worker_id + 1) *
+                           0x9e3779b97f4a7c15ULL;
+    uint64_t operation;
+
+    for (operation = 0; operation < config->operations_per_worker;
+         ++operation) {
+        uint64_t local_slot = xorshift64(&state) % worker->slots_per_worker;
+        uint64_t global_slot =
+            local_slot * config->workers + worker->worker_id;
+        uint64_t offset = global_slot * config->transfer_bytes;
+        uint64_t started = 0;
+        uint64_t finished = 0;
+        ssize_t transferred;
+        bool success;
+
+        if (config->scenario == SCENARIO_RAND_WRITE) {
+            fill_pattern(buffer, config->transfer_bytes, config->seed,
+                         worker->worker_id, operation, offset);
+        }
+        if (monotonic_ns(&started) != 0) {
+            ++worker->failures;
+            break;
+        }
+        if (config->scenario == SCENARIO_RAND_WRITE) {
+            transferred = timed_pwrite(worker->fd, buffer,
+                                       config->transfer_bytes, (off_t)offset);
+            success = transferred == (ssize_t)config->transfer_bytes;
+            if (success) {
+                worker->last_random_write[local_slot] = operation;
+            }
+            if (success && config->fsync_each && fsync(worker->fd) != 0) {
+                success = false;
+            }
+        } else {
+            transferred = timed_pread(worker->fd, buffer,
+                                      config->transfer_bytes, (off_t)offset);
+            success = transferred == (ssize_t)config->transfer_bytes;
+        }
+        if (monotonic_ns(&finished) != 0) {
+            ++worker->failures;
+            break;
+        }
+        if (success && config->scenario == SCENARIO_RAND_READ) {
+            success = verify_pattern(buffer, config->transfer_bytes,
+                                     config->seed, worker->worker_id,
+                                     local_slot, offset);
+        }
+        if (!success) {
+            ++worker->failures;
+        } else {
+            record_success(worker, started, finished, config->transfer_bytes,
+                           offset ^ operation, buffer);
+        }
+    }
+}
+
+static void *data_worker_main(void *argument)
+{
+    struct worker_context *worker = argument;
+    unsigned char *buffer = malloc(worker->config->transfer_bytes);
+
+    if (buffer == NULL) {
+        ++worker->failures;
+    }
+    wait_for_start(worker);
+    if (buffer != NULL) {
+        if (worker->config->scenario == SCENARIO_SEQ_WRITE ||
+            worker->config->scenario == SCENARIO_SEQ_READ) {
+            run_sequential_worker(worker, buffer);
+        } else {
+            run_random_worker(worker, buffer);
+        }
+    }
+    free(buffer);
+    return NULL;
+}
+
+static int make_data_namespace(const struct config *config, char *path,
+                               size_t path_size)
+{
+    int length = snprintf(path, path_size, "%s/.legofs-microbench-%ld-%s",
+                          config->root, (long)getpid(),
+                          scenario_name(config->scenario));
+
+    if (length < 0 || (size_t)length >= path_size) {
+        fprintf(stderr, "microbenchmark namespace path is too long\n");
+        return -1;
+    }
+    if (mkdir(path, 0700) != 0) {
+        fprintf(stderr, "cannot create microbenchmark namespace %s: %s\n",
+                path, strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+static int data_file_path(char *path, size_t path_size,
+                          const char *namespace_path, unsigned worker)
+{
+    int length = snprintf(path, path_size, "%s/worker-%u.data",
+                          namespace_path, worker);
+
+    if (length < 0 || (size_t)length >= path_size) {
+        fprintf(stderr, "microbenchmark data path is too long\n");
+        return -1;
+    }
+    return 0;
+}
+
+static int shared_file_path(char *path, size_t path_size,
+                            const char *namespace_path)
+{
+    int length = snprintf(path, path_size, "%s/shared.data", namespace_path);
+
+    if (length < 0 || (size_t)length >= path_size) {
+        fprintf(stderr, "microbenchmark shared path is too long\n");
+        return -1;
+    }
+    return 0;
+}
+
+static int fill_sequential_file(const struct config *config, int fd,
+                                unsigned worker)
+{
+    unsigned char *buffer = malloc(config->transfer_bytes);
+    uint64_t remaining = config->bytes_per_worker;
+    uint64_t operation = 0;
+    uint64_t offset = 0;
+    int status = 0;
+
+    if (buffer == NULL) {
+        return -1;
+    }
+    while (remaining > 0) {
+        size_t length = remaining < config->transfer_bytes
+                            ? (size_t)remaining
+                            : config->transfer_bytes;
+
+        fill_pattern(buffer, length, config->seed, worker, operation, offset);
+        if (full_pwrite(fd, buffer, length, (off_t)offset) != 0) {
+            status = -1;
+            break;
+        }
+        remaining -= length;
+        offset += length;
+        ++operation;
+    }
+    free(buffer);
+    return status;
+}
+
+static int prepare_sequential_files(const struct config *config,
+                                    const char *namespace_path, int *fds)
+{
+    unsigned worker;
+
+    for (worker = 0; worker < config->workers; ++worker) {
+        char path[PATH_MAX];
+
+        if (data_file_path(path, sizeof(path), namespace_path, worker) != 0) {
+            return -1;
+        }
+        fds[worker] = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+        if (fds[worker] < 0) {
+            fprintf(stderr, "cannot create %s: %s\n", path, strerror(errno));
+            return -1;
+        }
+        if (config->scenario == SCENARIO_SEQ_READ &&
+            fill_sequential_file(config, fds[worker], worker) != 0) {
+            fprintf(stderr, "cannot prepare sequential data in %s: %s\n",
+                    path, strerror(errno));
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int prepare_random_file(const struct config *config,
+                               const char *namespace_path, int *fd_out,
+                               uint64_t *slots_per_worker_out)
+{
+    char path[PATH_MAX];
+    unsigned char *buffer = NULL;
+    uint64_t slots_per_worker =
+        config->bytes_per_worker / config->transfer_bytes;
+    uint64_t local_slot;
+    int fd = -1;
+
+    if (shared_file_path(path, sizeof(path), namespace_path) != 0) {
+        return -1;
+    }
+    fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (fd < 0) {
+        fprintf(stderr, "cannot create %s: %s\n", path, strerror(errno));
+        return -1;
+    }
+    buffer = malloc(config->transfer_bytes);
+    if (buffer == NULL) {
+        close(fd);
+        return -1;
+    }
+    for (local_slot = 0; local_slot < slots_per_worker; ++local_slot) {
+        unsigned worker;
+
+        for (worker = 0; worker < config->workers; ++worker) {
+            uint64_t global_slot =
+                local_slot * config->workers + worker;
+            uint64_t offset = global_slot * config->transfer_bytes;
+
+            fill_pattern(buffer, config->transfer_bytes, config->seed, worker,
+                         local_slot, offset);
+            if (full_pwrite(fd, buffer, config->transfer_bytes,
+                            (off_t)offset) != 0) {
+                fprintf(stderr, "cannot prepare random data in %s: %s\n",
+                        path, strerror(errno));
+                free(buffer);
+                close(fd);
+                return -1;
+            }
+        }
+    }
+    free(buffer);
+    *fd_out = fd;
+    *slots_per_worker_out = slots_per_worker;
+    return 0;
+}
+
+static int verify_sequential_writes(const struct config *config,
+                                    const int *fds)
+{
+    unsigned char *buffer = malloc(config->transfer_bytes);
+    unsigned worker;
+    int status = 0;
+
+    if (buffer == NULL) {
+        return -1;
+    }
+    for (worker = 0; worker < config->workers && status == 0; ++worker) {
+        uint64_t remaining = config->bytes_per_worker;
+        uint64_t operation = 0;
+        uint64_t offset = 0;
+
+        while (remaining > 0) {
+            size_t length = remaining < config->transfer_bytes
+                                ? (size_t)remaining
+                                : config->transfer_bytes;
+
+            if (full_pread(fds[worker], buffer, length, (off_t)offset) != 0 ||
+                !verify_pattern(buffer, length, config->seed, worker,
+                                operation, offset)) {
+                status = -1;
+                break;
+            }
+            remaining -= length;
+            offset += length;
+            ++operation;
+        }
+    }
+    free(buffer);
+    return status;
+}
+
+static int verify_random_writes(const struct config *config, int fd,
+                                const struct worker_context *workers,
+                                uint64_t slots_per_worker)
+{
+    unsigned char *buffer = malloc(config->transfer_bytes);
+    unsigned worker;
+    int status = 0;
+
+    if (buffer == NULL) {
+        return -1;
+    }
+    for (worker = 0; worker < config->workers && status == 0; ++worker) {
+        uint64_t local_slot;
+
+        for (local_slot = 0; local_slot < slots_per_worker; ++local_slot) {
+            uint64_t operation = workers[worker].last_random_write[local_slot];
+            uint64_t global_slot;
+            uint64_t offset;
+
+            if (operation == UINT64_MAX) {
+                continue;
+            }
+            global_slot = local_slot * config->workers + worker;
+            offset = global_slot * config->transfer_bytes;
+            if (full_pread(fd, buffer, config->transfer_bytes,
+                           (off_t)offset) != 0 ||
+                !verify_pattern(buffer, config->transfer_bytes, config->seed,
+                                worker, operation, offset)) {
+                status = -1;
+                break;
+            }
+        }
+    }
+    free(buffer);
+    return status;
+}
+
+static int compare_u64(const void *left, const void *right)
+{
+    const uint64_t left_value = *(const uint64_t *)left;
+    const uint64_t right_value = *(const uint64_t *)right;
+
+    return (left_value > right_value) - (left_value < right_value);
+}
+
+static double percentile_us(const uint64_t *samples, size_t count,
+                            unsigned percentile)
+{
+    size_t rank;
+
+    if (count == 0) {
+        return 0.0;
+    }
+    rank = (count * percentile + 99) / 100;
+    return (double)samples[rank - 1] / 1000.0;
+}
+
+static void aggregate_data_result(const struct config *config,
+                                  struct worker_context *workers,
+                                  uint64_t elapsed_ns, struct result *result)
+{
+    uint64_t samples[MAX_SAMPLES];
+    size_t sample_count = 0;
+    long double latency_sum = 0.0L;
+    unsigned worker;
+
+    for (worker = 0; worker < config->workers; ++worker) {
+        size_t sample;
+
+        result->operations += workers[worker].operations;
+        result->bytes += workers[worker].bytes;
+        result->failures += workers[worker].failures;
+        result->checksum += workers[worker].checksum;
+        for (sample = 0; sample < workers[worker].sample_count; ++sample) {
+            samples[sample_count++] = workers[worker].samples[sample];
+            latency_sum += workers[worker].samples[sample];
+        }
+    }
+    qsort(samples, sample_count, sizeof(samples[0]), compare_u64);
+    result->elapsed_seconds = (double)elapsed_ns / 1000000000.0;
+    if (result->elapsed_seconds > 0.0) {
+        result->throughput_mib_s =
+            ((double)result->bytes / (1024.0 * 1024.0)) /
+            result->elapsed_seconds;
+        result->iops =
+            (double)result->operations / result->elapsed_seconds;
+    }
+    if (sample_count > 0) {
+        result->latency_avg_us =
+            (double)(latency_sum / sample_count) / 1000.0;
+        result->latency_p50_us = percentile_us(samples, sample_count, 50);
+        result->latency_p95_us = percentile_us(samples, sample_count, 95);
+        result->latency_p99_us = percentile_us(samples, sample_count, 99);
+    }
+}
+
+static void cleanup_data_namespace(const struct config *config,
+                                   const char *namespace_path, int *fds,
+                                   int *shared_fd, struct result *result)
+{
+    unsigned worker;
+
+    for (worker = 0; worker < config->workers; ++worker) {
+        if (fds != NULL && fds[worker] >= 0) {
+            if (close(fds[worker]) != 0) {
+                ++result->failures;
+            }
+            fds[worker] = -1;
+        }
+    }
+    if (*shared_fd >= 0) {
+        if (close(*shared_fd) != 0) {
+            ++result->failures;
+        }
+        *shared_fd = -1;
+    }
+    if (config->scenario == SCENARIO_SEQ_WRITE ||
+        config->scenario == SCENARIO_SEQ_READ) {
+        for (worker = 0; worker < config->workers; ++worker) {
+            char path[PATH_MAX];
+
+            if (data_file_path(path, sizeof(path), namespace_path, worker) !=
+                    0 ||
+                (unlink(path) != 0 && errno != ENOENT)) {
+                ++result->failures;
+            }
+        }
+    } else {
+        char path[PATH_MAX];
+
+        if (shared_file_path(path, sizeof(path), namespace_path) != 0 ||
+            (unlink(path) != 0 && errno != ENOENT)) {
+            ++result->failures;
+        }
+    }
+    if (rmdir(namespace_path) != 0 && errno != ENOENT) {
+        ++result->failures;
+    }
+}
+
+static int run_data_scenario(const struct config *config,
+                             struct result *result)
+{
+    char namespace_path[PATH_MAX];
+    struct worker_context *workers = NULL;
+    pthread_t *threads = NULL;
+    struct start_gate gate;
+    int *fds = NULL;
+    int shared_fd = -1;
+    uint64_t slots_per_worker = 0;
+    uint64_t started = 0;
+    uint64_t finished = 0;
+    unsigned created = 0;
+    unsigned worker;
+    bool namespace_created = false;
+    bool timing_started = false;
+
+    if (make_data_namespace(config, namespace_path, sizeof(namespace_path)) !=
+        0) {
+        ++result->failures;
+        return -1;
+    }
+    namespace_created = true;
+    workers = calloc(config->workers, sizeof(*workers));
+    threads = calloc(config->workers, sizeof(*threads));
+    fds = malloc(config->workers * sizeof(*fds));
+    if (fds != NULL) {
+        for (worker = 0; worker < config->workers; ++worker) {
+            fds[worker] = -1;
+        }
+    }
+    if (workers == NULL || threads == NULL || fds == NULL) {
+        fprintf(stderr, "cannot allocate microbenchmark worker state\n");
+        ++result->failures;
+        goto cleanup;
+    }
+    if (config->scenario == SCENARIO_SEQ_WRITE ||
+        config->scenario == SCENARIO_SEQ_READ) {
+        if (prepare_sequential_files(config, namespace_path, fds) != 0) {
+            ++result->failures;
+            goto cleanup;
+        }
+    } else if (prepare_random_file(config, namespace_path, &shared_fd,
+                                   &slots_per_worker) != 0) {
+        ++result->failures;
+        goto cleanup;
+    }
+
+    atomic_init(&gate.ready, 0);
+    atomic_init(&gate.start, false);
+    for (worker = 0; worker < config->workers; ++worker) {
+        size_t sample_capacity;
+
+        if (config->scenario == SCENARIO_SEQ_WRITE ||
+            config->scenario == SCENARIO_SEQ_READ) {
+            sample_capacity =
+                (size_t)(config->bytes_per_worker / config->transfer_bytes +
+                         (config->bytes_per_worker % config->transfer_bytes !=
+                          0));
+        } else {
+            sample_capacity = (size_t)config->operations_per_worker;
+        }
+        workers[worker] = (struct worker_context){
+            .config = config,
+            .gate = &gate,
+            .worker_id = worker,
+            .fd = config->scenario == SCENARIO_SEQ_WRITE ||
+                          config->scenario == SCENARIO_SEQ_READ
+                      ? fds[worker]
+                      : shared_fd,
+            .slots_per_worker = slots_per_worker,
+            .sample_capacity = sample_capacity,
+        };
+        workers[worker].samples =
+            calloc(sample_capacity, sizeof(*workers[worker].samples));
+        if (config->scenario == SCENARIO_RAND_WRITE) {
+            uint64_t slot;
+
+            workers[worker].last_random_write =
+                malloc((size_t)slots_per_worker *
+                       sizeof(*workers[worker].last_random_write));
+            if (workers[worker].last_random_write != NULL) {
+                for (slot = 0; slot < slots_per_worker; ++slot) {
+                    workers[worker].last_random_write[slot] = UINT64_MAX;
+                }
+            }
+        }
+        if (workers[worker].samples == NULL ||
+            (config->scenario == SCENARIO_RAND_WRITE &&
+             workers[worker].last_random_write == NULL)) {
+            fprintf(stderr, "cannot allocate bounded latency state\n");
+            ++result->failures;
+            goto cleanup;
+        }
+    }
+    for (worker = 0; worker < config->workers; ++worker) {
+        int error =
+            pthread_create(&threads[worker], NULL, data_worker_main,
+                           &workers[worker]);
+
+        if (error != 0) {
+            fprintf(stderr, "cannot create worker %u: %s\n", worker,
+                    strerror(error));
+            ++result->failures;
+            break;
+        }
+        ++created;
+    }
+    while (atomic_load_explicit(&gate.ready, memory_order_acquire) < created) {
+        sched_yield();
+    }
+    if (monotonic_ns(&started) == 0) {
+        timing_started = true;
+    } else {
+        ++result->failures;
+    }
+    atomic_store_explicit(&gate.start, true, memory_order_release);
+    for (worker = 0; worker < created; ++worker) {
+        int error = pthread_join(threads[worker], NULL);
+
+        if (error != 0) {
+            fprintf(stderr, "cannot join worker %u: %s\n", worker,
+                    strerror(error));
+            ++result->failures;
+        }
+    }
+    if (timing_started && monotonic_ns(&finished) != 0) {
+        ++result->failures;
+        timing_started = false;
+    }
+    if (created != config->workers) {
+        ++result->failures;
+    }
+    aggregate_data_result(config, workers,
+                          timing_started && finished >= started
+                              ? finished - started
+                              : 0,
+                          result);
+    if (created == config->workers && result->failures == 0) {
+        int verified = config->scenario == SCENARIO_SEQ_WRITE
+                           ? verify_sequential_writes(config, fds)
+                           : config->scenario == SCENARIO_RAND_WRITE
+                                 ? verify_random_writes(
+                                       config, shared_fd, workers,
+                                       slots_per_worker)
+                                 : 0;
+
+        if (verified != 0) {
+            fprintf(stderr, "post-write verification failed\n");
+            ++result->failures;
+        }
+    }
+
+cleanup:
+    if (namespace_created) {
+        cleanup_data_namespace(config, namespace_path, fds, &shared_fd,
+                               result);
+    }
+    if (workers != NULL) {
+        for (worker = 0; worker < config->workers; ++worker) {
+            free(workers[worker].samples);
+            free(workers[worker].last_random_write);
+        }
+    }
+    free(fds);
+    free(threads);
+    free(workers);
+    return result->failures == 0 ? 0 : -1;
+}
+
 static double finite_or_zero(double value)
 {
     return isfinite(value) ? value : 0.0;
@@ -459,7 +1323,9 @@ int emit_result(const struct result *result)
 int main(int argc, char **argv)
 {
     struct config config;
+    struct result result = {0};
     int parsed = parse_config(argc, argv, &config);
+    int status;
 
     if (parsed > 0) {
         return 0;
@@ -468,6 +1334,18 @@ int main(int argc, char **argv)
         return 2;
     }
 
+    result.scenario = scenario_name(config.scenario);
+    result.workers = config.workers;
+    if (config.scenario == SCENARIO_SEQ_WRITE ||
+        config.scenario == SCENARIO_SEQ_READ ||
+        config.scenario == SCENARIO_RAND_WRITE ||
+        config.scenario == SCENARIO_RAND_READ) {
+        status = run_data_scenario(&config, &result);
+        if (emit_result(&result) != 0) {
+            return 2;
+        }
+        return status == 0 ? 0 : 1;
+    }
     fprintf(stderr, "scenario not implemented: %s\n",
             scenario_name(config.scenario));
     return 2;
