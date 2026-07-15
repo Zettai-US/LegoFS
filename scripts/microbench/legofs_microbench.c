@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -78,9 +79,11 @@ struct start_gate {
 struct worker_context {
     const struct config *config;
     struct start_gate *gate;
+    const char *namespace_path;
     unsigned worker_id;
     int fd;
     uint64_t slots_per_worker;
+    uint64_t expected_walk_entries;
     uint64_t *last_random_write;
     uint64_t *samples;
     size_t sample_capacity;
@@ -1292,6 +1295,620 @@ cleanup:
     return result->failures == 0 ? 0 : -1;
 }
 
+static uint64_t checksum_string(const char *value)
+{
+    return checksum_buffer((const unsigned char *)value, strlen(value), 0);
+}
+
+static int begin_operation(struct worker_context *worker, uint64_t *started)
+{
+    if (monotonic_ns(started) != 0) {
+        ++worker->failures;
+        return -1;
+    }
+    return 0;
+}
+
+static bool finish_operation(struct worker_context *worker, uint64_t started,
+                             bool success, size_t bytes, uint64_t tag,
+                             const unsigned char *buffer)
+{
+    static const unsigned char empty = 0;
+    uint64_t finished;
+
+    if (monotonic_ns(&finished) != 0) {
+        ++worker->failures;
+        return false;
+    }
+    if (!success) {
+        ++worker->failures;
+        return false;
+    }
+    record_success(worker, started, finished, bytes, tag,
+                   bytes == 0 ? &empty : buffer);
+    return true;
+}
+
+static int private_directory_path(char *path, size_t path_size,
+                                  const char *namespace_path,
+                                  unsigned worker)
+{
+    int length = snprintf(path, path_size, "%s/worker-%u", namespace_path,
+                          worker);
+
+    if (length < 0 || (size_t)length >= path_size) {
+        fprintf(stderr, "microbenchmark metadata path is too long\n");
+        return -1;
+    }
+    return 0;
+}
+
+static int private_file_path(char *path, size_t path_size,
+                             const char *namespace_path, unsigned worker,
+                             unsigned file)
+{
+    int length = snprintf(path, path_size, "%s/worker-%u/file-%u",
+                          namespace_path, worker, file);
+
+    if (length < 0 || (size_t)length >= path_size) {
+        fprintf(stderr, "microbenchmark metadata file path is too long\n");
+        return -1;
+    }
+    return 0;
+}
+
+static int shared_small_file_path(char *path, size_t path_size,
+                                  const char *namespace_path,
+                                  unsigned worker, unsigned file)
+{
+    int length = snprintf(path, path_size, "%s/file-%u-%u", namespace_path,
+                          worker, file);
+
+    if (length < 0 || (size_t)length >= path_size) {
+        fprintf(stderr, "microbenchmark small-file path is too long\n");
+        return -1;
+    }
+    return 0;
+}
+
+static void run_private_metadata_worker(struct worker_context *worker)
+{
+    unsigned file;
+
+    for (file = 0; file < worker->config->files_per_worker; ++file) {
+        char path[PATH_MAX];
+        struct stat metadata;
+        uint64_t tag;
+        uint64_t started;
+        int fd;
+
+        if (private_file_path(path, sizeof(path), worker->namespace_path,
+                              worker->worker_id, file) != 0) {
+            ++worker->failures;
+            continue;
+        }
+        tag = checksum_string(path);
+        if (begin_operation(worker, &started) != 0) {
+            continue;
+        }
+        fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+        if (!finish_operation(worker, started, fd >= 0, 0, tag, NULL)) {
+            if (fd >= 0) {
+                close(fd);
+            }
+            unlink(path);
+            continue;
+        }
+
+        if (begin_operation(worker, &started) == 0) {
+            int closed = close(fd);
+
+            finish_operation(worker, started, closed == 0, 0, tag ^ 1, NULL);
+            fd = -1;
+        } else {
+            close(fd);
+            fd = -1;
+        }
+        if (begin_operation(worker, &started) == 0) {
+            int stated = stat(path, &metadata);
+
+            finish_operation(worker, started, stated == 0, 0,
+                             tag ^ (stated == 0 ? (uint64_t)metadata.st_mode
+                                                : 2),
+                             NULL);
+        }
+        if (begin_operation(worker, &started) == 0) {
+            int unlinked = unlink(path);
+
+            finish_operation(worker, started, unlinked == 0, 0, tag ^ 3,
+                             NULL);
+        }
+        if (fd >= 0) {
+            close(fd);
+        }
+        if (unlink(path) != 0 && errno != ENOENT) {
+            ++worker->failures;
+        }
+    }
+}
+
+static void run_shared_small_file_worker(struct worker_context *worker)
+{
+    unsigned char payload[SMALL_FILE_BYTES];
+    unsigned char readback[SMALL_FILE_BYTES];
+    unsigned file;
+
+    for (file = 0; file < worker->config->files_per_worker; ++file) {
+        char path[PATH_MAX];
+        struct stat metadata;
+        uint64_t tag;
+        uint64_t started;
+        int fd = -1;
+
+        if (shared_small_file_path(path, sizeof(path), worker->namespace_path,
+                                   worker->worker_id, file) != 0) {
+            ++worker->failures;
+            continue;
+        }
+        tag = checksum_string(path);
+        fill_pattern(payload, sizeof(payload), worker->config->seed,
+                     worker->worker_id, file, 0);
+
+        if (begin_operation(worker, &started) != 0) {
+            continue;
+        }
+        fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+        if (!finish_operation(worker, started, fd >= 0, 0, tag, NULL)) {
+            if (fd >= 0) {
+                close(fd);
+            }
+            unlink(path);
+            continue;
+        }
+
+        if (begin_operation(worker, &started) == 0) {
+            ssize_t written = timed_pwrite(fd, payload, sizeof(payload), 0);
+            bool success = written == (ssize_t)sizeof(payload);
+
+            if (success && worker->config->fsync_each && fsync(fd) != 0) {
+                success = false;
+            }
+            finish_operation(worker, started, success, sizeof(payload),
+                             tag ^ 1, payload);
+        }
+        if (begin_operation(worker, &started) == 0) {
+            int closed = close(fd);
+
+            finish_operation(worker, started, closed == 0, 0, tag ^ 2, NULL);
+            fd = -1;
+        } else {
+            close(fd);
+            fd = -1;
+        }
+        if (begin_operation(worker, &started) == 0) {
+            fd = open(path, O_RDONLY);
+            finish_operation(worker, started, fd >= 0, 0, tag ^ 3, NULL);
+        }
+        if (fd >= 0 && begin_operation(worker, &started) == 0) {
+            ssize_t read_bytes =
+                timed_pread(fd, readback, sizeof(readback), 0);
+            bool read_ok = finish_operation(
+                worker, started, read_bytes == (ssize_t)sizeof(readback),
+                sizeof(readback), tag ^ 4, readback);
+
+            if (read_ok && memcmp(payload, readback, sizeof(payload)) != 0) {
+                ++worker->failures;
+            }
+        }
+        if (begin_operation(worker, &started) == 0) {
+            int stated = stat(path, &metadata);
+            bool valid = stated == 0 && metadata.st_size == SMALL_FILE_BYTES;
+
+            finish_operation(worker, started, valid, 0,
+                             tag ^ (stated == 0 ? (uint64_t)metadata.st_mode
+                                                : 5),
+                             NULL);
+        }
+        if (fd >= 0 && begin_operation(worker, &started) == 0) {
+            int closed = close(fd);
+
+            finish_operation(worker, started, closed == 0, 0, tag ^ 6, NULL);
+            fd = -1;
+        } else if (fd >= 0) {
+            close(fd);
+            fd = -1;
+        }
+        if (begin_operation(worker, &started) == 0) {
+            int unlinked = unlink(path);
+
+            finish_operation(worker, started, unlinked == 0, 0, tag ^ 7,
+                             NULL);
+        }
+        if (fd >= 0) {
+            close(fd);
+        }
+        if (unlink(path) != 0 && errno != ENOENT) {
+            ++worker->failures;
+        }
+    }
+}
+
+static int walk_item_path(char *path, size_t path_size,
+                          const char *directory)
+{
+    int length = snprintf(path, path_size, "%s/item.data", directory);
+
+    return length < 0 || (size_t)length >= path_size ? -1 : 0;
+}
+
+static int walk_child_path(char *path, size_t path_size,
+                           const char *directory, unsigned child)
+{
+    int length = snprintf(path, path_size, "%s/dir-%u", directory, child);
+
+    return length < 0 || (size_t)length >= path_size ? -1 : 0;
+}
+
+static int build_walk_tree(const struct config *config, const char *directory,
+                           unsigned level)
+{
+    char item_path[PATH_MAX];
+    unsigned child;
+    int fd;
+    unsigned char value = (unsigned char)(level ^ config->seed);
+
+    if (walk_item_path(item_path, sizeof(item_path), directory) != 0) {
+        return -1;
+    }
+    fd = open(item_path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    if (fd < 0 || full_pwrite(fd, &value, sizeof(value), 0) != 0) {
+        if (fd >= 0) {
+            close(fd);
+        }
+        return -1;
+    }
+    if (close(fd) != 0) {
+        return -1;
+    }
+    if (level == config->depth) {
+        return 0;
+    }
+    for (child = 0; child < config->fanout; ++child) {
+        char child_path[PATH_MAX];
+
+        if (walk_child_path(child_path, sizeof(child_path), directory, child) !=
+                0 ||
+            mkdir(child_path, 0700) != 0 ||
+            build_walk_tree(config, child_path, level + 1) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static void walk_directory(struct worker_context *worker,
+                           const char *directory)
+{
+    DIR *stream = opendir(directory);
+
+    if (stream == NULL) {
+        ++worker->failures;
+        return;
+    }
+    for (;;) {
+        struct dirent *entry;
+        char path[PATH_MAX];
+        struct stat metadata;
+        uint64_t started;
+        uint64_t tag;
+        int stated;
+
+        errno = 0;
+        entry = readdir(stream);
+        if (entry == NULL) {
+            if (errno != 0) {
+                ++worker->failures;
+            }
+            break;
+        }
+        if (strcmp(entry->d_name, ".") == 0 ||
+            strcmp(entry->d_name, "..") == 0) {
+            continue;
+        }
+        if (snprintf(path, sizeof(path), "%s/%s", directory,
+                     entry->d_name) < 0 ||
+            strlen(directory) + strlen(entry->d_name) + 2 > sizeof(path)) {
+            ++worker->failures;
+            continue;
+        }
+        if (begin_operation(worker, &started) != 0) {
+            continue;
+        }
+        stated = lstat(path, &metadata);
+        tag = checksum_string(entry->d_name);
+        if (stated == 0) {
+            tag ^= (uint64_t)metadata.st_mode;
+            tag ^= (uint64_t)metadata.st_size << 32;
+        }
+        finish_operation(worker, started, stated == 0, 0, tag, NULL);
+        if (stated == 0 && S_ISDIR(metadata.st_mode)) {
+            walk_directory(worker, path);
+        }
+    }
+    if (closedir(stream) != 0) {
+        ++worker->failures;
+    }
+}
+
+static void run_walk_worker(struct worker_context *worker)
+{
+    walk_directory(worker, worker->namespace_path);
+    if (worker->operations != worker->expected_walk_entries) {
+        ++worker->failures;
+    }
+}
+
+static void *metadata_worker_main(void *argument)
+{
+    struct worker_context *worker = argument;
+
+    wait_for_start(worker);
+    switch (worker->config->scenario) {
+    case SCENARIO_MD_PRIVATE:
+        run_private_metadata_worker(worker);
+        break;
+    case SCENARIO_SMALL_SHARED:
+        run_shared_small_file_worker(worker);
+        break;
+    case SCENARIO_WALK:
+        run_walk_worker(worker);
+        break;
+    default:
+        ++worker->failures;
+        break;
+    }
+    return NULL;
+}
+
+static int remove_walk_tree(const char *directory)
+{
+    DIR *stream = opendir(directory);
+    int status = 0;
+
+    if (stream == NULL) {
+        return errno == ENOENT ? 0 : -1;
+    }
+    for (;;) {
+        struct dirent *entry;
+        char path[PATH_MAX];
+        struct stat metadata;
+
+        errno = 0;
+        entry = readdir(stream);
+        if (entry == NULL) {
+            if (errno != 0) {
+                status = -1;
+            }
+            break;
+        }
+        if (strcmp(entry->d_name, ".") == 0 ||
+            strcmp(entry->d_name, "..") == 0) {
+            continue;
+        }
+        if (snprintf(path, sizeof(path), "%s/%s", directory,
+                     entry->d_name) < 0 ||
+            strlen(directory) + strlen(entry->d_name) + 2 > sizeof(path) ||
+            lstat(path, &metadata) != 0) {
+            status = -1;
+            continue;
+        }
+        if (S_ISDIR(metadata.st_mode)) {
+            if (remove_walk_tree(path) != 0) {
+                status = -1;
+            }
+        } else if (unlink(path) != 0) {
+            status = -1;
+        }
+    }
+    if (closedir(stream) != 0) {
+        status = -1;
+    }
+    if (rmdir(directory) != 0) {
+        status = -1;
+    }
+    return status;
+}
+
+static void cleanup_metadata_namespace(const struct config *config,
+                                       const char *namespace_path,
+                                       struct result *result)
+{
+    unsigned worker;
+
+    if (config->scenario == SCENARIO_WALK) {
+        if (remove_walk_tree(namespace_path) != 0) {
+            ++result->failures;
+        }
+        return;
+    }
+    for (worker = 0; worker < config->workers; ++worker) {
+        unsigned file;
+
+        for (file = 0; file < config->files_per_worker; ++file) {
+            char path[PATH_MAX];
+            int formed = config->scenario == SCENARIO_MD_PRIVATE
+                             ? private_file_path(path, sizeof(path),
+                                                 namespace_path, worker, file)
+                             : shared_small_file_path(
+                                   path, sizeof(path), namespace_path, worker,
+                                   file);
+
+            if (formed != 0 || (unlink(path) != 0 && errno != ENOENT)) {
+                ++result->failures;
+            }
+        }
+        if (config->scenario == SCENARIO_MD_PRIVATE) {
+            char path[PATH_MAX];
+
+            if (private_directory_path(path, sizeof(path), namespace_path,
+                                       worker) != 0 ||
+                (rmdir(path) != 0 && errno != ENOENT)) {
+                ++result->failures;
+            }
+        }
+    }
+    if (rmdir(namespace_path) != 0 && errno != ENOENT) {
+        ++result->failures;
+    }
+}
+
+static int prepare_metadata_namespace(const struct config *config,
+                                      const char *namespace_path,
+                                      uint64_t *walk_entries)
+{
+    unsigned worker;
+
+    if (config->scenario == SCENARIO_MD_PRIVATE) {
+        for (worker = 0; worker < config->workers; ++worker) {
+            char path[PATH_MAX];
+
+            if (private_directory_path(path, sizeof(path), namespace_path,
+                                       worker) != 0 ||
+                mkdir(path, 0700) != 0) {
+                return -1;
+            }
+        }
+    } else if (config->scenario == SCENARIO_WALK) {
+        uint64_t total_entries;
+
+        if (build_walk_tree(config, namespace_path, 0) != 0 ||
+            !count_walk_entries(config, &total_entries) ||
+            total_entries == 0) {
+            return -1;
+        }
+        *walk_entries = total_entries - 1;
+    }
+    return 0;
+}
+
+static int run_metadata_scenario(const struct config *config,
+                                 struct result *result)
+{
+    char namespace_path[PATH_MAX];
+    struct worker_context *workers = NULL;
+    pthread_t *threads = NULL;
+    struct start_gate gate;
+    uint64_t walk_entries = 0;
+    uint64_t started = 0;
+    uint64_t finished = 0;
+    unsigned created = 0;
+    unsigned worker;
+    bool namespace_created = false;
+    bool timing_started = false;
+
+    if (make_data_namespace(config, namespace_path, sizeof(namespace_path)) !=
+        0) {
+        ++result->failures;
+        return -1;
+    }
+    namespace_created = true;
+    if (prepare_metadata_namespace(config, namespace_path, &walk_entries) !=
+        0) {
+        fprintf(stderr, "cannot prepare metadata namespace: %s\n",
+                strerror(errno));
+        ++result->failures;
+        goto cleanup;
+    }
+    workers = calloc(config->workers, sizeof(*workers));
+    threads = calloc(config->workers, sizeof(*threads));
+    if (workers == NULL || threads == NULL) {
+        fprintf(stderr, "cannot allocate metadata worker state\n");
+        ++result->failures;
+        goto cleanup;
+    }
+    atomic_init(&gate.ready, 0);
+    atomic_init(&gate.start, false);
+    for (worker = 0; worker < config->workers; ++worker) {
+        size_t sample_capacity =
+            config->scenario == SCENARIO_MD_PRIVATE
+                ? (size_t)config->files_per_worker * 4
+                : config->scenario == SCENARIO_SMALL_SHARED
+                      ? (size_t)config->files_per_worker * 8
+                      : (size_t)walk_entries;
+
+        workers[worker] = (struct worker_context){
+            .config = config,
+            .gate = &gate,
+            .namespace_path = namespace_path,
+            .worker_id = worker,
+            .expected_walk_entries = walk_entries,
+            .sample_capacity = sample_capacity,
+        };
+        workers[worker].samples =
+            calloc(sample_capacity, sizeof(*workers[worker].samples));
+        if (workers[worker].samples == NULL) {
+            fprintf(stderr, "cannot allocate metadata latency state\n");
+            ++result->failures;
+            goto cleanup;
+        }
+    }
+    for (worker = 0; worker < config->workers; ++worker) {
+        int error = pthread_create(&threads[worker], NULL,
+                                   metadata_worker_main, &workers[worker]);
+
+        if (error != 0) {
+            fprintf(stderr, "cannot create metadata worker %u: %s\n", worker,
+                    strerror(error));
+            ++result->failures;
+            break;
+        }
+        ++created;
+    }
+    while (atomic_load_explicit(&gate.ready, memory_order_acquire) < created) {
+        sched_yield();
+    }
+    if (monotonic_ns(&started) == 0) {
+        timing_started = true;
+    } else {
+        ++result->failures;
+    }
+    atomic_store_explicit(&gate.start, true, memory_order_release);
+    for (worker = 0; worker < created; ++worker) {
+        int error = pthread_join(threads[worker], NULL);
+
+        if (error != 0) {
+            fprintf(stderr, "cannot join metadata worker %u: %s\n", worker,
+                    strerror(error));
+            ++result->failures;
+        }
+    }
+    if (timing_started && monotonic_ns(&finished) != 0) {
+        ++result->failures;
+        timing_started = false;
+    }
+    if (created != config->workers) {
+        ++result->failures;
+    }
+    aggregate_data_result(config, workers,
+                          timing_started && finished >= started
+                              ? finished - started
+                              : 0,
+                          result);
+
+cleanup:
+    if (namespace_created) {
+        cleanup_metadata_namespace(config, namespace_path, result);
+    }
+    if (workers != NULL) {
+        for (worker = 0; worker < config->workers; ++worker) {
+            free(workers[worker].samples);
+        }
+    }
+    free(threads);
+    free(workers);
+    return result->failures == 0 ? 0 : -1;
+}
+
 static double finite_or_zero(double value)
 {
     return isfinite(value) ? value : 0.0;
@@ -1346,7 +1963,9 @@ int main(int argc, char **argv)
         }
         return status == 0 ? 0 : 1;
     }
-    fprintf(stderr, "scenario not implemented: %s\n",
-            scenario_name(config.scenario));
-    return 2;
+    status = run_metadata_scenario(&config, &result);
+    if (emit_result(&result) != 0) {
+        return 2;
+    }
+    return status == 0 ? 0 : 1;
 }
