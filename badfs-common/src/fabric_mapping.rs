@@ -1,0 +1,701 @@
+use std::collections::VecDeque;
+use std::convert::TryFrom;
+use std::fs::OpenOptions;
+use std::io;
+use std::os::unix::io::AsRawFd;
+use std::path::Path;
+use std::sync::atomic::{fence, Ordering};
+use std::sync::Mutex;
+
+use crate::error::Error;
+use crate::fabric::{
+    fabric_checksum, CxlBufferRef, FabricCapabilities, FabricLeaseError, FabricLeaseMode,
+    FabricLeaseRegistry, FabricSession, FABRIC_PROTOCOL_VERSION,
+};
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum FabricMapAccess {
+    ReadOnly,
+    ReadWrite,
+}
+
+#[derive(Debug)]
+pub struct FabricRegionMapping {
+    ptr: *mut u8,
+    base_offset: u64,
+    len: usize,
+    access: FabricMapAccess,
+}
+
+// Access is safe only while callers obey the fabric lease protocol. The
+// mapping itself enforces the negotiated byte range and local write policy.
+unsafe impl Send for FabricRegionMapping {}
+unsafe impl Sync for FabricRegionMapping {}
+
+impl FabricRegionMapping {
+    pub fn open(
+        path: impl AsRef<Path>,
+        base_offset: u64,
+        length: u64,
+        access: FabricMapAccess,
+    ) -> io::Result<Self> {
+        if length == 0 || base_offset.checked_add(length).is_none() {
+            return Err(invalid_input("invalid fabric mapping range"));
+        }
+
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page_size <= 0 || !base_offset.is_multiple_of(page_size as u64) {
+            return Err(invalid_input("fabric mapping offset is not page-aligned"));
+        }
+        let len = usize::try_from(length)
+            .map_err(|_| invalid_input("fabric mapping length does not fit usize"))?;
+        let mmap_offset = libc::off_t::try_from(base_offset)
+            .map_err(|_| invalid_input("fabric mapping offset does not fit off_t"))?;
+
+        let mut options = OpenOptions::new();
+        options.read(true);
+        if access == FabricMapAccess::ReadWrite {
+            options.write(true);
+        }
+        let file = options.open(path)?;
+        let metadata = file.metadata()?;
+        if metadata.is_file() && base_offset + length > metadata.len() {
+            return Err(invalid_input("fabric mapping exceeds the backing file"));
+        }
+
+        let protection = match access {
+            FabricMapAccess::ReadOnly => libc::PROT_READ,
+            FabricMapAccess::ReadWrite => libc::PROT_READ | libc::PROT_WRITE,
+        };
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                protection,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                mmap_offset,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+
+        Ok(Self {
+            ptr: ptr as *mut u8,
+            base_offset,
+            len,
+            access,
+        })
+    }
+
+    pub fn read(&self, absolute_offset: u64, length: usize) -> io::Result<Vec<u8>> {
+        let local_offset = self.checked_local_range(absolute_offset, length)?;
+        fence(Ordering::Acquire);
+        let mut output = vec![0u8; length];
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.ptr.add(local_offset), output.as_mut_ptr(), length);
+        }
+        Ok(output)
+    }
+
+    pub fn write(&self, absolute_offset: u64, data: &[u8]) -> io::Result<()> {
+        if self.access != FabricMapAccess::ReadWrite {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "fabric mapping is read-only",
+            ));
+        }
+        let local_offset = self.checked_local_range(absolute_offset, data.len())?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.add(local_offset), data.len());
+        }
+        fence(Ordering::Release);
+        Ok(())
+    }
+
+    fn checked_local_range(&self, absolute_offset: u64, length: usize) -> io::Result<usize> {
+        let local_offset = absolute_offset
+            .checked_sub(self.base_offset)
+            .and_then(|offset| usize::try_from(offset).ok())
+            .ok_or_else(|| invalid_input("fabric access precedes the mapped range"))?;
+        let end = local_offset
+            .checked_add(length)
+            .ok_or_else(|| invalid_input("fabric access range overflows"))?;
+        if end > self.len {
+            return Err(invalid_input("fabric access exceeds the mapped range"));
+        }
+        Ok(local_offset)
+    }
+}
+
+impl Drop for FabricRegionMapping {
+    fn drop(&mut self) {
+        unsafe {
+            libc::munmap(self.ptr as *mut libc::c_void, self.len);
+        }
+    }
+}
+
+fn invalid_input(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum FabricTransferError {
+    #[error("invalid staged fabric session")]
+    InvalidSession,
+    #[error("staged fabric mapping failed: {0}")]
+    Mapping(#[source] io::Error),
+    #[error("staged fabric lease failed: {0}")]
+    Lease(#[from] FabricLeaseError),
+    #[error("staged fabric payload checksum mismatch")]
+    ChecksumMismatch,
+    #[error("staged fabric backend returned a short write")]
+    ShortWrite,
+    #[error("staged fabric backend failed: {0}")]
+    Backend(Error),
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum CompletedTransferKind {
+    ClientWrite,
+    ServerRead,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CompletedTransfer {
+    kind: CompletedTransferKind,
+    reference: CxlBufferRef,
+    result: usize,
+}
+
+/// Server-side authority for one negotiated staging session.
+///
+/// Client-produced bytes are copied into private memory and checksummed before
+/// the backend callback runs. The client and server partitions are mapped
+/// separately so the server cannot accidentally write through its view of the
+/// client-owned range.
+#[derive(Debug)]
+pub struct FabricStagingServer {
+    client_mapping: FabricRegionMapping,
+    server_mapping: FabricRegionMapping,
+    client_leases: FabricLeaseRegistry,
+    server_leases: FabricLeaseRegistry,
+    completed: Mutex<VecDeque<CompletedTransfer>>,
+    completion_capacity: usize,
+}
+
+impl FabricStagingServer {
+    pub fn open(
+        path: impl AsRef<Path>,
+        session: &FabricSession,
+    ) -> Result<Self, FabricTransferError> {
+        let region_id = session
+            .selected_region
+            .ok_or(FabricTransferError::InvalidSession)?;
+        let client_partition = session
+            .client_partition
+            .ok_or(FabricTransferError::InvalidSession)?;
+        let server_partition = session
+            .server_partition
+            .ok_or(FabricTransferError::InvalidSession)?;
+        if session.protocol_version != FABRIC_PROTOCOL_VERSION
+            || !session.capabilities.contains(FabricCapabilities::STAGED_IO)
+            || session.staging_slot_size == 0
+            || client_partition.region_id != region_id
+            || server_partition.region_id != region_id
+            || client_partition.owner != session.client_owner
+            || server_partition.owner != session.server_owner
+            || !partition_within_region(client_partition, session.region_size)
+            || !partition_within_region(server_partition, session.region_size)
+            || partitions_overlap(client_partition, server_partition)
+        {
+            return Err(FabricTransferError::InvalidSession);
+        }
+
+        let client_mapping = FabricRegionMapping::open(
+            &path,
+            client_partition.offset,
+            client_partition.length,
+            FabricMapAccess::ReadOnly,
+        )
+        .map_err(FabricTransferError::Mapping)?;
+        let server_mapping = FabricRegionMapping::open(
+            path,
+            server_partition.offset,
+            server_partition.length,
+            FabricMapAccess::ReadWrite,
+        )
+        .map_err(FabricTransferError::Mapping)?;
+        let client_leases = FabricLeaseRegistry::new(
+            client_partition,
+            session.lease_epoch,
+            session.staging_slot_size,
+        )?;
+        let server_leases = FabricLeaseRegistry::new(
+            server_partition,
+            session.lease_epoch,
+            session.staging_slot_size,
+        )?;
+        let completion_capacity = usize::try_from(
+            client_partition.length / session.staging_slot_size
+                + server_partition.length / session.staging_slot_size,
+        )
+        .map_err(|_| FabricTransferError::InvalidSession)?
+        .max(1);
+
+        Ok(Self {
+            client_mapping,
+            server_mapping,
+            client_leases,
+            server_leases,
+            completed: Mutex::new(VecDeque::new()),
+            completion_capacity,
+        })
+    }
+
+    pub fn reserve_client_write(&self, length: u32) -> Result<CxlBufferRef, FabricTransferError> {
+        let reference =
+            self.client_leases
+                .grant(self.client_leases_owner(), FabricLeaseMode::Write, length)?;
+        self.client_leases.mark_producing(&reference)?;
+        Ok(reference)
+    }
+
+    pub fn commit_client_write<F>(
+        &self,
+        reference: &CxlBufferRef,
+        commit: F,
+    ) -> Result<usize, FabricTransferError>
+    where
+        F: FnOnce(&[u8]) -> Result<usize, Error>,
+    {
+        if let Some(result) = self.completed_result(CompletedTransferKind::ClientWrite, reference) {
+            return Ok(result);
+        }
+
+        let ready = self
+            .client_leases
+            .mark_ready(reference, reference.checksum)?;
+        self.client_leases.begin_consume(&ready)?;
+        let private_copy = match self
+            .client_mapping
+            .read(ready.offset, ready.length as usize)
+        {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.quarantine_best_effort(&ready);
+                return Err(FabricTransferError::Mapping(error));
+            }
+        };
+        if fabric_checksum(&private_copy) != ready.checksum {
+            self.quarantine_best_effort(&ready);
+            return Err(FabricTransferError::ChecksumMismatch);
+        }
+
+        let written = match commit(&private_copy) {
+            Ok(written) if written == private_copy.len() => written,
+            Ok(_) => {
+                self.quarantine_best_effort(&ready);
+                return Err(FabricTransferError::ShortWrite);
+            }
+            Err(error) => {
+                self.quarantine_best_effort(&ready);
+                return Err(FabricTransferError::Backend(error));
+            }
+        };
+        if let Err(error) = self.client_leases.complete(&ready) {
+            self.quarantine_best_effort(&ready);
+            return Err(FabricTransferError::Lease(error));
+        }
+        self.record_completed(CompletedTransferKind::ClientWrite, ready, written);
+        Ok(written)
+    }
+
+    pub fn stage_server_read(&self, data: &[u8]) -> Result<CxlBufferRef, FabricTransferError> {
+        let length = u32::try_from(data.len())
+            .map_err(|_| FabricTransferError::Lease(FabricLeaseError::Bounds))?;
+        let reference =
+            self.server_leases
+                .grant(self.server_leases_owner(), FabricLeaseMode::Read, length)?;
+        self.server_leases.mark_producing(&reference)?;
+        if let Err(error) = self.server_mapping.write(reference.offset, data) {
+            self.quarantine_best_effort(&reference);
+            return Err(FabricTransferError::Mapping(error));
+        }
+        match self
+            .server_leases
+            .mark_ready(&reference, fabric_checksum(data))
+        {
+            Ok(ready) => Ok(ready),
+            Err(error) => {
+                self.quarantine_best_effort(&reference);
+                Err(FabricTransferError::Lease(error))
+            }
+        }
+    }
+
+    pub fn release_server_read(&self, reference: &CxlBufferRef) -> Result<(), FabricTransferError> {
+        if self
+            .completed_result(CompletedTransferKind::ServerRead, reference)
+            .is_some()
+        {
+            return Ok(());
+        }
+        self.server_leases.begin_consume(reference)?;
+        self.server_leases.complete(reference)?;
+        self.record_completed(CompletedTransferKind::ServerRead, *reference, 0);
+        Ok(())
+    }
+
+    pub fn quarantine(&self, reference: &CxlBufferRef) -> Result<(), FabricTransferError> {
+        if reference.owner == self.client_leases_owner() {
+            self.client_leases.quarantine(reference)?;
+        } else if reference.owner == self.server_leases_owner() {
+            self.server_leases.quarantine(reference)?;
+        } else {
+            return Err(FabricTransferError::Lease(FabricLeaseError::OwnerMismatch));
+        }
+        Ok(())
+    }
+
+    pub fn active_leases(&self) -> usize {
+        self.client_leases.active_leases() + self.server_leases.active_leases()
+    }
+
+    pub fn quarantined_slots(&self) -> usize {
+        self.client_leases.quarantined_slots() + self.server_leases.quarantined_slots()
+    }
+
+    fn client_leases_owner(&self) -> u64 {
+        self.client_leases.partition_owner()
+    }
+
+    fn server_leases_owner(&self) -> u64 {
+        self.server_leases.partition_owner()
+    }
+
+    fn completed_result(
+        &self,
+        kind: CompletedTransferKind,
+        reference: &CxlBufferRef,
+    ) -> Option<usize> {
+        let completed = self
+            .completed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        completed
+            .iter()
+            .find(|entry| entry.kind == kind && entry.reference == *reference)
+            .map(|entry| entry.result)
+    }
+
+    fn record_completed(
+        &self,
+        kind: CompletedTransferKind,
+        reference: CxlBufferRef,
+        result: usize,
+    ) {
+        let mut completed = self
+            .completed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if completed.len() == self.completion_capacity {
+            completed.pop_front();
+        }
+        completed.push_back(CompletedTransfer {
+            kind,
+            reference,
+            result,
+        });
+    }
+
+    fn quarantine_best_effort(&self, reference: &CxlBufferRef) {
+        let _ = self.quarantine(reference);
+    }
+}
+
+fn partition_within_region(partition: crate::fabric::FabricPartition, region_size: u64) -> bool {
+    partition.length > 0
+        && partition
+            .offset
+            .checked_add(partition.length)
+            .is_some_and(|end| end <= region_size)
+}
+
+fn partitions_overlap(
+    first: crate::fabric::FabricPartition,
+    second: crate::fabric::FabricPartition,
+) -> bool {
+    match (
+        first.offset.checked_add(first.length),
+        second.offset.checked_add(second.length),
+    ) {
+        (Some(first_end), Some(second_end)) => {
+            first.offset < second_end && second.offset < first_end
+        }
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fabric::{
+        FabricCapabilities, FabricKind, FabricLeaseError, FabricPartition, FabricRegionId,
+        FabricSession, FABRIC_PROTOCOL_VERSION,
+    };
+    use std::cell::Cell;
+    use std::fs::OpenOptions;
+    use std::io::{Read, Seek, SeekFrom};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn test_file() -> std::path::PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "badfs-fabric-mapping-{}-{nonce}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn mapping_is_bounded_to_its_declared_absolute_range() {
+        let path = test_file();
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(16 * 1024).unwrap();
+
+        let writable =
+            FabricRegionMapping::open(&path, 4096, 4096, FabricMapAccess::ReadWrite).unwrap();
+        writable.write(4096, b"staged").unwrap();
+        assert_eq!(writable.read(4096, 6).unwrap(), b"staged");
+        assert_eq!(
+            writable.write(0, b"outside").unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            writable.read(8190, 8).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        drop(writable);
+
+        let readonly =
+            FabricRegionMapping::open(&path, 4096, 4096, FabricMapAccess::ReadOnly).unwrap();
+        assert_eq!(readonly.read(4096, 6).unwrap(), b"staged");
+        assert_eq!(
+            readonly.write(4096, b"blocked").unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        drop(readonly);
+
+        let mut file = OpenOptions::new().read(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start(4096)).unwrap();
+        let mut bytes = [0u8; 6];
+        file.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"staged");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn mapping_rejects_unaligned_and_overflowing_geometry() {
+        let path = test_file();
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(16 * 1024).unwrap();
+
+        assert_eq!(
+            FabricRegionMapping::open(&path, 1, 4096, FabricMapAccess::ReadOnly)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            FabricRegionMapping::open(&path, u64::MAX - 4095, 8192, FabricMapAccess::ReadOnly,)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+
+        std::fs::remove_file(path).unwrap();
+    }
+
+    fn staged_session(region_id: FabricRegionId) -> FabricSession {
+        FabricSession {
+            session_id: 31,
+            client_owner: 41,
+            server_owner: 51,
+            protocol_version: FABRIC_PROTOCOL_VERSION,
+            server_epoch: 61,
+            kind: FabricKind::Cxl,
+            selected_region: Some(region_id),
+            capabilities: FabricCapabilities::RPC_BLOB
+                | FabricCapabilities::SHARED_REGION
+                | FabricCapabilities::STAGED_IO,
+            region_size: 16 * 1024,
+            trusted_local_path: None,
+            lease_epoch: 71,
+            client_partition: Some(FabricPartition {
+                region_id,
+                owner: 41,
+                offset: 8 * 1024,
+                length: 8 * 1024,
+            }),
+            server_partition: Some(FabricPartition {
+                region_id,
+                owner: 51,
+                offset: 0,
+                length: 8 * 1024,
+            }),
+            staging_slot_size: 4096,
+        }
+    }
+
+    #[test]
+    fn staged_fabric_validates_before_backend_mutation_and_retries_success() {
+        let path = test_file();
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(16 * 1024).unwrap();
+        let session = staged_session(FabricRegionId::from_u128(81));
+        let staging = FabricStagingServer::open(&path, &session).unwrap();
+        let client_mapping = FabricRegionMapping::open(
+            &path,
+            session.client_partition.unwrap().offset,
+            session.client_partition.unwrap().length,
+            FabricMapAccess::ReadWrite,
+        )
+        .unwrap();
+
+        let payload = b"validated before commit";
+        let mut reference = staging.reserve_client_write(payload.len() as u32).unwrap();
+        client_mapping.write(reference.offset, payload).unwrap();
+        reference.checksum = fabric_checksum(payload);
+
+        let mut backend = Vec::new();
+        assert_eq!(
+            staging
+                .commit_client_write(&reference, |private_copy| {
+                    backend.extend_from_slice(private_copy);
+                    Ok(private_copy.len())
+                })
+                .unwrap(),
+            payload.len()
+        );
+        assert_eq!(backend, payload);
+        assert_eq!(
+            staging
+                .commit_client_write(&reference, |_| panic!("duplicate commit reached backend"))
+                .unwrap(),
+            payload.len()
+        );
+
+        let called = Cell::new(false);
+        let corrupt_payload = b"do not commit";
+        let mut corrupt = staging
+            .reserve_client_write(corrupt_payload.len() as u32)
+            .unwrap();
+        client_mapping
+            .write(corrupt.offset, corrupt_payload)
+            .unwrap();
+        corrupt.checksum = fabric_checksum(corrupt_payload).wrapping_add(1);
+        assert!(matches!(
+            staging.commit_client_write(&corrupt, |_| {
+                called.set(true);
+                Ok(corrupt_payload.len())
+            }),
+            Err(FabricTransferError::ChecksumMismatch)
+        ));
+        assert!(!called.get());
+        assert_eq!(staging.quarantined_slots(), 1);
+
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn staged_fabric_rejects_stale_and_zero_length_references() {
+        let path = test_file();
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(16 * 1024).unwrap();
+        let session = staged_session(FabricRegionId::from_u128(82));
+        let staging = FabricStagingServer::open(&path, &session).unwrap();
+
+        assert!(matches!(
+            staging.reserve_client_write(0),
+            Err(FabricTransferError::Lease(FabricLeaseError::Bounds))
+        ));
+        assert!(matches!(
+            staging.stage_server_read(&[]),
+            Err(FabricTransferError::Lease(FabricLeaseError::Bounds))
+        ));
+
+        let mut stale = staging.reserve_client_write(8).unwrap();
+        stale.lease_epoch += 1;
+        let called = Cell::new(false);
+        assert!(matches!(
+            staging.commit_client_write(&stale, |_| {
+                called.set(true);
+                Ok(8)
+            }),
+            Err(FabricTransferError::Lease(FabricLeaseError::EpochMismatch))
+        ));
+        assert!(!called.get());
+
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn staged_fabric_read_uses_server_partition_and_idempotent_release() {
+        let path = test_file();
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(16 * 1024).unwrap();
+        let session = staged_session(FabricRegionId::from_u128(83));
+        let staging = FabricStagingServer::open(&path, &session).unwrap();
+        let server_partition = session.server_partition.unwrap();
+        let client_mapping = FabricRegionMapping::open(
+            &path,
+            server_partition.offset,
+            server_partition.length,
+            FabricMapAccess::ReadOnly,
+        )
+        .unwrap();
+
+        let payload = b"server staged read";
+        let reference = staging.stage_server_read(payload).unwrap();
+        let private_copy = client_mapping
+            .read(reference.offset, reference.length as usize)
+            .unwrap();
+        assert_eq!(private_copy, payload);
+        assert_eq!(fabric_checksum(&private_copy), reference.checksum);
+        staging.release_server_read(&reference).unwrap();
+        staging.release_server_read(&reference).unwrap();
+        assert_eq!(staging.active_leases(), 0);
+
+        std::fs::remove_file(path).unwrap();
+    }
+}

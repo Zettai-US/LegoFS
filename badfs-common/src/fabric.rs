@@ -7,6 +7,7 @@ use std::sync::{Mutex, MutexGuard};
 use thiserror::Error;
 
 pub const FABRIC_PROTOCOL_VERSION: u16 = 1;
+pub const FABRIC_STAGING_ALIGNMENT: u64 = 4096;
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
 pub enum FabricKind {
@@ -76,6 +77,9 @@ pub struct FabricServerOffer {
     pub server_epoch: u64,
     pub region_size: u64,
     pub trusted_local_path: Option<String>,
+    pub client_partition: Option<FabricPartitionRange>,
+    pub server_partition: Option<FabricPartitionRange>,
+    pub staging_slot_size: u64,
 }
 
 /// Result of versioned capability and shared-region negotiation.
@@ -95,6 +99,10 @@ pub struct FabricSession {
     pub capabilities: FabricCapabilities,
     pub region_size: u64,
     pub trusted_local_path: Option<String>,
+    pub lease_epoch: u64,
+    pub client_partition: Option<FabricPartition>,
+    pub server_partition: Option<FabricPartition>,
+    pub staging_slot_size: u64,
 }
 
 pub fn negotiate_fabric(
@@ -144,6 +152,27 @@ pub fn negotiate_fabric(
                 | FabricCapabilities::STAGED_IO);
     }
 
+    let (client_partition, server_partition, staging_slot_size) = selected_region
+        .filter(|_| capabilities.contains(FabricCapabilities::STAGED_IO))
+        .and_then(|region_id| {
+            staged_partitions(
+                region_id,
+                client.owner,
+                server.endpoint.owner,
+                server.region_size,
+                server.staging_slot_size,
+                server.client_partition,
+                server.server_partition,
+            )
+        })
+        .unwrap_or_else(|| {
+            capabilities = capabilities
+                & (FabricCapabilities::RPC_BLOB
+                    | FabricCapabilities::SHARED_REGION
+                    | FabricCapabilities::TRUSTED_DIRECT_FINAL);
+            (None, None, 0)
+        });
+
     FabricSession {
         session_id,
         client_owner: client.owner,
@@ -163,7 +192,77 @@ pub fn negotiate_fabric(
             0
         },
         trusted_local_path,
+        lease_epoch: fabric_lease_epoch(server.server_epoch, session_id),
+        client_partition,
+        server_partition,
+        staging_slot_size,
     }
+}
+
+fn fabric_lease_epoch(server_epoch: u64, session_id: u64) -> u64 {
+    let mixed = server_epoch
+        .rotate_left(17)
+        .wrapping_add(session_id.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    mixed.max(1)
+}
+
+fn staged_partitions(
+    region_id: FabricRegionId,
+    client_owner: u64,
+    server_owner: u64,
+    region_size: u64,
+    slot_size: u64,
+    client_range: Option<FabricPartitionRange>,
+    server_range: Option<FabricPartitionRange>,
+) -> Option<(Option<FabricPartition>, Option<FabricPartition>, u64)> {
+    if slot_size == 0
+        || slot_size > u64::from(u32::MAX)
+        || !slot_size.is_multiple_of(FABRIC_STAGING_ALIGNMENT)
+    {
+        return None;
+    }
+
+    let client_range = client_range?;
+    let server_range = server_range?;
+    if !valid_partition_range(client_range, region_size, slot_size)
+        || !valid_partition_range(server_range, region_size, slot_size)
+        || ranges_overlap(client_range, server_range)?
+    {
+        return None;
+    }
+
+    Some((
+        Some(FabricPartition {
+            region_id,
+            owner: client_owner,
+            offset: client_range.offset,
+            length: client_range.length,
+        }),
+        Some(FabricPartition {
+            region_id,
+            owner: server_owner,
+            offset: server_range.offset,
+            length: server_range.length,
+        }),
+        slot_size,
+    ))
+}
+
+fn valid_partition_range(range: FabricPartitionRange, region_size: u64, slot_size: u64) -> bool {
+    range.length >= slot_size
+        && range.offset.is_multiple_of(FABRIC_STAGING_ALIGNMENT)
+        && range.length.is_multiple_of(FABRIC_STAGING_ALIGNMENT)
+        && range.length.is_multiple_of(slot_size)
+        && range
+            .offset
+            .checked_add(range.length)
+            .is_some_and(|end| end <= region_size)
+}
+
+fn ranges_overlap(first: FabricPartitionRange, second: FabricPartitionRange) -> Option<bool> {
+    let first_end = first.offset.checked_add(first.length)?;
+    let second_end = second.offset.checked_add(second.length)?;
+    Some(first.offset < second_end && second.offset < first_end)
 }
 
 /// One server-side block within a window.
@@ -260,10 +359,23 @@ fn hex_value(value: u8) -> Option<u8> {
     }
 }
 
+/// Stable payload checksum used by staged fabric descriptors.
+pub fn fabric_checksum(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
 pub struct FabricPartition {
     pub region_id: FabricRegionId,
     pub owner: u64,
+    pub offset: u64,
+    pub length: u64,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
+pub struct FabricPartitionRange {
     pub offset: u64,
     pub length: u64,
 }
@@ -582,6 +694,10 @@ impl FabricLeaseRegistry {
             .iter()
             .filter(|slot| slot.state == FabricLeaseState::Quarantined)
             .count()
+    }
+
+    pub fn partition_owner(&self) -> u64 {
+        self.partition.owner
     }
 
     fn transition(
@@ -939,6 +1055,9 @@ mod negotiation_tests {
             server_epoch: 9,
             region_size: 128 * 1024 * 1024,
             trusted_local_path: trusted_local_path.map(str::to_owned),
+            client_partition: None,
+            server_partition: None,
+            staging_slot_size: 0,
         }
     }
 
@@ -1069,5 +1188,79 @@ mod negotiation_tests {
             .parse::<FabricRegionId>()
             .is_err());
         assert!("00112233".parse::<FabricRegionId>().is_err());
+    }
+
+    #[test]
+    fn staged_negotiation_assigns_fixed_owner_partitions() {
+        let shared = region(9);
+        let staged = FabricCapabilities::RPC_BLOB
+            | FabricCapabilities::SHARED_REGION
+            | FabricCapabilities::STAGED_IO;
+        let client = endpoint(CLIENT_OWNER, vec![shared], staged);
+        let mut server = offer(vec![shared], staged, None);
+        server.region_size = 8 * 1024 * 1024;
+        server.server_partition = Some(FabricPartitionRange {
+            offset: 0,
+            length: 4 * 1024 * 1024,
+        });
+        server.client_partition = Some(FabricPartitionRange {
+            offset: 4 * 1024 * 1024,
+            length: 4 * 1024 * 1024,
+        });
+        server.staging_slot_size = 1024 * 1024;
+
+        let session = negotiate_fabric(&client, &server, 77);
+
+        assert!(session.capabilities.contains(FabricCapabilities::STAGED_IO));
+        assert_eq!(session.staging_slot_size, 1024 * 1024);
+        assert_eq!(
+            session.server_partition,
+            Some(FabricPartition {
+                region_id: shared,
+                owner: SERVER_OWNER,
+                offset: 0,
+                length: 4 * 1024 * 1024,
+            })
+        );
+        assert_eq!(
+            session.client_partition,
+            Some(FabricPartition {
+                region_id: shared,
+                owner: CLIENT_OWNER,
+                offset: 4 * 1024 * 1024,
+                length: 4 * 1024 * 1024,
+            })
+        );
+        assert_ne!(session.lease_epoch, 0);
+    }
+
+    #[test]
+    fn invalid_staging_geometry_removes_only_staged_io() {
+        let shared = region(10);
+        let staged = FabricCapabilities::RPC_BLOB
+            | FabricCapabilities::SHARED_REGION
+            | FabricCapabilities::STAGED_IO;
+        let client = endpoint(CLIENT_OWNER, vec![shared], staged);
+        let mut server = offer(vec![shared], staged, None);
+        server.region_size = 8 * 1024 * 1024;
+        server.server_partition = Some(FabricPartitionRange {
+            offset: 0,
+            length: 5 * 1024 * 1024,
+        });
+        server.client_partition = Some(FabricPartitionRange {
+            offset: 4 * 1024 * 1024,
+            length: 4 * 1024 * 1024,
+        });
+        server.staging_slot_size = 1024 * 1024;
+
+        let session = negotiate_fabric(&client, &server, 78);
+
+        assert!(!session.capabilities.contains(FabricCapabilities::STAGED_IO));
+        assert!(session
+            .capabilities
+            .contains(FabricCapabilities::SHARED_REGION));
+        assert_eq!(session.client_partition, None);
+        assert_eq!(session.server_partition, None);
+        assert_eq!(session.staging_slot_size, 0);
     }
 }
