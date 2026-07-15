@@ -1,0 +1,27 @@
+diff --git a/src/arch/riscv/intercept_template.S b/src/arch/riscv/intercept_template.S
+--- a/src/arch/riscv/intercept_template.S
++++ b/src/arch/riscv/intercept_template.S
+@@ -47,5 +47,5 @@
+  */
+ intercept_asm_wrapper_tmpl:
+-    addi sp, sp, -72
+-    addi t6, sp, 72 # sp+72 is the sp value before interception
++    addi sp, sp, -80
++    addi t6, sp, 80 # sp+80 is the sp value before interception
+     sd t6, 0(sp) # original sp on stack
+@@ -64,5 +64,5 @@
+     j intercept_asm_wrapper_patch_desc_addr
+ post_clone:
+-    addi sp, sp, -72
+-    addi t6, sp, 72 # sp+72 is the sp value before interception
++    addi sp, sp, -80
++    addi t6, sp, 80 # sp+80 is the sp value before interception
+     sd t6, 0(sp)
+@@ -143,6 +143,6 @@
+     ld t3, 48(sp)
+     ld t4, 56(sp)
+     ld t5, 64(sp)
+-    addi sp, sp, 72
++    addi sp, sp, 80
+ 
+     /*
