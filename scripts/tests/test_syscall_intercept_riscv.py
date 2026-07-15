@@ -15,6 +15,7 @@ PROBE_DIR = REPO / "scripts" / "syscall-intercept-riscv-tests"
 PROBE = PROBE_DIR / "abi_probe.c"
 PROBE_HOOK = PROBE_DIR / "abi_probe_hook.c"
 BUILD_SCRIPT = REPO / "scripts" / "build-syscall-intercept-riscv.sh"
+CHECK_SCRIPT = REPO / "scripts" / "check-syscall-intercept-riscv.sh"
 
 EXPECTED_REPOSITORY = "https://github.com/alpha-unito/syscall_intercept.git"
 EXPECTED_COMMIT = "7dbdf6ab9c576f96843ef2553b7efc7d15cf66b4"
@@ -282,6 +283,50 @@ class SyscallInterceptRiscvContractTest(unittest.TestCase):
         self.assertIn(
             "${SYSINT_ROOT:-$SCRIPT_DIR/../../syscall_intercept-riscv}", script
         )
+
+    def test_conformance_runner_declares_all_upstream_tests(self) -> None:
+        self.assertTrue(CHECK_SCRIPT.is_file(), f"missing check script: {CHECK_SCRIPT}")
+        script = CHECK_SCRIPT.read_text(encoding="ascii")
+        for test_name in (
+            "openat",
+            "read",
+            "write",
+            "statx",
+            "fcntl",
+            "mkdirat",
+            "fork",
+            "clone",
+        ):
+            self.assertRegex(script, rf"(?m)^\s+{test_name}$")
+        self.assertIn("abi_probe.c", script)
+        self.assertIn("abi_probe_hook.c", script)
+        self.assertIn("syscall_intercept_check=PASS", script)
+
+    def test_conformance_runner_help_and_invalid_mode(self) -> None:
+        help_result = subprocess.run(
+            ["bash", str(CHECK_SCRIPT), "--help"],
+            cwd=REPO,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            check=False,
+        )
+        self.assertEqual(help_result.returncode, 0, help_result.stdout)
+        self.assertIn("RISCV_RUNNER", help_result.stdout)
+
+        env = os.environ.copy()
+        env["RISCV_RUNNER"] = "invalid"
+        invalid_result = subprocess.run(
+            ["bash", str(CHECK_SCRIPT)],
+            cwd=REPO,
+            env=env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            check=False,
+        )
+        self.assertNotEqual(invalid_result.returncode, 0, invalid_result.stdout)
+        self.assertIn("must be native or qemu", invalid_result.stdout)
 
 
 if __name__ == "__main__":
