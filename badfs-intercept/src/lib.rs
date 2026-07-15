@@ -1,23 +1,24 @@
 #[macro_use]
 extern crate log;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ctor::{ctor, dtor};
 use once_cell::sync::{Lazy, OnceCell};
-use std::sync::RwLock;
 
 use libc::c_long;
 
 use badfs_client::BadfsClient;
 use badfs_common::error::Error;
 
-static CLIENT: Lazy<RwLock<Option<BadfsClient>>> = Lazy::new(|| RwLock::new(None));
 static LOGGER_INITED: OnceCell<()> = OnceCell::new();
 static TASK_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
+    // Tarpc transports are runtime-bound, so each opted-in application thread
+    // owns the client that it drives with its current-thread Tokio runtime.
+    static THREAD_CLIENT: RefCell<Option<BadfsClient>> = const { RefCell::new(None) };
     // thread local tokio runtime, blocking when there is a async request
     static TOKIO_RUNTIME: Lazy<tokio::runtime::Runtime> = Lazy::new(||{
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
@@ -38,9 +39,8 @@ fn init() {
         );
     });
 
-    //create a new client in a really thread-safe way
-    let mut guard = CLIENT.write().unwrap();
-    if let None = *guard {
+    let has_client = THREAD_CLIENT.with(|client| client.borrow().is_some());
+    if !has_client {
         let connected = TOKIO_RUNTIME.with(|tokio| {
             tokio.block_on(async {
                 match BadfsClient::new().await {
@@ -62,7 +62,7 @@ fn init() {
             })
         });
         if let Some(client) = connected {
-            *guard = Some(client);
+            THREAD_CLIENT.with(|slot| *slot.borrow_mut() = Some(client));
         } else {
             // No client → no intercept. Don't take down the host process.
             return;
@@ -83,19 +83,25 @@ fn init() {
 fn destroy() {
     let _ = ENABLE_INTERCEPT.try_with(|enable| enable.set(false));
     uninstall_backend();
-    let mut guard = CLIENT.write().unwrap();
-    *guard = None;
+    let _ = THREAD_CLIENT.try_with(|client| *client.borrow_mut() = None);
 }
 
 /// Opt an application-created thread into interception after the preload
 /// constructor has initialized the process-wide client and backend hook.
 #[no_mangle]
 pub extern "C" fn badfs_enable_intercept_for_current_thread() -> libc::c_int {
-    let client_ready = CLIENT
-        .read()
-        .map(|client| client.is_some())
-        .unwrap_or(false);
-    if !client_ready {
+    let has_client = THREAD_CLIENT.with(|client| client.borrow().is_some());
+    if !has_client {
+        let connected = TOKIO_RUNTIME
+            .try_with(|tokio| tokio.block_on(BadfsClient::new()))
+            .ok()
+            .and_then(Result::ok);
+        let Some(client) = connected else {
+            return 0;
+        };
+        THREAD_CLIENT.with(|slot| *slot.borrow_mut() = Some(client));
+    }
+    if !THREAD_CLIENT.with(|client| client.borrow().is_some()) {
         return 0;
     }
     ENABLE_INTERCEPT.with(|enabled| enabled.set(true));
@@ -217,13 +223,15 @@ fn dispatch_syscall(
 
     // trace!("{},{},{},{},{},{},{}", num, a0, a1, a2, a3, a4, a5);
     let syscall_result = TOKIO_RUNTIME.try_with(|tokio| {
-        tokio.block_on(async {
-            let guard = CLIENT.read().unwrap();
-            let Some(client) = guard.as_ref() else {
-                return Err(Error::ForwardToKernel);
-            };
-            client.syscall(num, a0, a1, a2, a3, a4, a5).await
-        })
+        THREAD_CLIENT
+            .try_with(|slot| {
+                let client = slot.borrow();
+                let Some(client) = client.as_ref() else {
+                    return Err(Error::ForwardToKernel);
+                };
+                tokio.block_on(client.syscall(num, a0, a1, a2, a3, a4, a5))
+            })
+            .unwrap_or(Err(Error::ForwardToKernel))
     });
 
     match syscall_result {

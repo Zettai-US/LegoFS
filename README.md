@@ -169,6 +169,45 @@ LD_PRELOAD=target/release/libbadfs_intercept.so <application>
 The exact command may need adjustment for the local toolchain and hardware
 setup.
 
+## Bounded POSIX Microbenchmarks
+
+`scripts/run_legofs_microbench.sh` owns one BadFS server and one file-backed
+CXL v2 pool for a short diagnostic run. It compiles a POSIX C client, runs it
+through `LD_PRELOAD`, validates the pool header and counters, stops only its
+recorded server process, and removes its pool and run directory.
+
+Run one workload:
+
+```bash
+CARGO_TARGET_DIR=/path/to/legofs-target \
+BADFS_MICROBENCH_RUN_ROOT=/approved/scratch/legofs-microbench \
+scripts/run_legofs_microbench.sh --scenario seq-write --workers 1
+```
+
+Available scenarios are `seq-write`, `seq-read`, `rand-write`, `rand-read`,
+`md-private`, `small-shared`, and `walk`. `--suite` runs those scenarios with
+1, 2, 4, and 8 workers. The runner has non-overridable limits of 128 MiB pool
+data, 32 MiB live data, 4,096 files, 8 workers, 65,536 latency samples, and 10
+seconds per scenario. It does not invoke IO500, MPI, IOR, mdtest, or pfind.
+
+Stdout is JSONL: one manifest record states the architecture, interception
+backend, file-backed storage scope, pool geometry, setup privilege, and
+artifact hashes; each workload then emits one schema-version-1 result. A
+successful run also requires zero failures, a valid CXL v2 header, zero live
+pages and extents after cleanup, and no fatal server-log text.
+
+Application pthreads do not automatically inherit the preload's
+thread-local client. The microbenchmark therefore requires the exported
+`badfs_enable_intercept_for_current_thread` API; each worker creates its own
+runtime-bound client and opens its own descriptors. The RISC-V libc backend
+also interposes `pread`, `pread64`, `pwrite`, and `pwrite64` for these data
+workloads.
+
+The runner sets `BADFS_SNAPSHOT_INTERVAL_SECS=0` and uses a very large
+`BADFS_SNAPSHOT_EVERY` value. In the current server, setting
+`BADFS_SNAPSHOT_EVERY=0` triggers a snapshot on every counted operation; it
+does not disable operation-count snapshots.
+
 ## Benchmarking In qemu-system-riscv64
 
 `scripts/qemu-riscv64-bench.sh` builds `badfs-server` and `badfs-bench` as
@@ -216,7 +255,7 @@ badfs_bench file_size=8388608 block_size=1048576 iterations=1 written_bytes=8388
 The client currently intercepts a subset of common file-system syscalls:
 
 - `open`, `openat`, `creat`, `close`
-- `read`, `write`, `lseek`
+- `read`, `write`, `pread`, `pwrite`, `lseek`
 - `stat`, `lstat`, `access`
 - `mkdir`, `unlink`, `rmdir`
 - `getdents`
@@ -288,6 +327,8 @@ machine running `BADFS_BENCH_FILE_SIZE=$((64*1024*1024))`.
 - The implementation is Linux-specific (POSIX syscalls and `mmap`).
 - xattrs and ACLs are not implemented.
 - Blocking lock requests surface `EWOULDBLOCK` and require client retry.
+- Application-created threads must explicitly opt into interception and own a
+  runtime-local BadFS client; arbitrary pthread interception is not automatic.
 - The transaction log gives durable retry-on-restart, not full two-phase
   commit across the cluster.
 

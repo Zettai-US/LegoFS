@@ -87,6 +87,7 @@ struct worker_context {
     const struct config *config;
     struct start_gate *gate;
     const char *namespace_path;
+    char path[PATH_MAX];
     unsigned worker_id;
     int fd;
     uint64_t slots_per_worker;
@@ -829,8 +830,14 @@ static void *data_worker_main(void *argument)
     if (!interception_ready) {
         ++worker->failures;
     }
+    if (interception_ready) {
+        worker->fd = open(worker->path, O_RDWR);
+        if (worker->fd < 0) {
+            ++worker->failures;
+        }
+    }
     wait_for_start(worker);
-    if (buffer != NULL && interception_ready) {
+    if (buffer != NULL && interception_ready && worker->fd >= 0) {
         if (worker->config->scenario == SCENARIO_SEQ_WRITE ||
             worker->config->scenario == SCENARIO_SEQ_READ) {
             run_sequential_worker(worker, buffer);
@@ -838,6 +845,10 @@ static void *data_worker_main(void *argument)
             run_random_worker(worker, buffer);
         }
     }
+    if (worker->fd >= 0 && close(worker->fd) != 0) {
+        ++worker->failures;
+    }
+    worker->fd = -1;
     free(buffer);
     return NULL;
 }
@@ -1214,6 +1225,22 @@ static int run_data_scenario(const struct config *config,
         ++result->failures;
         goto cleanup;
     }
+    if (config->scenario == SCENARIO_SEQ_WRITE ||
+        config->scenario == SCENARIO_SEQ_READ) {
+        for (worker = 0; worker < config->workers; ++worker) {
+            if (close(fds[worker]) != 0) {
+                ++result->failures;
+                goto cleanup;
+            }
+            fds[worker] = -1;
+        }
+    } else {
+        if (close(shared_fd) != 0) {
+            ++result->failures;
+            goto cleanup;
+        }
+        shared_fd = -1;
+    }
 
     atomic_init(&gate.ready, 0);
     atomic_init(&gate.start, false);
@@ -1233,13 +1260,21 @@ static int run_data_scenario(const struct config *config,
             .config = config,
             .gate = &gate,
             .worker_id = worker,
-            .fd = config->scenario == SCENARIO_SEQ_WRITE ||
-                          config->scenario == SCENARIO_SEQ_READ
-                      ? fds[worker]
-                      : shared_fd,
+            .fd = -1,
             .slots_per_worker = slots_per_worker,
             .sample_capacity = sample_capacity,
         };
+        if ((config->scenario == SCENARIO_SEQ_WRITE ||
+             config->scenario == SCENARIO_SEQ_READ
+                 ? data_file_path(workers[worker].path,
+                                  sizeof(workers[worker].path), namespace_path,
+                                  worker)
+                 : shared_file_path(workers[worker].path,
+                                    sizeof(workers[worker].path),
+                                    namespace_path)) != 0) {
+            ++result->failures;
+            goto cleanup;
+        }
         workers[worker].samples =
             calloc(sample_capacity, sizeof(*workers[worker].samples));
         if (config->scenario == SCENARIO_RAND_WRITE) {
@@ -1306,13 +1341,33 @@ static int run_data_scenario(const struct config *config,
                               : 0,
                           result);
     if (created == config->workers && result->failures == 0) {
-        int verified = config->scenario == SCENARIO_SEQ_WRITE
-                           ? verify_sequential_writes(config, fds)
-                           : config->scenario == SCENARIO_RAND_WRITE
-                                 ? verify_random_writes(
-                                       config, shared_fd, workers,
-                                       slots_per_worker)
-                                 : 0;
+        int verified = 0;
+
+        if (config->scenario == SCENARIO_SEQ_WRITE) {
+            for (worker = 0; worker < config->workers; ++worker) {
+                char path[PATH_MAX];
+
+                if (data_file_path(path, sizeof(path), namespace_path,
+                                   worker) != 0 ||
+                    (fds[worker] = open(path, O_RDONLY)) < 0) {
+                    verified = -1;
+                    break;
+                }
+            }
+            if (verified == 0) {
+                verified = verify_sequential_writes(config, fds);
+            }
+        } else if (config->scenario == SCENARIO_RAND_WRITE) {
+            char path[PATH_MAX];
+
+            if (shared_file_path(path, sizeof(path), namespace_path) != 0 ||
+                (shared_fd = open(path, O_RDONLY)) < 0) {
+                verified = -1;
+            } else {
+                verified = verify_random_writes(config, shared_fd, workers,
+                                                slots_per_worker);
+            }
+        }
 
         if (verified != 0) {
             fprintf(stderr, "post-write verification failed\n");
@@ -1965,7 +2020,7 @@ static double finite_or_zero(double value)
 
 int emit_result(const struct result *result)
 {
-    return printf(
+    int written = printf(
         "{\"schema\":1,\"scenario\":\"%s\",\"workers\":%u,"
         "\"operations\":%" PRIu64 ",\"bytes\":%" PRIu64 ","
         "\"elapsed_seconds\":%.9f,\"throughput_mib_s\":%.9f,"
@@ -1981,9 +2036,9 @@ int emit_result(const struct result *result)
         finite_or_zero(result->latency_p50_us),
         finite_or_zero(result->latency_p95_us),
         finite_or_zero(result->latency_p99_us), result->failures,
-        result->checksum) < 0
-               ? -1
-               : 0;
+        result->checksum);
+
+    return written < 0 || fflush(stdout) != 0 ? -1 : 0;
 }
 
 int main(int argc, char **argv)

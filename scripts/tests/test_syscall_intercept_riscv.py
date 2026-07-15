@@ -364,6 +364,8 @@ class SyscallInterceptRiscvContractTest(unittest.TestCase):
         self.assertIn("LIBSYSCALL_INTERCEPT_LIB_DIR is required", build_rs)
         self.assertIn("alpha-unito syscall interception backend", intercept_rs)
         self.assertIn("badfs_enable_intercept_for_current_thread", intercept_rs)
+        self.assertIn("static THREAD_CLIENT: RefCell<Option<BadfsClient>>", intercept_rs)
+        self.assertNotIn("static CLIENT: Lazy<RwLock", intercept_rs)
         for wrapper in ("pread", "pread64", "pwrite", "pwrite64"):
             self.assertIn(f'pub unsafe extern "C" fn {wrapper}(', intercept_rs)
 
