@@ -74,6 +74,17 @@ class LegoFSMicrobenchTest(unittest.TestCase):
         self.assertLessEqual(payload["latency_p50_us"], payload["latency_p95_us"])
         self.assertLessEqual(payload["latency_p95_us"], payload["latency_p99_us"])
 
+    def assert_success_metadata_metrics(
+        self, payload: dict[str, object], scenario: str
+    ) -> None:
+        self.assertEqual(payload["schema"], 1)
+        self.assertEqual(payload["scenario"], scenario)
+        self.assertEqual(payload["failures"], 0)
+        self.assertGreater(payload["operations"], 0)
+        self.assertGreater(payload["elapsed_seconds"], 0)
+        self.assertLessEqual(payload["latency_p50_us"], payload["latency_p95_us"])
+        self.assertLessEqual(payload["latency_p95_us"], payload["latency_p99_us"])
+
     def test_help_lists_all_scenarios(self) -> None:
         result = self.run_bench("--help")
 
@@ -179,6 +190,67 @@ class LegoFSMicrobenchTest(unittest.TestCase):
         self.assertEqual(first["operations"], second["operations"])
         self.assertEqual(first["checksum"], second["checksum"])
         self.assertNotEqual(first["checksum"], 0)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_private_metadata_scenario(self) -> None:
+        payload = self.run_json(
+            "--scenario",
+            "md-private",
+            "--root",
+            str(self.root),
+            "--workers",
+            "2",
+            "--files-per-worker",
+            "8",
+            "--seed",
+            "23",
+        )
+
+        self.assert_success_metadata_metrics(payload, "md-private")
+        self.assertEqual(payload["operations"], 2 * 8 * 4)
+        self.assertEqual(payload["bytes"], 0)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_shared_small_file_scenario(self) -> None:
+        payload = self.run_json(
+            "--scenario",
+            "small-shared",
+            "--root",
+            str(self.root),
+            "--workers",
+            "2",
+            "--files-per-worker",
+            "8",
+            "--seed",
+            "29",
+        )
+
+        self.assert_success_metadata_metrics(payload, "small-shared")
+        self.assertEqual(payload["operations"], 2 * 8 * 8)
+        self.assertEqual(payload["bytes"], 2 * 8 * 3901 * 2)
+        self.assertNotEqual(payload["checksum"], 0)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_walk_scenario(self) -> None:
+        payload = self.run_json(
+            "--scenario",
+            "walk",
+            "--root",
+            str(self.root),
+            "--workers",
+            "2",
+            "--depth",
+            "3",
+            "--fanout",
+            "2",
+            "--seed",
+            "31",
+        )
+
+        self.assert_success_metadata_metrics(payload, "walk")
+        self.assertEqual(payload["operations"], 2 * 29)
+        self.assertEqual(payload["bytes"], 0)
+        self.assertNotEqual(payload["checksum"], 0)
         self.assertEqual(list(self.root.iterdir()), [])
 
 
