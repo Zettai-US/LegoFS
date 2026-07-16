@@ -2,6 +2,41 @@ use badfs_client::BadfsClient;
 use std::env;
 use std::time::Instant;
 
+macro_rules! print_fabric_stats {
+    ($prefix:expr, $server:expr, $stats:expr) => {{
+        let stats = $stats;
+        let server = $server
+            .map(|index| format!(" server={index}"))
+            .unwrap_or_default();
+        println!(
+            "{}{server} control_ops={} control_metadata_bytes={} staged_read_ops={} staged_read_bytes={} staged_write_ops={} staged_write_bytes={} trusted_direct_read_ops={} trusted_direct_read_bytes={} trusted_direct_write_ops={} trusted_direct_write_bytes={} blob_read_ops={} blob_read_bytes={} blob_write_ops={} blob_write_bytes={} stale_ref_rejections={} epoch_rejections={} checksum_failures={} lease_rejections={} quarantine_events={} owner_teardowns={} active_leases={} quarantined_slots={}",
+            $prefix,
+            stats.control_ops,
+            stats.control_metadata_bytes,
+            stats.staged_read_ops,
+            stats.staged_read_bytes,
+            stats.staged_write_ops,
+            stats.staged_write_bytes,
+            stats.trusted_direct_read_ops,
+            stats.trusted_direct_read_bytes,
+            stats.trusted_direct_write_ops,
+            stats.trusted_direct_write_bytes,
+            stats.blob_read_ops,
+            stats.blob_read_bytes,
+            stats.blob_write_ops,
+            stats.blob_write_bytes,
+            stats.stale_ref_rejections,
+            stats.epoch_rejections,
+            stats.checksum_failures,
+            stats.lease_rejections,
+            stats.quarantine_events,
+            stats.owner_teardowns,
+            stats.active_leases,
+            stats.quarantined_slots,
+        );
+    }};
+}
+
 #[derive(Debug)]
 struct Config {
     file_size: usize,
@@ -82,6 +117,17 @@ async fn main() {
         mib_per_sec(read, read_elapsed.as_secs_f64()),
         checksum
     );
+
+    let client_stats = client.fabric_path_stats();
+    client.shutdown().await;
+    let server_stats = client
+        .fabric_server_stats()
+        .await
+        .expect("failed to read BadFS fabric counters");
+    print_fabric_stats!("badfs_fabric_client_stats", None::<usize>, client_stats);
+    for (server, stats) in server_stats.into_iter().enumerate() {
+        print_fabric_stats!("badfs_fabric_server_stats", Some(server), stats);
+    }
 }
 
 fn parse_env(name: &str, default: usize) -> usize {

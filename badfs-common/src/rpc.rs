@@ -1,6 +1,8 @@
 use crate::cred::Cred;
 use crate::error::Error;
-use crate::fabric::{CxlBufferRef, FabricBlockHandle, FabricEndpoint, FabricSession};
+use crate::fabric::{
+    CxlBufferRef, FabricBlockHandle, FabricEndpoint, FabricPathStats, FabricSession,
+};
 use crate::locks::{LockKind, LockScope};
 use crate::metadata::metadata::Metadata;
 use serde::{Deserialize, Serialize};
@@ -92,6 +94,7 @@ pub trait BadfsService {
     ) -> RPCResult<Option<CxlBufferRef>>;
     async fn release_staged_read(session_id: u64, reference: CxlBufferRef) -> RPCResult<()>;
     async fn quarantine_staged(session_id: u64, reference: CxlBufferRef) -> RPCResult<()>;
+    async fn fabric_stats() -> FabricPathStats;
     /// Returns (bytes_readable, handles).
     async fn read_file_block(
         path: String,

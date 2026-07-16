@@ -24,6 +24,6 @@ pub async fn start_server(server_address: &str) {
         let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
         let server = server::BaseChannel::with_defaults(transport);
 
-        tokio::spawn(server.execute(rpc_handler.clone().serve()));
+        tokio::spawn(server.execute(rpc_handler.for_connection().serve()));
     }
 }

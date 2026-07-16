@@ -83,6 +83,13 @@ fn init() {
 fn destroy() {
     let _ = ENABLE_INTERCEPT.try_with(|enable| enable.set(false));
     uninstall_backend();
+    let _ = TOKIO_RUNTIME.try_with(|tokio| {
+        let _ = THREAD_CLIENT.try_with(|client| {
+            if let Some(client) = client.borrow().as_ref() {
+                tokio.block_on(client.shutdown());
+            }
+        });
+    });
     let _ = THREAD_CLIENT.try_with(|client| *client.borrow_mut() = None);
 }
 

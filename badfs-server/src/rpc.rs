@@ -4,9 +4,10 @@ use badfs_common::backend::{
 use badfs_common::cred::Cred;
 use badfs_common::error::Error;
 use badfs_common::fabric::{
-    negotiate_fabric, CxlBufferRef, FabricCapabilities, FabricEndpoint, FabricKind,
-    FabricLeaseError, FabricPartitionRange, FabricRegionId, FabricServerOffer, FabricSession,
-    FABRIC_PROTOCOL_VERSION, FABRIC_STAGING_ALIGNMENT,
+    negotiate_fabric, CxlBufferRef, FabricCapabilities, FabricDataPath, FabricEndpoint,
+    FabricIoDirection, FabricKind, FabricLeaseError, FabricPartitionRange, FabricPathCounters,
+    FabricPathStats, FabricRegionId, FabricServerOffer, FabricSession, FABRIC_PROTOCOL_VERSION,
+    FABRIC_STAGING_ALIGNMENT,
 };
 use badfs_common::fabric_mapping::{FabricStagingServer, FabricTransferError};
 use badfs_common::locks::{LockError, LockKind, LockManager, LockScope};
@@ -21,8 +22,8 @@ use badfs_common::metadata::metadata::Metadata;
 use badfs_common::rpc::*;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::SystemTime;
 use tarpc::context::Context;
 
@@ -251,6 +252,7 @@ struct BadfsServerInner {
     fabric_offer: FabricServerOffer,
     fabric_staging_device: Option<PathBuf>,
     fabric_staging_session: Mutex<Option<Arc<ServerStagingSession>>>,
+    fabric_counters: FabricPathCounters,
     locks: LockManager,
     opens: OpenSet,
 }
@@ -258,7 +260,65 @@ struct BadfsServerInner {
 #[derive(Debug)]
 struct ServerStagingSession {
     session_id: u64,
+    client_owner: u64,
+    closed: AtomicBool,
     transport: FabricStagingServer,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ConnectionRegistration {
+    owner: u64,
+    staged_session_id: Option<u64>,
+}
+
+#[derive(Debug)]
+struct ServerConnectionState {
+    server: Weak<BadfsServerInner>,
+    registration: Mutex<Option<ConnectionRegistration>>,
+}
+
+impl ServerConnectionState {
+    fn register(&self, session: &FabricSession) {
+        let mut registration = self
+            .registration
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let next = ConnectionRegistration {
+            owner: session.client_owner,
+            staged_session_id: session
+                .capabilities
+                .contains(FabricCapabilities::STAGED_IO)
+                .then_some(session.session_id),
+        };
+        match registration.as_mut() {
+            Some(current) if current.owner == next.owner => {
+                if current.staged_session_id.is_none() {
+                    current.staged_session_id = next.staged_session_id;
+                }
+            }
+            Some(_) => {}
+            None => *registration = Some(next),
+        }
+    }
+
+    fn owner(&self) -> Option<u64> {
+        self.registration
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .map(|registration| registration.owner)
+    }
+}
+
+impl Drop for ServerConnectionState {
+    fn drop(&mut self) {
+        let registration = *self
+            .registration
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let (Some(server), Some(registration)) = (self.server.upgrade(), registration) {
+            server.release_connection(registration);
+        }
+    }
 }
 
 impl BadfsServerInner {
@@ -446,6 +506,7 @@ impl BadfsServerInner {
             fabric_offer,
             fabric_staging_device: staging_device,
             fabric_staging_session: Mutex::new(None),
+            fabric_counters: FabricPathCounters::default(),
             locks: LockManager::new(),
             opens: OpenSet::new(),
         }
@@ -466,6 +527,8 @@ impl BadfsServerInner {
                     Ok(transport) => {
                         *active = Some(Arc::new(ServerStagingSession {
                             session_id,
+                            client_owner: session.client_owner,
+                            closed: AtomicBool::new(false),
                             transport,
                         }));
                     }
@@ -486,9 +549,73 @@ impl BadfsServerInner {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
-            .filter(|session| session.session_id == session_id)
+            .filter(|session| {
+                session.session_id == session_id && !session.closed.load(Ordering::Acquire)
+            })
             .cloned()
             .ok_or(Error::Invalid)
+    }
+
+    fn release_connection(&self, registration: ConnectionRegistration) {
+        if let Some(session_id) = registration.staged_session_id {
+            self.disconnect_staging_session(session_id, registration.owner);
+        }
+        self.release_owner_resources(registration.owner);
+    }
+
+    fn release_owner_state(&self, owner: u64) {
+        let staged_session_id = self
+            .fabric_staging_session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .filter(|session| session.client_owner == owner)
+            .map(|session| session.session_id);
+        if let Some(session_id) = staged_session_id {
+            self.disconnect_staging_session(session_id, owner);
+        }
+        self.release_owner_resources(owner);
+    }
+
+    fn release_owner_resources(&self, owner: u64) {
+        self.locks.release_owner(owner);
+        for path in self.opens.release_owner(owner) {
+            self.data_storage.remove(&path);
+        }
+    }
+
+    fn disconnect_staging_session(&self, session_id: u64, owner: u64) {
+        let session = self
+            .fabric_staging_session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .filter(|session| session.session_id == session_id && session.client_owner == owner)
+            .cloned();
+        let Some(session) = session else {
+            return;
+        };
+        if session.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Err(error) = session.transport.quarantine_all() {
+            warn!(
+                "badfs: failed to quarantine staged session {} for owner {}: {}",
+                session_id, owner, error
+            );
+        }
+    }
+
+    fn fabric_stats(&self) -> FabricPathStats {
+        let base = self.fabric_counters.snapshot(0, 0);
+        let staged = self
+            .fabric_staging_session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map(|session| session.transport.stats())
+            .unwrap_or_default();
+        base.merged(staged)
     }
 
     fn reserve_staged_write(&self, session_id: u64, length: u32) -> Result<CxlBufferRef, Error> {
@@ -666,17 +793,42 @@ fn load_window_table(path: &Path) -> Option<Vec<(u64, String)>> {
 #[derive(Clone)]
 pub struct BadfsServer {
     data: Arc<BadfsServerInner>,
+    connection: Option<Arc<ServerConnectionState>>,
 }
 
 impl BadfsServer {
     pub fn new(cfg: &ServerConfig) -> Self {
         BadfsServer {
             data: Arc::new(BadfsServerInner::new(cfg)),
+            connection: None,
         }
+    }
+
+    pub(crate) fn for_connection(&self) -> Self {
+        BadfsServer {
+            data: self.data.clone(),
+            connection: Some(Arc::new(ServerConnectionState {
+                server: Arc::downgrade(&self.data),
+                registration: Mutex::new(None),
+            })),
+        }
+    }
+
+    fn connect_fabric_for_connection(&self, endpoint: FabricEndpoint) -> FabricSession {
+        let request_bytes = logical_metadata_bytes(&endpoint);
+        let session = self.data.connect_fabric(endpoint);
+        self.data
+            .fabric_counters
+            .record_control(request_bytes.saturating_add(logical_metadata_bytes(&session)));
+        if let Some(connection) = &self.connection {
+            connection.register(&session);
+        }
+        session
     }
 
     pub fn log_stats(&self) {
         let stats = self.data.data_storage.stats();
+        let fabric = self.data.fabric_stats();
         info!(
             "badfs server stats: read_access_ops={} read_access_bytes={} write_access_ops={} write_access_bytes={} read_fabric_ops={} read_fabric_bytes={} write_fabric_ops={} write_fabric_bytes={}",
             stats.read_access_ops,
@@ -688,7 +840,36 @@ impl BadfsServer {
             stats.write_fabric_ops,
             stats.write_fabric_bytes,
         );
+        info!(
+            "badfs fabric stats: control_ops={} control_metadata_bytes={} staged_read_ops={} staged_read_bytes={} staged_write_ops={} staged_write_bytes={} trusted_direct_read_ops={} trusted_direct_read_bytes={} trusted_direct_write_ops={} trusted_direct_write_bytes={} blob_read_ops={} blob_read_bytes={} blob_write_ops={} blob_write_bytes={} stale_ref_rejections={} epoch_rejections={} checksum_failures={} lease_rejections={} quarantine_events={} owner_teardowns={} active_leases={} quarantined_slots={}",
+            fabric.control_ops,
+            fabric.control_metadata_bytes,
+            fabric.staged_read_ops,
+            fabric.staged_read_bytes,
+            fabric.staged_write_ops,
+            fabric.staged_write_bytes,
+            fabric.trusted_direct_read_ops,
+            fabric.trusted_direct_read_bytes,
+            fabric.trusted_direct_write_ops,
+            fabric.trusted_direct_write_bytes,
+            fabric.blob_read_ops,
+            fabric.blob_read_bytes,
+            fabric.blob_write_ops,
+            fabric.blob_write_bytes,
+            fabric.stale_ref_rejections,
+            fabric.epoch_rejections,
+            fabric.checksum_failures,
+            fabric.lease_rejections,
+            fabric.quarantine_events,
+            fabric.owner_teardowns,
+            fabric.active_leases,
+            fabric.quarantined_slots,
+        );
     }
+}
+
+fn logical_metadata_bytes<T: serde::Serialize>(value: &T) -> u64 {
+    bincode::serialized_size(value).unwrap_or(0)
 }
 
 #[tarpc::server]
@@ -897,7 +1078,7 @@ impl BadfsService for BadfsServer {
     }
 
     async fn connect_fabric(self, _: Context, endpoint: FabricEndpoint) -> FabricSession {
-        self.data.connect_fabric(endpoint)
+        self.connect_fabric_for_connection(endpoint)
     }
 
     async fn reserve_staged_write(
@@ -911,7 +1092,17 @@ impl BadfsService for BadfsServer {
             session_id,
             length
         );
-        self.data.reserve_staged_write(session_id, length)
+        let request_bytes = logical_metadata_bytes(&(session_id, length));
+        let result = self.data.reserve_staged_write(session_id, length);
+        let response_bytes = result
+            .as_ref()
+            .ok()
+            .map(logical_metadata_bytes)
+            .unwrap_or(0);
+        self.data
+            .fabric_counters
+            .record_control(request_bytes.saturating_add(response_bytes));
+        result
     }
 
     async fn commit_staged_write(
@@ -930,8 +1121,19 @@ impl BadfsService for BadfsServer {
             offset,
             reference.length
         );
+        let request_bytes = logical_metadata_bytes(&(session_id, &cred, &path, offset, &reference));
+        let result = self
+            .data
+            .commit_staged_write(session_id, &cred, &path, offset, &reference);
+        let response_bytes = result
+            .as_ref()
+            .ok()
+            .map(logical_metadata_bytes)
+            .unwrap_or(0);
         self.data
-            .commit_staged_write(session_id, &cred, &path, offset, &reference)
+            .fabric_counters
+            .record_control(request_bytes.saturating_add(response_bytes));
+        result
     }
 
     async fn read_to_staging(
@@ -949,7 +1151,17 @@ impl BadfsService for BadfsServer {
             offset,
             length
         );
-        self.data.read_to_staging(session_id, &path, offset, length)
+        let request_bytes = logical_metadata_bytes(&(session_id, &path, offset, length));
+        let result = self.data.read_to_staging(session_id, &path, offset, length);
+        let response_bytes = result
+            .as_ref()
+            .ok()
+            .map(logical_metadata_bytes)
+            .unwrap_or(0);
+        self.data
+            .fabric_counters
+            .record_control(request_bytes.saturating_add(response_bytes));
+        result
     }
 
     async fn release_staged_read(
@@ -963,7 +1175,10 @@ impl BadfsService for BadfsServer {
             session_id,
             reference.lease_id
         );
-        self.data.release_staged_read(session_id, &reference)
+        let request_bytes = logical_metadata_bytes(&(session_id, &reference));
+        let result = self.data.release_staged_read(session_id, &reference);
+        self.data.fabric_counters.record_control(request_bytes);
+        result
     }
 
     async fn quarantine_staged(
@@ -977,7 +1192,14 @@ impl BadfsService for BadfsServer {
             session_id,
             reference.lease_id
         );
-        self.data.quarantine_staged(session_id, &reference)
+        let request_bytes = logical_metadata_bytes(&(session_id, &reference));
+        let result = self.data.quarantine_staged(session_id, &reference);
+        self.data.fabric_counters.record_control(request_bytes);
+        result
+    }
+
+    async fn fabric_stats(self, _: Context) -> FabricPathStats {
+        self.data.fabric_stats()
     }
 
     async fn read_file_block(
@@ -988,7 +1210,12 @@ impl BadfsService for BadfsServer {
         length: usize,
     ) -> (usize, Vec<badfs_common::fabric::FabricBlockHandle>) {
         trace!("read_file_block {} {} {}", path, offset, length);
-        self.data.data_storage.read_access(&path, offset, length)
+        let request_bytes = logical_metadata_bytes(&(&path, offset, length));
+        let result = self.data.data_storage.read_access(&path, offset, length);
+        self.data
+            .fabric_counters
+            .record_control(request_bytes.saturating_add(logical_metadata_bytes(&result)));
+        result
     }
 
     async fn write_file_block(
@@ -1000,13 +1227,26 @@ impl BadfsService for BadfsServer {
         length: usize,
     ) -> RPCResult<Vec<badfs_common::fabric::FabricBlockHandle>> {
         trace!("write_file_block {} {} {}", path, offset, length);
+        let request_bytes = logical_metadata_bytes(&(&cred, &path, offset, length));
         // It's legitimate for a fresh-create write to land before metadata is
         // visible to the permission check; tolerate that by skipping the check
         // when the path is unknown.
         if self.data.metadata_storage.read(&path).is_some() {
-            self.data.check(&path, &cred, libc::W_OK as u32)?;
+            if let Err(error) = self.data.check(&path, &cred, libc::W_OK as u32) {
+                self.data.fabric_counters.record_control(request_bytes);
+                return Err(error);
+            }
         }
-        self.data.data_storage.write_access(&path, offset, length)
+        let result = self.data.data_storage.write_access(&path, offset, length);
+        let response_bytes = result
+            .as_ref()
+            .ok()
+            .map(logical_metadata_bytes)
+            .unwrap_or(0);
+        self.data
+            .fabric_counters
+            .record_control(request_bytes.saturating_add(response_bytes));
+        result
     }
 
     async fn read_fabric_block(
@@ -1017,11 +1257,20 @@ impl BadfsService for BadfsServer {
         length: usize,
     ) -> Blob {
         trace!("read_fabric_block");
-        Blob::new(
-            self.data
-                .data_storage
-                .read_fabric_block(&handle, offset, length),
-        )
+        let request_bytes = logical_metadata_bytes(&(handle, offset, length));
+        let data = self
+            .data
+            .data_storage
+            .read_fabric_block(&handle, offset, length);
+        self.data.fabric_counters.record_data(
+            FabricDataPath::RpcBlob,
+            FabricIoDirection::Read,
+            data.len(),
+        );
+        self.data
+            .fabric_counters
+            .record_control(request_bytes.saturating_add(logical_metadata_bytes(&data.len())));
+        Blob::new(data)
     }
 
     async fn write_fabric_block(
@@ -1032,9 +1281,20 @@ impl BadfsService for BadfsServer {
         data: Blob,
     ) -> usize {
         trace!("write_fabric_block");
-        self.data
+        let request_bytes = logical_metadata_bytes(&(handle, offset, data.data.len()));
+        let written = self
+            .data
             .data_storage
-            .write_fabric_block(&handle, offset, &data.data)
+            .write_fabric_block(&handle, offset, &data.data);
+        self.data.fabric_counters.record_data(
+            FabricDataPath::RpcBlob,
+            FabricIoDirection::Write,
+            written,
+        );
+        self.data
+            .fabric_counters
+            .record_control(request_bytes.saturating_add(logical_metadata_bytes(&written)));
+        written
     }
 
     async fn remove_file_block(self, _: Context, _cred: Cred, path: String) -> RPCResult<()> {
@@ -1082,10 +1342,18 @@ impl BadfsService for BadfsServer {
     }
 
     async fn release_owner(self, _: Context, owner: u64) -> RPCResult<()> {
-        self.data.locks.release_owner(owner);
-        for path in self.data.opens.release_owner(owner) {
-            self.data.data_storage.remove(&path);
+        self.data
+            .fabric_counters
+            .record_control(logical_metadata_bytes(&owner));
+        if self
+            .connection
+            .as_ref()
+            .and_then(|connection| connection.owner())
+            .is_some_and(|registered_owner| registered_owner != owner)
+        {
+            return Err(Error::Invalid);
         }
+        self.data.release_owner_state(owner);
         Ok(())
     }
 
@@ -1164,6 +1432,8 @@ mod tests {
     use badfs_common::fabric::{fabric_checksum, CxlBufferRef};
     use badfs_common::fabric_mapping::{FabricMapAccess, FabricRegionMapping};
     use std::fs::OpenOptions;
+    use tarpc::server::Channel;
+    use tokio_serde::formats::Bincode;
 
     fn test_file() -> PathBuf {
         let nonce = SystemTime::now()
@@ -1275,11 +1545,185 @@ mod tests {
             Some(0)
         );
 
+        let stats = server.data.fabric_stats();
+        assert_eq!(
+            (stats.staged_write_ops, stats.staged_write_bytes),
+            (1, payload.len() as u64)
+        );
+        assert_eq!(
+            (stats.staged_read_ops, stats.staged_read_bytes),
+            (1, payload.len() as u64)
+        );
+        assert_eq!(stats.blob_write_ops, 0);
+        assert_eq!(stats.blob_read_ops, 0);
+        assert_eq!(stats.active_leases, 0);
+
         let fallback = server.data.connect_fabric(staged_endpoint(102));
         assert!(!fallback
             .capabilities
             .contains(FabricCapabilities::STAGED_IO));
         assert!(fallback.capabilities.contains(FabricCapabilities::RPC_BLOB));
+
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn dropping_a_connection_quarantines_and_does_not_reassign_its_partition() {
+        let path = test_file();
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(16 * 1024).unwrap();
+        let server = BadfsServer::new(&staged_config(&path));
+        let connection = server.for_connection();
+        let session = connection.connect_fabric_for_connection(staged_endpoint(103));
+        let _pending = connection
+            .data
+            .reserve_staged_write(session.session_id, 8)
+            .unwrap();
+
+        drop(connection);
+
+        assert!(server.data.staging_session(session.session_id).is_err());
+        let stats = server.data.fabric_stats();
+        assert_eq!(stats.owner_teardowns, 1);
+        assert_eq!(stats.quarantine_events, 1);
+        assert_eq!(stats.active_leases, 1);
+        assert_eq!(stats.quarantined_slots, 1);
+
+        let fallback = server.data.connect_fabric(staged_endpoint(104));
+        assert!(!fallback
+            .capabilities
+            .contains(FabricCapabilities::STAGED_IO));
+        assert!(fallback.capabilities.contains(FabricCapabilities::RPC_BLOB));
+
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn fallback_rpc_counters_measure_payload_without_calling_it_control_data() {
+        let path = test_file();
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(16 * 1024).unwrap();
+        let server = BadfsServer::new(&staged_config(&path));
+        let context = Context::current();
+        let _session =
+            BadfsService::connect_fabric(server.clone(), context, FabricEndpoint::cxl()).await;
+
+        let payload = b"blob payload";
+        let handles = BadfsService::write_file_block(
+            server.clone(),
+            Context::current(),
+            Cred::from_current_process(),
+            "/blob".to_owned(),
+            0,
+            payload.len(),
+        )
+        .await
+        .unwrap();
+        let handle = handles[0];
+        assert_eq!(
+            BadfsService::write_fabric_block(
+                server.clone(),
+                Context::current(),
+                handle,
+                0,
+                Blob::new(payload.to_vec()),
+            )
+            .await,
+            payload.len()
+        );
+        let (available, handles) = BadfsService::read_file_block(
+            server.clone(),
+            Context::current(),
+            "/blob".to_owned(),
+            0,
+            payload.len(),
+        )
+        .await;
+        assert_eq!(available, payload.len());
+        let blob = BadfsService::read_fabric_block(
+            server.clone(),
+            Context::current(),
+            handles[0],
+            0,
+            payload.len(),
+        )
+        .await;
+        assert_eq!(blob.data, payload);
+
+        let stats = BadfsService::fabric_stats(server, Context::current()).await;
+        assert_eq!(stats.control_ops, 5);
+        assert!(stats.control_metadata_bytes > 0);
+        assert_eq!(
+            (stats.blob_write_ops, stats.blob_write_bytes),
+            (1, payload.len() as u64)
+        );
+        assert_eq!(
+            (stats.blob_read_ops, stats.blob_read_bytes),
+            (1, payload.len() as u64)
+        );
+        assert_eq!(stats.staged_write_ops, 0);
+        assert_eq!(stats.staged_read_ops, 0);
+
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn tcp_disconnect_runs_the_connection_quarantine_guard() {
+        let path = test_file();
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(16 * 1024).unwrap();
+        let server = BadfsServer::new(&staged_config(&path));
+        let observer = server.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
+            tarpc::server::BaseChannel::with_defaults(transport)
+                .execute(server.for_connection().serve())
+                .await;
+        });
+
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
+        let client = BadfsServiceClient::new(tarpc::client::Config::default(), transport).spawn();
+        let session = client
+            .connect_fabric(Context::current(), staged_endpoint(105))
+            .await
+            .unwrap();
+        client
+            .reserve_staged_write(Context::current(), session.session_id, 8)
+            .await
+            .unwrap()
+            .unwrap();
+
+        drop(client);
+        tokio::time::timeout(std::time::Duration::from_secs(2), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(observer.data.staging_session(session.session_id).is_err());
+        let stats = observer.data.fabric_stats();
+        assert_eq!(stats.owner_teardowns, 1);
+        assert_eq!(stats.quarantine_events, 1);
+        assert_eq!(stats.active_leases, 1);
+        assert_eq!(stats.quarantined_slots, 1);
 
         std::fs::remove_file(path).unwrap();
     }
