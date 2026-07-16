@@ -27,6 +27,7 @@ use std::collections::HashSet;
 use std::convert::TryFrom;
 use std::ffi::CStr;
 use std::os::unix::io::AsRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -146,6 +147,7 @@ fn staged_mapping_spec<'a>(
 struct FabricStagingMappings {
     client_write: FabricRegionMapping,
     server_read: FabricRegionMapping,
+    enabled: AtomicBool,
 }
 
 impl FabricStagingMappings {
@@ -171,7 +173,16 @@ impl FabricStagingMappings {
         Some(Self {
             client_write,
             server_read,
+            enabled: AtomicBool::new(true),
         })
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    fn disable(&self) -> bool {
+        self.enabled.swap(false, Ordering::AcqRel)
     }
 
     fn publish_client_write(
@@ -1822,8 +1833,10 @@ impl BadfsClient {
         for piece in pieces {
             let end = piece.buf_offset + piece.length;
             let slice = &buf[piece.buf_offset..end];
-            if self.try_staged_write(path, piece, slice).await {
-                continue;
+            match self.try_staged_write(path, piece, slice).await {
+                StagedWriteOutcome::Written => continue,
+                StagedWriteOutcome::Fallback => {}
+                StagedWriteOutcome::Ambiguous => return Err(Error::Io),
             }
             let handles = self.clients[piece.client_id]
                 .write_file_block(
@@ -1868,12 +1881,17 @@ impl BadfsClient {
         Ok(buf.len() as _)
     }
 
-    async fn try_staged_write(&self, path: &str, piece: AccessPiece, data: &[u8]) -> bool {
+    async fn try_staged_write(
+        &self,
+        path: &str,
+        piece: AccessPiece,
+        data: &[u8],
+    ) -> StagedWriteOutcome {
         let Some((session, mappings)) = self.fabric_staging_for(piece.client_id) else {
-            return false;
+            return StagedWriteOutcome::Fallback;
         };
         let Ok(length) = u32::try_from(data.len()) else {
-            return false;
+            return StagedWriteOutcome::Fallback;
         };
         let client = &self.clients[piece.client_id];
         let mut reference = match client
@@ -1881,13 +1899,27 @@ impl BadfsClient {
             .await
         {
             Ok(Ok(reference)) => reference,
-            _ => return false,
+            Ok(Err(_)) => return StagedWriteOutcome::Fallback,
+            Err(_) => {
+                return match self
+                    .resolve_ambiguous_staged(
+                        piece.client_id,
+                        session.session_id,
+                        StagedRpcPhase::ReserveWrite,
+                    )
+                    .await
+                {
+                    AmbiguousStagedAction::AbortThenFallback => StagedWriteOutcome::Fallback,
+                    AmbiguousStagedAction::AbortThenFail => StagedWriteOutcome::Ambiguous,
+                    AmbiguousStagedAction::AbortThenReturnRead => unreachable!(),
+                };
+            }
         };
         if mappings.publish_client_write(&mut reference, data).is_err() {
             let _ = client
                 .quarantine_staged(self.context(), session.session_id, reference)
                 .await;
-            return false;
+            return StagedWriteOutcome::Fallback;
         }
         match client
             .commit_staged_write(
@@ -1906,13 +1938,27 @@ impl BadfsClient {
                     FabricIoDirection::Write,
                     written,
                 );
-                true
+                StagedWriteOutcome::Written
             }
-            _ => {
+            Ok(_) => {
                 let _ = client
                     .quarantine_staged(self.context(), session.session_id, reference)
                     .await;
-                false
+                StagedWriteOutcome::Fallback
+            }
+            Err(_) => {
+                match self
+                    .resolve_ambiguous_staged(
+                        piece.client_id,
+                        session.session_id,
+                        StagedRpcPhase::CommitWrite,
+                    )
+                    .await
+                {
+                    AmbiguousStagedAction::AbortThenFallback => StagedWriteOutcome::Fallback,
+                    AmbiguousStagedAction::AbortThenFail => StagedWriteOutcome::Ambiguous,
+                    AmbiguousStagedAction::AbortThenReturnRead => unreachable!(),
+                }
             }
         }
     }
@@ -1937,7 +1983,21 @@ impl BadfsClient {
         {
             Ok(Ok(Some(reference))) => reference,
             Ok(Ok(None)) => return StagedReadOutcome::Eof,
-            _ => return StagedReadOutcome::Fallback,
+            Ok(Err(_)) => return StagedReadOutcome::Fallback,
+            Err(_) => {
+                return match self
+                    .resolve_ambiguous_staged(
+                        piece.client_id,
+                        session.session_id,
+                        StagedRpcPhase::ProduceRead,
+                    )
+                    .await
+                {
+                    AmbiguousStagedAction::AbortThenFallback => StagedReadOutcome::Fallback,
+                    AmbiguousStagedAction::AbortThenFail
+                    | AmbiguousStagedAction::AbortThenReturnRead => unreachable!(),
+                };
+            }
         };
         if reference.length as usize > piece.length {
             let _ = client
@@ -1966,23 +2026,66 @@ impl BadfsClient {
                 );
                 StagedReadOutcome::Data(private_copy)
             }
-            _ => {
+            Ok(_) => {
                 let _ = client
                     .quarantine_staged(self.context(), session.session_id, reference)
                     .await;
                 StagedReadOutcome::Fallback
             }
+            Err(_) => {
+                match self
+                    .resolve_ambiguous_staged(
+                        piece.client_id,
+                        session.session_id,
+                        StagedRpcPhase::ReleaseRead,
+                    )
+                    .await
+                {
+                    AmbiguousStagedAction::AbortThenReturnRead => {
+                        self.fabric_counters.record_data(
+                            FabricDataPath::Staged,
+                            FabricIoDirection::Read,
+                            private_copy.len(),
+                        );
+                        StagedReadOutcome::Data(private_copy)
+                    }
+                    AmbiguousStagedAction::AbortThenFallback
+                    | AmbiguousStagedAction::AbortThenFail => unreachable!(),
+                }
+            }
         }
+    }
+
+    async fn resolve_ambiguous_staged(
+        &self,
+        client_id: usize,
+        session_id: u64,
+        phase: StagedRpcPhase,
+    ) -> AmbiguousStagedAction {
+        let action = ambiguous_staged_action(phase);
+        self.abort_staged_session(client_id, session_id).await;
+        action
+    }
+
+    async fn abort_staged_session(&self, client_id: usize, session_id: u64) {
+        let Some(Some(mappings)) = self.fabric_staging_mappings.get(client_id) else {
+            return;
+        };
+        if !mappings.disable() {
+            return;
+        }
+        let _ = self.clients[client_id]
+            .abort_staged_session(self.context(), session_id)
+            .await;
     }
 
     fn fabric_staging_for(
         &self,
         client_id: usize,
     ) -> Option<(&FabricSession, &FabricStagingMappings)> {
-        Some((
-            self.fabric_sessions.get(client_id)?,
-            self.fabric_staging_mappings.get(client_id)?.as_deref()?,
-        ))
+        let session = self.fabric_sessions.get(client_id)?;
+        let mappings = self.fabric_staging_mappings.get(client_id)?.as_deref()?;
+        mappings.is_enabled().then_some((session, mappings))
     }
 
     fn access_pieces(&self, path: &str, data_length: usize, offset: usize) -> Vec<AccessPiece> {
@@ -2066,6 +2169,37 @@ enum StagedReadOutcome {
     Data(Vec<u8>),
     Eof,
     Fallback,
+}
+
+enum StagedWriteOutcome {
+    Written,
+    Fallback,
+    Ambiguous,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum StagedRpcPhase {
+    ReserveWrite,
+    CommitWrite,
+    ProduceRead,
+    ReleaseRead,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum AmbiguousStagedAction {
+    AbortThenFallback,
+    AbortThenFail,
+    AbortThenReturnRead,
+}
+
+fn ambiguous_staged_action(phase: StagedRpcPhase) -> AmbiguousStagedAction {
+    match phase {
+        StagedRpcPhase::ReserveWrite | StagedRpcPhase::ProduceRead => {
+            AmbiguousStagedAction::AbortThenFallback
+        }
+        StagedRpcPhase::CommitWrite => AmbiguousStagedAction::AbortThenFail,
+        StagedRpcPhase::ReleaseRead => AmbiguousStagedAction::AbortThenReturnRead,
+    }
 }
 
 #[cfg(test)]
@@ -2329,6 +2463,10 @@ mod test {
             },
         )
         .unwrap();
+        assert!(mappings.is_enabled());
+        assert!(mappings.disable());
+        assert!(!mappings.is_enabled());
+        assert!(!mappings.disable());
 
         let mut write_reference = CxlBufferRef {
             region_id: region,
@@ -2372,5 +2510,25 @@ mod test {
         );
 
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn ambiguous_staged_responses_choose_side_effect_safe_actions() {
+        assert_eq!(
+            ambiguous_staged_action(StagedRpcPhase::ReserveWrite),
+            AmbiguousStagedAction::AbortThenFallback
+        );
+        assert_eq!(
+            ambiguous_staged_action(StagedRpcPhase::ProduceRead),
+            AmbiguousStagedAction::AbortThenFallback
+        );
+        assert_eq!(
+            ambiguous_staged_action(StagedRpcPhase::CommitWrite),
+            AmbiguousStagedAction::AbortThenFail
+        );
+        assert_eq!(
+            ambiguous_staged_action(StagedRpcPhase::ReleaseRead),
+            AmbiguousStagedAction::AbortThenReturnRead
+        );
     }
 }
