@@ -9,6 +9,20 @@ use serde::{Deserialize, Serialize};
 
 pub type RPCResult<T> = std::result::Result<T, Error>;
 
+#[derive(Debug, Deserialize, Serialize, Clone, Eq, PartialEq)]
+pub struct StagedWriteRequest {
+    pub path: String,
+    pub offset: usize,
+    pub reference: CxlBufferRef,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, Eq, PartialEq)]
+pub struct StagedReadRequest {
+    pub path: String,
+    pub offset: usize,
+    pub length: u32,
+}
+
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct Blob {
     #[serde(with = "serde_bytes")]
@@ -79,6 +93,10 @@ pub trait BadfsService {
     /* ----- fabric / data ----- */
     async fn connect_fabric(endpoint: FabricEndpoint) -> FabricSession;
     async fn reserve_staged_write(session_id: u64, length: u32) -> RPCResult<CxlBufferRef>;
+    async fn reserve_staged_write_batch(
+        session_id: u64,
+        lengths: Vec<u32>,
+    ) -> RPCResult<Vec<CxlBufferRef>>;
     async fn commit_staged_write(
         session_id: u64,
         cred: Cred,
@@ -86,14 +104,31 @@ pub trait BadfsService {
         offset: usize,
         reference: CxlBufferRef,
     ) -> RPCResult<usize>;
+    async fn commit_staged_write_batch(
+        session_id: u64,
+        cred: Cred,
+        requests: Vec<StagedWriteRequest>,
+    ) -> RPCResult<Vec<RPCResult<usize>>>;
     async fn read_to_staging(
         session_id: u64,
         path: String,
         offset: usize,
         length: u32,
     ) -> RPCResult<Option<CxlBufferRef>>;
+    async fn read_to_staging_batch(
+        session_id: u64,
+        requests: Vec<StagedReadRequest>,
+    ) -> RPCResult<Vec<RPCResult<Option<CxlBufferRef>>>>;
     async fn release_staged_read(session_id: u64, reference: CxlBufferRef) -> RPCResult<()>;
+    async fn release_staged_read_batch(
+        session_id: u64,
+        references: Vec<CxlBufferRef>,
+    ) -> RPCResult<Vec<RPCResult<()>>>;
     async fn quarantine_staged(session_id: u64, reference: CxlBufferRef) -> RPCResult<()>;
+    async fn quarantine_staged_batch(
+        session_id: u64,
+        references: Vec<CxlBufferRef>,
+    ) -> RPCResult<Vec<RPCResult<()>>>;
     async fn abort_staged_session(session_id: u64) -> RPCResult<()>;
     async fn fabric_stats() -> FabricPathStats;
     /// Returns (bytes_readable, handles).

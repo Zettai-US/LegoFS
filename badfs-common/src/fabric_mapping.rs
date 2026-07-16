@@ -271,6 +271,27 @@ impl FabricStagingServer {
         Ok(reference)
     }
 
+    pub fn reserve_client_writes(
+        &self,
+        lengths: &[u32],
+    ) -> Result<Vec<CxlBufferRef>, FabricTransferError> {
+        let _lifecycle = self.ensure_open()?;
+        let references = self.lease(self.client_leases.grant_batch(
+            self.client_leases_owner(),
+            FabricLeaseMode::Write,
+            lengths,
+        ))?;
+        for reference in &references {
+            if let Err(error) = self.lease(self.client_leases.mark_producing(reference)) {
+                for granted in &references {
+                    self.quarantine_best_effort(granted);
+                }
+                return Err(error);
+            }
+        }
+        Ok(references)
+    }
+
     pub fn commit_client_write<F>(
         &self,
         reference: &CxlBufferRef,

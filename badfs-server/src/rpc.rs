@@ -4,10 +4,10 @@ use badfs_common::backend::{
 use badfs_common::cred::Cred;
 use badfs_common::error::Error;
 use badfs_common::fabric::{
-    negotiate_fabric, CxlBufferRef, FabricCapabilities, FabricDataPath, FabricEndpoint,
-    FabricIoDirection, FabricKind, FabricLeaseError, FabricPartitionRange, FabricPathCounters,
-    FabricPathStats, FabricRegionId, FabricServerOffer, FabricSession, FABRIC_PROTOCOL_VERSION,
-    FABRIC_STAGING_ALIGNMENT,
+    fabric_batch_limit, negotiate_fabric, CxlBufferRef, FabricCapabilities, FabricDataPath,
+    FabricEndpoint, FabricIoDirection, FabricKind, FabricLeaseError, FabricPartitionRange,
+    FabricPathCounters, FabricPathStats, FabricRegionId, FabricServerOffer, FabricSession,
+    FABRIC_PROTOCOL_VERSION, FABRIC_STAGING_ALIGNMENT,
 };
 use badfs_common::fabric_mapping::{FabricStagingServer, FabricTransferError};
 use badfs_common::locks::{LockError, LockKind, LockManager, LockScope};
@@ -45,6 +45,7 @@ pub struct ServerConfig {
     pub fabric_device: Option<String>,
     pub fabric_slot_size: u64,
     pub staged_io: bool,
+    pub batched_io: bool,
     pub trusted_direct_final: bool,
     pub snapshot_after: usize,
     pub wal_enabled: bool,
@@ -96,6 +97,7 @@ impl ServerConfig {
             .map(|value| parse_size(&value))
             .unwrap_or(BLOCK_SIZE as u64);
         let staged_io = env_bool("BADFS_FABRIC_STAGED_IO", false);
+        let batched_io = staged_io && env_bool("BADFS_FABRIC_BATCHED_IO", false);
         let trusted_direct_final = env_bool("BADFS_TRUSTED_DIRECT_FINAL", false);
         let snapshot_after = std::env::var("BADFS_SNAPSHOT_EVERY")
             .ok()
@@ -114,6 +116,7 @@ impl ServerConfig {
             fabric_device,
             fabric_slot_size,
             staged_io,
+            batched_io,
             trusted_direct_final,
             snapshot_after,
             wal_enabled,
@@ -262,6 +265,7 @@ struct ServerStagingSession {
     session_id: u64,
     client_owner: u64,
     closed: AtomicBool,
+    batch_limit: usize,
     transport: FabricStagingServer,
 }
 
@@ -472,6 +476,9 @@ impl BadfsServerInner {
         }
         if staging_device.is_some() {
             fabric_capabilities = fabric_capabilities | FabricCapabilities::STAGED_IO;
+            if cfg.batched_io {
+                fabric_capabilities = fabric_capabilities | FabricCapabilities::BATCHED_IO;
+            }
         }
         let (server_partition, client_partition) = staging_ranges
             .map(|(server, client)| (Some(server), Some(client)))
@@ -529,10 +536,12 @@ impl BadfsServerInner {
             } else if let Some(path) = &self.fabric_staging_device {
                 match FabricStagingServer::open(path, &session) {
                     Ok(transport) => {
+                        let batch_limit = fabric_batch_limit(&session);
                         *active = Some(Arc::new(ServerStagingSession {
                             session_id,
                             client_owner: session.client_owner,
                             closed: AtomicBool::new(false),
+                            batch_limit,
                             transport,
                         }));
                     }
@@ -558,6 +567,18 @@ impl BadfsServerInner {
             })
             .cloned()
             .ok_or(Error::Invalid)
+    }
+
+    fn staging_batch_session(
+        &self,
+        session_id: u64,
+        item_count: usize,
+    ) -> Result<Arc<ServerStagingSession>, Error> {
+        let session = self.staging_session(session_id)?;
+        if item_count == 0 || item_count > session.batch_limit || session.batch_limit < 2 {
+            return Err(Error::Invalid);
+        }
+        Ok(session)
     }
 
     fn release_connection(&self, registration: ConnectionRegistration) {
@@ -629,6 +650,17 @@ impl BadfsServerInner {
             .map_err(map_fabric_transfer_error)
     }
 
+    fn reserve_staged_write_batch(
+        &self,
+        session_id: u64,
+        lengths: &[u32],
+    ) -> Result<Vec<CxlBufferRef>, Error> {
+        self.staging_batch_session(session_id, lengths.len())?
+            .transport
+            .reserve_client_writes(lengths)
+            .map_err(map_fabric_transfer_error)
+    }
+
     fn commit_staged_write(
         &self,
         session_id: u64,
@@ -665,6 +697,27 @@ impl BadfsServerInner {
             .map_err(map_fabric_transfer_error)
     }
 
+    fn commit_staged_write_batch(
+        &self,
+        session_id: u64,
+        cred: &Cred,
+        requests: &[StagedWriteRequest],
+    ) -> Result<Vec<RPCResult<usize>>, Error> {
+        self.staging_batch_session(session_id, requests.len())?;
+        Ok(requests
+            .iter()
+            .map(|request| {
+                self.commit_staged_write(
+                    session_id,
+                    cred,
+                    &request.path,
+                    request.offset,
+                    &request.reference,
+                )
+            })
+            .collect())
+    }
+
     fn read_to_staging(
         &self,
         session_id: u64,
@@ -699,6 +752,20 @@ impl BadfsServerInner {
             .map_err(map_fabric_transfer_error)
     }
 
+    fn read_to_staging_batch(
+        &self,
+        session_id: u64,
+        requests: &[StagedReadRequest],
+    ) -> Result<Vec<RPCResult<Option<CxlBufferRef>>>, Error> {
+        self.staging_batch_session(session_id, requests.len())?;
+        Ok(requests
+            .iter()
+            .map(|request| {
+                self.read_to_staging(session_id, &request.path, request.offset, request.length)
+            })
+            .collect())
+    }
+
     fn release_staged_read(&self, session_id: u64, reference: &CxlBufferRef) -> Result<(), Error> {
         self.staging_session(session_id)?
             .transport
@@ -706,11 +773,35 @@ impl BadfsServerInner {
             .map_err(map_fabric_transfer_error)
     }
 
+    fn release_staged_read_batch(
+        &self,
+        session_id: u64,
+        references: &[CxlBufferRef],
+    ) -> Result<Vec<RPCResult<()>>, Error> {
+        self.staging_batch_session(session_id, references.len())?;
+        Ok(references
+            .iter()
+            .map(|reference| self.release_staged_read(session_id, reference))
+            .collect())
+    }
+
     fn quarantine_staged(&self, session_id: u64, reference: &CxlBufferRef) -> Result<(), Error> {
         self.staging_session(session_id)?
             .transport
             .quarantine(reference)
             .map_err(map_fabric_transfer_error)
+    }
+
+    fn quarantine_staged_batch(
+        &self,
+        session_id: u64,
+        references: &[CxlBufferRef],
+    ) -> Result<Vec<RPCResult<()>>, Error> {
+        self.staging_batch_session(session_id, references.len())?;
+        Ok(references
+            .iter()
+            .map(|reference| self.quarantine_staged(session_id, reference))
+            .collect())
     }
 
     #[cfg(test)]
@@ -1121,6 +1212,30 @@ impl BadfsService for BadfsServer {
         result
     }
 
+    async fn reserve_staged_write_batch(
+        self,
+        _: Context,
+        session_id: u64,
+        lengths: Vec<u32>,
+    ) -> RPCResult<Vec<CxlBufferRef>> {
+        trace!(
+            "reserve_staged_write_batch session={} items={}",
+            session_id,
+            lengths.len()
+        );
+        let request_bytes = logical_metadata_bytes(&(session_id, &lengths));
+        let result = self.data.reserve_staged_write_batch(session_id, &lengths);
+        let response_bytes = result
+            .as_ref()
+            .ok()
+            .map(logical_metadata_bytes)
+            .unwrap_or(0);
+        self.data
+            .fabric_counters
+            .record_control(request_bytes.saturating_add(response_bytes));
+        result
+    }
+
     async fn commit_staged_write(
         self,
         _: Context,
@@ -1141,6 +1256,33 @@ impl BadfsService for BadfsServer {
         let result = self
             .data
             .commit_staged_write(session_id, &cred, &path, offset, &reference);
+        let response_bytes = result
+            .as_ref()
+            .ok()
+            .map(logical_metadata_bytes)
+            .unwrap_or(0);
+        self.data
+            .fabric_counters
+            .record_control(request_bytes.saturating_add(response_bytes));
+        result
+    }
+
+    async fn commit_staged_write_batch(
+        self,
+        _: Context,
+        session_id: u64,
+        cred: Cred,
+        requests: Vec<StagedWriteRequest>,
+    ) -> RPCResult<Vec<RPCResult<usize>>> {
+        trace!(
+            "commit_staged_write_batch session={} items={}",
+            session_id,
+            requests.len()
+        );
+        let request_bytes = logical_metadata_bytes(&(session_id, &cred, &requests));
+        let result = self
+            .data
+            .commit_staged_write_batch(session_id, &cred, &requests);
         let response_bytes = result
             .as_ref()
             .ok()
@@ -1180,6 +1322,30 @@ impl BadfsService for BadfsServer {
         result
     }
 
+    async fn read_to_staging_batch(
+        self,
+        _: Context,
+        session_id: u64,
+        requests: Vec<StagedReadRequest>,
+    ) -> RPCResult<Vec<RPCResult<Option<CxlBufferRef>>>> {
+        trace!(
+            "read_to_staging_batch session={} items={}",
+            session_id,
+            requests.len()
+        );
+        let request_bytes = logical_metadata_bytes(&(session_id, &requests));
+        let result = self.data.read_to_staging_batch(session_id, &requests);
+        let response_bytes = result
+            .as_ref()
+            .ok()
+            .map(logical_metadata_bytes)
+            .unwrap_or(0);
+        self.data
+            .fabric_counters
+            .record_control(request_bytes.saturating_add(response_bytes));
+        result
+    }
+
     async fn release_staged_read(
         self,
         _: Context,
@@ -1197,6 +1363,30 @@ impl BadfsService for BadfsServer {
         result
     }
 
+    async fn release_staged_read_batch(
+        self,
+        _: Context,
+        session_id: u64,
+        references: Vec<CxlBufferRef>,
+    ) -> RPCResult<Vec<RPCResult<()>>> {
+        trace!(
+            "release_staged_read_batch session={} items={}",
+            session_id,
+            references.len()
+        );
+        let request_bytes = logical_metadata_bytes(&(session_id, &references));
+        let result = self.data.release_staged_read_batch(session_id, &references);
+        let response_bytes = result
+            .as_ref()
+            .ok()
+            .map(logical_metadata_bytes)
+            .unwrap_or(0);
+        self.data
+            .fabric_counters
+            .record_control(request_bytes.saturating_add(response_bytes));
+        result
+    }
+
     async fn quarantine_staged(
         self,
         _: Context,
@@ -1211,6 +1401,30 @@ impl BadfsService for BadfsServer {
         let request_bytes = logical_metadata_bytes(&(session_id, &reference));
         let result = self.data.quarantine_staged(session_id, &reference);
         self.data.fabric_counters.record_control(request_bytes);
+        result
+    }
+
+    async fn quarantine_staged_batch(
+        self,
+        _: Context,
+        session_id: u64,
+        references: Vec<CxlBufferRef>,
+    ) -> RPCResult<Vec<RPCResult<()>>> {
+        trace!(
+            "quarantine_staged_batch session={} items={}",
+            session_id,
+            references.len()
+        );
+        let request_bytes = logical_metadata_bytes(&(session_id, &references));
+        let result = self.data.quarantine_staged_batch(session_id, &references);
+        let response_bytes = result
+            .as_ref()
+            .ok()
+            .map(logical_metadata_bytes)
+            .unwrap_or(0);
+        self.data
+            .fabric_counters
+            .record_control(request_bytes.saturating_add(response_bytes));
         result
     }
 
@@ -1480,6 +1694,7 @@ mod tests {
             fabric_device: Some(path.to_string_lossy().into_owned()),
             fabric_slot_size: 4096,
             staged_io: true,
+            batched_io: true,
             trusted_direct_final: false,
             snapshot_after: usize::MAX,
             wal_enabled: false,
@@ -1494,7 +1709,8 @@ mod tests {
             supported_region_ids: vec![FabricRegionId::from_u128(91)],
             capabilities: FabricCapabilities::RPC_BLOB
                 | FabricCapabilities::SHARED_REGION
-                | FabricCapabilities::STAGED_IO,
+                | FabricCapabilities::STAGED_IO
+                | FabricCapabilities::BATCHED_IO,
         }
     }
 
@@ -1795,6 +2011,134 @@ mod tests {
             .capabilities
             .contains(FabricCapabilities::STAGED_IO));
         assert!(fallback.capabilities.contains(FabricCapabilities::RPC_BLOB));
+
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn batched_staging_uses_one_control_rpc_per_descriptor_group() {
+        let path = test_file();
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(16 * 1024).unwrap();
+        let server = BadfsServer::new(&staged_config(&path)).for_connection();
+        let session =
+            BadfsService::connect_fabric(server.clone(), Context::current(), staged_endpoint(108))
+                .await;
+        assert!(session
+            .capabilities
+            .contains(FabricCapabilities::BATCHED_IO));
+
+        let client_partition = session.client_partition.unwrap();
+        let server_partition = session.server_partition.unwrap();
+        let client_write = FabricRegionMapping::open(
+            &path,
+            client_partition.offset,
+            client_partition.length,
+            FabricMapAccess::ReadWrite,
+        )
+        .unwrap();
+        let client_read = FabricRegionMapping::open(
+            &path,
+            server_partition.offset,
+            server_partition.length,
+            FabricMapAccess::ReadOnly,
+        )
+        .unwrap();
+        let payloads: [&[u8]; 2] = [b"first", b"second"];
+
+        let mut references = BadfsService::reserve_staged_write_batch(
+            server.clone(),
+            Context::current(),
+            session.session_id,
+            payloads
+                .iter()
+                .map(|payload| payload.len() as u32)
+                .collect(),
+        )
+        .await
+        .unwrap();
+        for (reference, payload) in references.iter_mut().zip(payloads) {
+            client_write.write(reference.offset, payload).unwrap();
+            reference.checksum = fabric_checksum(payload);
+        }
+        let commits = references
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(index, reference)| StagedWriteRequest {
+                path: "/batch".to_owned(),
+                offset: index * 8,
+                reference,
+            })
+            .collect();
+        let committed = BadfsService::commit_staged_write_batch(
+            server.clone(),
+            Context::current(),
+            session.session_id,
+            Cred::from_current_process(),
+            commits,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            committed
+                .into_iter()
+                .collect::<RPCResult<Vec<_>>>()
+                .unwrap(),
+            vec![5, 6]
+        );
+
+        let reads = vec![
+            StagedReadRequest {
+                path: "/batch".to_owned(),
+                offset: 0,
+                length: 5,
+            },
+            StagedReadRequest {
+                path: "/batch".to_owned(),
+                offset: 8,
+                length: 6,
+            },
+        ];
+        let read_references = BadfsService::read_to_staging_batch(
+            server.clone(),
+            Context::current(),
+            session.session_id,
+            reads,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|result| result.unwrap().unwrap())
+        .collect::<Vec<_>>();
+        for (reference, payload) in read_references.iter().zip(payloads) {
+            let data = client_read
+                .read(reference.offset, reference.length as usize)
+                .unwrap();
+            assert_eq!(data, payload);
+            assert_eq!(fabric_checksum(&data), reference.checksum);
+        }
+        let released = BadfsService::release_staged_read_batch(
+            server.clone(),
+            Context::current(),
+            session.session_id,
+            read_references,
+        )
+        .await
+        .unwrap();
+        assert!(released.into_iter().all(|result| result.is_ok()));
+
+        let stats = server.data.fabric_stats();
+        assert_eq!(stats.control_ops, 5);
+        assert_eq!((stats.staged_write_ops, stats.staged_write_bytes), (2, 11));
+        assert_eq!((stats.staged_read_ops, stats.staged_read_bytes), (2, 11));
+        assert_eq!(stats.active_leases, 0);
+        assert_eq!(stats.quarantined_slots, 0);
 
         std::fs::remove_file(path).unwrap();
     }
