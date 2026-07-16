@@ -302,10 +302,14 @@ impl ServerConnectionState {
     }
 
     fn owner(&self) -> Option<u64> {
-        self.registration
+        self.registration().map(|registration| registration.owner)
+    }
+
+    fn registration(&self) -> Option<ConnectionRegistration> {
+        *self
+            .registration
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .map(|registration| registration.owner)
     }
 }
 
@@ -826,6 +830,18 @@ impl BadfsServer {
         session
     }
 
+    fn abort_staged_session_for_connection(&self, session_id: u64) -> Result<(), Error> {
+        let registration = self
+            .connection
+            .as_ref()
+            .and_then(|connection| connection.registration())
+            .filter(|registration| registration.staged_session_id == Some(session_id))
+            .ok_or(Error::Invalid)?;
+        self.data
+            .disconnect_staging_session(session_id, registration.owner);
+        Ok(())
+    }
+
     pub fn log_stats(&self) {
         let stats = self.data.data_storage.stats();
         let fabric = self.data.fabric_stats();
@@ -1196,6 +1212,14 @@ impl BadfsService for BadfsServer {
         let result = self.data.quarantine_staged(session_id, &reference);
         self.data.fabric_counters.record_control(request_bytes);
         result
+    }
+
+    async fn abort_staged_session(self, _: Context, session_id: u64) -> RPCResult<()> {
+        trace!("abort_staged_session session={}", session_id);
+        self.data
+            .fabric_counters
+            .record_control(logical_metadata_bytes(&session_id));
+        self.abort_staged_session_for_connection(session_id)
     }
 
     async fn fabric_stats(self, _: Context) -> FabricPathStats {
@@ -1724,6 +1748,53 @@ mod tests {
         assert_eq!(stats.quarantine_events, 1);
         assert_eq!(stats.active_leases, 1);
         assert_eq!(stats.quarantined_slots, 1);
+
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn abort_staged_session_quarantines_unknown_response_without_releasing_open_state() {
+        let path = test_file();
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(16 * 1024).unwrap();
+        let server = BadfsServer::new(&staged_config(&path));
+        let connection = server.for_connection();
+        let session = connection.connect_fabric_for_connection(staged_endpoint(106));
+
+        connection
+            .data
+            .opens
+            .open("/still-open", session.client_owner, 17);
+        let _lost_reserve_response = connection
+            .data
+            .reserve_staged_write(session.session_id, 8)
+            .unwrap();
+
+        connection
+            .abort_staged_session_for_connection(session.session_id)
+            .unwrap();
+        connection
+            .abort_staged_session_for_connection(session.session_id)
+            .unwrap();
+
+        assert!(connection.data.staging_session(session.session_id).is_err());
+        assert_eq!(connection.data.opens.open_count("/still-open"), 1);
+        let stats = connection.data.fabric_stats();
+        assert_eq!(stats.owner_teardowns, 1);
+        assert_eq!(stats.quarantine_events, 1);
+        assert_eq!(stats.active_leases, 1);
+        assert_eq!(stats.quarantined_slots, 1);
+
+        let fallback = connection.data.connect_fabric(staged_endpoint(107));
+        assert!(!fallback
+            .capabilities
+            .contains(FabricCapabilities::STAGED_IO));
+        assert!(fallback.capabilities.contains(FabricCapabilities::RPC_BLOB));
 
         std::fs::remove_file(path).unwrap();
     }

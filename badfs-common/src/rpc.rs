@@ -94,6 +94,7 @@ pub trait BadfsService {
     ) -> RPCResult<Option<CxlBufferRef>>;
     async fn release_staged_read(session_id: u64, reference: CxlBufferRef) -> RPCResult<()>;
     async fn quarantine_staged(session_id: u64, reference: CxlBufferRef) -> RPCResult<()>;
+    async fn abort_staged_session(session_id: u64) -> RPCResult<()>;
     async fn fabric_stats() -> FabricPathStats;
     /// Returns (bytes_readable, handles).
     async fn read_file_block(
