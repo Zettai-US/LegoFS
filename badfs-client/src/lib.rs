@@ -2,8 +2,9 @@ mod rpc;
 
 use badfs_common::cred::Cred;
 use badfs_common::fabric::{
-    fabric_checksum, CxlBufferRef, FabricBlockHandle, FabricCapabilities, FabricEndpoint,
-    FabricKind, FabricPartition, FabricRegionId, FabricSession, FABRIC_PROTOCOL_VERSION,
+    fabric_checksum, CxlBufferRef, FabricBlockHandle, FabricCapabilities, FabricDataPath,
+    FabricEndpoint, FabricIoDirection, FabricKind, FabricPartition, FabricPathCounters,
+    FabricPathStats, FabricRegionId, FabricSession, FABRIC_PROTOCOL_VERSION,
 };
 use badfs_common::fabric_mapping::{FabricMapAccess, FabricRegionMapping};
 use badfs_common::locks::{LockKind, LockScope};
@@ -320,6 +321,7 @@ pub struct BadfsClient {
     fabric_sessions: Vec<FabricSession>,
     fabric_mappings: Vec<Option<Arc<FabricMapping>>>,
     fabric_staging_mappings: Vec<Option<Arc<FabricStagingMappings>>>,
+    fabric_counters: FabricPathCounters,
     base_path: String,
     fd_table: HashmapFDTable,
     distributor: Box<dyn Distributor>,
@@ -461,6 +463,7 @@ impl BadfsClient {
             fabric_sessions,
             fabric_mappings,
             fabric_staging_mappings,
+            fabric_counters: FabricPathCounters::default(),
             base_path: config.base_path.to_owned(),
             fd_table: HashmapFDTable::new(),
             distributor,
@@ -523,6 +526,35 @@ impl BadfsClient {
 
     fn cred(&self) -> Cred {
         self.cred.clone()
+    }
+
+    pub fn fabric_path_stats(&self) -> FabricPathStats {
+        self.fabric_counters.snapshot(0, 0)
+    }
+
+    pub async fn fabric_server_stats(&self) -> Result<Vec<FabricPathStats>> {
+        let mut stats = Vec::with_capacity(self.clients.len());
+        for client in &self.clients {
+            stats.push(
+                client
+                    .fabric_stats(self.context())
+                    .await
+                    .map_err(|_| Error::Io)?,
+            );
+        }
+        Ok(stats)
+    }
+
+    /// Best-effort graceful release. A server-side connection guard also
+    /// quarantines uncertain staging leases if the process disappears.
+    pub async fn shutdown(&self) {
+        let owner = self.owner;
+        let _ = futures::future::join_all(
+            self.clients
+                .iter()
+                .map(|client| client.release_owner(self.context(), owner)),
+        )
+        .await;
     }
 
     fn fabric_mapping_for(
@@ -1740,13 +1772,29 @@ impl BadfsClient {
             let data: Vec<u8> =
                 if let Some(mapping) = self.fabric_mapping_for(piece.client_id, &handle) {
                     let abs_off = handle.device_offset + block_offset as u64;
-                    unsafe { mapping.read(abs_off, read_length).unwrap_or_default() }
+                    let data = unsafe { mapping.read(abs_off, read_length).unwrap_or_default() };
+                    if !data.is_empty() {
+                        self.fabric_counters.record_data(
+                            FabricDataPath::TrustedDirect,
+                            FabricIoDirection::Read,
+                            data.len(),
+                        );
+                    }
+                    data
                 } else {
-                    self.clients[piece.client_id]
+                    let data: Vec<u8> = self.clients[piece.client_id]
                         .read_fabric_block(self.context(), handle, block_offset, read_length)
                         .await
                         .map_err(|_| Error::Io)?
-                        .into()
+                        .into();
+                    if !data.is_empty() {
+                        self.fabric_counters.record_data(
+                            FabricDataPath::RpcBlob,
+                            FabricIoDirection::Read,
+                            data.len(),
+                        );
+                    }
+                    data
                 };
             let copy_len = data.len().min(read_length);
             if copy_len == 0 {
@@ -1796,12 +1844,25 @@ impl BadfsClient {
                 unsafe {
                     mapping.write(abs_off, slice).ok_or(Error::Io)?;
                 }
+                self.fabric_counters.record_data(
+                    FabricDataPath::TrustedDirect,
+                    FabricIoDirection::Write,
+                    slice.len(),
+                );
             } else {
                 let data = Blob::new(slice.to_vec());
-                self.clients[piece.client_id]
+                let written = self.clients[piece.client_id]
                     .write_fabric_block(self.context(), handle, block_offset, data)
                     .await
                     .map_err(|_| Error::Io)?;
+                if written != slice.len() {
+                    return Err(Error::Io);
+                }
+                self.fabric_counters.record_data(
+                    FabricDataPath::RpcBlob,
+                    FabricIoDirection::Write,
+                    written,
+                );
             }
         }
         Ok(buf.len() as _)
@@ -1839,7 +1900,14 @@ impl BadfsClient {
             )
             .await
         {
-            Ok(Ok(written)) if written == data.len() => true,
+            Ok(Ok(written)) if written == data.len() => {
+                self.fabric_counters.record_data(
+                    FabricDataPath::Staged,
+                    FabricIoDirection::Write,
+                    written,
+                );
+                true
+            }
             _ => {
                 let _ = client
                     .quarantine_staged(self.context(), session.session_id, reference)
@@ -1890,7 +1958,14 @@ impl BadfsClient {
             .release_staged_read(self.context(), session.session_id, reference)
             .await
         {
-            Ok(Ok(())) => StagedReadOutcome::Data(private_copy),
+            Ok(Ok(())) => {
+                self.fabric_counters.record_data(
+                    FabricDataPath::Staged,
+                    FabricIoDirection::Read,
+                    private_copy.len(),
+                );
+                StagedReadOutcome::Data(private_copy)
+            }
             _ => {
                 let _ = client
                     .quarantine_staged(self.context(), session.session_id, reference)

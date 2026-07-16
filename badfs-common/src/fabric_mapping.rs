@@ -5,12 +5,13 @@ use std::io;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::sync::atomic::{fence, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock, RwLockReadGuard};
 
 use crate::error::Error;
 use crate::fabric::{
-    fabric_checksum, CxlBufferRef, FabricCapabilities, FabricLeaseError, FabricLeaseMode,
-    FabricLeaseRegistry, FabricSession, FABRIC_PROTOCOL_VERSION,
+    fabric_checksum, CxlBufferRef, FabricCapabilities, FabricDataPath, FabricIoDirection,
+    FabricLeaseError, FabricLeaseMode, FabricLeaseRegistry, FabricPathCounters, FabricPathStats,
+    FabricSession, FABRIC_PROTOCOL_VERSION,
 };
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -184,6 +185,8 @@ pub struct FabricStagingServer {
     server_leases: FabricLeaseRegistry,
     completed: Mutex<VecDeque<CompletedTransfer>>,
     completion_capacity: usize,
+    lifecycle_closed: RwLock<bool>,
+    stats: FabricPathCounters,
 }
 
 impl FabricStagingServer {
@@ -252,14 +255,19 @@ impl FabricStagingServer {
             server_leases,
             completed: Mutex::new(VecDeque::new()),
             completion_capacity,
+            lifecycle_closed: RwLock::new(false),
+            stats: FabricPathCounters::default(),
         })
     }
 
     pub fn reserve_client_write(&self, length: u32) -> Result<CxlBufferRef, FabricTransferError> {
-        let reference =
-            self.client_leases
-                .grant(self.client_leases_owner(), FabricLeaseMode::Write, length)?;
-        self.client_leases.mark_producing(&reference)?;
+        let _lifecycle = self.ensure_open()?;
+        let reference = self.lease(self.client_leases.grant(
+            self.client_leases_owner(),
+            FabricLeaseMode::Write,
+            length,
+        ))?;
+        self.lease(self.client_leases.mark_producing(&reference))?;
         Ok(reference)
     }
 
@@ -271,14 +279,13 @@ impl FabricStagingServer {
     where
         F: FnOnce(&[u8]) -> Result<usize, Error>,
     {
+        let _lifecycle = self.ensure_open()?;
         if let Some(result) = self.completed_result(CompletedTransferKind::ClientWrite, reference) {
             return Ok(result);
         }
 
-        let ready = self
-            .client_leases
-            .mark_ready(reference, reference.checksum)?;
-        self.client_leases.begin_consume(&ready)?;
+        let ready = self.lease(self.client_leases.mark_ready(reference, reference.checksum))?;
+        self.lease(self.client_leases.begin_consume(&ready))?;
         let private_copy = match self
             .client_mapping
             .read(ready.offset, ready.length as usize)
@@ -290,6 +297,7 @@ impl FabricStagingServer {
             }
         };
         if fabric_checksum(&private_copy) != ready.checksum {
+            self.stats.record_checksum_failure();
             self.quarantine_best_effort(&ready);
             return Err(FabricTransferError::ChecksumMismatch);
         }
@@ -305,59 +313,103 @@ impl FabricStagingServer {
                 return Err(FabricTransferError::Backend(error));
             }
         };
-        if let Err(error) = self.client_leases.complete(&ready) {
+        if let Err(error) = self.lease(self.client_leases.complete(&ready)) {
             self.quarantine_best_effort(&ready);
-            return Err(FabricTransferError::Lease(error));
+            return Err(error);
         }
+        self.stats
+            .record_data(FabricDataPath::Staged, FabricIoDirection::Write, written);
         self.record_completed(CompletedTransferKind::ClientWrite, ready, written);
         Ok(written)
     }
 
     pub fn stage_server_read(&self, data: &[u8]) -> Result<CxlBufferRef, FabricTransferError> {
-        let length = u32::try_from(data.len())
-            .map_err(|_| FabricTransferError::Lease(FabricLeaseError::Bounds))?;
-        let reference =
-            self.server_leases
-                .grant(self.server_leases_owner(), FabricLeaseMode::Read, length)?;
-        self.server_leases.mark_producing(&reference)?;
+        let _lifecycle = self.ensure_open()?;
+        let length = match u32::try_from(data.len()) {
+            Ok(length) => length,
+            Err(_) => return Err(self.lease_error(FabricLeaseError::Bounds)),
+        };
+        let reference = self.lease(self.server_leases.grant(
+            self.server_leases_owner(),
+            FabricLeaseMode::Read,
+            length,
+        ))?;
+        self.lease(self.server_leases.mark_producing(&reference))?;
         if let Err(error) = self.server_mapping.write(reference.offset, data) {
             self.quarantine_best_effort(&reference);
             return Err(FabricTransferError::Mapping(error));
         }
-        match self
-            .server_leases
-            .mark_ready(&reference, fabric_checksum(data))
-        {
-            Ok(ready) => Ok(ready),
+        match self.lease(
+            self.server_leases
+                .mark_ready(&reference, fabric_checksum(data)),
+        ) {
+            Ok(ready) => {
+                self.stats
+                    .record_data(FabricDataPath::Staged, FabricIoDirection::Read, data.len());
+                Ok(ready)
+            }
             Err(error) => {
                 self.quarantine_best_effort(&reference);
-                Err(FabricTransferError::Lease(error))
+                Err(error)
             }
         }
     }
 
     pub fn release_server_read(&self, reference: &CxlBufferRef) -> Result<(), FabricTransferError> {
+        let _lifecycle = self.ensure_open()?;
         if self
             .completed_result(CompletedTransferKind::ServerRead, reference)
             .is_some()
         {
             return Ok(());
         }
-        self.server_leases.begin_consume(reference)?;
-        self.server_leases.complete(reference)?;
+        self.lease(self.server_leases.begin_consume(reference))?;
+        self.lease(self.server_leases.complete(reference))?;
         self.record_completed(CompletedTransferKind::ServerRead, *reference, 0);
         Ok(())
     }
 
     pub fn quarantine(&self, reference: &CxlBufferRef) -> Result<(), FabricTransferError> {
+        let _lifecycle = self.ensure_open()?;
+        self.quarantine_unlocked(reference)
+    }
+
+    fn quarantine_unlocked(&self, reference: &CxlBufferRef) -> Result<(), FabricTransferError> {
         if reference.owner == self.client_leases_owner() {
-            self.client_leases.quarantine(reference)?;
+            self.lease(self.client_leases.quarantine(reference))?;
         } else if reference.owner == self.server_leases_owner() {
-            self.server_leases.quarantine(reference)?;
+            self.lease(self.server_leases.quarantine(reference))?;
         } else {
-            return Err(FabricTransferError::Lease(FabricLeaseError::OwnerMismatch));
+            return Err(self.lease_error(FabricLeaseError::OwnerMismatch));
         }
+        self.stats.record_quarantine(1);
         Ok(())
+    }
+
+    /// Quarantines every active lease when the owning connection ends. The
+    /// slots remain unavailable until a separate external mapping fence.
+    pub fn quarantine_all(&self) -> Result<usize, FabricTransferError> {
+        let mut closed = self
+            .lifecycle_closed
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *closed {
+            return Ok(0);
+        }
+        *closed = true;
+
+        let client = self.lease(
+            self.client_leases
+                .quarantine_owner(self.client_leases_owner(), self.client_leases.lease_epoch()),
+        )?;
+        let server = self.lease(
+            self.server_leases
+                .quarantine_owner(self.server_leases_owner(), self.server_leases.lease_epoch()),
+        )?;
+        let count = client.saturating_add(server);
+        self.stats.record_quarantine(count);
+        self.stats.record_owner_teardown();
+        Ok(count)
     }
 
     pub fn active_leases(&self) -> usize {
@@ -366,6 +418,11 @@ impl FabricStagingServer {
 
     pub fn quarantined_slots(&self) -> usize {
         self.client_leases.quarantined_slots() + self.server_leases.quarantined_slots()
+    }
+
+    pub fn stats(&self) -> FabricPathStats {
+        self.stats
+            .snapshot(self.active_leases(), self.quarantined_slots())
     }
 
     fn client_leases_owner(&self) -> u64 {
@@ -412,7 +469,27 @@ impl FabricStagingServer {
     }
 
     fn quarantine_best_effort(&self, reference: &CxlBufferRef) {
-        let _ = self.quarantine(reference);
+        let _ = self.quarantine_unlocked(reference);
+    }
+
+    fn ensure_open(&self) -> Result<RwLockReadGuard<'_, bool>, FabricTransferError> {
+        let lifecycle = self
+            .lifecycle_closed
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *lifecycle {
+            return Err(FabricTransferError::InvalidSession);
+        }
+        Ok(lifecycle)
+    }
+
+    fn lease<T>(&self, result: Result<T, FabricLeaseError>) -> Result<T, FabricTransferError> {
+        result.map_err(|error| self.lease_error(error))
+    }
+
+    fn lease_error(&self, error: FabricLeaseError) -> FabricTransferError {
+        self.stats.record_rejection(&error);
+        FabricTransferError::Lease(error)
     }
 }
 
@@ -623,6 +700,11 @@ mod tests {
         ));
         assert!(!called.get());
         assert_eq!(staging.quarantined_slots(), 1);
+        let stats = staging.stats();
+        assert_eq!(stats.staged_write_ops, 1);
+        assert_eq!(stats.staged_write_bytes, payload.len() as u64);
+        assert_eq!(stats.checksum_failures, 1);
+        assert_eq!(stats.quarantine_events, 1);
 
         std::fs::remove_file(path).unwrap();
     }
@@ -660,6 +742,9 @@ mod tests {
             Err(FabricTransferError::Lease(FabricLeaseError::EpochMismatch))
         ));
         assert!(!called.get());
+        let stats = staging.stats();
+        assert_eq!(stats.epoch_rejections, 1);
+        assert_eq!(stats.staged_write_ops, 0);
 
         std::fs::remove_file(path).unwrap();
     }
@@ -695,6 +780,51 @@ mod tests {
         staging.release_server_read(&reference).unwrap();
         staging.release_server_read(&reference).unwrap();
         assert_eq!(staging.active_leases(), 0);
+
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn staged_owner_teardown_quarantines_both_directions_idempotently() {
+        let path = test_file();
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(8 * 1024).unwrap();
+        let mut session = staged_session(FabricRegionId::from_u128(84));
+        session.region_size = 8 * 1024;
+        session.client_partition.as_mut().unwrap().offset = 4 * 1024;
+        session.client_partition.as_mut().unwrap().length = 4 * 1024;
+        session.server_partition.as_mut().unwrap().length = 4 * 1024;
+        let staging = FabricStagingServer::open(&path, &session).unwrap();
+
+        let client_reference = staging.reserve_client_write(8).unwrap();
+        let server_reference = staging.stage_server_read(b"pending").unwrap();
+        assert_eq!(staging.quarantine_all().unwrap(), 2);
+        assert_eq!(staging.quarantine_all().unwrap(), 0);
+        assert_eq!(staging.active_leases(), 2);
+        assert_eq!(staging.quarantined_slots(), 2);
+        assert!(matches!(
+            staging.reserve_client_write(8),
+            Err(FabricTransferError::InvalidSession)
+        ));
+        assert!(matches!(
+            staging.release_server_read(&server_reference),
+            Err(FabricTransferError::InvalidSession)
+        ));
+        assert!(matches!(
+            staging.commit_client_write(&client_reference, |_| Ok(8)),
+            Err(FabricTransferError::InvalidSession)
+        ));
+
+        let stats = staging.stats();
+        assert_eq!(stats.owner_teardowns, 1);
+        assert_eq!(stats.quarantine_events, 2);
+        assert_eq!(stats.active_leases, 2);
+        assert_eq!(stats.quarantined_slots, 2);
 
         std::fs::remove_file(path).unwrap();
     }

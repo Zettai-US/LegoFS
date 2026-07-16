@@ -3,6 +3,7 @@ use std::convert::TryFrom;
 use std::fmt;
 use std::ops::{BitAnd, BitOr};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use thiserror::Error;
 
@@ -367,6 +368,200 @@ pub fn fabric_checksum(bytes: &[u8]) -> u64 {
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
+pub enum FabricDataPath {
+    Staged,
+    TrustedDirect,
+    RpcBlob,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
+pub enum FabricIoDirection {
+    Read,
+    Write,
+}
+
+/// Point-in-time fabric telemetry. Data-path byte counters record successful
+/// payload bytes only; `control_metadata_bytes` excludes staged/Blob payload.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, Eq, PartialEq)]
+pub struct FabricPathStats {
+    pub control_ops: u64,
+    pub control_metadata_bytes: u64,
+    pub staged_read_ops: u64,
+    pub staged_read_bytes: u64,
+    pub staged_write_ops: u64,
+    pub staged_write_bytes: u64,
+    pub trusted_direct_read_ops: u64,
+    pub trusted_direct_read_bytes: u64,
+    pub trusted_direct_write_ops: u64,
+    pub trusted_direct_write_bytes: u64,
+    pub blob_read_ops: u64,
+    pub blob_read_bytes: u64,
+    pub blob_write_ops: u64,
+    pub blob_write_bytes: u64,
+    pub stale_ref_rejections: u64,
+    pub epoch_rejections: u64,
+    pub checksum_failures: u64,
+    pub lease_rejections: u64,
+    pub quarantine_events: u64,
+    pub owner_teardowns: u64,
+    pub active_leases: u64,
+    pub quarantined_slots: u64,
+}
+
+impl FabricPathStats {
+    pub fn merged(self, other: Self) -> Self {
+        macro_rules! add {
+            ($field:ident) => {
+                self.$field.saturating_add(other.$field)
+            };
+        }
+        Self {
+            control_ops: add!(control_ops),
+            control_metadata_bytes: add!(control_metadata_bytes),
+            staged_read_ops: add!(staged_read_ops),
+            staged_read_bytes: add!(staged_read_bytes),
+            staged_write_ops: add!(staged_write_ops),
+            staged_write_bytes: add!(staged_write_bytes),
+            trusted_direct_read_ops: add!(trusted_direct_read_ops),
+            trusted_direct_read_bytes: add!(trusted_direct_read_bytes),
+            trusted_direct_write_ops: add!(trusted_direct_write_ops),
+            trusted_direct_write_bytes: add!(trusted_direct_write_bytes),
+            blob_read_ops: add!(blob_read_ops),
+            blob_read_bytes: add!(blob_read_bytes),
+            blob_write_ops: add!(blob_write_ops),
+            blob_write_bytes: add!(blob_write_bytes),
+            stale_ref_rejections: add!(stale_ref_rejections),
+            epoch_rejections: add!(epoch_rejections),
+            checksum_failures: add!(checksum_failures),
+            lease_rejections: add!(lease_rejections),
+            quarantine_events: add!(quarantine_events),
+            owner_teardowns: add!(owner_teardowns),
+            active_leases: add!(active_leases),
+            quarantined_slots: add!(quarantined_slots),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct FabricPathCounters {
+    control_ops: AtomicU64,
+    control_metadata_bytes: AtomicU64,
+    staged_read_ops: AtomicU64,
+    staged_read_bytes: AtomicU64,
+    staged_write_ops: AtomicU64,
+    staged_write_bytes: AtomicU64,
+    trusted_direct_read_ops: AtomicU64,
+    trusted_direct_read_bytes: AtomicU64,
+    trusted_direct_write_ops: AtomicU64,
+    trusted_direct_write_bytes: AtomicU64,
+    blob_read_ops: AtomicU64,
+    blob_read_bytes: AtomicU64,
+    blob_write_ops: AtomicU64,
+    blob_write_bytes: AtomicU64,
+    stale_ref_rejections: AtomicU64,
+    epoch_rejections: AtomicU64,
+    checksum_failures: AtomicU64,
+    lease_rejections: AtomicU64,
+    quarantine_events: AtomicU64,
+    owner_teardowns: AtomicU64,
+}
+
+impl FabricPathCounters {
+    pub fn record_control(&self, metadata_bytes: u64) {
+        saturating_add(&self.control_ops, 1);
+        saturating_add(&self.control_metadata_bytes, metadata_bytes);
+    }
+
+    pub fn record_data(&self, path: FabricDataPath, direction: FabricIoDirection, bytes: usize) {
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+        let (ops, byte_counter) = match (path, direction) {
+            (FabricDataPath::Staged, FabricIoDirection::Read) => {
+                (&self.staged_read_ops, &self.staged_read_bytes)
+            }
+            (FabricDataPath::Staged, FabricIoDirection::Write) => {
+                (&self.staged_write_ops, &self.staged_write_bytes)
+            }
+            (FabricDataPath::TrustedDirect, FabricIoDirection::Read) => (
+                &self.trusted_direct_read_ops,
+                &self.trusted_direct_read_bytes,
+            ),
+            (FabricDataPath::TrustedDirect, FabricIoDirection::Write) => (
+                &self.trusted_direct_write_ops,
+                &self.trusted_direct_write_bytes,
+            ),
+            (FabricDataPath::RpcBlob, FabricIoDirection::Read) => {
+                (&self.blob_read_ops, &self.blob_read_bytes)
+            }
+            (FabricDataPath::RpcBlob, FabricIoDirection::Write) => {
+                (&self.blob_write_ops, &self.blob_write_bytes)
+            }
+        };
+        saturating_add(ops, 1);
+        saturating_add(byte_counter, bytes);
+    }
+
+    pub fn record_rejection(&self, error: &FabricLeaseError) {
+        match error {
+            FabricLeaseError::StaleGeneration
+            | FabricLeaseError::UnknownLease
+            | FabricLeaseError::ReferenceMismatch => saturating_add(&self.stale_ref_rejections, 1),
+            FabricLeaseError::EpochMismatch => saturating_add(&self.epoch_rejections, 1),
+            FabricLeaseError::ChecksumMismatch => self.record_checksum_failure(),
+            _ => saturating_add(&self.lease_rejections, 1),
+        }
+    }
+
+    pub fn record_checksum_failure(&self) {
+        saturating_add(&self.checksum_failures, 1);
+    }
+
+    pub fn record_quarantine(&self, count: usize) {
+        saturating_add(
+            &self.quarantine_events,
+            u64::try_from(count).unwrap_or(u64::MAX),
+        );
+    }
+
+    pub fn record_owner_teardown(&self) {
+        saturating_add(&self.owner_teardowns, 1);
+    }
+
+    pub fn snapshot(&self, active_leases: usize, quarantined_slots: usize) -> FabricPathStats {
+        let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        FabricPathStats {
+            control_ops: load(&self.control_ops),
+            control_metadata_bytes: load(&self.control_metadata_bytes),
+            staged_read_ops: load(&self.staged_read_ops),
+            staged_read_bytes: load(&self.staged_read_bytes),
+            staged_write_ops: load(&self.staged_write_ops),
+            staged_write_bytes: load(&self.staged_write_bytes),
+            trusted_direct_read_ops: load(&self.trusted_direct_read_ops),
+            trusted_direct_read_bytes: load(&self.trusted_direct_read_bytes),
+            trusted_direct_write_ops: load(&self.trusted_direct_write_ops),
+            trusted_direct_write_bytes: load(&self.trusted_direct_write_bytes),
+            blob_read_ops: load(&self.blob_read_ops),
+            blob_read_bytes: load(&self.blob_read_bytes),
+            blob_write_ops: load(&self.blob_write_ops),
+            blob_write_bytes: load(&self.blob_write_bytes),
+            stale_ref_rejections: load(&self.stale_ref_rejections),
+            epoch_rejections: load(&self.epoch_rejections),
+            checksum_failures: load(&self.checksum_failures),
+            lease_rejections: load(&self.lease_rejections),
+            quarantine_events: load(&self.quarantine_events),
+            owner_teardowns: load(&self.owner_teardowns),
+            active_leases: u64::try_from(active_leases).unwrap_or(u64::MAX),
+            quarantined_slots: u64::try_from(quarantined_slots).unwrap_or(u64::MAX),
+        }
+    }
+}
+
+fn saturating_add(counter: &AtomicU64, value: u64) {
+    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        Some(current.saturating_add(value))
+    });
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
 pub struct FabricPartition {
     pub region_id: FabricRegionId,
     pub owner: u64,
@@ -649,6 +844,33 @@ impl FabricLeaseRegistry {
         }
     }
 
+    /// Moves every uncertain lease for this fixed owner into quarantine.
+    /// This does not revoke mappings and therefore does not make slots free.
+    pub fn quarantine_owner(&self, owner: u64, epoch: u64) -> Result<usize, FabricLeaseError> {
+        if owner != self.partition.owner {
+            return Err(FabricLeaseError::OwnerMismatch);
+        }
+        if epoch != self.epoch {
+            return Err(FabricLeaseError::EpochMismatch);
+        }
+
+        let mut state = self.lock_state()?;
+        let mut quarantined = 0;
+        for slot in &mut state.slots {
+            if matches!(
+                slot.state,
+                FabricLeaseState::Leased
+                    | FabricLeaseState::Producing
+                    | FabricLeaseState::Ready
+                    | FabricLeaseState::Consuming
+            ) {
+                slot.state = FabricLeaseState::Quarantined;
+                quarantined += 1;
+            }
+        }
+        Ok(quarantined)
+    }
+
     /// Releases quarantined slots after the caller has externally fenced the
     /// owner and revoked any stale writable mappings.
     pub fn fence_owner(&self, owner: u64, epoch: u64) -> Result<usize, FabricLeaseError> {
@@ -698,6 +920,10 @@ impl FabricLeaseRegistry {
 
     pub fn partition_owner(&self) -> u64 {
         self.partition.owner
+    }
+
+    pub fn lease_epoch(&self) -> u64 {
+        self.epoch
     }
 
     fn transition(
@@ -1017,6 +1243,97 @@ mod lease_tests {
             FabricLeaseState::Consuming
         );
         assert_eq!(leases.active_leases(), 1);
+    }
+
+    #[test]
+    fn owner_teardown_quarantines_every_uncertain_state_until_fenced() {
+        let leases = registry(2);
+        let producing = leases.grant(OWNER, FabricLeaseMode::Write, 8).unwrap();
+        leases.mark_producing(&producing).unwrap();
+
+        let consuming = leases.grant(OWNER, FabricLeaseMode::Read, 8).unwrap();
+        leases.mark_producing(&consuming).unwrap();
+        let consuming = leases.mark_ready(&consuming, 17).unwrap();
+        leases.begin_consume(&consuming).unwrap();
+
+        assert_eq!(leases.quarantine_owner(OWNER, EPOCH).unwrap(), 2);
+        assert_eq!(
+            leases.state(&producing).unwrap(),
+            FabricLeaseState::Quarantined
+        );
+        assert_eq!(
+            leases.state(&consuming).unwrap(),
+            FabricLeaseState::Quarantined
+        );
+        assert_eq!(leases.quarantine_owner(OWNER, EPOCH).unwrap(), 0);
+        assert!(matches!(
+            leases.grant(OWNER, FabricLeaseMode::Write, 8),
+            Err(FabricLeaseError::NoSpace)
+        ));
+        assert!(matches!(
+            leases.quarantine_owner(OWNER + 1, EPOCH),
+            Err(FabricLeaseError::OwnerMismatch)
+        ));
+        assert!(matches!(
+            leases.quarantine_owner(OWNER, EPOCH + 1),
+            Err(FabricLeaseError::EpochMismatch)
+        ));
+
+        assert_eq!(leases.fence_owner(OWNER, EPOCH).unwrap(), 2);
+        assert_eq!(leases.active_leases(), 0);
+    }
+
+    #[test]
+    fn path_counters_report_exact_routes_and_rejections() {
+        let counters = FabricPathCounters::default();
+        counters.record_control(96);
+        counters.record_data(FabricDataPath::Staged, FabricIoDirection::Write, 4096);
+        counters.record_data(FabricDataPath::Staged, FabricIoDirection::Read, 2048);
+        counters.record_data(
+            FabricDataPath::TrustedDirect,
+            FabricIoDirection::Write,
+            1024,
+        );
+        counters.record_data(FabricDataPath::TrustedDirect, FabricIoDirection::Read, 512);
+        counters.record_data(FabricDataPath::RpcBlob, FabricIoDirection::Write, 256);
+        counters.record_data(FabricDataPath::RpcBlob, FabricIoDirection::Read, 128);
+        counters.record_rejection(&FabricLeaseError::StaleGeneration);
+        counters.record_rejection(&FabricLeaseError::EpochMismatch);
+        counters.record_checksum_failure();
+        counters.record_quarantine(2);
+        counters.record_owner_teardown();
+
+        let stats = counters.snapshot(3, 2);
+        assert_eq!(stats.control_ops, 1);
+        assert_eq!(stats.control_metadata_bytes, 96);
+        assert_eq!(
+            (stats.staged_write_ops, stats.staged_write_bytes),
+            (1, 4096)
+        );
+        assert_eq!((stats.staged_read_ops, stats.staged_read_bytes), (1, 2048));
+        assert_eq!(
+            (
+                stats.trusted_direct_write_ops,
+                stats.trusted_direct_write_bytes
+            ),
+            (1, 1024)
+        );
+        assert_eq!(
+            (
+                stats.trusted_direct_read_ops,
+                stats.trusted_direct_read_bytes
+            ),
+            (1, 512)
+        );
+        assert_eq!((stats.blob_write_ops, stats.blob_write_bytes), (1, 256));
+        assert_eq!((stats.blob_read_ops, stats.blob_read_bytes), (1, 128));
+        assert_eq!(stats.stale_ref_rejections, 1);
+        assert_eq!(stats.epoch_rejections, 1);
+        assert_eq!(stats.checksum_failures, 1);
+        assert_eq!(stats.quarantine_events, 2);
+        assert_eq!(stats.owner_teardowns, 1);
+        assert_eq!(stats.active_leases, 3);
+        assert_eq!(stats.quarantined_slots, 2);
     }
 }
 
