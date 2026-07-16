@@ -9,6 +9,7 @@ use thiserror::Error;
 
 pub const FABRIC_PROTOCOL_VERSION: u16 = 1;
 pub const FABRIC_STAGING_ALIGNMENT: u64 = 4096;
+pub const FABRIC_MAX_BATCH_ITEMS: usize = 64;
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
 pub enum FabricKind {
@@ -45,8 +46,13 @@ impl FabricCapabilities {
     pub const SHARED_REGION: Self = Self(1 << 1);
     pub const STAGED_IO: Self = Self(1 << 2);
     pub const TRUSTED_DIRECT_FINAL: Self = Self(1 << 3);
+    pub const BATCHED_IO: Self = Self(1 << 4);
     const KNOWN: Self = Self(
-        Self::RPC_BLOB.0 | Self::SHARED_REGION.0 | Self::STAGED_IO.0 | Self::TRUSTED_DIRECT_FINAL.0,
+        Self::RPC_BLOB.0
+            | Self::SHARED_REGION.0
+            | Self::STAGED_IO.0
+            | Self::TRUSTED_DIRECT_FINAL.0
+            | Self::BATCHED_IO.0,
     );
 
     pub fn contains(self, other: Self) -> bool {
@@ -150,7 +156,8 @@ pub fn negotiate_fabric(
         capabilities = capabilities
             & (FabricCapabilities::RPC_BLOB
                 | FabricCapabilities::SHARED_REGION
-                | FabricCapabilities::STAGED_IO);
+                | FabricCapabilities::STAGED_IO
+                | FabricCapabilities::BATCHED_IO);
     }
 
     let (client_partition, server_partition, staging_slot_size) = selected_region
@@ -173,6 +180,24 @@ pub fn negotiate_fabric(
                     | FabricCapabilities::TRUSTED_DIRECT_FINAL);
             (None, None, 0)
         });
+
+    if capabilities.contains(FabricCapabilities::BATCHED_IO) {
+        let slot_count = client_partition
+            .zip(server_partition)
+            .and_then(|(client, server)| {
+                let client_slots = client.length.checked_div(staging_slot_size)?;
+                let server_slots = server.length.checked_div(staging_slot_size)?;
+                Some(client_slots.min(server_slots))
+            })
+            .unwrap_or(0);
+        if slot_count < 2 {
+            capabilities = capabilities
+                & (FabricCapabilities::RPC_BLOB
+                    | FabricCapabilities::SHARED_REGION
+                    | FabricCapabilities::STAGED_IO
+                    | FabricCapabilities::TRUSTED_DIRECT_FINAL);
+        }
+    }
 
     FabricSession {
         session_id,
@@ -198,6 +223,24 @@ pub fn negotiate_fabric(
         server_partition,
         staging_slot_size,
     }
+}
+
+pub fn fabric_batch_limit(session: &FabricSession) -> usize {
+    if !session
+        .capabilities
+        .contains(FabricCapabilities::BATCHED_IO)
+        || session.staging_slot_size == 0
+    {
+        return 1;
+    }
+    let Some((client, server)) = session.client_partition.zip(session.server_partition) else {
+        return 1;
+    };
+    let slots =
+        (client.length / session.staging_slot_size).min(server.length / session.staging_slot_size);
+    usize::try_from(slots)
+        .unwrap_or(usize::MAX)
+        .clamp(1, FABRIC_MAX_BATCH_ITEMS)
 }
 
 fn fabric_lease_epoch(server_epoch: u64, session_id: u64) -> u64 {
@@ -726,42 +769,78 @@ impl FabricLeaseRegistry {
         mode: FabricLeaseMode,
         length: u32,
     ) -> Result<CxlBufferRef, FabricLeaseError> {
+        self.grant_batch(owner, mode, std::slice::from_ref(&length))?
+            .pop()
+            .ok_or(FabricLeaseError::InvalidConfig)
+    }
+
+    pub fn grant_batch(
+        &self,
+        owner: u64,
+        mode: FabricLeaseMode,
+        lengths: &[u32],
+    ) -> Result<Vec<CxlBufferRef>, FabricLeaseError> {
         if owner != self.partition.owner {
             return Err(FabricLeaseError::OwnerMismatch);
         }
-        if length == 0 || u64::from(length) > self.slot_size {
+        if lengths.is_empty() {
+            return Err(FabricLeaseError::InvalidConfig);
+        }
+        if lengths
+            .iter()
+            .any(|length| *length == 0 || u64::from(*length) > self.slot_size)
+        {
             return Err(FabricLeaseError::Bounds);
         }
 
         let mut state = self.lock_state()?;
-        let slot_index = state
+        let slot_indices = state
             .slots
             .iter()
-            .position(|slot| slot.state == FabricLeaseState::Free && slot.active.is_none())
-            .ok_or(FabricLeaseError::NoSpace)?;
-        let lease_id = state.next_lease_id;
-        state.next_lease_id = state
+            .enumerate()
+            .filter_map(|(index, slot)| {
+                (slot.state == FabricLeaseState::Free && slot.active.is_none()).then_some(index)
+            })
+            .take(lengths.len())
+            .collect::<Vec<_>>();
+        if slot_indices.len() != lengths.len() {
+            return Err(FabricLeaseError::NoSpace);
+        }
+        let lease_count = u64::try_from(lengths.len()).map_err(|_| FabricLeaseError::Bounds)?;
+        let next_lease_id = state
             .next_lease_id
-            .checked_add(1)
+            .checked_add(lease_count)
             .ok_or(FabricLeaseError::CounterExhausted)?;
 
-        let slot = &mut state.slots[slot_index];
-        let reference = CxlBufferRef {
-            region_id: self.partition.region_id,
-            owner,
-            lease_id,
-            lease_epoch: self.epoch,
-            generation: slot.generation,
-            offset: slot.offset,
-            length,
-            checksum: 0,
-        };
-        slot.active = Some(ActiveLease {
-            reference,
-            _mode: mode,
-        });
-        slot.state = FabricLeaseState::Leased;
-        Ok(reference)
+        let references = slot_indices
+            .iter()
+            .zip(lengths)
+            .enumerate()
+            .map(|(index, (slot_index, length))| {
+                let slot = &state.slots[*slot_index];
+                CxlBufferRef {
+                    region_id: self.partition.region_id,
+                    owner,
+                    lease_id: state.next_lease_id + index as u64,
+                    lease_epoch: self.epoch,
+                    generation: slot.generation,
+                    offset: slot.offset,
+                    length: *length,
+                    checksum: 0,
+                }
+            })
+            .collect::<Vec<_>>();
+
+        for (slot_index, reference) in slot_indices.into_iter().zip(references.iter().copied()) {
+            let slot = &mut state.slots[slot_index];
+            slot.active = Some(ActiveLease {
+                reference,
+                _mode: mode,
+            });
+            slot.state = FabricLeaseState::Leased;
+        }
+        state.next_lease_id = next_lease_id;
+        Ok(references)
     }
 
     pub fn state(&self, reference: &CxlBufferRef) -> Result<FabricLeaseState, FabricLeaseError> {
@@ -1284,6 +1363,50 @@ mod lease_tests {
     }
 
     #[test]
+    fn batch_grant_is_transactional_for_validation_capacity_and_counters() {
+        let leases = registry(2);
+        assert!(matches!(
+            leases.grant_batch(OWNER, FabricLeaseMode::Write, &[]),
+            Err(FabricLeaseError::InvalidConfig)
+        ));
+        assert!(matches!(
+            leases.grant_batch(OWNER, FabricLeaseMode::Write, &[8, 0]),
+            Err(FabricLeaseError::Bounds)
+        ));
+        assert_eq!(leases.active_leases(), 0);
+
+        assert!(matches!(
+            leases.grant_batch(OWNER, FabricLeaseMode::Write, &[8, 8, 8]),
+            Err(FabricLeaseError::NoSpace)
+        ));
+        assert_eq!(leases.active_leases(), 0);
+
+        {
+            let mut state = leases.state.lock().unwrap();
+            state.next_lease_id = u64::MAX;
+        }
+        assert!(matches!(
+            leases.grant_batch(OWNER, FabricLeaseMode::Write, &[8, 8]),
+            Err(FabricLeaseError::CounterExhausted)
+        ));
+        assert_eq!(leases.active_leases(), 0);
+
+        {
+            let mut state = leases.state.lock().unwrap();
+            state.next_lease_id = 1;
+        }
+        let batch = leases
+            .grant_batch(OWNER, FabricLeaseMode::Write, &[8, 16])
+            .unwrap();
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].lease_id, 1);
+        assert_eq!(batch[1].lease_id, 2);
+        assert_eq!(batch[0].offset, 8192);
+        assert_eq!(batch[1].offset, 8192 + SLOT_SIZE);
+        assert_eq!(leases.active_leases(), 2);
+    }
+
+    #[test]
     fn path_counters_report_exact_routes_and_rejections() {
         let counters = FabricPathCounters::default();
         counters.record_control(96);
@@ -1579,5 +1702,50 @@ mod negotiation_tests {
         assert_eq!(session.client_partition, None);
         assert_eq!(session.server_partition, None);
         assert_eq!(session.staging_slot_size, 0);
+    }
+
+    #[test]
+    fn batched_io_requires_bilateral_staged_negotiation() {
+        let shared = region(11);
+        let batched = FabricCapabilities::RPC_BLOB
+            | FabricCapabilities::SHARED_REGION
+            | FabricCapabilities::STAGED_IO
+            | FabricCapabilities::BATCHED_IO;
+        let mut server = offer(vec![shared], batched, None);
+        server.region_size = 8 * 1024 * 1024;
+        server.server_partition = Some(FabricPartitionRange {
+            offset: 0,
+            length: 4 * 1024 * 1024,
+        });
+        server.client_partition = Some(FabricPartitionRange {
+            offset: 4 * 1024 * 1024,
+            length: 4 * 1024 * 1024,
+        });
+        server.staging_slot_size = 1024 * 1024;
+
+        let session = negotiate_fabric(&endpoint(CLIENT_OWNER, vec![shared], batched), &server, 79);
+        assert!(session
+            .capabilities
+            .contains(FabricCapabilities::BATCHED_IO));
+
+        let scalar = negotiate_fabric(
+            &endpoint(
+                CLIENT_OWNER,
+                vec![shared],
+                FabricCapabilities::RPC_BLOB
+                    | FabricCapabilities::SHARED_REGION
+                    | FabricCapabilities::STAGED_IO,
+            ),
+            &server,
+            80,
+        );
+        assert!(!scalar.capabilities.contains(FabricCapabilities::BATCHED_IO));
+
+        server.client_partition = None;
+        let invalid = negotiate_fabric(&endpoint(CLIENT_OWNER, vec![shared], batched), &server, 81);
+        assert!(!invalid.capabilities.contains(FabricCapabilities::STAGED_IO));
+        assert!(!invalid
+            .capabilities
+            .contains(FabricCapabilities::BATCHED_IO));
     }
 }

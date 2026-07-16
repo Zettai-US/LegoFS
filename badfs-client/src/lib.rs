@@ -2,9 +2,9 @@ mod rpc;
 
 use badfs_common::cred::Cred;
 use badfs_common::fabric::{
-    fabric_checksum, CxlBufferRef, FabricBlockHandle, FabricCapabilities, FabricDataPath,
-    FabricEndpoint, FabricIoDirection, FabricKind, FabricPartition, FabricPathCounters,
-    FabricPathStats, FabricRegionId, FabricSession, FABRIC_PROTOCOL_VERSION,
+    fabric_batch_limit, fabric_checksum, CxlBufferRef, FabricBlockHandle, FabricCapabilities,
+    FabricDataPath, FabricEndpoint, FabricIoDirection, FabricKind, FabricPartition,
+    FabricPathCounters, FabricPathStats, FabricRegionId, FabricSession, FABRIC_PROTOCOL_VERSION,
 };
 use badfs_common::fabric_mapping::{FabricMapAccess, FabricRegionMapping};
 use badfs_common::locks::{LockKind, LockScope};
@@ -23,7 +23,7 @@ use badfs_common::fd_table::fd_wrapper::{FileDescriptorManager, FileDescriptorWr
 use badfs_common::file::{DirEntries, FileType, OpenDir, OpenFile, SomethingOpen};
 use badfs_common::metadata::metadata::Metadata;
 use libc::{c_char, c_int, mode_t};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::convert::TryFrom;
 use std::ffi::CStr;
 use std::os::unix::io::AsRawFd;
@@ -231,6 +231,7 @@ pub struct BadfsConfig {
     pub fabric_region_id: Option<FabricRegionId>,
     pub fabric_device: Option<String>,
     pub staged_io: bool,
+    pub batched_io: bool,
     pub trusted_direct_final: bool,
 }
 
@@ -264,6 +265,7 @@ impl BadfsConfig {
             .filter(|path| !path.is_empty());
         let fabric_mmap_enabled = !env_bool("BADFS_DISABLE_FABRIC_MMAP", false);
         let staged_io = env_bool("BADFS_FABRIC_STAGED_IO", false) && fabric_mmap_enabled;
+        let batched_io = staged_io && env_bool("BADFS_FABRIC_BATCHED_IO", false);
         let trusted_direct_final =
             env_bool("BADFS_TRUSTED_DIRECT_FINAL", false) && fabric_mmap_enabled;
         BadfsConfig {
@@ -274,6 +276,7 @@ impl BadfsConfig {
             fabric_region_id,
             fabric_device,
             staged_io,
+            batched_io,
             trusted_direct_final,
         }
     }
@@ -288,6 +291,9 @@ impl BadfsConfig {
             }
             if self.staged_io {
                 capabilities = capabilities | FabricCapabilities::STAGED_IO;
+                if self.batched_io {
+                    capabilities = capabilities | FabricCapabilities::BATCHED_IO;
+                }
             }
         }
         FabricEndpoint {
@@ -1744,10 +1750,33 @@ impl BadfsClient {
             "read pieces path={path} offset={offset} len={} {pieces:?}",
             buf.len()
         );
+        let mut staged_batch_outcomes = HashMap::new();
+        let read_batches = staged_access_batches(&pieces, &self.fabric_sessions);
+        if read_batches.len() == 1 && read_batches[0].pieces == pieces {
+            let batch = &read_batches[0];
+            if let Some(outcomes) = self.try_staged_read_batch(path, batch, buf).await {
+                for (piece, outcome) in batch.pieces.iter().zip(outcomes) {
+                    staged_batch_outcomes.insert(piece.buf_offset, outcome);
+                }
+            }
+        }
         let mut bytes_read = 0;
         for piece in pieces {
             if piece.buf_offset != bytes_read {
                 break;
+            }
+            if let Some(outcome) = staged_batch_outcomes.remove(&piece.buf_offset) {
+                match outcome {
+                    StagedBatchReadPieceOutcome::Data(copy_len) => {
+                        bytes_read = piece.buf_offset + copy_len;
+                        if copy_len < piece.length {
+                            break;
+                        }
+                        continue;
+                    }
+                    StagedBatchReadPieceOutcome::Eof => break,
+                    StagedBatchReadPieceOutcome::Fallback => {}
+                }
             }
             match self.try_staged_read(path, piece).await {
                 StagedReadOutcome::Data(data) => {
@@ -1830,7 +1859,27 @@ impl BadfsClient {
             "write pieces path={path} offset={offset} len={} {pieces:?}",
             buf.len()
         );
+        let mut staged_batch_writes = HashSet::new();
+        for batch in staged_access_batches(&pieces, &self.fabric_sessions) {
+            if batch.pieces.len() < 2 {
+                continue;
+            }
+            match self.try_staged_write_batch(path, &batch, buf).await {
+                StagedBatchWriteOutcome::NotAvailable => {}
+                StagedBatchWriteOutcome::Ambiguous => return Err(Error::Io),
+                StagedBatchWriteOutcome::Results(results) => {
+                    for (piece, written) in batch.pieces.iter().zip(results) {
+                        if written {
+                            staged_batch_writes.insert(piece.buf_offset);
+                        }
+                    }
+                }
+            }
+        }
         for piece in pieces {
+            if staged_batch_writes.contains(&piece.buf_offset) {
+                continue;
+            }
             let end = piece.buf_offset + piece.length;
             let slice = &buf[piece.buf_offset..end];
             match self.try_staged_write(path, piece, slice).await {
@@ -1879,6 +1928,119 @@ impl BadfsClient {
             }
         }
         Ok(buf.len() as _)
+    }
+
+    async fn try_staged_write_batch(
+        &self,
+        path: &str,
+        batch: &StagedAccessBatch,
+        data: &[u8],
+    ) -> StagedBatchWriteOutcome {
+        let Some((session, mappings)) = self.fabric_staging_for(batch.client_id) else {
+            return StagedBatchWriteOutcome::NotAvailable;
+        };
+        if batch.pieces.len() < 2 || batch.pieces.len() > fabric_batch_limit(session) {
+            return StagedBatchWriteOutcome::NotAvailable;
+        }
+        let Some(lengths) = batch
+            .pieces
+            .iter()
+            .map(|piece| u32::try_from(piece.length).ok())
+            .collect::<Option<Vec<_>>>()
+        else {
+            return StagedBatchWriteOutcome::NotAvailable;
+        };
+        let client = &self.clients[batch.client_id];
+        let mut references = match client
+            .reserve_staged_write_batch(self.context(), session.session_id, lengths)
+            .await
+        {
+            Ok(Ok(references)) => references,
+            Ok(Err(_)) => return StagedBatchWriteOutcome::NotAvailable,
+            Err(_) => {
+                self.resolve_ambiguous_staged(
+                    batch.client_id,
+                    session.session_id,
+                    StagedRpcPhase::ReserveWrite,
+                )
+                .await;
+                return StagedBatchWriteOutcome::NotAvailable;
+            }
+        };
+        if references.len() != batch.pieces.len() {
+            self.abort_staged_session(batch.client_id, session.session_id)
+                .await;
+            return StagedBatchWriteOutcome::Ambiguous;
+        }
+
+        let mut publish_ok = true;
+        for (reference, piece) in references.iter_mut().zip(&batch.pieces) {
+            let end = piece.buf_offset.saturating_add(piece.length);
+            if end > data.len()
+                || piece.length != reference.length as usize
+                || mappings
+                    .publish_client_write(reference, &data[piece.buf_offset..end])
+                    .is_err()
+            {
+                publish_ok = false;
+                break;
+            }
+        }
+        if !publish_ok {
+            self.quarantine_staged_references(batch.client_id, session.session_id, references)
+                .await;
+            return StagedBatchWriteOutcome::NotAvailable;
+        }
+
+        let requests = batch
+            .pieces
+            .iter()
+            .zip(references.iter().copied())
+            .map(|(piece, reference)| StagedWriteRequest {
+                path: path.to_owned(),
+                offset: piece.server_offset,
+                reference,
+            })
+            .collect::<Vec<_>>();
+        let results = match client
+            .commit_staged_write_batch(self.context(), session.session_id, self.cred(), requests)
+            .await
+        {
+            Ok(Ok(results)) => results,
+            Ok(Err(_)) => {
+                self.quarantine_staged_references(batch.client_id, session.session_id, references)
+                    .await;
+                return StagedBatchWriteOutcome::NotAvailable;
+            }
+            Err(_) => {
+                self.resolve_ambiguous_staged(
+                    batch.client_id,
+                    session.session_id,
+                    StagedRpcPhase::CommitWrite,
+                )
+                .await;
+                return StagedBatchWriteOutcome::Ambiguous;
+            }
+        };
+        if results.len() != batch.pieces.len() {
+            self.abort_staged_session(batch.client_id, session.session_id)
+                .await;
+            return StagedBatchWriteOutcome::Ambiguous;
+        }
+
+        let mut written = Vec::with_capacity(results.len());
+        for (piece, result) in batch.pieces.iter().zip(results) {
+            let succeeded = matches!(result, Ok(length) if length == piece.length);
+            if succeeded {
+                self.fabric_counters.record_data(
+                    FabricDataPath::Staged,
+                    FabricIoDirection::Write,
+                    piece.length,
+                );
+            }
+            written.push(succeeded);
+        }
+        StagedBatchWriteOutcome::Results(written)
     }
 
     async fn try_staged_write(
@@ -2056,6 +2218,142 @@ impl BadfsClient {
         }
     }
 
+    async fn try_staged_read_batch(
+        &self,
+        path: &str,
+        batch: &StagedAccessBatch,
+        output: &mut [u8],
+    ) -> Option<Vec<StagedBatchReadPieceOutcome>> {
+        let (session, mappings) = self.fabric_staging_for(batch.client_id)?;
+        if batch.pieces.len() < 2 || batch.pieces.len() > fabric_batch_limit(session) {
+            return None;
+        }
+        let requests = batch
+            .pieces
+            .iter()
+            .map(|piece| {
+                Some(StagedReadRequest {
+                    path: path.to_owned(),
+                    offset: piece.server_offset,
+                    length: u32::try_from(piece.length).ok()?,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let client = &self.clients[batch.client_id];
+        let results = match client
+            .read_to_staging_batch(self.context(), session.session_id, requests)
+            .await
+        {
+            Ok(Ok(results)) => results,
+            Ok(Err(_)) => return None,
+            Err(_) => {
+                self.resolve_ambiguous_staged(
+                    batch.client_id,
+                    session.session_id,
+                    StagedRpcPhase::ProduceRead,
+                )
+                .await;
+                return None;
+            }
+        };
+        if results.len() != batch.pieces.len() {
+            self.abort_staged_session(batch.client_id, session.session_id)
+                .await;
+            return None;
+        }
+
+        let mut outcomes = Vec::with_capacity(results.len());
+        let mut release = Vec::new();
+        let mut quarantine = Vec::new();
+        let mut expose_data = true;
+        for (piece, result) in batch.pieces.iter().zip(results) {
+            match result {
+                Ok(Some(reference)) if reference.length as usize <= piece.length => {
+                    match mappings.copy_server_read(&reference) {
+                        Ok(data) => {
+                            let end = piece.buf_offset.saturating_add(data.len());
+                            release.push(reference);
+                            if expose_data && end <= output.len() {
+                                output[piece.buf_offset..end].copy_from_slice(&data);
+                                self.fabric_counters.record_data(
+                                    FabricDataPath::Staged,
+                                    FabricIoDirection::Read,
+                                    data.len(),
+                                );
+                                outcomes.push(StagedBatchReadPieceOutcome::Data(data.len()));
+                            } else {
+                                outcomes.push(StagedBatchReadPieceOutcome::Fallback);
+                                expose_data = false;
+                            }
+                        }
+                        Err(_) => {
+                            quarantine.push(reference);
+                            outcomes.push(StagedBatchReadPieceOutcome::Fallback);
+                            expose_data = false;
+                        }
+                    }
+                }
+                Ok(Some(reference)) => {
+                    quarantine.push(reference);
+                    outcomes.push(StagedBatchReadPieceOutcome::Fallback);
+                    expose_data = false;
+                }
+                Ok(None) => {
+                    outcomes.push(StagedBatchReadPieceOutcome::Eof);
+                    expose_data = false;
+                }
+                Err(_) => {
+                    outcomes.push(StagedBatchReadPieceOutcome::Fallback);
+                    expose_data = false;
+                }
+            }
+        }
+
+        if !release.is_empty() {
+            let release_result = client
+                .release_staged_read_batch(self.context(), session.session_id, release.clone())
+                .await;
+            let released = matches!(
+                &release_result,
+                Ok(Ok(results)) if results.len() == release.len() && results.iter().all(Result::is_ok)
+            );
+            if !released {
+                self.resolve_ambiguous_staged(
+                    batch.client_id,
+                    session.session_id,
+                    StagedRpcPhase::ReleaseRead,
+                )
+                .await;
+            }
+        }
+        if !quarantine.is_empty() {
+            self.quarantine_staged_references(batch.client_id, session.session_id, quarantine)
+                .await;
+        }
+        Some(outcomes)
+    }
+
+    async fn quarantine_staged_references(
+        &self,
+        client_id: usize,
+        session_id: u64,
+        references: Vec<CxlBufferRef>,
+    ) {
+        if references.is_empty() {
+            return;
+        }
+        let quarantined = matches!(
+            self.clients[client_id]
+                .quarantine_staged_batch(self.context(), session_id, references.clone())
+                .await,
+            Ok(Ok(results))
+                if results.len() == references.len() && results.iter().all(Result::is_ok)
+        );
+        if !quarantined {
+            self.abort_staged_session(client_id, session_id).await;
+        }
+    }
+
     async fn resolve_ambiguous_staged(
         &self,
         client_id: usize,
@@ -2165,6 +2463,36 @@ struct AccessPiece {
     length: usize,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+struct StagedAccessBatch {
+    client_id: usize,
+    pieces: Vec<AccessPiece>,
+}
+
+fn staged_access_batches(
+    pieces: &[AccessPiece],
+    sessions: &[FabricSession],
+) -> Vec<StagedAccessBatch> {
+    let mut by_server = vec![Vec::new(); sessions.len()];
+    for piece in pieces {
+        if let Some(server_pieces) = by_server.get_mut(piece.client_id) {
+            server_pieces.push(*piece);
+        }
+    }
+
+    let mut batches = Vec::new();
+    for (client_id, server_pieces) in by_server.into_iter().enumerate() {
+        let limit = fabric_batch_limit(&sessions[client_id]);
+        for pieces in server_pieces.chunks(limit) {
+            batches.push(StagedAccessBatch {
+                client_id,
+                pieces: pieces.to_vec(),
+            });
+        }
+    }
+    batches
+}
+
 enum StagedReadOutcome {
     Data(Vec<u8>),
     Eof,
@@ -2175,6 +2503,18 @@ enum StagedWriteOutcome {
     Written,
     Fallback,
     Ambiguous,
+}
+
+enum StagedBatchWriteOutcome {
+    NotAvailable,
+    Results(Vec<bool>),
+    Ambiguous,
+}
+
+enum StagedBatchReadPieceOutcome {
+    Data(usize),
+    Eof,
+    Fallback,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -2530,5 +2870,83 @@ mod test {
             ambiguous_staged_action(StagedRpcPhase::ReleaseRead),
             AmbiguousStagedAction::AbortThenReturnRead
         );
+    }
+
+    #[test]
+    fn staged_batches_group_by_server_and_respect_each_session_limit() {
+        let region = FabricRegionId::from_u128(31);
+        let partition = |owner, offset| FabricPartition {
+            region_id: region,
+            owner,
+            offset,
+            length: 8192,
+        };
+        let session = |owner, batched| FabricSession {
+            session_id: owner,
+            client_owner: owner,
+            server_owner: owner + 100,
+            protocol_version: FABRIC_PROTOCOL_VERSION,
+            server_epoch: 4,
+            kind: FabricKind::Cxl,
+            selected_region: Some(region),
+            capabilities: FabricCapabilities::RPC_BLOB
+                | FabricCapabilities::SHARED_REGION
+                | FabricCapabilities::STAGED_IO
+                | if batched {
+                    FabricCapabilities::BATCHED_IO
+                } else {
+                    FabricCapabilities::NONE
+                },
+            region_size: 16 * 1024,
+            trusted_local_path: None,
+            lease_epoch: 5,
+            client_partition: Some(partition(owner, 8192)),
+            server_partition: Some(partition(owner + 100, 0)),
+            staging_slot_size: 4096,
+        };
+        let sessions = vec![session(10, true), session(20, false)];
+        let pieces = vec![
+            AccessPiece {
+                client_id: 0,
+                server_offset: 0,
+                buf_offset: 0,
+                length: 8,
+            },
+            AccessPiece {
+                client_id: 1,
+                server_offset: 0,
+                buf_offset: 8,
+                length: 8,
+            },
+            AccessPiece {
+                client_id: 0,
+                server_offset: 8,
+                buf_offset: 16,
+                length: 8,
+            },
+            AccessPiece {
+                client_id: 1,
+                server_offset: 8,
+                buf_offset: 24,
+                length: 8,
+            },
+            AccessPiece {
+                client_id: 0,
+                server_offset: 16,
+                buf_offset: 32,
+                length: 8,
+            },
+        ];
+
+        let batches = staged_access_batches(&pieces, &sessions);
+        assert_eq!(batches.len(), 4);
+        assert_eq!(batches[0].client_id, 0);
+        assert_eq!(batches[0].pieces, vec![pieces[0], pieces[2]]);
+        assert_eq!(batches[1].client_id, 0);
+        assert_eq!(batches[1].pieces, vec![pieces[4]]);
+        assert_eq!(batches[2].client_id, 1);
+        assert_eq!(batches[2].pieces, vec![pieces[1]]);
+        assert_eq!(batches[3].client_id, 1);
+        assert_eq!(batches[3].pieces, vec![pieces[3]]);
     }
 }
