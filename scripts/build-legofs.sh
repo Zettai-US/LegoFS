@@ -69,6 +69,7 @@ printf 'intercept_backend=%s\n' "$INTERCEPT_BACKEND"
 cd "$REPO"
 feature_args=()
 if [[ "$INTERCEPT_BACKEND" == syscall ]]; then
+    env \
     SYSINT_BUILD_ROOT="$SYSINT_BUILD_ROOT" \
     SYSINT_BUILD_DIR="$SYSINT_BUILD_DIR" \
     SYSINT_JOBS=${SYSINT_JOBS:-2} \

@@ -377,6 +377,14 @@ class SyscallInterceptRiscvContractTest(unittest.TestCase):
         self.assertIn('$ROOT/../syscall_intercept-riscv', qemu)
         self.assertIn("build-syscall-intercept-riscv.sh", qemu)
 
+    def test_build_legofs_forwards_readonly_sysint_paths_via_env(self) -> None:
+        build = BUILD_LEGOFS.read_text(encoding="ascii")
+        self.assertIn(
+            '    env \\\n'
+            '    SYSINT_BUILD_ROOT="$SYSINT_BUILD_ROOT" \\\n',
+            build,
+        )
+
     @unittest.skipUnless(shutil.which("rustc"), "rustc is required")
     def test_riscv_build_script_requires_explicit_linkable_library(self) -> None:
         with tempfile.TemporaryDirectory(prefix="badfs-build-rs-test-") as temp:
