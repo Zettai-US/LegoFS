@@ -639,9 +639,9 @@ def validate_results(results: dict[str, dict[str, Any]]) -> dict[str, Any]:
         raise RunnerError(
             f"scalar-staged control_ops={scalar}, expected {EXPECTED_SCALAR_CONTROL_OPS}"
         )
-    if batched > MAX_BATCHED_CONTROL_OPS:
+    if batched != EXPECTED_BATCHED_CONTROL_OPS:
         raise RunnerError(
-            f"batched-staged control_ops={batched}, limit {MAX_BATCHED_CONTROL_OPS}"
+            f"batched-staged control_ops={batched}, expected {EXPECTED_BATCHED_CONTROL_OPS}"
         )
     if blob != EXPECTED_BLOB_CONTROL_OPS:
         raise RunnerError(f"blob control_ops={blob}, expected {EXPECTED_BLOB_CONTROL_OPS}")
