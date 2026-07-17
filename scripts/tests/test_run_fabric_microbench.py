@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import re
 import socket
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -67,6 +70,262 @@ def stats_line(prefix: str, mode: str, *, server: bool) -> str:
 
 
 class FabricMicrobenchContractTest(unittest.TestCase):
+    def test_numa_arguments_are_all_or_none(self) -> None:
+        runner = load_runner()
+        run_root = "/dev/shm/badfs-fabric-microbench-test"
+
+        without_numa = runner._parse_arguments(["--run-root", run_root])
+        self.assertIsNone(runner._numa_placement_from_args(without_numa))
+
+        partial = runner._parse_arguments(
+            ["--run-root", run_root, "--staging-numa-node", "4"]
+        )
+        with self.assertRaisesRegex(runner.RunnerError, "all be provided"):
+            runner._numa_placement_from_args(partial)
+
+        complete = runner._parse_arguments(
+            [
+                "--run-root",
+                run_root,
+                "--staging-numa-node",
+                "4",
+                "--server-numa-node",
+                "0",
+                "--client-numa-node",
+                "1",
+            ]
+        )
+        self.assertEqual(
+            runner._numa_placement_from_args(complete),
+            runner.NumaPlacement(staging_node=4, server_node=0, client_node=1),
+        )
+
+    def test_numa_arguments_reject_negative_nodes(self) -> None:
+        runner = load_runner()
+        args = runner._parse_arguments(
+            [
+                "--run-root",
+                "/dev/shm/badfs-fabric-microbench-test",
+                "--staging-numa-node",
+                "-1",
+                "--server-numa-node",
+                "0",
+                "--client-numa-node",
+                "1",
+            ]
+        )
+        with self.assertRaisesRegex(runner.RunnerError, "non-negative"):
+            runner._numa_placement_from_args(args)
+
+    def test_numa_mode_requires_tmpfs_run_root(self) -> None:
+        runner = load_runner()
+        mountinfo = "\n".join(
+            (
+                "25 20 8:1 / / rw,relatime - ext4 /dev/sda1 rw",
+                "31 25 0:28 / /dev/shm rw,nosuid,nodev - tmpfs tmpfs rw,size=1g",
+            )
+        )
+
+        self.assertEqual(
+            runner._require_tmpfs(
+                Path("/dev/shm/badfs-fabric-microbench-test"), mountinfo
+            ),
+            "tmpfs",
+        )
+        with self.assertRaisesRegex(runner.RunnerError, "must be on tmpfs"):
+            runner._require_tmpfs(Path("/tmp/badfs-fabric-microbench-test"), mountinfo)
+
+    def test_numa_nodes_must_be_online_and_allowed(self) -> None:
+        runner = load_runner()
+        placement = runner.NumaPlacement(staging_node=4, server_node=0, client_node=1)
+        status = "\n".join(
+            (
+                "Name:\tpython3",
+                "Cpus_allowed_list:\t0-7",
+                "Mems_allowed_list:\t0-4",
+            )
+        )
+        cpu_lists = {0: "0-1", 1: "2-3", 4: ""}
+
+        runner._validate_numa_nodes(placement, "0-4", status, cpu_lists)
+
+        with self.assertRaisesRegex(runner.RunnerError, "node 4 is not online"):
+            runner._validate_numa_nodes(placement, "0-3", status, cpu_lists)
+
+        disallowed_status = status.replace("Mems_allowed_list:\t0-4", "Mems_allowed_list:\t0-3")
+        with self.assertRaisesRegex(runner.RunnerError, "node 4 is not allowed"):
+            runner._validate_numa_nodes(
+                placement, "0-4", disallowed_status, cpu_lists
+            )
+
+    def test_server_and_client_nodes_need_allowed_cpus(self) -> None:
+        runner = load_runner()
+        placement = runner.NumaPlacement(staging_node=4, server_node=0, client_node=1)
+        status = "\n".join(
+            (
+                "Cpus_allowed_list:\t0-1",
+                "Mems_allowed_list:\t0-4",
+            )
+        )
+        with self.assertRaisesRegex(runner.RunnerError, "client node 1 has no allowed CPU"):
+            runner._validate_numa_nodes(
+                placement,
+                "0-4",
+                status,
+                {0: "0-1", 1: "2-3", 4: ""},
+            )
+
+    def test_server_and_client_commands_are_numa_pinned(self) -> None:
+        runner = load_runner()
+        self.assertEqual(
+            runner._pinned_command(Path("/opt/bin/badfs-server"), 0, Path("/usr/bin/numactl")),
+            [
+                "/usr/bin/numactl",
+                "--cpunodebind=0",
+                "--membind=0",
+                "--",
+                "/opt/bin/badfs-server",
+            ],
+        )
+        self.assertEqual(
+            runner._pinned_command(Path("/opt/bin/badfs-bench"), 1, Path("/usr/bin/numactl")),
+            [
+                "/usr/bin/numactl",
+                "--cpunodebind=1",
+                "--membind=1",
+                "--",
+                "/opt/bin/badfs-bench",
+            ],
+        )
+
+    def test_numa_maps_parser_reports_resident_bytes_by_node(self) -> None:
+        runner = load_runner()
+        address = 0x7F1234500000
+        numa_maps = "\n".join(
+            (
+                "00400000 default file=/usr/bin/python mapped=1 N0=1 kernelpagesize_kB=4",
+                "7f1234500000 bind:4 file=/dev/shm/staging dirty=2048 active=0 "
+                "N4=2048 kernelpagesize_kB=4",
+            )
+        )
+
+        self.assertEqual(
+            runner._numa_snapshot_from_text(numa_maps, address),
+            {"resident_bytes": 8 * MIB, "pages_by_node": {"4": 2048}},
+        )
+
+    def test_placement_rejects_mixed_node_pages_and_short_residency(self) -> None:
+        runner = load_runner()
+        mixed = {
+            "resident_bytes": 8 * MIB,
+            "pages_by_node": {"4": 2047, "0": 1},
+        }
+        with self.assertRaisesRegex(runner.RunnerError, "before.*outside target node 4"):
+            runner._validate_placement_snapshot(mixed, 4, "before")
+
+        short = {
+            "resident_bytes": 8 * MIB - 4096,
+            "pages_by_node": {"4": 2047},
+        }
+        with self.assertRaisesRegex(runner.RunnerError, "before.*resident_bytes"):
+            runner._validate_placement_snapshot(short, 4, "before")
+
+    def test_placement_rejects_pages_migrated_after_workload(self) -> None:
+        runner = load_runner()
+        placement = runner.NumaPlacement(staging_node=4, server_node=0, client_node=1)
+        before = {
+            "resident_bytes": 8 * MIB,
+            "pages_by_node": {"4": 2048},
+        }
+        after = {
+            "resident_bytes": 8 * MIB,
+            "pages_by_node": {"4": 2047, "0": 1},
+        }
+        with self.assertRaisesRegex(runner.RunnerError, "after.*outside target node 4"):
+            runner._placement_result("tmpfs", placement, before, after)
+
+    def test_placement_result_records_exact_nodes_and_status(self) -> None:
+        runner = load_runner()
+        placement = runner.NumaPlacement(staging_node=4, server_node=0, client_node=1)
+        snapshot = {
+            "resident_bytes": 8 * MIB,
+            "pages_by_node": {"4": 2048},
+        }
+        self.assertEqual(
+            runner._placement_result("tmpfs", placement, snapshot, snapshot),
+            {
+                "filesystem": "tmpfs",
+                "staging_node": 4,
+                "server_node": 0,
+                "client_node": 1,
+                "before": snapshot,
+                "after": snapshot,
+                "status": "PASS",
+            },
+        )
+
+    def test_staging_allocator_uses_target_memory_node(self) -> None:
+        runner = load_runner()
+        command = runner._staging_touch_command(
+            Path("/dev/shm/staging-region.bin"),
+            4,
+            Path("/usr/bin/numactl"),
+        )
+        self.assertEqual(
+            command[:4],
+            ["/usr/bin/numactl", "--membind=4", "--", sys.executable],
+        )
+        self.assertEqual(
+            command[-2:],
+            ["/dev/shm/staging-region.bin", str(8 * MIB)],
+        )
+
+    def test_placement_failure_removes_owned_run_root(self) -> None:
+        runner = load_runner()
+        with tempfile.TemporaryDirectory(prefix="fabric-numa-cleanup-") as temp:
+            root = Path(temp)
+            run_root = root / "badfs-fabric-microbench-run"
+            server = root / "badfs-server"
+            bench = root / "badfs-bench"
+            write_executable(server, "#!/bin/sh\nexit 0\n")
+            write_executable(bench, "#!/bin/sh\nexit 0\n")
+            runtime = runner.NumaRuntime(
+                placement=runner.NumaPlacement(4, 0, 1),
+                filesystem="tmpfs",
+                numactl=Path("/usr/bin/numactl"),
+            )
+            validated = (run_root, server, bench, None, runtime)
+            output = io.StringIO()
+            with (
+                mock.patch.object(runner, "_validate_arguments", return_value=validated),
+                mock.patch.object(
+                    runner,
+                    "run_mode",
+                    side_effect=runner.RunnerError(
+                        "after placement has pages outside target node 4"
+                    ),
+                ),
+                mock.patch("sys.stdout", output),
+            ):
+                returncode = runner.main(
+                    [
+                        "--run-root",
+                        str(run_root),
+                        "--staging-numa-node",
+                        "4",
+                        "--server-numa-node",
+                        "0",
+                        "--client-numa-node",
+                        "1",
+                    ]
+                )
+
+            self.assertEqual(returncode, 1)
+            self.assertFalse(run_root.exists())
+            result = json.loads(output.getvalue())
+            self.assertTrue(result["cleanup"]["run_root_removed"])
+            self.assertIn("outside target node 4", result["error"])
+
     def test_fixed_modes_and_resource_limits(self) -> None:
         runner = load_runner()
         self.assertEqual(

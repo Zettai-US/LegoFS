@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import hashlib
 import json
+import mmap
 import os
 from pathlib import Path
 import secrets
@@ -13,7 +15,7 @@ import socket
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import Any, NamedTuple
 
 
 MIB = 1024 * 1024
@@ -83,6 +85,18 @@ REJECTION_KEYS = (
 
 class RunnerError(RuntimeError):
     pass
+
+
+class NumaPlacement(NamedTuple):
+    staging_node: int
+    server_node: int
+    client_node: int
+
+
+class NumaRuntime(NamedTuple):
+    placement: NumaPlacement
+    filesystem: str
+    numactl: Path
 
 
 class OwnedRunRoot:
@@ -160,6 +174,276 @@ def mode_environment(mode: str, device: Path, address: str) -> dict[str, str]:
         "BADFS_BENCH_PATH": f"/fabric-microbench-{mode}.dat",
         "BADFS_TRACK_OPEN_SET": "1",
         "RUST_LOG": "warn",
+    }
+
+
+def _parse_linux_list(value: str) -> set[int]:
+    values: set[int] = set()
+    for field in value.strip().split(","):
+        if not field:
+            continue
+        bounds = field.split("-", 1)
+        try:
+            start = int(bounds[0], 10)
+            end = int(bounds[1], 10) if len(bounds) == 2 else start
+        except ValueError as error:
+            raise RunnerError(f"invalid Linux CPU/node list: {value!r}") from error
+        if start < 0 or end < start:
+            raise RunnerError(f"invalid Linux CPU/node list: {value!r}")
+        values.update(range(start, end + 1))
+    return values
+
+
+def _status_list(status: str, key: str) -> set[int]:
+    prefix = key + ":"
+    matches = [
+        line.split(":", 1)[1].strip()
+        for line in status.splitlines()
+        if line.startswith(prefix)
+    ]
+    if len(matches) != 1:
+        raise RunnerError(f"missing or duplicate {key} in /proc/self/status")
+    return _parse_linux_list(matches[0])
+
+
+def _validate_numa_nodes(
+    placement: NumaPlacement,
+    online_text: str,
+    status_text: str,
+    cpu_lists: dict[int, str],
+) -> None:
+    online = _parse_linux_list(online_text)
+    allowed_memories = _status_list(status_text, "Mems_allowed_list")
+    allowed_cpus = _status_list(status_text, "Cpus_allowed_list")
+    roles = (
+        ("staging", placement.staging_node),
+        ("server", placement.server_node),
+        ("client", placement.client_node),
+    )
+    for role, node in roles:
+        if node not in online:
+            raise RunnerError(f"{role} NUMA node {node} is not online")
+        if node not in allowed_memories:
+            raise RunnerError(f"{role} NUMA node {node} is not allowed by the current memset")
+        if node not in cpu_lists:
+            raise RunnerError(f"missing CPU list for NUMA node {node}")
+    for role, node in roles[1:]:
+        node_cpus = _parse_linux_list(cpu_lists[node])
+        if not node_cpus.intersection(allowed_cpus):
+            raise RunnerError(f"{role} node {node} has no allowed CPU in the current cpuset")
+
+
+def _decode_mountinfo_path(value: str) -> str:
+    for encoded, decoded in (("\\040", " "), ("\\011", "\t"), ("\\012", "\n"), ("\\134", "\\")):
+        value = value.replace(encoded, decoded)
+    return value
+
+
+def _require_tmpfs(path: Path, mountinfo_text: str) -> str:
+    path = path.resolve(strict=False)
+    matches: list[tuple[int, str]] = []
+    for line in mountinfo_text.splitlines():
+        try:
+            left, right = line.split(" - ", 1)
+            left_fields = left.split()
+            filesystem = right.split()[0]
+            mount_point = Path(_decode_mountinfo_path(left_fields[4])).resolve(strict=False)
+        except (IndexError, ValueError):
+            continue
+        if path == mount_point or mount_point in path.parents:
+            matches.append((len(mount_point.parts), filesystem))
+    if not matches:
+        raise RunnerError(f"cannot determine filesystem for NUMA run root: {path}")
+    filesystem = max(matches)[1]
+    if filesystem != "tmpfs":
+        raise RunnerError(f"NUMA run root must be on tmpfs, found {filesystem}: {path}")
+    return filesystem
+
+
+def _pinned_command(binary: Path, node: int, numactl: Path) -> list[str]:
+    return [
+        str(numactl),
+        f"--cpunodebind={node}",
+        f"--membind={node}",
+        "--",
+        str(binary),
+    ]
+
+
+_STAGING_TOUCH_PROGRAM = """
+import mmap
+import sys
+
+path = sys.argv[1]
+length = int(sys.argv[2])
+with open(path, "r+b", buffering=0) as staging:
+    with mmap.mmap(
+        staging.fileno(),
+        length,
+        flags=mmap.MAP_SHARED,
+        prot=mmap.PROT_READ | mmap.PROT_WRITE,
+    ) as mapping:
+        for offset in range(0, length, mmap.PAGESIZE):
+            mapping[offset] = 0
+""".strip()
+
+
+def _staging_touch_command(device: Path, node: int, numactl: Path) -> list[str]:
+    return [
+        str(numactl),
+        f"--membind={node}",
+        "--",
+        sys.executable,
+        "-c",
+        _STAGING_TOUCH_PROGRAM,
+        str(device),
+        str(STAGING_REGION_BYTES),
+    ]
+
+
+def _allocate_staging_on_node(device: Path, node: int, numactl: Path) -> None:
+    command = _staging_touch_command(device, node, numactl)
+    try:
+        completed = subprocess.run(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=MODE_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise RunnerError(
+            f"staging allocation on NUMA node {node} exceeded "
+            f"{MODE_TIMEOUT_SECONDS} seconds"
+        ) from error
+    if completed.returncode != 0:
+        raise RunnerError(
+            f"staging allocation on NUMA node {node} failed rc={completed.returncode}: "
+            f"{completed.stdout[-2000:]}"
+        )
+
+
+class StagingPlacementProbe:
+    def __init__(self, device: Path):
+        self._file = device.open("r+b", buffering=0)
+        try:
+            self._mapping = mmap.mmap(
+                self._file.fileno(),
+                STAGING_REGION_BYTES,
+                flags=mmap.MAP_SHARED,
+                prot=mmap.PROT_READ | mmap.PROT_WRITE,
+            )
+        except Exception:
+            self._file.close()
+            raise
+        self._address = ctypes.addressof(ctypes.c_ubyte.from_buffer(self._mapping))
+
+    def snapshot(self) -> dict[str, Any]:
+        for offset in range(0, STAGING_REGION_BYTES, mmap.PAGESIZE):
+            self._mapping[offset] = self._mapping[offset]
+        try:
+            numa_maps = Path("/proc/self/numa_maps").read_text(
+                encoding="ascii", errors="replace"
+            )
+        except OSError as error:
+            raise RunnerError(f"cannot read /proc/self/numa_maps: {error}") from error
+        return _numa_snapshot_from_text(numa_maps, self._address)
+
+    def close(self) -> None:
+        self._mapping.close()
+        self._file.close()
+
+
+def _numa_snapshot_from_text(numa_maps: str, mapping_address: int) -> dict[str, Any]:
+    matches: list[list[str]] = []
+    for line in numa_maps.splitlines():
+        fields = line.split()
+        if not fields:
+            continue
+        try:
+            address = int(fields[0], 16)
+        except ValueError:
+            continue
+        if address == mapping_address:
+            matches.append(fields)
+    if len(matches) != 1:
+        raise RunnerError(
+            f"expected one numa_maps entry for mapping {mapping_address:x}, found {len(matches)}"
+        )
+
+    pages_by_node: dict[str, int] = {}
+    page_size_kib: int | None = None
+    for field in matches[0][1:]:
+        if field.startswith("kernelpagesize_kB="):
+            try:
+                page_size_kib = int(field.split("=", 1)[1], 10)
+            except ValueError as error:
+                raise RunnerError(f"invalid numa_maps page size: {field}") from error
+            continue
+        if not field.startswith("N") or "=" not in field:
+            continue
+        node_text, pages_text = field[1:].split("=", 1)
+        try:
+            node = int(node_text, 10)
+            pages = int(pages_text, 10)
+        except ValueError as error:
+            raise RunnerError(f"invalid numa_maps node field: {field}") from error
+        if node < 0 or pages < 0 or str(node) in pages_by_node:
+            raise RunnerError(f"invalid or duplicate numa_maps node field: {field}")
+        pages_by_node[str(node)] = pages
+    if page_size_kib is None or page_size_kib <= 0:
+        raise RunnerError("numa_maps entry has no valid kernelpagesize_kB")
+    resident_bytes = sum(pages_by_node.values()) * page_size_kib * 1024
+    return {
+        "resident_bytes": resident_bytes,
+        "pages_by_node": pages_by_node,
+    }
+
+
+def _validate_placement_snapshot(
+    snapshot: dict[str, Any], target_node: int, phase: str
+) -> None:
+    resident_bytes = snapshot.get("resident_bytes")
+    pages_by_node = snapshot.get("pages_by_node")
+    if resident_bytes != STAGING_REGION_BYTES:
+        raise RunnerError(
+            f"{phase} placement resident_bytes={resident_bytes}, expected {STAGING_REGION_BYTES}"
+        )
+    if not isinstance(pages_by_node, dict):
+        raise RunnerError(f"{phase} placement has invalid pages_by_node")
+    outside = {
+        node: pages
+        for node, pages in pages_by_node.items()
+        if node != str(target_node) and pages != 0
+    }
+    if outside:
+        raise RunnerError(
+            f"{phase} placement has pages outside target node {target_node}: {outside}"
+        )
+    if pages_by_node.get(str(target_node), 0) <= 0:
+        raise RunnerError(f"{phase} placement has no pages on target node {target_node}")
+
+
+def _placement_result(
+    filesystem: str,
+    placement: NumaPlacement,
+    before: dict[str, Any],
+    after: dict[str, Any],
+) -> dict[str, Any]:
+    _validate_placement_snapshot(before, placement.staging_node, "before")
+    _validate_placement_snapshot(after, placement.staging_node, "after")
+    if before != after:
+        raise RunnerError("staging placement changed after the workload")
+    return {
+        "filesystem": filesystem,
+        "staging_node": placement.staging_node,
+        "server_node": placement.server_node,
+        "client_node": placement.client_node,
+        "before": before,
+        "after": after,
+        "status": "PASS",
     }
 
 
@@ -426,62 +710,107 @@ def run_mode(
     server_binary: Path,
     bench_binary: Path,
     address: str,
+    numa_runtime: NumaRuntime | None = None,
 ) -> dict[str, Any]:
     mode_dir = run_root / mode
     mode_dir.mkdir(mode=0o700)
     device = mode_dir / "staging-region.bin"
     with device.open("xb") as staging:
         staging.truncate(STAGING_REGION_BYTES)
-    environment = os.environ.copy()
-    environment.update(mode_environment(mode, device, address))
     server_log = mode_dir / "server.log"
     process: subprocess.Popen[Any] | None = None
+    probe: StagingPlacementProbe | None = None
+    before: dict[str, Any] | None = None
+    after: dict[str, Any] | None = None
     output = ""
     try:
-        with server_log.open("wb") as log:
-            process = subprocess.Popen(
-                [str(server_binary)],
-                env=environment,
-                stdin=subprocess.DEVNULL,
-                stdout=log,
-                stderr=subprocess.STDOUT,
+        if numa_runtime is not None:
+            _allocate_staging_on_node(
+                device,
+                numa_runtime.placement.staging_node,
+                numa_runtime.numactl,
             )
-            _wait_for_server(process, address)
-            try:
-                completed = subprocess.run(
-                    [str(bench_binary)],
+            probe = StagingPlacementProbe(device)
+            before = probe.snapshot()
+            _validate_placement_snapshot(
+                before, numa_runtime.placement.staging_node, "before"
+            )
+
+        environment = os.environ.copy()
+        environment.update(mode_environment(mode, device, address))
+        server_command = [str(server_binary)]
+        bench_command = [str(bench_binary)]
+        if numa_runtime is not None:
+            server_command = _pinned_command(
+                server_binary,
+                numa_runtime.placement.server_node,
+                numa_runtime.numactl,
+            )
+            bench_command = _pinned_command(
+                bench_binary,
+                numa_runtime.placement.client_node,
+                numa_runtime.numactl,
+            )
+
+        try:
+            with server_log.open("wb") as log:
+                process = subprocess.Popen(
+                    server_command,
                     env=environment,
                     stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
+                    stdout=log,
                     stderr=subprocess.STDOUT,
-                    text=True,
-                    timeout=MODE_TIMEOUT_SECONDS,
-                    check=False,
                 )
-            except subprocess.TimeoutExpired as error:
-                output = error.stdout or ""
-                if isinstance(output, bytes):
-                    output = output.decode("utf-8", errors="replace")
-                raise RunnerError(
-                    f"{mode} exceeded the {MODE_TIMEOUT_SECONDS}-second limit"
-                ) from error
-            output = completed.stdout
-            if completed.returncode != 0:
-                raise RunnerError(
-                    f"{mode} badfs-bench exited rc={completed.returncode}:\n{output[-4000:]}"
-                )
-    except RunnerError as error:
-        tail = _server_log_tail(server_log)
-        if tail:
-            raise RunnerError(f"{error}\nserver log tail:\n{tail}") from error
-        raise
-    finally:
-        if process is not None:
-            _stop_owned_process(process)
+                _wait_for_server(process, address)
+                try:
+                    completed = subprocess.run(
+                        bench_command,
+                        env=environment,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        timeout=MODE_TIMEOUT_SECONDS,
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired as error:
+                    output = error.stdout or ""
+                    if isinstance(output, bytes):
+                        output = output.decode("utf-8", errors="replace")
+                    raise RunnerError(
+                        f"{mode} exceeded the {MODE_TIMEOUT_SECONDS}-second limit"
+                    ) from error
+                output = completed.stdout
+                if completed.returncode != 0:
+                    raise RunnerError(
+                        f"{mode} badfs-bench exited rc={completed.returncode}:\n"
+                        f"{output[-4000:]}"
+                    )
+        except RunnerError as error:
+            tail = _server_log_tail(server_log)
+            if tail:
+                raise RunnerError(f"{error}\nserver log tail:\n{tail}") from error
+            raise
+        finally:
+            if process is not None:
+                _stop_owned_process(process)
 
-    parsed = parse_mode_output(mode, output)
-    parsed["bench_output_sha256"] = _sha256_text(output)
-    parsed["server_log_sha256"] = _sha256_file(server_log)
+        parsed = parse_mode_output(mode, output)
+        if numa_runtime is not None:
+            if probe is None or before is None:
+                raise RunnerError("internal error: missing NUMA placement probe")
+            after = probe.snapshot()
+            parsed["placement"] = _placement_result(
+                numa_runtime.filesystem,
+                numa_runtime.placement,
+                before,
+                after,
+            )
+        parsed["bench_output_sha256"] = _sha256_text(output)
+        parsed["server_log_sha256"] = _sha256_file(server_log)
+    finally:
+        if probe is not None:
+            probe.close()
     shutil.rmtree(mode_dir)
     return parsed
 
@@ -501,10 +830,74 @@ def _parse_arguments(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--run-root", type=Path, required=True)
     parser.add_argument("--result-file", type=Path)
     parser.add_argument("--server-port", type=int, default=34569)
+    parser.add_argument("--staging-numa-node", type=int)
+    parser.add_argument("--server-numa-node", type=int)
+    parser.add_argument("--client-numa-node", type=int)
     return parser.parse_args(argv)
 
 
-def _validate_arguments(args: argparse.Namespace) -> tuple[Path, Path, Path, Path | None]:
+def _numa_placement_from_args(args: argparse.Namespace) -> NumaPlacement | None:
+    values = (
+        args.staging_numa_node,
+        args.server_numa_node,
+        args.client_numa_node,
+    )
+    if all(value is None for value in values):
+        return None
+    if any(value is None for value in values):
+        raise RunnerError(
+            "--staging-numa-node, --server-numa-node, and --client-numa-node "
+            "must all be provided"
+        )
+    if any(value < 0 for value in values):
+        raise RunnerError("NUMA node IDs must be non-negative")
+    return NumaPlacement(
+        staging_node=args.staging_numa_node,
+        server_node=args.server_numa_node,
+        client_node=args.client_numa_node,
+    )
+
+
+def _validate_numa_environment(
+    run_root: Path, placement: NumaPlacement
+) -> NumaRuntime:
+    if not sys.platform.startswith("linux"):
+        raise RunnerError("NUMA mode requires Linux")
+    numactl_path = shutil.which("numactl")
+    if numactl_path is None:
+        raise RunnerError("NUMA mode requires numactl")
+    try:
+        mountinfo = Path("/proc/self/mountinfo").read_text(
+            encoding="ascii", errors="replace"
+        )
+        online = Path("/sys/devices/system/node/online").read_text(
+            encoding="ascii"
+        )
+        status = Path("/proc/self/status").read_text(
+            encoding="ascii", errors="replace"
+        )
+        cpu_lists = {
+            node: (
+                Path(f"/sys/devices/system/node/node{node}/cpulist")
+                .read_text(encoding="ascii")
+                .strip()
+            )
+            for node in set(placement)
+        }
+    except OSError as error:
+        raise RunnerError(f"cannot inspect NUMA environment: {error}") from error
+    filesystem = _require_tmpfs(run_root, mountinfo)
+    _validate_numa_nodes(placement, online, status, cpu_lists)
+    return NumaRuntime(
+        placement=placement,
+        filesystem=filesystem,
+        numactl=Path(numactl_path).resolve(),
+    )
+
+
+def _validate_arguments(
+    args: argparse.Namespace,
+) -> tuple[Path, Path, Path, Path | None, NumaRuntime | None]:
     artifact_dir = args.artifact_dir.expanduser().resolve()
     server_binary = artifact_dir / "badfs-server"
     bench_binary = artifact_dir / "badfs-bench"
@@ -529,7 +922,13 @@ def _validate_arguments(args: argparse.Namespace) -> tuple[Path, Path, Path, Pat
             pass
         else:
             raise RunnerError("result file must be outside the removable run root")
-    return run_root, server_binary, bench_binary, result_file
+    placement = _numa_placement_from_args(args)
+    numa_runtime = (
+        _validate_numa_environment(run_root, placement)
+        if placement is not None
+        else None
+    )
+    return run_root, server_binary, bench_binary, result_file, numa_runtime
 
 
 def _emit_result(result: dict[str, Any], result_file: Path | None) -> None:
@@ -550,7 +949,13 @@ def main(argv: list[str] | None = None) -> int:
     server_binary: Path | None = None
     bench_binary: Path | None = None
     try:
-        run_root, server_binary, bench_binary, result_file = _validate_arguments(args)
+        (
+            run_root,
+            server_binary,
+            bench_binary,
+            result_file,
+            numa_runtime,
+        ) = _validate_arguments(args)
         owner = OwnedRunRoot.create(run_root)
         address = f"127.0.0.1:{args.server_port}"
         for mode in MODE_NAMES:
@@ -561,6 +966,7 @@ def main(argv: list[str] | None = None) -> int:
                 server_binary,
                 bench_binary,
                 address,
+                numa_runtime,
             )
         comparison = validate_results(modes)
     except (RunnerError, OSError, subprocess.SubprocessError) as error:
