@@ -381,6 +381,11 @@ class FabricMicrobenchContractTest(unittest.TestCase):
         self.assertEqual(comparison["batched_control_ops"], 18)
         self.assertEqual(comparison["blob_control_ops"], 66)
 
+        results["batched-staged"]["server_stats"]["control_ops"] = 17
+        with self.assertRaisesRegex(runner.RunnerError, "control_ops=17, expected 18"):
+            runner.validate_results(results)
+        results["batched-staged"]["server_stats"]["control_ops"] = 18
+
         results["batched-staged"]["client_stats"]["blob_write_bytes"] = 1
         with self.assertRaisesRegex(runner.RunnerError, "wrong payload path"):
             runner.validate_results(results)
