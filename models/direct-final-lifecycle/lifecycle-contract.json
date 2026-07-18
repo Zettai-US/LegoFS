@@ -27,6 +27,8 @@
     "free_extent_has_no_binding_and_is_fenced",
     "layout_references_matching_published_extent",
     "destructive_transition_removes_live_layout",
-    "reuse_requires_fenced_quarantine"
+    "reuse_requires_fenced_quarantine",
+    "direct_grant_only_unpublished_prepared",
+    "direct_seal_requires_grant_and_trusted_fence"
   ]
 }

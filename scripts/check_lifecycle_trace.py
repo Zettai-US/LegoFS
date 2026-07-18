@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check a production lifecycle JSONL history against the frozen Phase C contract."""
+"""Check a production lifecycle JSONL history against the frozen model contract."""
 
 from __future__ import annotations
 
@@ -109,6 +109,7 @@ def check(events: list[dict[str, Any]], contract: dict[str, Any]) -> None:
     extents: dict[int, dict[str, Any]] = {}
     layouts: dict[tuple[int, str], tuple[int, int]] = {}
     terminal_ops: dict[int, str] = {}
+    direct_grants: set[tuple[int, int, int]] = set()
     last_layout_epoch = 0
 
     for event in events:
@@ -168,6 +169,49 @@ def check(events: list[dict[str, Any]], contract: dict[str, Any]) -> None:
             fail("reader_uses_current_published_layout", event, "candidate is marked published")
         if state_to in {"Retired", "Quarantined"} and event["published"]:
             fail("reuse_requires_fenced_quarantine", event, "retired/quarantined extent is visible")
+
+        direct_key = (
+            extent_id,
+            int(event["extent_generation"]),
+            int(event["lease_epoch"]),
+        )
+        if event["event"] == "grant_direct":
+            if (
+                extent_id == 0
+                or state_from != "Prepared"
+                or state_to != "Prepared"
+                or event["committed"]
+                or event["published"]
+                or event["persist_state"] != "not_persisted"
+                or event["fenced"]
+            ):
+                fail(
+                    "direct_grant_only_unpublished_prepared",
+                    event,
+                    "direct grant is not an unfenced unpublished Prepared candidate",
+                )
+            direct_grants.add(direct_key)
+        elif event["event"] in {"store_direct", "duplicate_store_direct"}:
+            initial = event["event"] == "store_direct"
+            if (
+                direct_key not in direct_grants
+                or (initial and (state_from != "Prepared" or state_to != "Writing"))
+                or (not initial and (state_from != "Writing" or state_to != "Writing"))
+                or event["published"]
+                or event["committed"]
+                or not event["fenced"]
+            ):
+                fail(
+                    "direct_seal_requires_grant_and_trusted_fence",
+                    event,
+                    "direct seal lacks its Prepared grant or trusted fence",
+                )
+        elif event["event"] in {"store", "duplicate_store"} and event["fenced"]:
+            fail(
+                "direct_seal_requires_grant_and_trusted_fence",
+                event,
+                "Blob store incorrectly asserted a direct trusted fence",
+            )
 
         if extent_id:
             generation = int(event["extent_generation"])

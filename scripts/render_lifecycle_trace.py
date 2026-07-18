@@ -98,7 +98,7 @@ def main() -> int:
         ),
         "recovery-cut.html": page(
             "BadFS Recovery Cut",
-            "Fault, persist, commit, publish, and restart events; WAL fields remain zero for the independent Phase D state file.",
+            "Fault, persist, commit, publish, and restart events; WAL fields remain zero for the independent lifecycle state file.",
             recovery_columns,
             recovery_rows,
         ),

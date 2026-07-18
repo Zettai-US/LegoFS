@@ -1,13 +1,13 @@
-//! Crash-recoverable no-mmap candidate-extent lifecycle.
+//! Crash-recoverable candidate-extent lifecycle.
 //!
-//! Payloads are copied as Blobs through a server-owned [`BlockBackend`]. This
-//! production predecessor deliberately exposes no client mapping or raw
-//! backend offset.
+//! Blob payloads remain the baseline. The optional direct-final path exposes
+//! only an exact unpublished backend extent after the same reserve/prepare
+//! contract; no current published layout or whole-pool mapping is returned.
 
 use crate::backend::{atomic_write, fsync_file, BlockBackend};
 use crate::data::data::BLOCK_SIZE;
 use crate::error::Error;
-use crate::fabric::fabric_checksum;
+use crate::fabric::{fabric_checksum, FabricRegionId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
@@ -216,6 +216,20 @@ pub struct LifecycleLease {
     pub extent_generation: u64,
     pub lease_epoch: u64,
     pub prepared_layout_epoch: u64,
+}
+
+/// Wire-safe description of one unpublished lifecycle candidate mapping.
+///
+/// The stable region ID is the only cross-host identity. `mapping_offset` and
+/// `mapping_length` cover the exact physical pages owned by this candidate;
+/// `data_length` bounds the logical bytes the client may access inside them.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
+pub struct LifecycleDirectGrant {
+    pub lease: LifecycleLease,
+    pub region_id: FabricRegionId,
+    pub mapping_offset: u64,
+    pub mapping_length: u64,
+    pub data_length: u32,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
@@ -452,10 +466,13 @@ impl LifecycleTrace {
     }
 }
 
-/// Authoritative no-mmap lifecycle store. Phase D deliberately serializes all
-/// state changes; lock splitting is a post-correctness optimization.
+/// Authoritative lifecycle store. State changes remain serialized; direct
+/// mappings cover only prepared unpublished candidates, and lock splitting is
+/// a post-correctness optimization.
 pub struct LifecycleStore {
     backend: Arc<dyn BlockBackend>,
+    max_extents: Option<usize>,
+    direct_grants: Mutex<BTreeSet<(u64, u64, u64, u64, u64)>>,
     state_path: PathBuf,
     state: Mutex<LifecycleDurableState>,
     trace: LifecycleTrace,
@@ -471,6 +488,45 @@ impl LifecycleStore {
         run_id: impl Into<String>,
         allow_process_exit: bool,
     ) -> Result<Self, Error> {
+        Self::open_with_extent_limit(
+            backend,
+            state_path,
+            trace_path,
+            run_id,
+            allow_process_exit,
+            None,
+        )
+    }
+
+    pub fn open_bounded<P: AsRef<Path>, Q: AsRef<Path>>(
+        backend: Arc<dyn BlockBackend>,
+        state_path: P,
+        trace_path: Q,
+        run_id: impl Into<String>,
+        allow_process_exit: bool,
+        max_extents: usize,
+    ) -> Result<Self, Error> {
+        if max_extents == 0 {
+            return Err(Error::Invalid);
+        }
+        Self::open_with_extent_limit(
+            backend,
+            state_path,
+            trace_path,
+            run_id,
+            allow_process_exit,
+            Some(max_extents),
+        )
+    }
+
+    fn open_with_extent_limit<P: AsRef<Path>, Q: AsRef<Path>>(
+        backend: Arc<dyn BlockBackend>,
+        state_path: P,
+        trace_path: Q,
+        run_id: impl Into<String>,
+        allow_process_exit: bool,
+        max_extents: Option<usize>,
+    ) -> Result<Self, Error> {
         let state_path = state_path.as_ref().to_path_buf();
         if let Some(parent) = state_path.parent() {
             std::fs::create_dir_all(parent).map_err(|_| Error::Io)?;
@@ -478,6 +534,9 @@ impl LifecycleStore {
         let trace =
             LifecycleTrace::open(trace_path.as_ref(), run_id.into()).map_err(|_| Error::Io)?;
         let mut state = Self::load_state(&state_path)?;
+        if matches!(max_extents, Some(max) if state.extents.len() > max) {
+            return Err(Error::Io);
+        }
         let old_epoch = state.server_epoch;
         state.server_epoch = state.server_epoch.saturating_add(1).max(1);
 
@@ -567,6 +626,8 @@ impl LifecycleStore {
 
         let store = Self {
             backend,
+            max_extents,
+            direct_grants: Mutex::new(BTreeSet::new()),
             state_path,
             state: Mutex::new(state),
             trace,
@@ -713,7 +774,13 @@ impl LifecycleStore {
             if extent.owner == 0 || extent.op_id == 0 || extent.file_id == 0 {
                 return Err(Error::Io);
             }
-            if extent.state != ExtentLifecycleState::Committed && !extent.live_lease {
+            // Blob Writing retains a live server-mediated lease. A sealed
+            // lifecycle-direct Writing candidate has already been unmapped by
+            // the trusted client and records that software fence instead.
+            if extent.state != ExtentLifecycleState::Committed
+                && !extent.live_lease
+                && !(extent.state == ExtentLifecycleState::Writing && extent.fenced)
+            {
                 return Err(Error::Io);
             }
             if extent.published {
@@ -999,6 +1066,83 @@ impl LifecycleStore {
             && operation.lease_epoch == lease.lease_epoch
     }
 
+    fn direct_grant_key(lease: LifecycleLease) -> (u64, u64, u64, u64, u64) {
+        (
+            lease.owner,
+            lease.op_id,
+            lease.extent_id,
+            lease.extent_generation,
+            lease.lease_epoch,
+        )
+    }
+
+    fn remember_direct_grant(&self, lease: LifecycleLease) -> Result<(), Error> {
+        self.direct_grants
+            .lock()
+            .map_err(|_| Error::Io)?
+            .insert(Self::direct_grant_key(lease));
+        Ok(())
+    }
+
+    fn has_direct_grant(&self, lease: LifecycleLease) -> Result<bool, Error> {
+        Ok(self
+            .direct_grants
+            .lock()
+            .map_err(|_| Error::Io)?
+            .contains(&Self::direct_grant_key(lease)))
+    }
+
+    fn forget_direct_grant(&self, lease: LifecycleLease) -> Result<(), Error> {
+        self.direct_grants
+            .lock()
+            .map_err(|_| Error::Io)?
+            .remove(&Self::direct_grant_key(lease));
+        Ok(())
+    }
+
+    fn forget_owner_direct_grants(&self, owner: u64) -> Result<(), Error> {
+        self.direct_grants
+            .lock()
+            .map_err(|_| Error::Io)?
+            .retain(|key| key.0 != owner);
+        Ok(())
+    }
+
+    fn candidate_checksum(&self, lease: LifecycleLease) -> Result<u64, Error> {
+        let data = self
+            .backend
+            .read(lease.extent_id, 0, 0, lease.range.length as usize);
+        if data.len() != lease.range.length as usize {
+            return Err(Error::Io);
+        }
+        Ok(fabric_checksum(&data))
+    }
+
+    fn quarantine_checksum_mismatch(
+        &self,
+        state: &mut LifecycleDurableState,
+        lease: LifecycleLease,
+        old: &ExtentRecord,
+        error: &str,
+    ) -> Result<(ExtentRecord, LifecycleOperationResult), Error> {
+        let mut quarantined = old.clone();
+        quarantined.state = ExtentLifecycleState::Quarantined;
+        quarantined.live_lease = false;
+        quarantined.published = false;
+        // A checksum mismatch is evidence that the trusted-unmap assumption
+        // did not hold. Keep the physical range permanently out of reuse until
+        // a later explicit fence, even though the protocol never reassigns
+        // owners.
+        quarantined.fenced = false;
+        state.extents.insert(lease.extent_id, quarantined.clone());
+        let result = state.operations.get_mut(&lease.op_id).ok_or(Error::Io)?;
+        result.status = LifecycleOperationStatus::Eio;
+        result.error = error.to_owned();
+        let result = result.clone();
+        self.persist_locked(state)?;
+        Ok((quarantined, result))
+    }
+
     fn terminal_without_extent(
         request: &LifecycleReserveRequest,
         status: LifecycleOperationStatus,
@@ -1121,9 +1265,9 @@ impl LifecycleStore {
                 && extent.file_id == request.file_id
                 && extent.range.overlaps(request.range)
         });
-        // Phase D supports exact-range replacement only. An incompatible
-        // overlap with an already-published key must be rejected rather than
-        // creating two simultaneously visible logical interpretations.
+        // The lifecycle protocol supports exact-range replacement only. An
+        // incompatible overlap with an already-published key must be rejected
+        // rather than creating two simultaneously visible interpretations.
         let published_range_conflict = state.layouts.keys().any(|(file_id, range)| {
             *file_id == request.file_id && *range != request.range && range.overlaps(request.range)
         });
@@ -1156,6 +1300,14 @@ impl LifecycleStore {
             .next()
             .copied()
             .unwrap_or(state.next_extent_id.max(1));
+        if !state.extents.contains_key(&extent_id)
+            && matches!(
+                self.max_extents,
+                Some(max_extents) if state.extents.len() >= max_extents
+            )
+        {
+            return Err(Error::NoSpace);
+        }
         let old_extent = state
             .extents
             .get(&extent_id)
@@ -1340,6 +1492,204 @@ impl LifecycleStore {
         Ok(result)
     }
 
+    pub fn direct_grant(
+        &self,
+        lease: LifecycleLease,
+        region_id: FabricRegionId,
+    ) -> Result<LifecycleDirectGrant, Error> {
+        let state = self.lock_state()?;
+        let operation = state
+            .operations
+            .get(&lease.op_id)
+            .cloned()
+            .ok_or(Error::NotFound)?;
+        if !Self::operation_matches_lease(&operation, lease) || operation.status.is_terminal() {
+            return Err(Error::Invalid);
+        }
+        let extent = state
+            .extents
+            .get(&lease.extent_id)
+            .cloned()
+            .ok_or(Error::NotFound)?;
+        if !Self::candidate_matches(&extent, lease)
+            || !extent.live_lease
+            || extent.state != ExtentLifecycleState::Prepared
+            || extent.fenced
+        {
+            return Err(Error::Invalid);
+        }
+        let mapping = self
+            .backend
+            .direct_mapping(lease.extent_id, 0)
+            .ok_or(Error::NotSupported)?;
+        if mapping.length < u64::from(lease.range.length)
+            || mapping
+                .offset
+                .checked_add(mapping.length)
+                .filter(|end| *end <= self.backend.device_size())
+                .is_none()
+        {
+            return Err(Error::Io);
+        }
+        self.remember_direct_grant(lease)?;
+        drop(state);
+        self.emit_transition(
+            "grant_direct",
+            &extent,
+            &extent,
+            lease.extent_id,
+            "",
+            LifecycleOperationStatus::Pending,
+            "",
+            None,
+        )?;
+        Ok(LifecycleDirectGrant {
+            lease,
+            region_id,
+            mapping_offset: mapping.offset,
+            mapping_length: mapping.length,
+            data_length: lease.range.length,
+        })
+    }
+
+    /// Seal a client-mapped candidate after the trusted client has dropped its
+    /// exact mapping. The server rereads the complete prepared candidate and
+    /// records a software fence before allowing persistence or commit.
+    pub fn store_direct(
+        &self,
+        lease: LifecycleLease,
+        dirty_offset: u32,
+        dirty_length: u32,
+        expected_full_checksum: u64,
+        failpoint: Option<LifecycleFailpointSpec>,
+    ) -> Result<LifecycleOperationResult, Error> {
+        if dirty_length == 0
+            || dirty_offset
+                .checked_add(dirty_length)
+                .filter(|end| *end <= lease.range.length)
+                .is_none()
+        {
+            return Err(Error::Invalid);
+        }
+        let mut state = self.lock_state()?;
+        let operation = state
+            .operations
+            .get(&lease.op_id)
+            .cloned()
+            .ok_or(Error::NotFound)?;
+        if !Self::operation_matches_lease(&operation, lease) {
+            return Err(Error::Invalid);
+        }
+        if operation.status.is_terminal() {
+            return Ok(operation);
+        }
+        let old = state
+            .extents
+            .get(&lease.extent_id)
+            .cloned()
+            .ok_or(Error::NotFound)?;
+        if !Self::candidate_matches(&old, lease) {
+            return Err(Error::Invalid);
+        }
+        if !self.has_direct_grant(lease)? {
+            return Err(Error::Invalid);
+        }
+        if old.state == ExtentLifecycleState::Writing && old.fenced && !old.live_lease {
+            let actual = self.candidate_checksum(lease)?;
+            if old.checksum != expected_full_checksum || actual != expected_full_checksum {
+                let (quarantined, result) = self.quarantine_checksum_mismatch(
+                    &mut state,
+                    lease,
+                    &old,
+                    "direct_checksum_mismatch_after_seal",
+                )?;
+                self.forget_direct_grant(lease)?;
+                drop(state);
+                self.emit_transition(
+                    "store_direct_rejected",
+                    &old,
+                    &quarantined,
+                    lease.extent_id,
+                    "checksum_after_seal",
+                    LifecycleOperationStatus::Eio,
+                    &result.error,
+                    failpoint.as_ref(),
+                )?;
+                return Ok(result);
+            }
+            drop(state);
+            self.emit_transition(
+                "duplicate_store_direct",
+                &old,
+                &old,
+                lease.extent_id,
+                "duplicate_request",
+                LifecycleOperationStatus::Pending,
+                "",
+                failpoint.as_ref(),
+            )?;
+            return Ok(operation);
+        }
+        if old.state != ExtentLifecycleState::Prepared || !old.live_lease || old.fenced {
+            return Err(Error::Invalid);
+        }
+
+        let actual = self.candidate_checksum(lease)?;
+        if actual != expected_full_checksum {
+            let (quarantined, result) = self.quarantine_checksum_mismatch(
+                &mut state,
+                lease,
+                &old,
+                "direct_checksum_mismatch_at_seal",
+            )?;
+            self.forget_direct_grant(lease)?;
+            drop(state);
+            self.emit_transition(
+                "store_direct_rejected",
+                &old,
+                &quarantined,
+                lease.extent_id,
+                "checksum_at_seal",
+                LifecycleOperationStatus::Eio,
+                &result.error,
+                failpoint.as_ref(),
+            )?;
+            return Ok(result);
+        }
+
+        let mut new = old.clone();
+        new.state = ExtentLifecycleState::Writing;
+        new.live_lease = false;
+        new.fenced = true;
+        new.checksum = actual;
+        state.extents.insert(lease.extent_id, new.clone());
+        let result = state.operations.get_mut(&lease.op_id).ok_or(Error::Io)?;
+        result.checksum = actual;
+        let result = result.clone();
+        self.persist_locked(&state)?;
+        let fault = self.arm_failpoint(
+            &mut state,
+            lease.op_id,
+            LifecycleFailpoint::AfterStoreBeforeCommit,
+            failpoint.as_ref(),
+        )?;
+        drop(state);
+        self.emit_transition(
+            "store_direct",
+            &old,
+            &new,
+            lease.extent_id,
+            "trusted_unmap",
+            LifecycleOperationStatus::Pending,
+            "",
+            failpoint.as_ref(),
+        )?;
+        if let Some(spec) = fault {
+            self.execute_fault(spec, lease.op_id, lease.file_id, lease.range)?;
+        }
+        Ok(result)
+    }
+
     pub fn store_blob(
         &self,
         lease: LifecycleLease,
@@ -1398,6 +1748,10 @@ impl LifecycleStore {
         if old.state != ExtentLifecycleState::Prepared {
             return Err(Error::Invalid);
         }
+        // A client may have received a direct grant and then failed to open
+        // its local mapping. Blob fallback consumes that grant on the same
+        // unpublished candidate.
+        self.forget_direct_grant(lease)?;
         let written = self
             .backend
             .write(lease.extent_id, 0, dirty_offset as usize, data);
@@ -1465,7 +1819,9 @@ impl LifecycleStore {
             .cloned()
             .ok_or(Error::NotFound)?;
         if !Self::candidate_matches(&old, lease)
-            || (!old.live_lease && old.state != ExtentLifecycleState::Committed)
+            || (!old.live_lease
+                && old.state != ExtentLifecycleState::Committed
+                && !(old.state == ExtentLifecycleState::Writing && old.fenced))
             || !matches!(
                 old.state,
                 ExtentLifecycleState::Writing | ExtentLifecycleState::Committed
@@ -1494,6 +1850,7 @@ impl LifecycleStore {
             result.error = "persist_eio".to_owned();
             let result = result.clone();
             self.persist_locked(&state)?;
+            self.forget_direct_grant(lease)?;
             drop(state);
             self.emit_transition(
                 "persist_failure",
@@ -1567,17 +1924,65 @@ impl LifecycleStore {
             .get(&lease.extent_id)
             .cloned()
             .ok_or(Error::NotFound)?;
-        if !Self::candidate_matches(&old, lease) || !old.live_lease {
+        if !Self::candidate_matches(&old, lease)
+            || (!old.live_lease
+                && old.state != ExtentLifecycleState::Committed
+                && !(old.state == ExtentLifecycleState::Writing && old.fenced))
+        {
             return Err(Error::Invalid);
         }
         if old.state == ExtentLifecycleState::Committed {
             if old.checksum != expected_checksum {
                 return Err(Error::Invalid);
             }
+            let actual = self.candidate_checksum(lease)?;
+            if actual != old.checksum {
+                let (quarantined, result) = self.quarantine_checksum_mismatch(
+                    &mut state,
+                    lease,
+                    &old,
+                    "checksum_mismatch_at_commit",
+                )?;
+                self.forget_direct_grant(lease)?;
+                drop(state);
+                self.emit_transition(
+                    "commit_rejected",
+                    &old,
+                    &quarantined,
+                    lease.extent_id,
+                    "checksum_at_commit",
+                    LifecycleOperationStatus::Eio,
+                    &result.error,
+                    failpoint.as_ref(),
+                )?;
+                return Ok(result);
+            }
             return Ok(operation);
         }
         if old.state != ExtentLifecycleState::Writing || old.checksum != expected_checksum {
             return Err(Error::Invalid);
+        }
+        let actual = self.candidate_checksum(lease)?;
+        if actual != old.checksum {
+            let (quarantined, result) = self.quarantine_checksum_mismatch(
+                &mut state,
+                lease,
+                &old,
+                "checksum_mismatch_at_commit",
+            )?;
+            self.forget_direct_grant(lease)?;
+            drop(state);
+            self.emit_transition(
+                "commit_rejected",
+                &old,
+                &quarantined,
+                lease.extent_id,
+                "checksum_at_commit",
+                LifecycleOperationStatus::Eio,
+                &result.error,
+                failpoint.as_ref(),
+            )?;
+            return Ok(result);
         }
         let mut new = old.clone();
         new.state = ExtentLifecycleState::Committed;
@@ -1673,6 +2078,7 @@ impl LifecycleStore {
             result.error = "publish_without_persist".to_owned();
             let result = result.clone();
             self.persist_locked(&state)?;
+            self.forget_direct_grant(lease)?;
             drop(state);
             self.emit_transition(
                 "publish_rejected",
@@ -1682,6 +2088,29 @@ impl LifecycleStore {
                 "publish_without_persist",
                 LifecycleOperationStatus::Eio,
                 "not_persisted",
+                failpoint.as_ref(),
+            )?;
+            return Ok(result);
+        }
+
+        let actual = self.candidate_checksum(lease)?;
+        if actual != old.checksum {
+            let (quarantined, result) = self.quarantine_checksum_mismatch(
+                &mut state,
+                lease,
+                &old,
+                "checksum_mismatch_at_publish",
+            )?;
+            self.forget_direct_grant(lease)?;
+            drop(state);
+            self.emit_transition(
+                "publish_rejected",
+                &old,
+                &quarantined,
+                lease.extent_id,
+                "checksum_at_publish",
+                LifecycleOperationStatus::Eio,
+                &result.error,
                 failpoint.as_ref(),
             )?;
             return Ok(result);
@@ -1718,8 +2147,9 @@ impl LifecycleStore {
         published.published = true;
         published.live_lease = false;
         published.owner = 0;
-        // Blob mode has no client mapping for the newly published extent.
-        // This is a no-mmap process fence, not a hardware revoke claim.
+        // Blob mode never mapped this extent; lifecycle-direct required the
+        // trusted client to unmap before seal. This bit is therefore a
+        // software fence in both cases, not a hardware revoke claim.
         published.fenced = true;
         state.extents.insert(lease.extent_id, published.clone());
         state.layouts.insert(
@@ -1736,6 +2166,7 @@ impl LifecycleStore {
         result.error.clear();
         let result = result.clone();
         self.persist_locked(&state)?;
+        self.forget_direct_grant(lease)?;
         let fault = self.arm_failpoint(
             &mut state,
             lease.op_id,
@@ -1933,6 +2364,7 @@ impl LifecycleStore {
         result.error = error.to_owned();
         let result = result.clone();
         self.persist_locked(&state)?;
+        self.forget_direct_grant(lease)?;
         drop(state);
         self.emit_transition(
             "abort",
@@ -1989,6 +2421,7 @@ impl LifecycleStore {
             events.push((*extent_id, old, new, event, status, error));
         }
         self.persist_locked(&state)?;
+        self.forget_owner_direct_grants(owner)?;
         drop(state);
         for (extent_id, old, new, event, status, error) in events {
             self.emit_transition(
@@ -2192,9 +2625,9 @@ impl LifecycleStore {
 }
 
 impl LifecycleStore {
-    /// Complete the Phase D no-mmap fence. This proves that all payload stores
-    /// were server-side Blob copies and no client mapping exists; it is not a
-    /// hardware mapping-revocation primitive.
+    /// Complete the server-copy no-mapping fence. This proves that all payload
+    /// stores were server-side Blob copies and no client mapping exists; it is
+    /// not a hardware mapping-revocation primitive.
     pub fn fence(
         &self,
         extent_id: u64,
@@ -2294,7 +2727,11 @@ impl LifecycleStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::MmapFileBackend;
+    #[cfg(target_os = "linux")]
+    use crate::backend::CXL_EXTENT_PAGE_SIZE;
+    use crate::backend::{CxlDaxBackend, CxlPoolGeometry, MmapFileBackend};
+    #[cfg(target_os = "linux")]
+    use crate::fabric_mapping::{FabricMapAccess, FabricRegionMapping};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(1);
@@ -2324,6 +2761,38 @@ mod tests {
                 false,
             )
             .unwrap()
+        }
+
+        fn open_direct(&self, run_id: &str) -> (LifecycleStore, PathBuf) {
+            self.open_direct_bounded(run_id, 8)
+        }
+
+        fn open_direct_bounded(
+            &self,
+            run_id: &str,
+            max_extents: usize,
+        ) -> (LifecycleStore, PathBuf) {
+            let pool = self.root.join("lifecycle-v2.pool");
+            let geometry = CxlPoolGeometry::new(1, max_extents).unwrap();
+            let backend = Arc::new(
+                CxlDaxBackend::open(
+                    pool.to_str().unwrap(),
+                    geometry.required_bytes as u64,
+                    1,
+                    max_extents,
+                )
+                .unwrap(),
+            );
+            let store = LifecycleStore::open_bounded(
+                backend,
+                self.root.join("direct-state.bin"),
+                self.root.join("direct-trace.jsonl"),
+                run_id,
+                false,
+                max_extents,
+            )
+            .unwrap();
+            (store, pool)
         }
     }
 
@@ -2359,6 +2828,209 @@ mod tests {
         store
             .write_blob(request(store, op_id, owner, range), value)
             .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn mapped_write_and_checksum(
+        path: &Path,
+        grant: LifecycleDirectGrant,
+        dirty_offset: u32,
+        data: &[u8],
+    ) -> u64 {
+        let mapping = FabricRegionMapping::open(
+            path,
+            grant.mapping_offset,
+            grant.mapping_length,
+            FabricMapAccess::ReadWrite,
+        )
+        .unwrap();
+        mapping
+            .write(grant.mapping_offset + u64::from(dirty_offset), data)
+            .unwrap();
+        let full = mapping
+            .read(grant.mapping_offset, grant.data_length as usize)
+            .unwrap();
+        let checksum = fabric_checksum(&full);
+        drop(mapping);
+        checksum
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn direct_candidate_maps_only_its_v2_extent_and_is_invisible_until_publish() {
+        let fixture = Fixture::new("direct-candidate");
+        let (store, pool) = fixture.open_direct("direct-candidate");
+        let range = LogicalRange::new(0, 4).unwrap();
+        store.ensure_file(1, "/file").unwrap();
+        publish_value(&store, 1, 11, range, b"old!");
+
+        let reserved = store.reserve(request(&store, 2, 22, range)).unwrap();
+        let lease = reserved.lease().unwrap();
+        store.prepare(lease, None).unwrap();
+        assert!(matches!(
+            store.store_direct(lease, 0, 4, fabric_checksum(b"old!"), None),
+            Err(Error::Invalid)
+        ));
+        let grant = store
+            .direct_grant(lease, FabricRegionId::from_u128(0x1234))
+            .unwrap();
+        assert_eq!(grant.lease, lease);
+        assert_eq!(grant.data_length, 4);
+        assert_eq!(grant.mapping_length, CXL_EXTENT_PAGE_SIZE as u64);
+        assert!(grant.mapping_offset > 0);
+        assert!(grant.mapping_length < std::fs::metadata(&pool).unwrap().len());
+
+        let mapping = FabricRegionMapping::open(
+            &pool,
+            grant.mapping_offset,
+            grant.mapping_length,
+            FabricMapAccess::ReadWrite,
+        )
+        .unwrap();
+        assert_eq!(
+            mapping
+                .read(grant.mapping_offset, grant.data_length as usize)
+                .unwrap(),
+            b"old!"
+        );
+        assert!(mapping.read(grant.mapping_offset - 1, 1).is_err());
+        assert!(mapping
+            .write(grant.mapping_offset + grant.mapping_length, b"x")
+            .is_err());
+        mapping.write(grant.mapping_offset, b"new!").unwrap();
+        let full = mapping.read(grant.mapping_offset, 4).unwrap();
+        let checksum = fabric_checksum(&full);
+        drop(mapping);
+
+        assert_eq!(store.read(1, range).unwrap().data, b"old!");
+        store.store_direct(lease, 0, 4, checksum, None).unwrap();
+        store.persist(lease, None).unwrap();
+        store.commit(lease, checksum, None).unwrap();
+        assert_eq!(store.read(1, range).unwrap().data, b"old!");
+        assert_eq!(
+            store.publish(lease, None).unwrap().status,
+            LifecycleOperationStatus::Success
+        );
+        assert_eq!(store.read(1, range).unwrap().data, b"new!");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn direct_store_rechecks_checksum_at_seal_commit_and_publish() {
+        let fixture = Fixture::new("direct-checksums");
+        let (store, pool) = fixture.open_direct("direct-checksums");
+        let region = FabricRegionId::from_u128(0x5678);
+        let range = LogicalRange::new(0, 4).unwrap();
+        store.ensure_file(1, "/file").unwrap();
+        publish_value(&store, 1, 11, range, b"old!");
+
+        let seal = store.reserve(request(&store, 2, 22, range)).unwrap();
+        let seal_lease = seal.lease().unwrap();
+        store.prepare(seal_lease, None).unwrap();
+        let seal_grant = store.direct_grant(seal_lease, region).unwrap();
+        mapped_write_and_checksum(&pool, seal_grant, 0, b"one!");
+        let rejected = store
+            .store_direct(seal_lease, 0, 4, fabric_checksum(b"wrong"), None)
+            .unwrap();
+        assert_eq!(rejected.status, LifecycleOperationStatus::Eio);
+        assert_eq!(rejected.error, "direct_checksum_mismatch_at_seal");
+
+        let commit = store.reserve(request(&store, 3, 33, range)).unwrap();
+        let commit_lease = commit.lease().unwrap();
+        store.prepare(commit_lease, None).unwrap();
+        let commit_grant = store.direct_grant(commit_lease, region).unwrap();
+        let commit_checksum = mapped_write_and_checksum(&pool, commit_grant, 0, b"two!");
+        store
+            .store_direct(commit_lease, 0, 4, commit_checksum, None)
+            .unwrap();
+        mapped_write_and_checksum(&pool, commit_grant, 0, b"evil");
+        store.persist(commit_lease, None).unwrap();
+        let rejected = store.commit(commit_lease, commit_checksum, None).unwrap();
+        assert_eq!(rejected.status, LifecycleOperationStatus::Eio);
+        assert_eq!(rejected.error, "checksum_mismatch_at_commit");
+
+        let publish = store.reserve(request(&store, 4, 44, range)).unwrap();
+        let publish_lease = publish.lease().unwrap();
+        store.prepare(publish_lease, None).unwrap();
+        let publish_grant = store.direct_grant(publish_lease, region).unwrap();
+        let publish_checksum = mapped_write_and_checksum(&pool, publish_grant, 0, b"tri3");
+        store
+            .store_direct(publish_lease, 0, 4, publish_checksum, None)
+            .unwrap();
+        store.persist(publish_lease, None).unwrap();
+        store.commit(publish_lease, publish_checksum, None).unwrap();
+        mapped_write_and_checksum(&pool, publish_grant, 0, b"oops");
+        let rejected = store.publish(publish_lease, None).unwrap();
+        assert_eq!(rejected.status, LifecycleOperationStatus::Eio);
+        assert_eq!(rejected.error, "checksum_mismatch_at_publish");
+        assert_eq!(store.read(1, range).unwrap().data, b"old!");
+        assert_eq!(store.audit().unwrap().quarantined_extents, 3);
+    }
+
+    #[test]
+    fn direct_mapping_failure_falls_back_to_lifecycle_blob_not_legacy_in_place() {
+        let fixture = Fixture::new("direct-fallback");
+        let store = fixture.open("direct-fallback");
+        let range = LogicalRange::new(0, 4).unwrap();
+        store.ensure_file(1, "/file").unwrap();
+        let reserved = store.reserve(request(&store, 1, 11, range)).unwrap();
+        let lease = reserved.lease().unwrap();
+        store.prepare(lease, None).unwrap();
+        assert!(matches!(
+            store.direct_grant(lease, FabricRegionId::from_u128(0x9abc)),
+            Err(Error::NotSupported)
+        ));
+        let stored = store.store_blob(lease, 0, b"blob", None).unwrap();
+        store.persist(lease, None).unwrap();
+        store.commit(lease, stored.checksum, None).unwrap();
+        store.publish(lease, None).unwrap();
+        assert_eq!(store.read(1, range).unwrap().data, b"blob");
+    }
+
+    #[test]
+    fn disconnect_with_live_direct_mapping_quarantines_without_reuse() {
+        let fixture = Fixture::new("direct-disconnect");
+        let (store, _pool) = fixture.open_direct("direct-disconnect");
+        let range = LogicalRange::new(0, 4).unwrap();
+        store.ensure_file(1, "/file").unwrap();
+        let reserved = store.reserve(request(&store, 1, 11, range)).unwrap();
+        let lease = reserved.lease().unwrap();
+        store.prepare(lease, None).unwrap();
+        store
+            .direct_grant(lease, FabricRegionId::from_u128(0xdef0))
+            .unwrap();
+        assert_eq!(store.owner_died(11).unwrap(), 1);
+        assert_eq!(
+            store.status(1).unwrap().status,
+            LifecycleOperationStatus::Eio
+        );
+        let next = store.reserve(request(&store, 2, 22, range)).unwrap();
+        assert_ne!(next.extent_id, lease.extent_id);
+        assert_eq!(store.audit().unwrap().quarantined_extents, 1);
+    }
+
+    #[test]
+    fn bounded_direct_store_refuses_allocation_after_quarantine_capacity() {
+        let fixture = Fixture::new("direct-capacity");
+        let (store, _pool) = fixture.open_direct_bounded("direct-capacity", 2);
+        let range = LogicalRange::new(0, 4).unwrap();
+        store.ensure_file(1, "/file").unwrap();
+
+        for (op_id, owner) in [(1, 11), (2, 22)] {
+            let reserved = store.reserve(request(&store, op_id, owner, range)).unwrap();
+            let lease = reserved.lease().unwrap();
+            store.prepare(lease, None).unwrap();
+            store
+                .direct_grant(lease, FabricRegionId::from_u128(0xcafe))
+                .unwrap();
+            assert_eq!(store.owner_died(owner).unwrap(), 1);
+        }
+
+        assert!(matches!(
+            store.reserve(request(&store, 3, 33, range)),
+            Err(Error::NoSpace)
+        ));
+        assert_eq!(store.audit().unwrap().quarantined_extents, 2);
     }
 
     #[test]
