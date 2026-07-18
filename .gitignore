@@ -3,5 +3,7 @@
 *.ko
 *.symvers
 target/
+__pycache__/
+*.py[cod]
 .io500-runs/
 io500.*.btr
