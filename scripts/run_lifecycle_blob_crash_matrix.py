@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Produce replayable Phase D process-crash/refinement evidence."""
+"""Produce replayable Blob-lifecycle process-crash/refinement evidence."""
 
 from __future__ import annotations
 
@@ -225,13 +225,13 @@ def main() -> int:
     )
     (output / "commands.txt").write_text("\n".join(commands) + "\n", encoding="utf-8")
     (output / "claim-boundary.txt").write_text(
-        "PHASE_D_SOFTWARE_FILE_BACKED_BLOB_ONLY\n"
+        "SOFTWARE_FILE_BACKED_BLOB_LIFECYCLE_ONLY\n"
         "No client mmap, physical CXL/DAX, G3 persistence, cross-server transaction, "
         "mapping revocation, multi-client checker, POSIX cutover, IO500, or performance claim.\n",
         encoding="utf-8",
     )
     result = {
-        "schema_version": "badfs.lifecycle.phase-d-result.v1",
+        "schema_version": "badfs.lifecycle.blob-crash-matrix-result.v1",
         "verdict": "accepted",
         "source_head": source,
         "source_identity": source_identity,

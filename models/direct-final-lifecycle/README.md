@@ -1,6 +1,6 @@
 # Direct-Final Lifecycle Model
 
-This is the Phase C bounded model for the proposed LegoFS direct-final path.
+This is the bounded model for the proposed LegoFS direct-final path.
 It uses P `2.3.2`, matching the version locked by the local 3FS
 `specs/DataStorage` model, but contains no 3FS source and does not modify the
 3FS checkout.
@@ -22,8 +22,8 @@ Install an official .NET 8 SDK, then run:
 
 ```sh
 DOTNET_BIN=/path/to/dotnet \
-PHASE_C_OUTPUT_ROOT=/path/to/result-bundle \
-./run-phase-c.sh
+LIFECYCLE_MODEL_OUTPUT_ROOT=/path/to/result-bundle \
+./run-bounded-model.sh
 ```
 
 The runner restores the locked local P tool, compiles the model, explores 100
@@ -35,7 +35,7 @@ The reducer only removes trace noise and reconstructs the violating extent's
 contiguous state chain. P's monitor and replay schedule remain the correctness
 and reproducibility authorities.
 
-## Phase D Production Refinement
+## Production Blob Lifecycle Refinement
 
 `badfs-common/src/lifecycle.rs` implements the same state vocabulary over a
 server-owned file-backed `BlockBackend`. The opt-in tarpc surface moves payloads
@@ -45,7 +45,7 @@ additionally require `BADFS_LIFECYCLE_FAILPOINTS=1` and are intended only for
 the dedicated harness.
 
 The canonical production contract is `lifecycle-contract.json`. Run
-`scripts/run_lifecycle_phase_d.py` with the built
+`scripts/run_lifecycle_blob_crash_matrix.py` with the built
 `badfs-lifecycle-harness` binary to execute the named crash/restart matrix,
 check every JSONL trace, reject the `publish_before_persist` mutant, render the
 three offline HTML views, and seal the result files with SHA-256 hashes. This
