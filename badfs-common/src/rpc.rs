@@ -4,8 +4,9 @@ use crate::fabric::{
     CxlBufferRef, FabricBlockHandle, FabricEndpoint, FabricPathStats, FabricSession,
 };
 use crate::lifecycle::{
-    LifecycleAudit, LifecycleDirectGrant, LifecycleFailpointSpec, LifecycleLease,
-    LifecycleOperationResult, LifecycleReadResult, LifecycleReserveRequest, LogicalRange,
+    LifecycleAudit, LifecycleDirectGrant, LifecycleFailpointSpec, LifecycleFileInfo,
+    LifecycleLease, LifecycleOperationResult, LifecycleReadResult, LifecycleReserveRequest,
+    LogicalRange,
 };
 use crate::locks::{LockKind, LockScope};
 use crate::metadata::metadata::Metadata;
@@ -160,6 +161,7 @@ pub trait BadfsService {
 
     /* ----- Crash-recoverable candidate lifecycle ----- */
     async fn lifecycle_ensure_file(file_id: u64, name: String) -> RPCResult<()>;
+    async fn lifecycle_file_info(file_id: u64) -> RPCResult<LifecycleFileInfo>;
     async fn lifecycle_reserve(
         request: LifecycleReserveRequest,
     ) -> RPCResult<LifecycleOperationResult>;

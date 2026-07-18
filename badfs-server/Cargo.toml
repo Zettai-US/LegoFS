@@ -25,3 +25,7 @@ path="src/main.rs"
 [[bin]]
 name="badfs-lifecycle-harness"
 path="src/bin/badfs-lifecycle-harness.rs"
+
+[[bin]]
+name="badfs-lifecycle-multiclient"
+path="src/bin/badfs-lifecycle-multiclient.rs"
