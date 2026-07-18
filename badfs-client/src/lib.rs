@@ -513,6 +513,7 @@ impl BadfsClient {
             let host = match &op {
                 TxnOp::UnlinkAll { path } => distributor.locate_data(path),
                 TxnOp::Rename { from, .. } => distributor.locate_data(from),
+                TxnOp::RenameWithFlags { from, .. } => distributor.locate_data(from),
             };
             let cred = cred.clone();
             rt.spawn(async move {
@@ -530,7 +531,11 @@ impl BadfsClient {
                             .is_ok()
                     }
                     TxnOp::Rename { from, to } => clients[host]
-                        .rename(cx, cred.clone(), from.clone(), to.clone())
+                        .rename(cx, cred.clone(), from.clone(), to.clone(), 0)
+                        .await
+                        .is_ok(),
+                    TxnOp::RenameWithFlags { from, to, flags } => clients[host]
+                        .rename(cx, cred.clone(), from.clone(), to.clone(), flags)
                         .await
                         .is_ok(),
                 };
@@ -657,6 +662,22 @@ impl BadfsClient {
         }
     }
 
+    fn resolve_symlink_target(link_path: &str, target: &str) -> String {
+        if target.starts_with('/') {
+            return Self::normalize_inner_path(target);
+        }
+        let parent = link_path
+            .rfind('/')
+            .map(|index| if index == 0 { "/" } else { &link_path[..index] })
+            .unwrap_or("/");
+        let combined = if parent == "/" {
+            format!("/{target}")
+        } else {
+            format!("{parent}/{target}")
+        };
+        Self::normalize_inner_path(&combined)
+    }
+
     fn is_syscall(num: c_long, syscall: Option<c_long>) -> bool {
         syscall.map(|syscall| syscall == num).unwrap_or(false)
     }
@@ -758,6 +779,26 @@ impl BadfsClient {
 
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
     fn legacy_sys_readlink() -> Option<c_long> {
+        None
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    fn legacy_sys_link() -> Option<c_long> {
+        Some(libc::SYS_link as c_long)
+    }
+
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    fn legacy_sys_link() -> Option<c_long> {
+        None
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    fn legacy_sys_symlink() -> Option<c_long> {
+        Some(libc::SYS_symlink as c_long)
+    }
+
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    fn legacy_sys_symlink() -> Option<c_long> {
         None
     }
 
@@ -938,6 +979,42 @@ impl BadfsClient {
         {
             return self.getdents64(a0 as _, a1 as _, a2 as _);
         }
+        if Self::is_syscall(num, Self::legacy_sys_link()) {
+            return self
+                .link(
+                    self.convert_cstr_to_path(a0 as _)?,
+                    self.convert_cstr_to_path(a1 as _)?,
+                )
+                .await;
+        }
+        if num == libc::SYS_linkat as c_long {
+            if a4 != 0 {
+                return Err(Error::NotSupported);
+            }
+            let existing = self.convert_cstr_to_path_at(a0 as _, a1 as _)?;
+            let new_path = self.convert_cstr_to_path_at(a2 as _, a3 as _)?;
+            return self.link(&existing, &new_path).await;
+        }
+        if Self::is_syscall(num, Self::legacy_sys_symlink()) {
+            let target = unsafe {
+                CStr::from_ptr(a0 as *const c_char)
+                    .to_str()
+                    .map_err(|_| ForwardToKernel)?
+                    .to_owned()
+            };
+            let path = self.convert_cstr_to_path(a1 as _)?.to_owned();
+            return self.symlink(&target, &path).await;
+        }
+        if num == libc::SYS_symlinkat as c_long {
+            let target = unsafe {
+                CStr::from_ptr(a0 as *const c_char)
+                    .to_str()
+                    .map_err(|_| ForwardToKernel)?
+                    .to_owned()
+            };
+            let path = self.convert_cstr_to_path_at(a1 as _, a2 as _)?;
+            return self.symlink(&target, &path).await;
+        }
         if Self::is_syscall(num, Self::legacy_sys_readlink()) {
             return self
                 .readlinkat(self.convert_cstr_to_path(a0 as _)?, a1 as _, a2 as _)
@@ -952,18 +1029,19 @@ impl BadfsClient {
                 .rename(
                     self.convert_cstr_to_path(a0 as _)?,
                     self.convert_cstr_to_path(a1 as _)?,
+                    0,
                 )
                 .await;
         }
         if Self::is_syscall(num, Self::sys_renameat()) {
             let from = self.convert_cstr_to_path_at(a0 as _, a1 as _)?;
             let to = self.convert_cstr_to_path_at(a2 as _, a3 as _)?;
-            return self.rename(&from, &to).await;
+            return self.rename(&from, &to, 0).await;
         }
         if num == libc::SYS_renameat2 as c_long {
             let from = self.convert_cstr_to_path_at(a0 as _, a1 as _)?;
             let to = self.convert_cstr_to_path_at(a2 as _, a3 as _)?;
-            return self.rename(&from, &to).await;
+            return self.rename(&from, &to, a4 as u32).await;
         }
         if Self::is_syscall(num, Self::legacy_sys_truncate()) {
             return self
@@ -1158,21 +1236,85 @@ impl BadfsClient {
         }
     }
 
-    async fn rename(&self, from: &str, to: &str) -> Result<c_long> {
+    async fn rename(&self, from: &str, to: &str, flags: u32) -> Result<c_long> {
         let host = self.distributor.locate_data(from);
+        if host != self.distributor.locate_data(to) {
+            return Err(Error::Errno(libc::EXDEV));
+        }
         let txn_id = self.txnlog.as_ref().and_then(|log| {
-            log.begin(TxnOp::Rename {
-                from: from.into(),
-                to: to.into(),
-            })
-            .ok()
+            let op = if flags == 0 {
+                TxnOp::Rename {
+                    from: from.into(),
+                    to: to.into(),
+                }
+            } else {
+                TxnOp::RenameWithFlags {
+                    from: from.into(),
+                    to: to.into(),
+                    flags,
+                }
+            };
+            log.begin(op).ok()
         });
         self.clients[host]
-            .rename(self.context(), self.cred(), from.into(), to.into())
+            .rename(self.context(), self.cred(), from.into(), to.into(), flags)
             .await
             .unwrap()?;
+        for (index, client) in self.clients.iter().enumerate() {
+            if index == host {
+                continue;
+            }
+            client
+                .rename_file_layout(self.context(), from.into(), to.into(), flags)
+                .await
+                .map_err(|_| Error::Io)??;
+        }
         if let (Some(log), Some(id)) = (&self.txnlog, txn_id) {
             let _ = log.commit(id);
+        }
+        Ok(0)
+    }
+
+    async fn link(&self, existing: &str, new_path: &str) -> Result<c_long> {
+        let host = self.distributor.locate_data(existing);
+        if host != self.distributor.locate_data(new_path) {
+            return Err(Error::Errno(libc::EXDEV));
+        }
+        self.clients[host]
+            .link(
+                self.context(),
+                self.cred(),
+                existing.into(),
+                new_path.into(),
+            )
+            .await
+            .map_err(|_| Error::Io)??;
+        for (index, client) in self.clients.iter().enumerate() {
+            if index == host {
+                continue;
+            }
+            client
+                .link_file_layout(self.context(), existing.into(), new_path.into())
+                .await
+                .map_err(|_| Error::Io)??;
+        }
+        Ok(0)
+    }
+
+    async fn symlink(&self, target: &str, path: &str) -> Result<c_long> {
+        let host = self.distributor.locate_data(path);
+        self.clients[host]
+            .symlink(self.context(), self.cred(), target.into(), path.into())
+            .await
+            .map_err(|_| Error::Io)??;
+        for (index, client) in self.clients.iter().enumerate() {
+            if index == host {
+                continue;
+            }
+            client
+                .ensure_file_layout(self.context(), path.into())
+                .await
+                .map_err(|_| Error::Io)??;
         }
         Ok(0)
     }
@@ -1185,7 +1327,16 @@ impl BadfsClient {
         self.clients[host]
             .truncate(self.context(), self.cred(), path.into(), new_size as usize)
             .await
-            .unwrap()?;
+            .map_err(|_| Error::Io)??;
+        for (index, client) in self.clients.iter().enumerate() {
+            if index == host {
+                continue;
+            }
+            client
+                .truncate_file_layout(self.context(), path.into(), new_size as usize)
+                .await
+                .map_err(|_| Error::Io)??;
+        }
         Ok(0)
     }
 
@@ -1357,11 +1508,38 @@ impl BadfsClient {
     }
 
     async fn open_at(&self, path: &str, flags: c_int, mode: mode_t) -> Result<c_long> {
-        let client = &self.clients[self.distributor.locate_data(path)];
-        let result: Option<Metadata> = client
-            .read_metadata(self.context(), path.to_owned())
-            .await
-            .unwrap();
+        let mut path = path.to_owned();
+        let mut symlink_count = 0usize;
+        let result: Option<Metadata> = loop {
+            let client = &self.clients[self.distributor.locate_data(&path)];
+            let metadata = client
+                .read_metadata(self.context(), path.clone())
+                .await
+                .map_err(|_| Error::Io)?;
+            match metadata {
+                Some(metadata) if metadata.get_file_type() == FileType::Symlink => {
+                    symlink_count += 1;
+                    if symlink_count > 40 {
+                        return Err(Error::Errno(libc::ELOOP));
+                    }
+                    if flags & libc::O_CREAT != 0 && flags & libc::O_EXCL != 0 {
+                        return Err(Error::Exists);
+                    }
+                    if flags & libc::O_NOFOLLOW != 0 {
+                        return Err(Error::Errno(libc::ELOOP));
+                    }
+                    let target = client
+                        .readlink(self.context(), path.clone())
+                        .await
+                        .map_err(|_| Error::Io)??;
+                    path = Self::resolve_symlink_target(&path, &target);
+                    if path.len() > libc::PATH_MAX as usize {
+                        return Err(Error::Errno(libc::ENAMETOOLONG));
+                    }
+                }
+                other => break other,
+            }
+        };
         let time = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .expect("failed to get time")
@@ -1372,15 +1550,15 @@ impl BadfsClient {
                 if flags & libc::O_CREAT == 0 {
                     return Err(Error::NotFound);
                 }
-                let _ = self.mknod(path, mode | libc::S_IFREG).await;
+                self.mknod(&path, mode | libc::S_IFREG).await?;
                 let fd = self
                     .fd_table
-                    .add(SomethingOpen::OpenFile(OpenFile::new(path, flags)));
+                    .add(SomethingOpen::OpenFile(OpenFile::new(&path, flags)));
                 if self.track_open_set {
                     let cred = self.cred();
                     let owner = self.owner;
                     let _ = futures::future::join_all(self.clients.iter().map(|c| {
-                        c.open_path(self.context(), cred.clone(), owner, fd, path.to_owned())
+                        c.open_path(self.context(), cred.clone(), owner, fd, path.clone())
                     }))
                     .await;
                 }
@@ -1391,16 +1569,17 @@ impl BadfsClient {
                     FileType::Regular => {
                         if flags & libc::O_TRUNC != 0 && (flags & libc::O_ACCMODE) != libc::O_RDONLY
                         {
-                            self.truncate(path, 0).await?;
+                            self.truncate(&path, 0).await?;
                         }
-                        SomethingOpen::OpenFile(OpenFile::new(path, flags))
+                        SomethingOpen::OpenFile(OpenFile::new(&path, flags))
                     }
                     FileType::Directory => {
-                        let results =
-                            futures::future::join_all(self.clients.iter().map(|client| {
-                                client.read_dirents(self.context(), path.to_owned())
-                            }))
-                            .await;
+                        let results = futures::future::join_all(
+                            self.clients
+                                .iter()
+                                .map(|client| client.read_dirents(self.context(), path.clone())),
+                        )
+                        .await;
                         let mut dirents = DirEntries::new();
                         let mut seen = HashSet::new();
                         for result in results {
@@ -1408,8 +1587,9 @@ impl BadfsClient {
                             let tmp: Vec<u8> = blob.into();
                             dirents.extend_from_encoded_unique(tmp, &mut seen);
                         }
-                        SomethingOpen::OpenDir(OpenDir::new(path, flags, dirents))
+                        SomethingOpen::OpenDir(OpenDir::new(&path, flags, dirents))
                     }
+                    FileType::Symlink => unreachable!("symlinks are resolved before open"),
                 };
                 let fd = self.fd_table.add(open);
                 if self.track_open_set {
@@ -1418,7 +1598,7 @@ impl BadfsClient {
                     let cred = self.cred();
                     let owner = self.owner;
                     let _ = futures::future::join_all(self.clients.iter().map(|c| {
-                        c.open_path(self.context(), cred.clone(), owner, fd, path.to_owned())
+                        c.open_path(self.context(), cred.clone(), owner, fd, path.clone())
                     }))
                     .await;
                 }
@@ -1470,6 +1650,15 @@ impl BadfsClient {
                         Err(e)
                     }
                 })?;
+        }
+        let layout_results = futures::future::join_all(
+            self.clients
+                .iter()
+                .map(|client| client.ensure_file_layout(self.context(), path.into())),
+        )
+        .await;
+        for result in layout_results {
+            result.map_err(|_| Error::Io)??;
         }
         Ok(())
     }
@@ -1604,16 +1793,21 @@ impl BadfsClient {
             Ok(written_len as i64)
         })
     }
-    async fn readlinkat(&self, path: &str, _buf: *mut u8, _bufsize: usize) -> Result<c_long> {
+    async fn readlinkat(&self, path: &str, buf: *mut u8, bufsize: usize) -> Result<c_long> {
+        if buf.is_null() || bufsize == 0 {
+            return Err(Error::Invalid);
+        }
         let client = &self.clients[self.distributor.locate_data(path)];
-        let _metadata = client
-            .read_metadata(self.context(), path.to_owned())
+        let target = client
+            .readlink(self.context(), path.to_owned())
             .await
-            .map_err(|_| Error::Io)?
-            .ok_or(Error::NotFound)?;
-        // BadFS does not store symlink targets; report EINVAL like a regular
-        // file would, matching readlink(2) on non-symlinks.
-        Err(Error::Errno(libc::EINVAL))
+            .map_err(|_| Error::Io)??;
+        let bytes = target.as_bytes();
+        let copied = bytes.len().min(bufsize);
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, copied);
+        }
+        Ok(copied as c_long)
     }
 
     async fn read_by_fd(&self, fd: c_long, buf: *mut u8, count: usize) -> Result<c_long> {
@@ -2429,16 +2623,21 @@ impl BadfsClient {
             .txnlog
             .as_ref()
             .and_then(|log| log.begin(TxnOp::UnlinkAll { path: path.into() }).ok());
-        let _ = futures::join!(
-            futures::future::join_all(self.clients.iter().map(|client| {
-                client.remove_file_block(self.context(), cred.clone(), path.into())
-            })),
-            self.clients[self.distributor.locate_data(path)].remove_metadata(
-                self.context(),
-                cred.clone(),
-                path.into()
-            )
-        );
+        let host = self.distributor.locate_data(path);
+        self.clients[host]
+            .remove_metadata(self.context(), cred.clone(), path.into())
+            .await
+            .map_err(|_| Error::Io)??;
+        let results = futures::future::join_all(self.clients.iter().enumerate().filter_map(
+            |(index, client)| {
+                (index != host)
+                    .then(|| client.remove_file_block(self.context(), cred.clone(), path.into()))
+            },
+        ))
+        .await;
+        for result in results {
+            result.map_err(|_| Error::Io)??;
+        }
         if let (Some(log), Some(id)) = (&self.txnlog, txn_id) {
             let _ = log.commit(id);
         }
@@ -2545,6 +2744,286 @@ fn ambiguous_staged_action(phase: StagedRpcPhase) -> AmbiguousStagedAction {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    async fn syscall_contract_client(
+        persistence_faults: Option<Arc<badfs_common::persistence::PersistenceFaults>>,
+    ) -> (BadfsClient, tokio::task::JoinHandle<()>, std::path::PathBuf) {
+        use badfs_server::{BackendKind, BadfsServer, ServerConfig};
+        use tarpc::server::Channel;
+
+        let nonce = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let data_dir = std::env::temp_dir().join(format!(
+            "badfs-client-posix-contract-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let config = ServerConfig {
+            backend_kind: BackendKind::Memory,
+            data_dir: Some(data_dir.clone()),
+            cxl_device: None,
+            cxl_pool_size: 0,
+            cxl_window_size_blocks: 1,
+            cxl_max_windows: 8,
+            fabric_region_id: None,
+            fabric_region_size: 0,
+            fabric_device: None,
+            fabric_slot_size: 4096,
+            staged_io: false,
+            batched_io: false,
+            trusted_direct_final: false,
+            snapshot_after: usize::MAX,
+            wal_enabled: true,
+        };
+        let server = match persistence_faults {
+            Some(faults) => BadfsServer::new_with_persistence_faults_for_test(&config, faults),
+            None => BadfsServer::new(&config),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
+            tarpc::server::BaseChannel::with_defaults(transport)
+                .execute(server.serve())
+                .await;
+        });
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
+        let rpc = BadfsServiceClient::new(tarpc::client::Config::default(), transport).spawn();
+        let client = BadfsClient {
+            clients: vec![rpc],
+            fabric_sessions: Vec::new(),
+            fabric_mappings: vec![None],
+            fabric_staging_mappings: vec![None],
+            fabric_counters: FabricPathCounters::default(),
+            base_path: "/contract".to_owned(),
+            fd_table: HashmapFDTable::new(),
+            distributor: Box::new(SimpleHashDistributor::new(1)),
+            cred: Cred::root(),
+            owner: make_owner_id(),
+            txnlog: None,
+            fsync_on_close: false,
+            track_open_set: false,
+        };
+        (client, server_task, data_dir)
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn create_contract_file(client: &BadfsClient, path: &std::ffi::CString) {
+        let fd = client
+            .syscall(
+                libc::SYS_openat as c_long,
+                libc::AT_FDCWD as c_long,
+                path.as_ptr() as c_long,
+                (libc::O_CREAT | libc::O_RDWR) as c_long,
+                0o644,
+                0,
+                0,
+            )
+            .await
+            .unwrap();
+        client
+            .syscall(libc::SYS_close as c_long, fd, 0, 0, 0, 0, 0)
+            .await
+            .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn contract_stat(client: &BadfsClient, path: &std::ffi::CString) -> libc::stat {
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        client
+            .syscall(
+                libc::SYS_newfstatat as c_long,
+                libc::AT_FDCWD as c_long,
+                path.as_ptr() as c_long,
+                (&mut stat as *mut libc::stat) as c_long,
+                libc::AT_SYMLINK_NOFOLLOW as c_long,
+                0,
+                0,
+            )
+            .await
+            .unwrap();
+        stat
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn link_symlink_and_renameat2_syscalls_propagate_rpc_contracts() {
+        use std::ffi::CString;
+
+        let (client, server_task, data_dir) = syscall_contract_client(None).await;
+        let first = CString::new("/contract/first").unwrap();
+        let alias = CString::new("/contract/alias").unwrap();
+        create_contract_file(&client, &first).await;
+        client
+            .syscall(
+                libc::SYS_linkat as c_long,
+                libc::AT_FDCWD as c_long,
+                first.as_ptr() as c_long,
+                libc::AT_FDCWD as c_long,
+                alias.as_ptr() as c_long,
+                0,
+                0,
+            )
+            .await
+            .unwrap();
+        let first_stat = contract_stat(&client, &first).await;
+        let alias_stat = contract_stat(&client, &alias).await;
+        assert_eq!(first_stat.st_ino, alias_stat.st_ino);
+        assert_eq!(first_stat.st_nlink, 2);
+        assert_eq!(alias_stat.st_nlink, 2);
+
+        let target = CString::new("../first/./payload").unwrap();
+        let symlink = CString::new("/contract/symlink").unwrap();
+        client
+            .syscall(
+                libc::SYS_symlinkat as c_long,
+                target.as_ptr() as c_long,
+                libc::AT_FDCWD as c_long,
+                symlink.as_ptr() as c_long,
+                0,
+                0,
+                0,
+            )
+            .await
+            .unwrap();
+        let mut readlink = [0u8; 64];
+        let length = client
+            .syscall(
+                libc::SYS_readlinkat as c_long,
+                libc::AT_FDCWD as c_long,
+                symlink.as_ptr() as c_long,
+                readlink.as_mut_ptr() as c_long,
+                readlink.len() as c_long,
+                0,
+                0,
+            )
+            .await
+            .unwrap() as usize;
+        assert_eq!(&readlink[..length], target.as_bytes());
+        let symlink_stat = contract_stat(&client, &symlink).await;
+        assert_eq!(symlink_stat.st_mode & libc::S_IFMT, libc::S_IFLNK);
+
+        let left = CString::new("/contract/left").unwrap();
+        let right = CString::new("/contract/right").unwrap();
+        create_contract_file(&client, &left).await;
+        create_contract_file(&client, &right).await;
+        let left_ino = contract_stat(&client, &left).await.st_ino;
+        let right_ino = contract_stat(&client, &right).await.st_ino;
+
+        let no_replace = client
+            .syscall(
+                libc::SYS_renameat2 as c_long,
+                libc::AT_FDCWD as c_long,
+                left.as_ptr() as c_long,
+                libc::AT_FDCWD as c_long,
+                right.as_ptr() as c_long,
+                1,
+                0,
+            )
+            .await;
+        assert!(matches!(no_replace, Err(Error::Exists)));
+        assert_eq!(contract_stat(&client, &left).await.st_ino, left_ino);
+        assert_eq!(contract_stat(&client, &right).await.st_ino, right_ino);
+
+        client
+            .syscall(
+                libc::SYS_renameat2 as c_long,
+                libc::AT_FDCWD as c_long,
+                left.as_ptr() as c_long,
+                libc::AT_FDCWD as c_long,
+                right.as_ptr() as c_long,
+                2,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(contract_stat(&client, &left).await.st_ino, right_ino);
+        assert_eq!(contract_stat(&client, &right).await.st_ino, left_ino);
+
+        let whiteout = client
+            .syscall(
+                libc::SYS_renameat2 as c_long,
+                libc::AT_FDCWD as c_long,
+                left.as_ptr() as c_long,
+                libc::AT_FDCWD as c_long,
+                right.as_ptr() as c_long,
+                4,
+                0,
+            )
+            .await;
+        assert!(matches!(whiteout, Err(Error::NotSupported)));
+        let unknown = client
+            .syscall(
+                libc::SYS_renameat2 as c_long,
+                libc::AT_FDCWD as c_long,
+                left.as_ptr() as c_long,
+                libc::AT_FDCWD as c_long,
+                right.as_ptr() as c_long,
+                0x8000,
+                0,
+            )
+            .await;
+        assert!(matches!(unknown, Err(Error::Invalid)));
+
+        drop(client);
+        server_task.abort();
+        let _ = server_task.await;
+        std::fs::remove_dir_all(data_dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn wal_append_and_fsync_eio_reach_syscall_without_publishing_name() {
+        use badfs_common::persistence::{PersistenceFaultPoint, PersistenceFaults};
+        use std::ffi::CString;
+
+        for point in [
+            PersistenceFaultPoint::WalAppend,
+            PersistenceFaultPoint::WalFsync,
+        ] {
+            let faults = Arc::new(PersistenceFaults::default());
+            let (client, server_task, data_dir) =
+                syscall_contract_client(Some(faults.clone())).await;
+            faults.fail_next(point);
+            let path = CString::new(format!("/contract/must-not-exist-{point:?}")).unwrap();
+            let result = client
+                .syscall(
+                    libc::SYS_openat as c_long,
+                    libc::AT_FDCWD as c_long,
+                    path.as_ptr() as c_long,
+                    (libc::O_CREAT | libc::O_RDWR) as c_long,
+                    0o644,
+                    0,
+                    0,
+                )
+                .await;
+            assert!(matches!(result, Err(Error::Io)));
+
+            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+            let lookup = client
+                .syscall(
+                    libc::SYS_newfstatat as c_long,
+                    libc::AT_FDCWD as c_long,
+                    path.as_ptr() as c_long,
+                    (&mut stat as *mut libc::stat) as c_long,
+                    libc::AT_SYMLINK_NOFOLLOW as c_long,
+                    0,
+                    0,
+                )
+                .await;
+            assert!(matches!(lookup, Err(Error::NotFound)));
+
+            drop(client);
+            server_task.abort();
+            let _ = server_task.await;
+            std::fs::remove_dir_all(data_dir).unwrap();
+        }
+    }
 
     async fn read(client: &BadfsClient, filename: &str, length: usize, offset: usize) {
         let mut vec: Vec<u8> = Vec::with_capacity(length);

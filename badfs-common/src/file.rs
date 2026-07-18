@@ -7,6 +7,7 @@ use std::collections::HashSet;
 pub enum FileType {
     Regular = libc::DT_REG,
     Directory = libc::DT_DIR,
+    Symlink = libc::DT_LNK,
 }
 
 pub enum SomethingOpen {

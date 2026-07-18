@@ -7,7 +7,7 @@
 
 use std::cell::UnsafeCell;
 use std::collections::HashMap;
-use std::convert::TryInto;
+use std::convert::{TryFrom, TryInto};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
@@ -128,6 +128,17 @@ pub trait BlockBackend: Send + Sync {
         0
     }
 
+    /// Durable window identities currently owned by this backend. Persistent
+    /// layout recovery uses this to reclaim backend-only orphan allocations.
+    fn live_window_ids(&self) -> Vec<u64> {
+        Vec::new()
+    }
+
+    /// Reopen backend-local state for an already durable window mapping.
+    fn recover_window(&self, _window_id: u64) -> Result<(), Error> {
+        Ok(())
+    }
+
     /// Ensure a window exists with at least `block_count` blocks.
     fn ensure_window(&self, window_id: u64, block_count: usize);
     /// Maximum blocks a single backend window can hold. Unbounded backends use
@@ -173,6 +184,10 @@ pub trait BlockBackend: Send + Sync {
         Ok(())
     }
     fn release(&self, window_id: u64);
+    fn release_checked(&self, window_id: u64) -> Result<(), Error> {
+        self.release(window_id);
+        Ok(())
+    }
     /// Force durability (msync, fsync, or no-op).
     fn flush(&self, window_id: u64);
     /// Byte offset of this block within the fabric device, when applicable.
@@ -210,6 +225,10 @@ impl InMemoryBackend {
 }
 
 impl BlockBackend for InMemoryBackend {
+    fn live_window_ids(&self) -> Vec<u64> {
+        self.windows.iter().map(|entry| *entry.key()).collect()
+    }
+
     fn ensure_window(&self, window_id: u64, block_count: usize) {
         let entry = self
             .windows
@@ -336,6 +355,8 @@ struct MmapWindow {
     block_used_len: Vec<usize>,
 }
 
+const MMAP_WINDOW_META_MAGIC: [u8; 8] = *b"BDFSMMP1";
+
 unsafe impl Send for MmapWindow {}
 unsafe impl Sync for MmapWindow {}
 
@@ -357,6 +378,70 @@ impl MmapFileBackend {
         self.root.join(format!("window-{}.dat", window_id))
     }
 
+    fn window_meta_path(&self, window_id: u64) -> PathBuf {
+        self.root.join(format!("window-{}.meta", window_id))
+    }
+
+    fn read_window_lengths(&self, window_id: u64) -> std::io::Result<Option<Vec<usize>>> {
+        let path = self.window_meta_path(window_id);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let bytes = std::fs::read(path)?;
+        if bytes.len() < 12 || bytes[..8] != MMAP_WINDOW_META_MAGIC {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid mmap window metadata",
+            ));
+        }
+        let count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        let expected = 12usize
+            .checked_add(count.checked_mul(4).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "mmap metadata overflow")
+            })?)
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "mmap metadata overflow")
+            })?;
+        if bytes.len() != expected {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "truncated mmap window metadata",
+            ));
+        }
+        let mut lengths = Vec::with_capacity(count);
+        for encoded in bytes[12..].chunks_exact(4) {
+            let length = u32::from_le_bytes(encoded.try_into().unwrap()) as usize;
+            if length > BLOCK_SIZE {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "mmap block used length exceeds block size",
+                ));
+            }
+            lengths.push(length);
+        }
+        Ok(Some(lengths))
+    }
+
+    fn persist_window_lengths(&self, window_id: u64, window: &MmapWindow) -> std::io::Result<()> {
+        let count = u32::try_from(window.block_used_len.len()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "too many mmap blocks")
+        })?;
+        let mut bytes = Vec::with_capacity(12 + window.block_used_len.len() * 4);
+        bytes.extend_from_slice(&MMAP_WINDOW_META_MAGIC);
+        bytes.extend_from_slice(&count.to_le_bytes());
+        for length in &window.block_used_len {
+            let length = u32::try_from(*length).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "mmap block length overflow",
+                )
+            })?;
+            bytes.extend_from_slice(&length.to_le_bytes());
+        }
+        fsync_file(&window.file)?;
+        atomic_write(self.window_meta_path(window_id), &bytes)
+    }
+
     fn open_or_create(&self, window_id: u64, blocks: usize) -> std::io::Result<MmapWindow> {
         let path = self.window_path(window_id);
         let file = OpenOptions::new()
@@ -366,8 +451,27 @@ impl MmapFileBackend {
             .open(&path)?;
         let want_len = (blocks.max(1) * BLOCK_SIZE) as u64;
         let existing = file.metadata()?.len();
+        if existing % BLOCK_SIZE as u64 != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "mmap window file is not block aligned",
+            ));
+        }
         if existing < want_len {
             file.set_len(want_len)?;
+        }
+        let allocated_block_count = (existing as usize) / BLOCK_SIZE;
+        let block_slots = blocks.max(allocated_block_count);
+        let persisted_lengths = self.read_window_lengths(window_id)?;
+        if persisted_lengths
+            .as_ref()
+            .map(|lengths| lengths.len() > block_slots)
+            .unwrap_or(false)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "mmap metadata references blocks beyond data file",
+            ));
         }
         let map_len = std::cmp::max(want_len, existing) as usize;
         let ptr = unsafe {
@@ -383,16 +487,22 @@ impl MmapFileBackend {
         if ptr == libc::MAP_FAILED {
             return Err(std::io::Error::last_os_error());
         }
-        let used_block_count = (existing as usize) / BLOCK_SIZE;
-        let mut block_used_len = vec![0usize; blocks.max(used_block_count)];
-        for i in 0..used_block_count.min(block_used_len.len()) {
-            block_used_len[i] = BLOCK_SIZE;
+        let mut block_used_len = vec![0usize; block_slots];
+        if let Some(persisted) = persisted_lengths {
+            block_used_len[..persisted.len()].copy_from_slice(&persisted);
+        } else {
+            // Explicit compatibility for pre-sidecar windows: their exact EOF
+            // was never recorded, so retain the old conservative full-block
+            // interpretation rather than silently discarding existing bytes.
+            for length in block_used_len.iter_mut().take(allocated_block_count) {
+                *length = BLOCK_SIZE;
+            }
         }
         Ok(MmapWindow {
             file,
             map_ptr: ptr as *mut u8,
             map_len,
-            used_block_count: used_block_count.max(blocks),
+            used_block_count: allocated_block_count.max(blocks),
             block_used_len,
         })
     }
@@ -405,6 +515,41 @@ impl BlockBackend for MmapFileBackend {
 
     fn device_size(&self) -> u64 {
         0
+    }
+
+    fn live_window_ids(&self) -> Vec<u64> {
+        let mut ids: Vec<u64> = self.windows.iter().map(|entry| *entry.key()).collect();
+        if let Ok(entries) = std::fs::read_dir(&self.root) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if let Some(id) = name
+                    .strip_prefix("window-")
+                    .and_then(|name| {
+                        name.strip_suffix(".dat")
+                            .or_else(|| name.strip_suffix(".meta"))
+                    })
+                    .and_then(|id| id.parse::<u64>().ok())
+                {
+                    ids.push(id);
+                }
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    fn recover_window(&self, window_id: u64) -> Result<(), Error> {
+        if self.windows.contains_key(&window_id) {
+            return Ok(());
+        }
+        if !self.window_path(window_id).exists() {
+            return Err(Error::Io);
+        }
+        let window = self.open_or_create(window_id, 0).map_err(|_| Error::Io)?;
+        self.windows.insert(window_id, Mutex::new(window));
+        Ok(())
     }
 
     fn ensure_window(&self, window_id: u64, block_count: usize) {
@@ -470,6 +615,34 @@ impl BlockBackend for MmapFileBackend {
         if window.block_used_len[block_index] < used {
             window.block_used_len[block_index] = used;
         }
+        if let Err(error) = self.persist_window_lengths(window_id, &window) {
+            log::error!("failed to persist mmap window metadata: {}", error);
+        }
+    }
+
+    fn reserve_block(
+        &self,
+        window_id: u64,
+        block_index: usize,
+        write_offset: usize,
+        write_length: usize,
+    ) -> Result<(), Error> {
+        let write_end = write_offset
+            .checked_add(write_length)
+            .ok_or(Error::Invalid)?;
+        if window_id == 0 || write_end > BLOCK_SIZE {
+            return Err(Error::Invalid);
+        }
+        let block_count = block_index.checked_add(1).ok_or(Error::Invalid)?;
+        self.ensure_window(window_id, block_count);
+        let window = self.windows.get(&window_id).ok_or(Error::Io)?;
+        let mut window = window.lock().map_err(|_| Error::Io)?;
+        if window.block_used_len.len() <= block_index {
+            window.block_used_len.resize(block_index + 1, 0);
+        }
+        window.block_used_len[block_index] = window.block_used_len[block_index].max(write_end);
+        self.persist_window_lengths(window_id, &window)
+            .map_err(|_| Error::Io)
     }
 
     fn read(&self, window_id: u64, block_index: usize, offset: usize, length: usize) -> Vec<u8> {
@@ -513,18 +686,27 @@ impl BlockBackend for MmapFileBackend {
             window.block_used_len.resize(block_index + 1, 0);
         }
         window.block_used_len[block_index] = new_used;
+        if let Err(error) = self.persist_window_lengths(window_id, &window) {
+            log::error!(
+                "failed to persist mmap window metadata after write: {}",
+                error
+            );
+        }
         length
     }
 
     fn truncate(&self, window_id: u64, new_size: usize) {
+        let _ = self.resize_window(window_id, new_size);
+    }
+
+    fn resize_window(&self, window_id: u64, new_size: usize) -> Result<(), Error> {
         if new_size == 0 {
-            self.release(window_id);
-            return;
+            return self.release_checked(window_id);
         }
         let want_blocks = block_count_for(new_size);
         self.ensure_window(window_id, want_blocks);
-        let window = self.windows.get(&window_id).unwrap();
-        let mut window = window.lock().unwrap();
+        let window = self.windows.get(&window_id).ok_or(Error::Io)?;
+        let mut window = window.lock().map_err(|_| Error::Io)?;
         window.used_block_count = want_blocks;
         window.block_used_len.resize(want_blocks, 0);
         let full_blocks = new_size / BLOCK_SIZE;
@@ -538,23 +720,48 @@ impl BlockBackend for MmapFileBackend {
                 0
             };
         }
+        self.persist_window_lengths(window_id, &window)
+            .map_err(|_| Error::Io)
     }
 
     fn release(&self, window_id: u64) {
+        let _ = self.release_checked(window_id);
+    }
+
+    fn release_checked(&self, window_id: u64) -> Result<(), Error> {
         if let Some((_, w)) = self.windows.remove(&window_id) {
-            let w = w.into_inner().unwrap();
+            let w = w.into_inner().map_err(|_| Error::Io)?;
             unsafe {
                 libc::munmap(w.map_ptr as *mut libc::c_void, w.map_len);
             }
-            let _ = std::fs::remove_file(self.window_path(window_id));
         }
+        // Recovery may discover an orphan by scanning the directory before it
+        // has been opened into `windows`. Reclamation must remove that durable
+        // file too, not only an in-memory mapping.
+        for path in [
+            self.window_path(window_id),
+            self.window_meta_path(window_id),
+        ] {
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(Error::Io),
+            }
+        }
+        let directory = File::open(&self.root).map_err(|_| Error::Io)?;
+        fsync_file(&directory).map_err(|_| Error::Io)
     }
 
     fn flush(&self, window_id: u64) {
         if let Some(w) = self.windows.get(&window_id) {
             let w = w.lock().unwrap();
-            unsafe {
-                libc::msync(w.map_ptr as *mut libc::c_void, w.map_len, libc::MS_SYNC);
+            let sync_result =
+                unsafe { libc::msync(w.map_ptr as *mut libc::c_void, w.map_len, libc::MS_SYNC) };
+            if sync_result != 0 {
+                log::error!("failed to msync mmap window {}", window_id);
+            }
+            if let Err(error) = self.persist_window_lengths(window_id, &w) {
+                log::error!("failed to flush mmap window metadata: {}", error);
             }
         }
     }
@@ -1131,6 +1338,15 @@ impl CxlDaxBackend {
         self.write_descriptor(window_id, &extent);
         Self::upsert_extent(&mut state, window_id, extent);
         self.persist_usage_counters(&state);
+        unsafe {
+            self.msync_range(
+                self.descriptor_offset(extent.descriptor_slot),
+                CXL_EXTENT_DESCRIPTOR_BYTES,
+            )
+            .map_err(|_| Error::Io)?;
+            self.msync_range(0, CXL_SUPERBLOCK_BYTES)
+                .map_err(|_| Error::Io)?;
+        }
         Ok(())
     }
 
@@ -1204,6 +1420,15 @@ impl CxlDaxBackend {
         self.write_descriptor(window_id, &extent);
         Self::upsert_extent(&mut state, window_id, extent);
         self.persist_usage_counters(&state);
+        unsafe {
+            self.msync_range(
+                self.descriptor_offset(extent.descriptor_slot),
+                CXL_EXTENT_DESCRIPTOR_BYTES,
+            )
+            .map_err(|_| Error::Io)?;
+            self.msync_range(0, CXL_SUPERBLOCK_BYTES)
+                .map_err(|_| Error::Io)?;
+        }
         Ok(())
     }
 
@@ -1230,6 +1455,15 @@ impl CxlDaxBackend {
             state.windows.remove(&window_id);
         }
         self.persist_usage_counters(&state);
+        unsafe {
+            self.msync_range(
+                self.descriptor_offset(extent.descriptor_slot),
+                CXL_EXTENT_DESCRIPTOR_BYTES,
+            )
+            .map_err(|_| Error::Io)?;
+            self.msync_range(0, CXL_SUPERBLOCK_BYTES)
+                .map_err(|_| Error::Io)?;
+        }
         Ok(())
     }
 
@@ -1254,9 +1488,9 @@ impl CxlDaxBackend {
         }
     }
 
-    unsafe fn msync_range(&self, offset: usize, len: usize) {
+    unsafe fn msync_range(&self, offset: usize, len: usize) -> std::io::Result<()> {
         if len == 0 || offset >= self.map_len {
-            return;
+            return Ok(());
         }
         let page = libc::sysconf(libc::_SC_PAGESIZE).max(1) as usize;
         let start = offset / page * page;
@@ -1264,12 +1498,16 @@ impl CxlDaxBackend {
         let end = (end + page - 1) / page * page;
         let end = end.min(self.map_len);
         if end > start {
-            libc::msync(
+            let rc = libc::msync(
                 self.map_ptr.add(start) as *mut libc::c_void,
                 end - start,
                 libc::MS_SYNC,
             );
+            if rc != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
         }
+        Ok(())
     }
 }
 
@@ -1305,6 +1543,13 @@ impl BlockBackend for CxlDaxBackend {
 
     fn allocated_bytes(&self) -> u64 {
         self.space_usage().allocated_bytes
+    }
+
+    fn live_window_ids(&self) -> Vec<u64> {
+        let state = self.state.lock().unwrap();
+        let mut ids: Vec<u64> = state.windows.keys().copied().collect();
+        ids.sort_unstable();
+        ids
     }
 
     fn ensure_window(&self, window_id: u64, block_count: usize) {
@@ -1410,17 +1655,34 @@ impl BlockBackend for CxlDaxBackend {
     }
 
     fn release(&self, window_id: u64) {
+        let _ = self.release_checked(window_id);
+    }
+
+    fn release_checked(&self, window_id: u64) -> Result<(), Error> {
         let mut state = self.state.lock().unwrap();
         if let Some(blocks) = state.windows.remove(&window_id) {
-            for extent in blocks {
-                let _ = state
+            for extent in &blocks {
+                state
                     .allocator
-                    .release(extent.start_page, extent.page_count);
+                    .release(extent.start_page, extent.page_count)
+                    .map_err(|_| Error::Io)?;
                 self.clear_descriptor(extent.descriptor_slot);
                 state.free_descriptor_slots.push(extent.descriptor_slot);
             }
             self.persist_usage_counters(&state);
+            unsafe {
+                for extent in &blocks {
+                    self.msync_range(
+                        self.descriptor_offset(extent.descriptor_slot),
+                        CXL_EXTENT_DESCRIPTOR_BYTES,
+                    )
+                    .map_err(|_| Error::Io)?;
+                }
+                self.msync_range(0, CXL_SUPERBLOCK_BYTES)
+                    .map_err(|_| Error::Io)?;
+            }
         }
+        Ok(())
     }
 
     fn flush(&self, window_id: u64) {
@@ -1430,15 +1692,15 @@ impl BlockBackend for CxlDaxBackend {
         };
         for extent in extents {
             unsafe {
-                self.msync_range(
+                let _ = self.msync_range(
                     self.descriptor_offset(extent.descriptor_slot),
                     CXL_EXTENT_DESCRIPTOR_BYTES,
                 );
-                self.msync_range(self.data_page_offset(extent.start_page), extent.used_len);
+                let _ = self.msync_range(self.data_page_offset(extent.start_page), extent.used_len);
             }
         }
         unsafe {
-            self.msync_range(0, CXL_SUPERBLOCK_BYTES);
+            let _ = self.msync_range(0, CXL_SUPERBLOCK_BYTES);
         }
     }
 
@@ -2025,6 +2287,8 @@ mod tests {
             b.ensure_window(42, 1);
             let got = b.read(42, 0, 0, 10);
             assert_eq!(&got, b"persistent");
+            assert_eq!(b.block_len(42, 0), 10);
+            assert_eq!(b.read(42, 0, 0, BLOCK_SIZE).len(), 10);
         }
     }
 
@@ -2413,19 +2677,101 @@ pub fn fsync_file(file: &File) -> std::io::Result<()> {
     }
 }
 
-/// Atomic write to a file then fsync, used for snapshots.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum AtomicWriteFailPoint {
+    BeforeTempFsync,
+    BeforeRename,
+    BeforeParentFsync,
+}
+
+/// Atomic write to a file, fsync the new contents, rename it into place, and
+/// fsync the containing directory so the name replacement itself is durable.
 pub fn atomic_write<P: AsRef<Path>>(path: P, bytes: &[u8]) -> std::io::Result<()> {
+    atomic_write_with_failpoint(path, bytes, None)
+}
+
+pub fn atomic_write_with_failpoint<P: AsRef<Path>>(
+    path: P,
+    bytes: &[u8],
+    failpoint: Option<AtomicWriteFailPoint>,
+) -> std::io::Result<()> {
     let path = path.as_ref();
-    let tmp = path.with_extension("tmp");
-    {
-        let mut f = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp)?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "atomic path has no file name",
+        )
+    })?;
+    static TEMP_SEQUENCE: AtomicU32 = AtomicU32::new(0);
+    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(
+        ".{}.tmp-{}-{}",
+        file_name.to_string_lossy(),
+        std::process::id(),
+        sequence
+    ));
+    let result = (|| {
+        let mut f = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
         f.write_all(bytes)?;
+        if failpoint == Some(AtomicWriteFailPoint::BeforeTempFsync) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "injected failure before temp fsync",
+            ));
+        }
         fsync_file(&f)?;
+        drop(f);
+        if failpoint == Some(AtomicWriteFailPoint::BeforeRename) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "injected failure before rename",
+            ));
+        }
+        std::fs::rename(&tmp, path)?;
+        if failpoint == Some(AtomicWriteFailPoint::BeforeParentFsync) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "injected failure before parent fsync",
+            ));
+        }
+        let directory = File::open(parent)?;
+        fsync_file(&directory)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    result
+}
+
+#[cfg(test)]
+mod atomic_write_contract_tests {
+    use super::*;
+
+    #[test]
+    fn atomic_replace_fsyncs_parent_directory() {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!(
+            "badfs-atomic-write-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.bin");
+        atomic_write(&path, b"old").unwrap();
+
+        let error = atomic_write_with_failpoint(
+            &path,
+            b"new",
+            Some(AtomicWriteFailPoint::BeforeParentFsync),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Other);
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        atomic_write(&path, b"durable").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"durable");
+    }
 }
