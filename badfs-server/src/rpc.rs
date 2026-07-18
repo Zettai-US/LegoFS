@@ -10,6 +10,10 @@ use badfs_common::fabric::{
     FABRIC_PROTOCOL_VERSION, FABRIC_STAGING_ALIGNMENT,
 };
 use badfs_common::fabric_mapping::{FabricStagingServer, FabricTransferError};
+use badfs_common::lifecycle::{
+    LifecycleAudit, LifecycleFailpointSpec, LifecycleLease, LifecycleOperationResult,
+    LifecycleReadResult, LifecycleReserveRequest, LifecycleStore, LogicalRange,
+};
 use badfs_common::locks::{LockError, LockKind, LockManager, LockScope};
 use badfs_common::metadata::metadata_storage::{DashMapMetadataStorage, MetadataStorage};
 use badfs_common::metadata::metadata_wrapper::RWLockMetadataWrapper;
@@ -47,6 +51,10 @@ pub struct ServerConfig {
     pub staged_io: bool,
     pub batched_io: bool,
     pub trusted_direct_final: bool,
+    pub lifecycle_blob: bool,
+    pub lifecycle_failpoints: bool,
+    pub lifecycle_trace_path: Option<PathBuf>,
+    pub lifecycle_run_id: String,
     pub snapshot_after: usize,
     pub wal_enabled: bool,
 }
@@ -99,6 +107,13 @@ impl ServerConfig {
         let staged_io = env_bool("BADFS_FABRIC_STAGED_IO", false);
         let batched_io = staged_io && env_bool("BADFS_FABRIC_BATCHED_IO", false);
         let trusted_direct_final = env_bool("BADFS_TRUSTED_DIRECT_FINAL", false);
+        let lifecycle_blob = env_bool("BADFS_LIFECYCLE_BLOB", false);
+        let lifecycle_failpoints = env_bool("BADFS_LIFECYCLE_FAILPOINTS", false);
+        let lifecycle_trace_path = std::env::var("BADFS_LIFECYCLE_TRACE")
+            .ok()
+            .map(PathBuf::from);
+        let lifecycle_run_id = std::env::var("BADFS_LIFECYCLE_RUN_ID")
+            .unwrap_or_else(|_| "badfs-lifecycle".to_owned());
         let snapshot_after = std::env::var("BADFS_SNAPSHOT_EVERY")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -118,6 +133,10 @@ impl ServerConfig {
             staged_io,
             batched_io,
             trusted_direct_final,
+            lifecycle_blob,
+            lifecycle_failpoints,
+            lifecycle_trace_path,
+            lifecycle_run_id,
             snapshot_after,
             wal_enabled,
         }
@@ -215,6 +234,7 @@ fn paths_refer_to_same_object(first: &str, second: &str) -> bool {
 fn disable_staged_session(session: &mut FabricSession) {
     session.capabilities = session.capabilities
         & (FabricCapabilities::RPC_BLOB
+            | FabricCapabilities::LIFECYCLE_BLOB
             | FabricCapabilities::SHARED_REGION
             | FabricCapabilities::TRUSTED_DIRECT_FINAL);
     session.client_partition = None;
@@ -248,6 +268,7 @@ fn next_server_epoch() -> u64 {
 struct BadfsServerInner {
     metadata_storage: DashMapMetadataStorage<RWLockMetadataWrapper>,
     data_storage: DashMapDataStorage,
+    lifecycle_store: Option<Arc<LifecycleStore>>,
     backend: Arc<dyn BlockBackend>,
     op_counter: AtomicUsize,
     snapshot_after: usize,
@@ -274,6 +295,7 @@ struct ServerStagingSession {
 struct ConnectionRegistration {
     owner: u64,
     staged_session_id: Option<u64>,
+    lifecycle_blob: bool,
 }
 
 #[derive(Debug)]
@@ -294,12 +316,16 @@ impl ServerConnectionState {
                 .capabilities
                 .contains(FabricCapabilities::STAGED_IO)
                 .then_some(session.session_id),
+            lifecycle_blob: session
+                .capabilities
+                .contains(FabricCapabilities::LIFECYCLE_BLOB),
         };
         match registration.as_mut() {
             Some(current) if current.owner == next.owner => {
                 if current.staged_session_id.is_none() {
                     current.staged_session_id = next.staged_session_id;
                 }
+                current.lifecycle_blob |= next.lifecycle_blob;
             }
             Some(_) => {}
             None => *registration = Some(next),
@@ -392,6 +418,33 @@ impl BadfsServerInner {
             }
             None => DashMapDataStorage::with_backend(backend.clone()),
         };
+        let lifecycle_store = if cfg.lifecycle_blob {
+            data_dir.as_ref().map(|dir| {
+                let lifecycle_backend = Arc::new(
+                    MmapFileBackend::new(dir.join("lifecycle-blocks"))
+                        .expect("lifecycle mmap backend init"),
+                );
+                let trace_path = cfg
+                    .lifecycle_trace_path
+                    .clone()
+                    .unwrap_or_else(|| dir.join("lifecycle-trace.jsonl"));
+                Arc::new(
+                    LifecycleStore::open(
+                        lifecycle_backend,
+                        dir.join("lifecycle-state.bin"),
+                        trace_path,
+                        cfg.lifecycle_run_id.clone(),
+                        cfg.lifecycle_failpoints,
+                    )
+                    .expect("recover lifecycle Blob state"),
+                )
+            })
+        } else {
+            None
+        };
+        if cfg.lifecycle_blob && lifecycle_store.is_none() {
+            warn!("badfs: lifecycle Blob disabled because BADFS_DATA_DIR is unset");
+        }
 
         // Recover persisted state.
         if let Some(dir) = &data_dir {
@@ -489,6 +542,9 @@ impl BadfsServerInner {
         }
         let has_shared_region = cfg.fabric_region_id.is_some() && region_size > 0;
         let mut fabric_capabilities = FabricCapabilities::RPC_BLOB;
+        if lifecycle_store.is_some() {
+            fabric_capabilities = fabric_capabilities | FabricCapabilities::LIFECYCLE_BLOB;
+        }
         if has_shared_region {
             fabric_capabilities = fabric_capabilities | FabricCapabilities::SHARED_REGION;
         }
@@ -531,6 +587,7 @@ impl BadfsServerInner {
         Self {
             metadata_storage,
             data_storage,
+            lifecycle_store,
             backend,
             op_counter: AtomicUsize::new(0),
             snapshot_after: cfg.snapshot_after,
@@ -626,6 +683,11 @@ impl BadfsServerInner {
 
     fn release_owner_resources(&self, owner: u64) {
         self.locks.release_owner(owner);
+        if let Some(lifecycle) = &self.lifecycle_store {
+            if let Err(error) = lifecycle.owner_died(owner) {
+                log::error!("lifecycle owner cleanup failed for {}: {}", owner, error);
+            }
+        }
         for path in self.opens.release_owner(owner) {
             if let Err(error) = self.data_storage.remove(&path) {
                 log::error!("deferred data removal failed for {}: {}", path, error);
@@ -665,6 +727,10 @@ impl BadfsServerInner {
             .map(|session| session.transport.stats())
             .unwrap_or_default();
         base.merged(staged)
+    }
+
+    fn lifecycle(&self) -> Result<&Arc<LifecycleStore>, Error> {
+        self.lifecycle_store.as_ref().ok_or(Error::NotSupported)
     }
 
     fn reserve_staged_write(&self, session_id: u64, length: u32) -> Result<CxlBufferRef, Error> {
@@ -982,6 +1048,23 @@ impl BadfsServer {
         self.data
             .disconnect_staging_session(session_id, registration.owner);
         Ok(())
+    }
+
+    fn lifecycle_connection_owner(&self) -> Result<u64, Error> {
+        self.connection
+            .as_ref()
+            .and_then(|connection| connection.registration())
+            .filter(|registration| registration.lifecycle_blob)
+            .map(|registration| registration.owner)
+            .ok_or(Error::Invalid)
+    }
+
+    fn require_lifecycle_owner(&self, claimed_owner: u64) -> Result<u64, Error> {
+        let registered_owner = self.lifecycle_connection_owner()?;
+        if claimed_owner != registered_owner {
+            return Err(Error::Invalid);
+        }
+        Ok(registered_owner)
     }
 
     pub fn log_stats(&self) {
@@ -1798,6 +1881,134 @@ impl BadfsService for BadfsServer {
         self.data.data_storage.truncate(&path, new_size)
     }
 
+    async fn lifecycle_ensure_file(self, _: Context, file_id: u64, name: String) -> RPCResult<()> {
+        self.lifecycle_connection_owner()?;
+        self.data.lifecycle()?.ensure_file(file_id, name)
+    }
+
+    async fn lifecycle_reserve(
+        self,
+        _: Context,
+        request: LifecycleReserveRequest,
+    ) -> RPCResult<LifecycleOperationResult> {
+        self.require_lifecycle_owner(request.owner)?;
+        self.data.lifecycle()?.reserve(request)
+    }
+
+    async fn lifecycle_prepare(
+        self,
+        _: Context,
+        lease: LifecycleLease,
+        failpoint: Option<LifecycleFailpointSpec>,
+    ) -> RPCResult<LifecycleOperationResult> {
+        self.require_lifecycle_owner(lease.owner)?;
+        self.data.lifecycle()?.prepare(lease, failpoint)
+    }
+
+    async fn lifecycle_store_blob(
+        self,
+        _: Context,
+        lease: LifecycleLease,
+        dirty_offset: u32,
+        data: Blob,
+        failpoint: Option<LifecycleFailpointSpec>,
+    ) -> RPCResult<LifecycleOperationResult> {
+        self.require_lifecycle_owner(lease.owner)?;
+        self.data
+            .lifecycle()?
+            .store_blob(lease, dirty_offset, &data.data, failpoint)
+    }
+
+    async fn lifecycle_persist(
+        self,
+        _: Context,
+        lease: LifecycleLease,
+        failpoint: Option<LifecycleFailpointSpec>,
+    ) -> RPCResult<LifecycleOperationResult> {
+        self.require_lifecycle_owner(lease.owner)?;
+        self.data.lifecycle()?.persist(lease, failpoint)
+    }
+
+    async fn lifecycle_commit(
+        self,
+        _: Context,
+        lease: LifecycleLease,
+        checksum: u64,
+        failpoint: Option<LifecycleFailpointSpec>,
+    ) -> RPCResult<LifecycleOperationResult> {
+        self.require_lifecycle_owner(lease.owner)?;
+        self.data.lifecycle()?.commit(lease, checksum, failpoint)
+    }
+
+    async fn lifecycle_publish(
+        self,
+        _: Context,
+        lease: LifecycleLease,
+        failpoint: Option<LifecycleFailpointSpec>,
+    ) -> RPCResult<LifecycleOperationResult> {
+        self.require_lifecycle_owner(lease.owner)?;
+        self.data.lifecycle()?.publish(lease, failpoint)
+    }
+
+    async fn lifecycle_status(self, _: Context, op_id: u64) -> RPCResult<LifecycleOperationResult> {
+        let owner = self.lifecycle_connection_owner()?;
+        let result = self.data.lifecycle()?.status(op_id)?;
+        if result.owner != owner {
+            return Err(Error::Invalid);
+        }
+        Ok(result)
+    }
+
+    async fn lifecycle_read(
+        self,
+        _: Context,
+        file_id: u64,
+        range: LogicalRange,
+    ) -> RPCResult<LifecycleReadResult> {
+        self.lifecycle_connection_owner()?;
+        self.data.lifecycle()?.read(file_id, range)
+    }
+
+    async fn lifecycle_rename(self, _: Context, file_id: u64, new_name: String) -> RPCResult<()> {
+        self.lifecycle_connection_owner()?;
+        self.data.lifecycle()?.rename_file(file_id, new_name)
+    }
+
+    async fn lifecycle_truncate(
+        self,
+        _: Context,
+        file_id: u64,
+        range: LogicalRange,
+    ) -> RPCResult<()> {
+        self.lifecycle_connection_owner()?;
+        self.data.lifecycle()?.truncate_range(file_id, range)
+    }
+
+    async fn lifecycle_unlink(self, _: Context, file_id: u64) -> RPCResult<()> {
+        self.lifecycle_connection_owner()?;
+        self.data.lifecycle()?.unlink_file(file_id)
+    }
+
+    async fn lifecycle_fence(
+        self,
+        _: Context,
+        extent_id: u64,
+        failpoint: Option<LifecycleFailpointSpec>,
+    ) -> RPCResult<()> {
+        self.lifecycle_connection_owner()?;
+        self.data.lifecycle()?.fence(extent_id, failpoint)
+    }
+
+    async fn lifecycle_reclaim(self, _: Context, extent_id: u64) -> RPCResult<()> {
+        self.lifecycle_connection_owner()?;
+        self.data.lifecycle()?.reclaim(extent_id)
+    }
+
+    async fn lifecycle_audit(self, _: Context) -> RPCResult<LifecycleAudit> {
+        self.lifecycle_connection_owner()?;
+        self.data.lifecycle()?.audit()
+    }
+
     async fn read_dirents(self, _: Context, father_path: String) -> Blob {
         trace!("read_dirents");
         Blob::new(self.data.metadata_storage.read_dirents(&father_path))
@@ -1921,6 +2132,7 @@ mod tests {
     use super::*;
     use badfs_common::fabric::{fabric_checksum, CxlBufferRef};
     use badfs_common::fabric_mapping::{FabricMapAccess, FabricRegionMapping};
+    use badfs_common::lifecycle::LifecycleOperationStatus;
     use std::fs::OpenOptions;
     use std::path::Path;
     use tarpc::server::Channel;
@@ -1949,6 +2161,10 @@ mod tests {
             staged_io: true,
             batched_io: true,
             trusted_direct_final: false,
+            lifecycle_blob: false,
+            lifecycle_failpoints: false,
+            lifecycle_trace_path: None,
+            lifecycle_run_id: "test".to_owned(),
             snapshot_after: usize::MAX,
             wal_enabled: false,
         }
@@ -1967,6 +2183,16 @@ mod tests {
         }
     }
 
+    fn lifecycle_endpoint(owner: u64) -> FabricEndpoint {
+        FabricEndpoint {
+            protocol_version: FABRIC_PROTOCOL_VERSION,
+            owner,
+            kind: FabricKind::Cxl,
+            supported_region_ids: Vec::new(),
+            capabilities: FabricCapabilities::RPC_BLOB | FabricCapabilities::LIFECYCLE_BLOB,
+        }
+    }
+
     fn persistent_config(path: &Path) -> ServerConfig {
         ServerConfig {
             backend_kind: BackendKind::Memory,
@@ -1982,9 +2208,171 @@ mod tests {
             staged_io: false,
             batched_io: false,
             trusted_direct_final: false,
+            lifecycle_blob: false,
+            lifecycle_failpoints: false,
+            lifecycle_trace_path: None,
+            lifecycle_run_id: "test".to_owned(),
             snapshot_after: usize::MAX,
             wal_enabled: true,
         }
+    }
+
+    fn lifecycle_config(path: &Path) -> ServerConfig {
+        let mut config = persistent_config(path);
+        config.lifecycle_blob = true;
+        config.lifecycle_run_id = "rpc-contract".to_owned();
+        config.lifecycle_trace_path = Some(path.join("rpc-lifecycle-trace.jsonl"));
+        config
+    }
+
+    #[tokio::test]
+    async fn lifecycle_blob_rpc_exposes_durable_operation_status_without_mmap() {
+        let path = test_file();
+        std::fs::create_dir_all(&path).unwrap();
+        let server = BadfsServer::new(&lifecycle_config(&path));
+        let observer = server.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
+            tarpc::server::BaseChannel::with_defaults(transport)
+                .execute(server.for_connection().serve())
+                .await;
+        });
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
+        let client = BadfsServiceClient::new(tarpc::client::Config::default(), transport).spawn();
+        let session = client
+            .connect_fabric(Context::current(), lifecycle_endpoint(77))
+            .await
+            .unwrap();
+        assert!(session
+            .capabilities
+            .contains(FabricCapabilities::LIFECYCLE_BLOB));
+        let range = LogicalRange::new(0, 4).unwrap();
+        client
+            .lifecycle_ensure_file(Context::current(), 1, "/rpc-file".to_owned())
+            .await
+            .unwrap()
+            .unwrap();
+        let request = LifecycleReserveRequest {
+            op_id: 101,
+            owner: session.client_owner,
+            file_id: 1,
+            range,
+            expected_layout_epoch: 1,
+            failpoint: None,
+        };
+        let mut forged = request.clone();
+        forged.op_id = 100;
+        forged.owner = session.client_owner.saturating_add(1);
+        assert!(matches!(
+            client
+                .lifecycle_reserve(Context::current(), forged)
+                .await
+                .unwrap(),
+            Err(Error::Invalid)
+        ));
+        let reserved = client
+            .lifecycle_reserve(Context::current(), request)
+            .await
+            .unwrap()
+            .unwrap();
+        let lease = reserved.lease().unwrap();
+        client
+            .lifecycle_prepare(Context::current(), lease, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let stored = client
+            .lifecycle_store_blob(
+                Context::current(),
+                lease,
+                0,
+                Blob::new(b"rpc!".to_vec()),
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        client
+            .lifecycle_persist(Context::current(), lease, None)
+            .await
+            .unwrap()
+            .unwrap();
+        client
+            .lifecycle_commit(Context::current(), lease, stored.checksum, None)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Drop the transport after commit, as if the commit response were
+        // lost. Connection cleanup must release the writable lease without
+        // destroying the durable operation result.
+        drop(client);
+        tokio::time::timeout(std::time::Duration::from_secs(2), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            observer
+                .data
+                .lifecycle()
+                .unwrap()
+                .status(101)
+                .unwrap()
+                .status,
+            LifecycleOperationStatus::Pending
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let recovery_server = observer.clone();
+        let recovery_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
+            tarpc::server::BaseChannel::with_defaults(transport)
+                .execute(recovery_server.for_connection().serve())
+                .await;
+        });
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
+        let client = BadfsServiceClient::new(tarpc::client::Config::default(), transport).spawn();
+        let recovery_session = client
+            .connect_fabric(Context::current(), lifecycle_endpoint(77))
+            .await
+            .unwrap();
+        assert_eq!(recovery_session.client_owner, session.client_owner);
+        let replayed = client
+            .lifecycle_status(Context::current(), 101)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(replayed.status, LifecycleOperationStatus::Pending);
+        assert_eq!(replayed.extent_generation, lease.extent_generation);
+        let published = client
+            .lifecycle_publish(Context::current(), lease, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(published.status, LifecycleOperationStatus::Success);
+        assert_eq!(
+            client
+                .lifecycle_read(Context::current(), 1, range)
+                .await
+                .unwrap()
+                .unwrap()
+                .data,
+            b"rpc!"
+        );
+        drop(client);
+        tokio::time::timeout(std::time::Duration::from_secs(2), recovery_task)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(observer);
+        let _ = std::fs::remove_dir_all(path);
     }
 
     #[tokio::test]

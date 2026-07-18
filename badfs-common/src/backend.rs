@@ -190,6 +190,20 @@ pub trait BlockBackend: Send + Sync {
     }
     /// Force durability (msync, fsync, or no-op).
     fn flush(&self, window_id: u64);
+    /// Persist a bounded range and return any failure to the lifecycle caller.
+    /// Backends without a stronger range primitive retain their existing
+    /// whole-window flush behavior. Phase D's accepted file-backed route uses
+    /// the explicit Mmap implementation below.
+    fn persist_range(
+        &self,
+        window_id: u64,
+        _block_index: usize,
+        _offset: usize,
+        _length: usize,
+    ) -> Result<(), Error> {
+        self.flush(window_id);
+        Ok(())
+    }
     /// Byte offset of this block within the fabric device, when applicable.
     fn device_offset(&self, window_id: u64, block_index: usize) -> u64;
 
@@ -764,6 +778,40 @@ impl BlockBackend for MmapFileBackend {
                 log::error!("failed to flush mmap window metadata: {}", error);
             }
         }
+    }
+
+    fn persist_range(
+        &self,
+        window_id: u64,
+        block_index: usize,
+        offset: usize,
+        length: usize,
+    ) -> Result<(), Error> {
+        let end = offset.checked_add(length).ok_or(Error::Invalid)?;
+        if end > BLOCK_SIZE {
+            return Err(Error::Invalid);
+        }
+        let window = self.windows.get(&window_id).ok_or(Error::Io)?;
+        let window = window.lock().map_err(|_| Error::Io)?;
+        if block_index >= window.used_block_count
+            || end > window.block_used_len.get(block_index).copied().unwrap_or(0)
+        {
+            return Err(Error::Invalid);
+        }
+        // msync requires page-aligned addresses. Persisting the entire bounded
+        // window is conservative and keeps the Phase D guarantee explicit.
+        let rc = unsafe {
+            libc::msync(
+                window.map_ptr as *mut libc::c_void,
+                window.map_len,
+                libc::MS_SYNC,
+            )
+        };
+        if rc != 0 {
+            return Err(Error::Io);
+        }
+        self.persist_window_lengths(window_id, &window)
+            .map_err(|_| Error::Io)
     }
 
     fn device_offset(&self, _window_id: u64, _block_index: usize) -> u64 {

@@ -3,6 +3,10 @@ use crate::error::Error;
 use crate::fabric::{
     CxlBufferRef, FabricBlockHandle, FabricEndpoint, FabricPathStats, FabricSession,
 };
+use crate::lifecycle::{
+    LifecycleAudit, LifecycleFailpointSpec, LifecycleLease, LifecycleOperationResult,
+    LifecycleReadResult, LifecycleReserveRequest, LogicalRange,
+};
 use crate::locks::{LockKind, LockScope};
 use crate::metadata::metadata::Metadata;
 use serde::{Deserialize, Serialize};
@@ -153,6 +157,46 @@ pub trait BadfsService {
     async fn link_file_layout(existing: String, new_path: String) -> RPCResult<()>;
     async fn rename_file_layout(from: String, to: String, flags: u32) -> RPCResult<()>;
     async fn truncate_file_layout(path: String, new_size: usize) -> RPCResult<()>;
+
+    /* ----- Phase D no-mmap lifecycle Blob path ----- */
+    async fn lifecycle_ensure_file(file_id: u64, name: String) -> RPCResult<()>;
+    async fn lifecycle_reserve(
+        request: LifecycleReserveRequest,
+    ) -> RPCResult<LifecycleOperationResult>;
+    async fn lifecycle_prepare(
+        lease: LifecycleLease,
+        failpoint: Option<LifecycleFailpointSpec>,
+    ) -> RPCResult<LifecycleOperationResult>;
+    async fn lifecycle_store_blob(
+        lease: LifecycleLease,
+        dirty_offset: u32,
+        data: Blob,
+        failpoint: Option<LifecycleFailpointSpec>,
+    ) -> RPCResult<LifecycleOperationResult>;
+    async fn lifecycle_persist(
+        lease: LifecycleLease,
+        failpoint: Option<LifecycleFailpointSpec>,
+    ) -> RPCResult<LifecycleOperationResult>;
+    async fn lifecycle_commit(
+        lease: LifecycleLease,
+        checksum: u64,
+        failpoint: Option<LifecycleFailpointSpec>,
+    ) -> RPCResult<LifecycleOperationResult>;
+    async fn lifecycle_publish(
+        lease: LifecycleLease,
+        failpoint: Option<LifecycleFailpointSpec>,
+    ) -> RPCResult<LifecycleOperationResult>;
+    async fn lifecycle_status(op_id: u64) -> RPCResult<LifecycleOperationResult>;
+    async fn lifecycle_read(file_id: u64, range: LogicalRange) -> RPCResult<LifecycleReadResult>;
+    async fn lifecycle_rename(file_id: u64, new_name: String) -> RPCResult<()>;
+    async fn lifecycle_truncate(file_id: u64, range: LogicalRange) -> RPCResult<()>;
+    async fn lifecycle_unlink(file_id: u64) -> RPCResult<()>;
+    async fn lifecycle_fence(
+        extent_id: u64,
+        failpoint: Option<LifecycleFailpointSpec>,
+    ) -> RPCResult<()>;
+    async fn lifecycle_reclaim(extent_id: u64) -> RPCResult<()>;
+    async fn lifecycle_audit() -> RPCResult<LifecycleAudit>;
     async fn read_dirents(father_path: String) -> Blob;
 
     /* ----- open-set tracking ----- */

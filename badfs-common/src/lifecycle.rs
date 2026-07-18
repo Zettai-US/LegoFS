@@ -1,0 +1,2612 @@
+//! Crash-recoverable no-mmap candidate-extent lifecycle.
+//!
+//! Payloads are copied as Blobs through a server-owned [`BlockBackend`]. This
+//! production predecessor deliberately exposes no client mapping or raw
+//! backend offset.
+
+use crate::backend::{atomic_write, fsync_file, BlockBackend};
+use crate::data::data::BLOCK_SIZE;
+use crate::error::Error;
+use crate::fabric::fabric_checksum;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+const LIFECYCLE_MAGIC: [u8; 8] = *b"BDFSLFC1";
+const LIFECYCLE_VERSION: u16 = 1;
+const PROCESS_EXIT_CODE: i32 = 73;
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq, Ord, PartialOrd)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtentLifecycleState {
+    Free,
+    Reserved,
+    Prepared,
+    Writing,
+    Committed,
+    Published,
+    Retired,
+    Quarantined,
+}
+
+impl ExtentLifecycleState {
+    fn is_candidate(self) -> bool {
+        matches!(
+            self,
+            Self::Reserved | Self::Prepared | Self::Writing | Self::Committed
+        )
+    }
+
+    fn as_trace(self) -> &'static str {
+        match self {
+            Self::Free => "Free",
+            Self::Reserved => "Reserved",
+            Self::Prepared => "Prepared",
+            Self::Writing => "Writing",
+            Self::Committed => "Committed",
+            Self::Published => "Published",
+            Self::Retired => "Retired",
+            Self::Quarantined => "Quarantined",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum LifecycleOperationStatus {
+    Unknown,
+    Pending,
+    Success,
+    Conflict,
+    Eio,
+    Stale,
+    NotFound,
+    Retry,
+}
+
+impl LifecycleOperationStatus {
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Success | Self::Conflict | Self::Eio | Self::Stale | Self::NotFound
+        )
+    }
+
+    fn as_trace(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Pending => "pending",
+            Self::Success => "success",
+            Self::Conflict => "conflict",
+            Self::Eio => "eio",
+            Self::Stale => "stale",
+            Self::NotFound => "not_found",
+            Self::Retry => "retry",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[serde(rename_all = "snake_case")]
+pub enum LifecycleFailpoint {
+    AfterAllocateBeforeReserveRecord,
+    AfterReserve,
+    AfterPrepare,
+    AfterStoreBeforeCommit,
+    PersistEio,
+    AfterPersistBeforeCommit,
+    AfterCommitBeforePublish,
+    AfterPublishBeforeReply,
+    RevokeInFlight,
+}
+
+impl LifecycleFailpoint {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AfterAllocateBeforeReserveRecord => "layout_after_alloc",
+            Self::AfterReserve => "after_reserve",
+            Self::AfterPrepare => "after_prepare",
+            Self::AfterStoreBeforeCommit => "store_before_commit",
+            Self::PersistEio => "persist_eio",
+            Self::AfterPersistBeforeCommit => "persist_before_commit",
+            Self::AfterCommitBeforePublish => "commit_before_publish",
+            Self::AfterPublishBeforeReply => "publish_before_reply",
+            Self::RevokeInFlight => "revoke_in_flight",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum LifecycleFaultAction {
+    Eio,
+    ProcessExit,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
+pub struct LifecycleFailpointSpec {
+    pub point: LifecycleFailpoint,
+    pub action: LifecycleFaultAction,
+    pub seed: u64,
+    pub trigger_at: u32,
+    pub trigger_limit: u32,
+}
+
+impl LifecycleFailpointSpec {
+    pub fn crash(point: LifecycleFailpoint, seed: u64) -> Self {
+        Self {
+            point,
+            action: LifecycleFaultAction::ProcessExit,
+            seed,
+            trigger_at: 1,
+            trigger_limit: 1,
+        }
+    }
+
+    pub fn eio(point: LifecycleFailpoint, seed: u64) -> Self {
+        Self {
+            point,
+            action: LifecycleFaultAction::Eio,
+            seed,
+            trigger_at: 1,
+            trigger_limit: 1,
+        }
+    }
+
+    fn valid(&self) -> bool {
+        self.seed != 0 && self.trigger_at != 0 && self.trigger_limit != 0
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct LogicalRange {
+    pub start: u64,
+    pub length: u32,
+}
+
+impl LogicalRange {
+    pub fn new(start: u64, length: u32) -> Result<Self, Error> {
+        let range = Self { start, length };
+        range.validate()?;
+        Ok(range)
+    }
+
+    fn validate(self) -> Result<(), Error> {
+        if self.length == 0 || self.length as usize > BLOCK_SIZE {
+            return Err(Error::Invalid);
+        }
+        self.start
+            .checked_add(u64::from(self.length))
+            .ok_or(Error::Invalid)?;
+        Ok(())
+    }
+
+    fn overlaps(self, other: Self) -> bool {
+        let self_end = self.start + u64::from(self.length);
+        let other_end = other.start + u64::from(other.length);
+        self.start < other_end && other.start < self_end
+    }
+
+    fn as_trace(self) -> String {
+        format!("{}:{}", self.start, self.length)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
+pub struct LifecycleReserveRequest {
+    pub op_id: u64,
+    pub owner: u64,
+    pub file_id: u64,
+    pub range: LogicalRange,
+    pub expected_layout_epoch: u64,
+    pub failpoint: Option<LifecycleFailpointSpec>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
+pub struct LifecycleLease {
+    pub op_id: u64,
+    pub owner: u64,
+    pub file_id: u64,
+    pub range: LogicalRange,
+    pub extent_id: u64,
+    pub extent_generation: u64,
+    pub lease_epoch: u64,
+    pub prepared_layout_epoch: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
+pub struct LifecycleOperationResult {
+    pub op_id: u64,
+    pub owner: u64,
+    pub file_id: u64,
+    pub range: LogicalRange,
+    pub extent_id: u64,
+    pub extent_generation: u64,
+    pub lease_epoch: u64,
+    pub layout_epoch: u64,
+    pub status: LifecycleOperationStatus,
+    pub checksum: u64,
+    pub error: String,
+}
+
+impl LifecycleOperationResult {
+    pub fn lease(&self) -> Option<LifecycleLease> {
+        (self.extent_id != 0).then_some(LifecycleLease {
+            op_id: self.op_id,
+            owner: self.owner,
+            file_id: self.file_id,
+            range: self.range,
+            extent_id: self.extent_id,
+            extent_generation: self.extent_generation,
+            lease_epoch: self.lease_epoch,
+            prepared_layout_epoch: self.layout_epoch,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
+pub struct LifecycleReadResult {
+    pub file_id: u64,
+    pub range: LogicalRange,
+    pub extent_id: u64,
+    pub extent_generation: u64,
+    pub layout_epoch: u64,
+    pub checksum: u64,
+    #[serde(with = "serde_bytes")]
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
+pub struct LifecycleAudit {
+    pub server_epoch: u64,
+    pub layout_epoch: u64,
+    pub namespace_epoch: u64,
+    pub extent_states: BTreeMap<u64, ExtentLifecycleState>,
+    pub published_ranges: usize,
+    pub pending_operations: usize,
+    pub quarantined_extents: usize,
+    pub reusable_extents: usize,
+    pub backend_live_extents: usize,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct FileRecord {
+    name: String,
+    exists: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct ExtentRecord {
+    state: ExtentLifecycleState,
+    generation: u64,
+    owner: u64,
+    lease_epoch: u64,
+    file_id: u64,
+    range: LogicalRange,
+    op_id: u64,
+    committed: bool,
+    persisted: bool,
+    published: bool,
+    live_lease: bool,
+    fenced: bool,
+    checksum: u64,
+}
+
+impl ExtentRecord {
+    fn free(generation: u64, lease_epoch: u64) -> Self {
+        Self {
+            state: ExtentLifecycleState::Free,
+            generation,
+            owner: 0,
+            lease_epoch,
+            file_id: 0,
+            range: LogicalRange {
+                start: 0,
+                length: 1,
+            },
+            op_id: 0,
+            committed: false,
+            persisted: false,
+            published: false,
+            live_lease: false,
+            fenced: true,
+            checksum: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct LayoutRecord {
+    extent_id: u64,
+    generation: u64,
+    layout_epoch: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+struct FaultCounter {
+    seen: u32,
+    fired: u32,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct LifecycleDurableState {
+    server_epoch: u64,
+    layout_epoch: u64,
+    namespace_epoch: u64,
+    next_extent_id: u64,
+    files: BTreeMap<u64, FileRecord>,
+    extents: BTreeMap<u64, ExtentRecord>,
+    layouts: BTreeMap<(u64, LogicalRange), LayoutRecord>,
+    operations: BTreeMap<u64, LifecycleOperationResult>,
+    reusable: BTreeSet<u64>,
+    fault_counters: BTreeMap<String, FaultCounter>,
+}
+
+impl Default for LifecycleDurableState {
+    fn default() -> Self {
+        Self {
+            server_epoch: 0,
+            layout_epoch: 1,
+            namespace_epoch: 1,
+            next_extent_id: 1,
+            files: BTreeMap::new(),
+            extents: BTreeMap::new(),
+            layouts: BTreeMap::new(),
+            operations: BTreeMap::new(),
+            reusable: BTreeSet::new(),
+            fault_counters: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct LifecycleEnvelope {
+    magic: [u8; 8],
+    version: u16,
+    state: LifecycleDurableState,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LifecycleTraceEvent {
+    pub schema_version: String,
+    pub run_id: String,
+    pub seq: u64,
+    pub monotonic_ns: u64,
+    pub actor: String,
+    pub host: String,
+    pub pid: u32,
+    pub op_id: u64,
+    pub file_id: u64,
+    pub logical_range: String,
+    pub layout_epoch: u64,
+    pub extent_id: u64,
+    pub extent_generation: u64,
+    pub owner: u64,
+    pub lease_id: String,
+    pub lease_epoch: u64,
+    pub state_from: String,
+    pub state_to: String,
+    pub wal_lsn: u64,
+    pub snapshot_lsn: u64,
+    pub fault_point: String,
+    pub fault_seed: u64,
+    pub fault_trigger_limit: u32,
+    pub result: String,
+    pub error: String,
+    pub checksum: String,
+    pub persist_state: String,
+    pub committed: bool,
+    pub published: bool,
+    pub fenced: bool,
+    pub event: String,
+}
+
+struct TraceInner {
+    file: File,
+    next_seq: u64,
+}
+
+struct LifecycleTrace {
+    run_id: String,
+    host: String,
+    inner: Mutex<TraceInner>,
+}
+
+impl LifecycleTrace {
+    fn open(path: &Path, run_id: String) -> std::io::Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut next_seq = 1;
+        if path.exists() {
+            let reader = BufReader::new(File::open(path)?);
+            for line in reader.lines().map_while(Result::ok) {
+                if let Ok(event) = serde_json::from_str::<LifecycleTraceEvent>(&line) {
+                    next_seq = next_seq.max(event.seq.saturating_add(1));
+                }
+            }
+        }
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        Ok(Self {
+            run_id,
+            host: std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".to_owned()),
+            inner: Mutex::new(TraceInner { file, next_seq }),
+        })
+    }
+
+    fn emit(&self, mut event: LifecycleTraceEvent) -> Result<(), Error> {
+        let mut inner = self.inner.lock().map_err(|_| Error::Io)?;
+        event.seq = inner.next_seq;
+        event.monotonic_ns = inner.next_seq;
+        event.run_id = self.run_id.clone();
+        event.host = self.host.clone();
+        inner.next_seq = inner.next_seq.saturating_add(1);
+        serde_json::to_writer(&mut inner.file, &event).map_err(|_| Error::Io)?;
+        inner.file.write_all(b"\n").map_err(|_| Error::Io)?;
+        inner.file.flush().map_err(|_| Error::Io)?;
+        fsync_file(&inner.file).map_err(|_| Error::Io)
+    }
+}
+
+/// Authoritative no-mmap lifecycle store. Phase D deliberately serializes all
+/// state changes; lock splitting is a post-correctness optimization.
+pub struct LifecycleStore {
+    backend: Arc<dyn BlockBackend>,
+    state_path: PathBuf,
+    state: Mutex<LifecycleDurableState>,
+    trace: LifecycleTrace,
+    allow_process_exit: bool,
+    healthy: AtomicBool,
+}
+
+impl LifecycleStore {
+    pub fn open<P: AsRef<Path>, Q: AsRef<Path>>(
+        backend: Arc<dyn BlockBackend>,
+        state_path: P,
+        trace_path: Q,
+        run_id: impl Into<String>,
+        allow_process_exit: bool,
+    ) -> Result<Self, Error> {
+        let state_path = state_path.as_ref().to_path_buf();
+        if let Some(parent) = state_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|_| Error::Io)?;
+        }
+        let trace =
+            LifecycleTrace::open(trace_path.as_ref(), run_id.into()).map_err(|_| Error::Io)?;
+        let mut state = Self::load_state(&state_path)?;
+        let old_epoch = state.server_epoch;
+        state.server_epoch = state.server_epoch.saturating_add(1).max(1);
+
+        let backend_ids: BTreeSet<u64> = backend.live_window_ids().into_iter().collect();
+        let mut recovery_events = Vec::new();
+        let extent_ids: Vec<u64> = state.extents.keys().copied().collect();
+        for extent_id in extent_ids {
+            let present = backend_ids.contains(&extent_id);
+            let old = state.extents.get(&extent_id).cloned().ok_or(Error::Io)?;
+            let mut new = old.clone();
+            let event = match old.state {
+                ExtentLifecycleState::Free => None,
+                ExtentLifecycleState::Reserved
+                | ExtentLifecycleState::Prepared
+                | ExtentLifecycleState::Writing => {
+                    if present {
+                        backend.recover_window(extent_id)?;
+                    }
+                    new.state = ExtentLifecycleState::Quarantined;
+                    new.live_lease = false;
+                    new.published = false;
+                    new.fenced = false;
+                    if let Some(operation) = state.operations.get_mut(&new.op_id) {
+                        operation.status = LifecycleOperationStatus::Eio;
+                        operation.error = "uncertain_after_restart".to_owned();
+                    }
+                    Some("restart_quarantine")
+                }
+                ExtentLifecycleState::Committed if old.persisted => {
+                    if !present {
+                        return Err(Error::Io);
+                    }
+                    backend.recover_window(extent_id)?;
+                    new.live_lease = false;
+                    Some("restart_preserve_committed")
+                }
+                ExtentLifecycleState::Committed => {
+                    if present {
+                        backend.recover_window(extent_id)?;
+                    }
+                    new.state = ExtentLifecycleState::Quarantined;
+                    new.live_lease = false;
+                    new.published = false;
+                    new.fenced = false;
+                    if let Some(operation) = state.operations.get_mut(&new.op_id) {
+                        operation.status = LifecycleOperationStatus::Eio;
+                        operation.error = "unpersisted_after_restart".to_owned();
+                    }
+                    Some("restart_quarantine")
+                }
+                ExtentLifecycleState::Published | ExtentLifecycleState::Retired => {
+                    if !present {
+                        return Err(Error::Io);
+                    }
+                    backend.recover_window(extent_id)?;
+                    None
+                }
+                ExtentLifecycleState::Quarantined => {
+                    if present {
+                        backend.recover_window(extent_id)?;
+                        None
+                    } else if old.fenced {
+                        new = ExtentRecord::free(old.generation, old.lease_epoch);
+                        state.reusable.insert(extent_id);
+                        Some("restart_finish_reclaim")
+                    } else {
+                        None
+                    }
+                }
+            };
+            state.extents.insert(extent_id, new.clone());
+            if let Some(event) = event {
+                recovery_events.push((event, extent_id, old, new));
+            }
+        }
+
+        let state_ids: BTreeSet<u64> = state
+            .extents
+            .iter()
+            .filter_map(|(id, extent)| (extent.state != ExtentLifecycleState::Free).then_some(*id))
+            .collect();
+        for orphan in backend_ids.difference(&state_ids) {
+            backend.release_checked(*orphan)?;
+        }
+        Self::validate_state(&state)?;
+        Self::persist_state_path(&state_path, &state)?;
+
+        let store = Self {
+            backend,
+            state_path,
+            state: Mutex::new(state),
+            trace,
+            allow_process_exit,
+            healthy: AtomicBool::new(true),
+        };
+        for (event, extent_id, old, new) in recovery_events {
+            store.emit_transition(
+                event,
+                &old,
+                &new,
+                extent_id,
+                "server_restart",
+                LifecycleOperationStatus::Retry,
+                "",
+                None,
+            )?;
+        }
+        store.emit_anchor(
+            0,
+            0,
+            LogicalRange {
+                start: 0,
+                length: 1,
+            },
+            "server_restart",
+            "server_restart",
+            LifecycleOperationStatus::Success,
+            &format!("server_epoch:{}->{}", old_epoch, store.server_epoch()),
+            None,
+        )?;
+        Ok(store)
+    }
+
+    fn load_state(path: &Path) -> Result<LifecycleDurableState, Error> {
+        if !path.exists() {
+            return Ok(LifecycleDurableState::default());
+        }
+        let bytes = std::fs::read(path).map_err(|_| Error::Io)?;
+        let envelope: LifecycleEnvelope = bincode::deserialize(&bytes).map_err(|_| Error::Io)?;
+        if envelope.magic != LIFECYCLE_MAGIC || envelope.version != LIFECYCLE_VERSION {
+            return Err(Error::Io);
+        }
+        Ok(envelope.state)
+    }
+
+    fn persist_state_path(path: &Path, state: &LifecycleDurableState) -> Result<(), Error> {
+        let envelope = LifecycleEnvelope {
+            magic: LIFECYCLE_MAGIC,
+            version: LIFECYCLE_VERSION,
+            state: state.clone(),
+        };
+        let bytes = bincode::serialize(&envelope).map_err(|_| Error::Io)?;
+        atomic_write(path, &bytes).map_err(|_| Error::Io)
+    }
+
+    fn lock_state(&self) -> Result<MutexGuard<'_, LifecycleDurableState>, Error> {
+        if !self.healthy.load(Ordering::Acquire) {
+            return Err(Error::Io);
+        }
+        self.state.lock().map_err(|_| Error::Io)
+    }
+
+    fn persist_locked(&self, state: &LifecycleDurableState) -> Result<(), Error> {
+        if !self.healthy.load(Ordering::Acquire) {
+            return Err(Error::Io);
+        }
+        let result = Self::validate_state(state)
+            .and_then(|()| Self::persist_state_path(&self.state_path, state));
+        if result.is_err() {
+            // The in-memory mutation may be newer than the last durable cut.
+            // Refuse every later request in this process and recover from the
+            // atomically replaced state file after restart.
+            self.healthy.store(false, Ordering::Release);
+        }
+        result
+    }
+
+    pub fn server_epoch(&self) -> u64 {
+        self.state
+            .lock()
+            .map(|state| state.server_epoch)
+            .unwrap_or(0)
+    }
+
+    pub fn layout_epoch(&self) -> u64 {
+        self.state
+            .lock()
+            .map(|state| state.layout_epoch)
+            .unwrap_or(0)
+    }
+
+    pub fn ensure_file(&self, file_id: u64, name: impl Into<String>) -> Result<(), Error> {
+        if file_id == 0 {
+            return Err(Error::Invalid);
+        }
+        let mut state = self.lock_state()?;
+        state.files.insert(
+            file_id,
+            FileRecord {
+                name: name.into(),
+                exists: true,
+            },
+        );
+        self.persist_locked(&state)
+    }
+
+    pub fn audit(&self) -> Result<LifecycleAudit, Error> {
+        let state = self.lock_state()?;
+        Ok(LifecycleAudit {
+            server_epoch: state.server_epoch,
+            layout_epoch: state.layout_epoch,
+            namespace_epoch: state.namespace_epoch,
+            extent_states: state
+                .extents
+                .iter()
+                .map(|(id, extent)| (*id, extent.state))
+                .collect(),
+            published_ranges: state.layouts.len(),
+            pending_operations: state
+                .operations
+                .values()
+                .filter(|operation| operation.status == LifecycleOperationStatus::Pending)
+                .count(),
+            quarantined_extents: state
+                .extents
+                .values()
+                .filter(|extent| extent.state == ExtentLifecycleState::Quarantined)
+                .count(),
+            reusable_extents: state.reusable.len(),
+            backend_live_extents: self.backend.live_window_ids().len(),
+        })
+    }
+}
+
+impl LifecycleStore {
+    fn validate_state(state: &LifecycleDurableState) -> Result<(), Error> {
+        let candidates: Vec<&ExtentRecord> = state
+            .extents
+            .values()
+            .filter(|extent| extent.state.is_candidate())
+            .collect();
+        for (index, extent) in candidates.iter().enumerate() {
+            if extent.owner == 0 || extent.op_id == 0 || extent.file_id == 0 {
+                return Err(Error::Io);
+            }
+            if extent.state != ExtentLifecycleState::Committed && !extent.live_lease {
+                return Err(Error::Io);
+            }
+            if extent.published {
+                return Err(Error::Io);
+            }
+            for other in candidates.iter().skip(index + 1) {
+                if extent.file_id == other.file_id && extent.range.overlaps(other.range) {
+                    return Err(Error::Io);
+                }
+            }
+        }
+
+        for (extent_id, extent) in &state.extents {
+            match extent.state {
+                ExtentLifecycleState::Free => {
+                    if extent.owner != 0
+                        || extent.op_id != 0
+                        || extent.file_id != 0
+                        || extent.live_lease
+                        || extent.committed
+                        || extent.persisted
+                        || extent.published
+                        || !extent.fenced
+                    {
+                        return Err(Error::Io);
+                    }
+                }
+                ExtentLifecycleState::Published => {
+                    if !extent.committed
+                        || !extent.persisted
+                        || !extent.published
+                        || extent.live_lease
+                        || extent.owner != 0
+                    {
+                        return Err(Error::Io);
+                    }
+                    let layout = state
+                        .layouts
+                        .get(&(extent.file_id, extent.range))
+                        .ok_or(Error::Io)?;
+                    if layout.extent_id != *extent_id || layout.generation != extent.generation {
+                        return Err(Error::Io);
+                    }
+                }
+                ExtentLifecycleState::Retired | ExtentLifecycleState::Quarantined => {
+                    if extent.live_lease || extent.published {
+                        return Err(Error::Io);
+                    }
+                }
+                _ => {}
+            }
+            if state.reusable.contains(extent_id) && extent.state != ExtentLifecycleState::Free {
+                return Err(Error::Io);
+            }
+        }
+
+        for ((file_id, range), layout) in &state.layouts {
+            let file = state.files.get(file_id).ok_or(Error::Io)?;
+            if !file.exists || layout.layout_epoch > state.layout_epoch {
+                return Err(Error::Io);
+            }
+            let extent = state.extents.get(&layout.extent_id).ok_or(Error::Io)?;
+            if extent.state != ExtentLifecycleState::Published
+                || !extent.published
+                || extent.file_id != *file_id
+                || extent.range != *range
+                || extent.generation != layout.generation
+            {
+                return Err(Error::Io);
+            }
+        }
+
+        for operation in state.operations.values() {
+            if operation.op_id == 0 || operation.owner == 0 || operation.file_id == 0 {
+                return Err(Error::Io);
+            }
+            if operation.extent_id != 0 {
+                let extent = state.extents.get(&operation.extent_id).ok_or(Error::Io)?;
+                // A terminal result retains the generation it completed on
+                // even after the physical extent is fenced, reclaimed, and
+                // reused. Compare to current extent identity only while that
+                // extent still carries this operation binding.
+                if extent.op_id == operation.op_id
+                    && (extent.generation != operation.extent_generation
+                        || extent.lease_epoch != operation.lease_epoch)
+                {
+                    return Err(Error::Io);
+                }
+            }
+            if operation.status == LifecycleOperationStatus::Success
+                && operation.layout_epoch > state.layout_epoch
+            {
+                return Err(Error::Io);
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_transition(
+        &self,
+        event: &str,
+        old: &ExtentRecord,
+        new: &ExtentRecord,
+        extent_id: u64,
+        fault_point: &str,
+        result: LifecycleOperationStatus,
+        error: &str,
+        failpoint: Option<&LifecycleFailpointSpec>,
+    ) -> Result<(), Error> {
+        let layout_epoch = self.layout_epoch();
+        self.trace.emit(LifecycleTraceEvent {
+            schema_version: "badfs.lifecycle.v1".to_owned(),
+            run_id: String::new(),
+            seq: 0,
+            monotonic_ns: 0,
+            actor: format!("client-{}", new.owner.max(old.owner)),
+            host: String::new(),
+            pid: std::process::id(),
+            op_id: new.op_id.max(old.op_id),
+            file_id: new.file_id.max(old.file_id),
+            logical_range: if new.file_id != 0 {
+                new.range.as_trace()
+            } else {
+                old.range.as_trace()
+            },
+            layout_epoch,
+            extent_id,
+            extent_generation: new.generation,
+            owner: new.owner,
+            lease_id: if extent_id == 0 {
+                String::new()
+            } else {
+                format!("extent-{extent_id}-{}", new.generation)
+            },
+            lease_epoch: new.lease_epoch,
+            state_from: old.state.as_trace().to_owned(),
+            state_to: new.state.as_trace().to_owned(),
+            wal_lsn: 0,
+            snapshot_lsn: 0,
+            fault_point: fault_point.to_owned(),
+            fault_seed: failpoint.map(|spec| spec.seed).unwrap_or(0),
+            fault_trigger_limit: failpoint.map(|spec| spec.trigger_limit).unwrap_or(0),
+            result: result.as_trace().to_owned(),
+            error: error.to_owned(),
+            checksum: format!("{:016x}", new.checksum),
+            persist_state: if new.persisted {
+                "persisted".to_owned()
+            } else {
+                "not_persisted".to_owned()
+            },
+            committed: new.committed,
+            published: new.published,
+            fenced: new.fenced,
+            event: event.to_owned(),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_anchor(
+        &self,
+        op_id: u64,
+        file_id: u64,
+        range: LogicalRange,
+        event: &str,
+        fault_point: &str,
+        result: LifecycleOperationStatus,
+        error: &str,
+        failpoint: Option<&LifecycleFailpointSpec>,
+    ) -> Result<(), Error> {
+        self.trace.emit(LifecycleTraceEvent {
+            schema_version: "badfs.lifecycle.v1".to_owned(),
+            run_id: String::new(),
+            seq: 0,
+            monotonic_ns: 0,
+            actor: "server".to_owned(),
+            host: String::new(),
+            pid: std::process::id(),
+            op_id,
+            file_id,
+            logical_range: range.as_trace(),
+            layout_epoch: self.layout_epoch(),
+            extent_id: 0,
+            extent_generation: 0,
+            owner: 0,
+            lease_id: String::new(),
+            lease_epoch: self.server_epoch(),
+            state_from: "Free".to_owned(),
+            state_to: "Free".to_owned(),
+            wal_lsn: 0,
+            snapshot_lsn: 0,
+            fault_point: fault_point.to_owned(),
+            fault_seed: failpoint.map(|spec| spec.seed).unwrap_or(0),
+            fault_trigger_limit: failpoint.map(|spec| spec.trigger_limit).unwrap_or(0),
+            result: result.as_trace().to_owned(),
+            error: error.to_owned(),
+            checksum: "0000000000000000".to_owned(),
+            persist_state: "not_persisted".to_owned(),
+            committed: false,
+            published: false,
+            fenced: true,
+            event: event.to_owned(),
+        })
+    }
+
+    fn arm_failpoint(
+        &self,
+        state: &mut LifecycleDurableState,
+        op_id: u64,
+        expected: LifecycleFailpoint,
+        spec: Option<&LifecycleFailpointSpec>,
+    ) -> Result<Option<LifecycleFailpointSpec>, Error> {
+        let Some(spec) = spec.filter(|spec| spec.point == expected) else {
+            return Ok(None);
+        };
+        if !spec.valid() {
+            return Err(Error::Invalid);
+        }
+        let key = format!("{}:{}:{}", op_id, expected.as_str(), spec.seed);
+        let counter = state.fault_counters.entry(key).or_default();
+        counter.seen = counter.seen.saturating_add(1);
+        let should_fire = counter.seen >= spec.trigger_at && counter.fired < spec.trigger_limit;
+        if should_fire {
+            counter.fired = counter.fired.saturating_add(1);
+        }
+        // Persist the count before the action, so replay with the same scoped
+        // request cannot loop forever at one crash barrier.
+        self.persist_locked(state)?;
+        Ok(should_fire.then(|| spec.clone()))
+    }
+
+    fn execute_fault(
+        &self,
+        spec: LifecycleFailpointSpec,
+        op_id: u64,
+        file_id: u64,
+        range: LogicalRange,
+    ) -> Result<(), Error> {
+        self.emit_anchor(
+            op_id,
+            file_id,
+            range,
+            "fault_trigger",
+            spec.point.as_str(),
+            match spec.action {
+                LifecycleFaultAction::Eio => LifecycleOperationStatus::Eio,
+                LifecycleFaultAction::ProcessExit => LifecycleOperationStatus::Retry,
+            },
+            match spec.action {
+                LifecycleFaultAction::Eio => "injected_eio",
+                LifecycleFaultAction::ProcessExit => "injected_process_exit",
+            },
+            Some(&spec),
+        )?;
+        match spec.action {
+            LifecycleFaultAction::Eio => Err(Error::Io),
+            LifecycleFaultAction::ProcessExit if self.allow_process_exit => {
+                std::process::exit(PROCESS_EXIT_CODE)
+            }
+            LifecycleFaultAction::ProcessExit => Err(Error::Io),
+        }
+    }
+
+    fn candidate_matches(extent: &ExtentRecord, lease: LifecycleLease) -> bool {
+        extent.op_id == lease.op_id
+            && extent.owner == lease.owner
+            && extent.file_id == lease.file_id
+            && extent.range == lease.range
+            && extent.generation == lease.extent_generation
+            && extent.lease_epoch == lease.lease_epoch
+    }
+
+    fn operation_matches_lease(
+        operation: &LifecycleOperationResult,
+        lease: LifecycleLease,
+    ) -> bool {
+        operation.op_id == lease.op_id
+            && operation.owner == lease.owner
+            && operation.file_id == lease.file_id
+            && operation.range == lease.range
+            && operation.extent_id == lease.extent_id
+            && operation.extent_generation == lease.extent_generation
+            && operation.lease_epoch == lease.lease_epoch
+    }
+
+    fn terminal_without_extent(
+        request: &LifecycleReserveRequest,
+        status: LifecycleOperationStatus,
+        layout_epoch: u64,
+        error: &str,
+    ) -> LifecycleOperationResult {
+        LifecycleOperationResult {
+            op_id: request.op_id,
+            owner: request.owner,
+            file_id: request.file_id,
+            range: request.range,
+            extent_id: 0,
+            extent_generation: 0,
+            lease_epoch: 0,
+            layout_epoch,
+            status,
+            checksum: 0,
+            error: error.to_owned(),
+        }
+    }
+}
+
+impl LifecycleStore {
+    pub fn reserve(
+        &self,
+        request: LifecycleReserveRequest,
+    ) -> Result<LifecycleOperationResult, Error> {
+        if request.op_id == 0 || request.owner == 0 || request.file_id == 0 {
+            return Err(Error::Invalid);
+        }
+        request.range.validate()?;
+        let mut state = self.lock_state()?;
+
+        if let Some(previous) = state.operations.get(&request.op_id).cloned() {
+            if previous.owner != request.owner
+                || previous.file_id != request.file_id
+                || previous.range != request.range
+            {
+                return Err(Error::Invalid);
+            }
+            let extent = state.extents.get(&previous.extent_id).cloned();
+            drop(state);
+            if let Some(extent) = extent {
+                self.emit_transition(
+                    "retry_status",
+                    &extent,
+                    &extent,
+                    previous.extent_id,
+                    "lost_response",
+                    previous.status,
+                    &previous.error,
+                    request.failpoint.as_ref(),
+                )?;
+            } else {
+                self.emit_anchor(
+                    previous.op_id,
+                    previous.file_id,
+                    previous.range,
+                    "retry_status",
+                    "lost_response",
+                    previous.status,
+                    &previous.error,
+                    request.failpoint.as_ref(),
+                )?;
+            }
+            return Ok(previous);
+        }
+
+        let file_exists = state
+            .files
+            .get(&request.file_id)
+            .map(|file| file.exists)
+            .unwrap_or(false);
+        if !file_exists {
+            let result = Self::terminal_without_extent(
+                &request,
+                LifecycleOperationStatus::NotFound,
+                state.layout_epoch,
+                "file_not_found",
+            );
+            state.operations.insert(request.op_id, result.clone());
+            self.persist_locked(&state)?;
+            drop(state);
+            self.emit_anchor(
+                request.op_id,
+                request.file_id,
+                request.range,
+                "reserve_rejected",
+                "",
+                result.status,
+                &result.error,
+                request.failpoint.as_ref(),
+            )?;
+            return Ok(result);
+        }
+        if request.expected_layout_epoch != state.layout_epoch {
+            let result = Self::terminal_without_extent(
+                &request,
+                LifecycleOperationStatus::Stale,
+                state.layout_epoch,
+                "layout_epoch_mismatch",
+            );
+            state.operations.insert(request.op_id, result.clone());
+            self.persist_locked(&state)?;
+            drop(state);
+            self.emit_anchor(
+                request.op_id,
+                request.file_id,
+                request.range,
+                "reserve_rejected",
+                "",
+                result.status,
+                &result.error,
+                request.failpoint.as_ref(),
+            )?;
+            return Ok(result);
+        }
+        let candidate_conflict = state.extents.values().any(|extent| {
+            extent.state.is_candidate()
+                && extent.file_id == request.file_id
+                && extent.range.overlaps(request.range)
+        });
+        // Phase D supports exact-range replacement only. An incompatible
+        // overlap with an already-published key must be rejected rather than
+        // creating two simultaneously visible logical interpretations.
+        let published_range_conflict = state.layouts.keys().any(|(file_id, range)| {
+            *file_id == request.file_id && *range != request.range && range.overlaps(request.range)
+        });
+        if candidate_conflict || published_range_conflict {
+            let result = Self::terminal_without_extent(
+                &request,
+                LifecycleOperationStatus::Conflict,
+                state.layout_epoch,
+                "range_conflict",
+            );
+            state.operations.insert(request.op_id, result.clone());
+            self.persist_locked(&state)?;
+            drop(state);
+            self.emit_anchor(
+                request.op_id,
+                request.file_id,
+                request.range,
+                "reserve_rejected",
+                "",
+                result.status,
+                &result.error,
+                request.failpoint.as_ref(),
+            )?;
+            return Ok(result);
+        }
+
+        let extent_id = state
+            .reusable
+            .iter()
+            .next()
+            .copied()
+            .unwrap_or(state.next_extent_id.max(1));
+        let old_extent = state
+            .extents
+            .get(&extent_id)
+            .cloned()
+            .unwrap_or_else(|| ExtentRecord::free(0, 0));
+        if old_extent.state != ExtentLifecycleState::Free || !old_extent.fenced {
+            return Err(Error::Io);
+        }
+
+        let before_record_fault = self.arm_failpoint(
+            &mut state,
+            request.op_id,
+            LifecycleFailpoint::AfterAllocateBeforeReserveRecord,
+            request.failpoint.as_ref(),
+        )?;
+        self.backend
+            .reserve_block(extent_id, 0, 0, request.range.length as usize)?;
+        if let Some(spec) = before_record_fault {
+            drop(state);
+            return self
+                .execute_fault(spec, request.op_id, request.file_id, request.range)
+                .and(Err(Error::Io));
+        }
+
+        let generation = old_extent.generation.saturating_add(1).max(1);
+        let lease_epoch = state
+            .server_epoch
+            .max(old_extent.lease_epoch.saturating_add(1));
+        let new_extent = ExtentRecord {
+            state: ExtentLifecycleState::Reserved,
+            generation,
+            owner: request.owner,
+            lease_epoch,
+            file_id: request.file_id,
+            range: request.range,
+            op_id: request.op_id,
+            committed: false,
+            persisted: false,
+            published: false,
+            live_lease: true,
+            fenced: false,
+            checksum: 0,
+        };
+        state.reusable.remove(&extent_id);
+        if extent_id == state.next_extent_id {
+            state.next_extent_id = state.next_extent_id.checked_add(1).ok_or(Error::NoSpace)?;
+        }
+        state.extents.insert(extent_id, new_extent.clone());
+        let result = LifecycleOperationResult {
+            op_id: request.op_id,
+            owner: request.owner,
+            file_id: request.file_id,
+            range: request.range,
+            extent_id,
+            extent_generation: generation,
+            lease_epoch,
+            layout_epoch: state.layout_epoch,
+            status: LifecycleOperationStatus::Pending,
+            checksum: 0,
+            error: String::new(),
+        };
+        state.operations.insert(request.op_id, result.clone());
+        self.persist_locked(&state)?;
+        let after_reserve_fault = self.arm_failpoint(
+            &mut state,
+            request.op_id,
+            LifecycleFailpoint::AfterReserve,
+            request.failpoint.as_ref(),
+        )?;
+        drop(state);
+        self.emit_transition(
+            "reserve",
+            &old_extent,
+            &new_extent,
+            extent_id,
+            "",
+            LifecycleOperationStatus::Pending,
+            "",
+            request.failpoint.as_ref(),
+        )?;
+        if let Some(spec) = after_reserve_fault {
+            self.execute_fault(spec, request.op_id, request.file_id, request.range)?;
+        }
+        Ok(result)
+    }
+}
+
+impl LifecycleStore {
+    pub fn prepare(
+        &self,
+        lease: LifecycleLease,
+        failpoint: Option<LifecycleFailpointSpec>,
+    ) -> Result<LifecycleOperationResult, Error> {
+        let mut state = self.lock_state()?;
+        let operation = state
+            .operations
+            .get(&lease.op_id)
+            .cloned()
+            .ok_or(Error::NotFound)?;
+        if !Self::operation_matches_lease(&operation, lease) {
+            return Err(Error::Invalid);
+        }
+        if operation.status.is_terminal() {
+            return Ok(operation);
+        }
+        let old = state
+            .extents
+            .get(&lease.extent_id)
+            .cloned()
+            .ok_or(Error::NotFound)?;
+        if !Self::candidate_matches(&old, lease) || !old.live_lease {
+            return Err(Error::Invalid);
+        }
+        if matches!(
+            old.state,
+            ExtentLifecycleState::Prepared
+                | ExtentLifecycleState::Writing
+                | ExtentLifecycleState::Committed
+        ) {
+            drop(state);
+            self.emit_transition(
+                "duplicate_prepare",
+                &old,
+                &old,
+                lease.extent_id,
+                "duplicate_request",
+                LifecycleOperationStatus::Pending,
+                "",
+                failpoint.as_ref(),
+            )?;
+            return Ok(operation);
+        }
+        if old.state != ExtentLifecycleState::Reserved {
+            return Err(Error::Invalid);
+        }
+
+        let base_extent_id = state
+            .layouts
+            .get(&(lease.file_id, lease.range))
+            .map(|layout| layout.extent_id);
+        let base = match base_extent_id {
+            Some(extent_id) => self
+                .backend
+                .read(extent_id, 0, 0, lease.range.length as usize),
+            None => vec![0u8; lease.range.length as usize],
+        };
+        if base.len() != lease.range.length as usize
+            || self.backend.write(lease.extent_id, 0, 0, &base) != base.len()
+        {
+            return Err(Error::Io);
+        }
+
+        let mut new = old.clone();
+        new.state = ExtentLifecycleState::Prepared;
+        state.extents.insert(lease.extent_id, new.clone());
+        self.persist_locked(&state)?;
+        let fault = self.arm_failpoint(
+            &mut state,
+            lease.op_id,
+            LifecycleFailpoint::AfterPrepare,
+            failpoint.as_ref(),
+        )?;
+        let result = state
+            .operations
+            .get(&lease.op_id)
+            .cloned()
+            .ok_or(Error::Io)?;
+        drop(state);
+        self.emit_transition(
+            "prepare",
+            &old,
+            &new,
+            lease.extent_id,
+            "",
+            LifecycleOperationStatus::Pending,
+            "",
+            failpoint.as_ref(),
+        )?;
+        if let Some(spec) = fault {
+            self.execute_fault(spec, lease.op_id, lease.file_id, lease.range)?;
+        }
+        Ok(result)
+    }
+
+    pub fn store_blob(
+        &self,
+        lease: LifecycleLease,
+        dirty_offset: u32,
+        data: &[u8],
+        failpoint: Option<LifecycleFailpointSpec>,
+    ) -> Result<LifecycleOperationResult, Error> {
+        if data.is_empty()
+            || (dirty_offset as usize)
+                .checked_add(data.len())
+                .filter(|end| *end <= lease.range.length as usize)
+                .is_none()
+        {
+            return Err(Error::Invalid);
+        }
+        let mut state = self.lock_state()?;
+        let operation = state
+            .operations
+            .get(&lease.op_id)
+            .cloned()
+            .ok_or(Error::NotFound)?;
+        if !Self::operation_matches_lease(&operation, lease) {
+            return Err(Error::Invalid);
+        }
+        if operation.status.is_terminal() {
+            return Ok(operation);
+        }
+        let old = state
+            .extents
+            .get(&lease.extent_id)
+            .cloned()
+            .ok_or(Error::NotFound)?;
+        if !Self::candidate_matches(&old, lease) || !old.live_lease {
+            return Err(Error::Invalid);
+        }
+        if old.state == ExtentLifecycleState::Writing {
+            let existing = self
+                .backend
+                .read(lease.extent_id, 0, dirty_offset as usize, data.len());
+            if existing != data {
+                return Err(Error::Invalid);
+            }
+            drop(state);
+            self.emit_transition(
+                "duplicate_store",
+                &old,
+                &old,
+                lease.extent_id,
+                "duplicate_request",
+                LifecycleOperationStatus::Pending,
+                "",
+                failpoint.as_ref(),
+            )?;
+            return Ok(operation);
+        }
+        if old.state != ExtentLifecycleState::Prepared {
+            return Err(Error::Invalid);
+        }
+        let written = self
+            .backend
+            .write(lease.extent_id, 0, dirty_offset as usize, data);
+        if written != data.len() {
+            return Err(Error::Io);
+        }
+        let full = self
+            .backend
+            .read(lease.extent_id, 0, 0, lease.range.length as usize);
+        if full.len() != lease.range.length as usize {
+            return Err(Error::Io);
+        }
+        let checksum = fabric_checksum(&full);
+        let mut new = old.clone();
+        new.state = ExtentLifecycleState::Writing;
+        new.checksum = checksum;
+        state.extents.insert(lease.extent_id, new.clone());
+        let result = state.operations.get_mut(&lease.op_id).ok_or(Error::Io)?;
+        result.checksum = checksum;
+        let result = result.clone();
+        self.persist_locked(&state)?;
+        let fault = self.arm_failpoint(
+            &mut state,
+            lease.op_id,
+            LifecycleFailpoint::AfterStoreBeforeCommit,
+            failpoint.as_ref(),
+        )?;
+        drop(state);
+        self.emit_transition(
+            "store",
+            &old,
+            &new,
+            lease.extent_id,
+            "",
+            LifecycleOperationStatus::Pending,
+            "",
+            failpoint.as_ref(),
+        )?;
+        if let Some(spec) = fault {
+            self.execute_fault(spec, lease.op_id, lease.file_id, lease.range)?;
+        }
+        Ok(result)
+    }
+
+    pub fn persist(
+        &self,
+        lease: LifecycleLease,
+        failpoint: Option<LifecycleFailpointSpec>,
+    ) -> Result<LifecycleOperationResult, Error> {
+        let mut state = self.lock_state()?;
+        let operation = state
+            .operations
+            .get(&lease.op_id)
+            .cloned()
+            .ok_or(Error::NotFound)?;
+        if !Self::operation_matches_lease(&operation, lease) {
+            return Err(Error::Invalid);
+        }
+        if operation.status.is_terminal() {
+            return Ok(operation);
+        }
+        let old = state
+            .extents
+            .get(&lease.extent_id)
+            .cloned()
+            .ok_or(Error::NotFound)?;
+        if !Self::candidate_matches(&old, lease)
+            || (!old.live_lease && old.state != ExtentLifecycleState::Committed)
+            || !matches!(
+                old.state,
+                ExtentLifecycleState::Writing | ExtentLifecycleState::Committed
+            )
+        {
+            return Err(Error::Invalid);
+        }
+        if old.persisted {
+            return Ok(operation);
+        }
+        let persist_fault = self.arm_failpoint(
+            &mut state,
+            lease.op_id,
+            LifecycleFailpoint::PersistEio,
+            failpoint.as_ref(),
+        )?;
+        if let Some(spec) = persist_fault {
+            let mut new = old.clone();
+            new.state = ExtentLifecycleState::Quarantined;
+            new.live_lease = false;
+            new.published = false;
+            new.fenced = false;
+            state.extents.insert(lease.extent_id, new.clone());
+            let result = state.operations.get_mut(&lease.op_id).ok_or(Error::Io)?;
+            result.status = LifecycleOperationStatus::Eio;
+            result.error = "persist_eio".to_owned();
+            let result = result.clone();
+            self.persist_locked(&state)?;
+            drop(state);
+            self.emit_transition(
+                "persist_failure",
+                &old,
+                &new,
+                lease.extent_id,
+                spec.point.as_str(),
+                LifecycleOperationStatus::Eio,
+                "persist_eio",
+                Some(&spec),
+            )?;
+            let _ = self.execute_fault(spec, lease.op_id, lease.file_id, lease.range);
+            return Ok(result);
+        }
+        self.backend
+            .persist_range(lease.extent_id, 0, 0, lease.range.length as usize)?;
+        let mut new = old.clone();
+        new.persisted = true;
+        state.extents.insert(lease.extent_id, new.clone());
+        self.persist_locked(&state)?;
+        let fault = self.arm_failpoint(
+            &mut state,
+            lease.op_id,
+            LifecycleFailpoint::AfterPersistBeforeCommit,
+            failpoint.as_ref(),
+        )?;
+        let result = state
+            .operations
+            .get(&lease.op_id)
+            .cloned()
+            .ok_or(Error::Io)?;
+        drop(state);
+        self.emit_transition(
+            "persist",
+            &old,
+            &new,
+            lease.extent_id,
+            "",
+            LifecycleOperationStatus::Pending,
+            "",
+            failpoint.as_ref(),
+        )?;
+        if let Some(spec) = fault {
+            self.execute_fault(spec, lease.op_id, lease.file_id, lease.range)?;
+        }
+        Ok(result)
+    }
+}
+
+impl LifecycleStore {
+    pub fn commit(
+        &self,
+        lease: LifecycleLease,
+        expected_checksum: u64,
+        failpoint: Option<LifecycleFailpointSpec>,
+    ) -> Result<LifecycleOperationResult, Error> {
+        let mut state = self.lock_state()?;
+        let operation = state
+            .operations
+            .get(&lease.op_id)
+            .cloned()
+            .ok_or(Error::NotFound)?;
+        if !Self::operation_matches_lease(&operation, lease) {
+            return Err(Error::Invalid);
+        }
+        if operation.status.is_terminal() {
+            return Ok(operation);
+        }
+        let old = state
+            .extents
+            .get(&lease.extent_id)
+            .cloned()
+            .ok_or(Error::NotFound)?;
+        if !Self::candidate_matches(&old, lease) || !old.live_lease {
+            return Err(Error::Invalid);
+        }
+        if old.state == ExtentLifecycleState::Committed {
+            if old.checksum != expected_checksum {
+                return Err(Error::Invalid);
+            }
+            return Ok(operation);
+        }
+        if old.state != ExtentLifecycleState::Writing || old.checksum != expected_checksum {
+            return Err(Error::Invalid);
+        }
+        let mut new = old.clone();
+        new.state = ExtentLifecycleState::Committed;
+        new.committed = true;
+        state.extents.insert(lease.extent_id, new.clone());
+        self.persist_locked(&state)?;
+        let fault = self.arm_failpoint(
+            &mut state,
+            lease.op_id,
+            LifecycleFailpoint::AfterCommitBeforePublish,
+            failpoint.as_ref(),
+        )?;
+        let result = state
+            .operations
+            .get(&lease.op_id)
+            .cloned()
+            .ok_or(Error::Io)?;
+        drop(state);
+        self.emit_transition(
+            "commit",
+            &old,
+            &new,
+            lease.extent_id,
+            "",
+            LifecycleOperationStatus::Pending,
+            "",
+            failpoint.as_ref(),
+        )?;
+        if let Some(spec) = fault {
+            self.execute_fault(spec, lease.op_id, lease.file_id, lease.range)?;
+        }
+        Ok(result)
+    }
+
+    pub fn publish(
+        &self,
+        lease: LifecycleLease,
+        failpoint: Option<LifecycleFailpointSpec>,
+    ) -> Result<LifecycleOperationResult, Error> {
+        let mut state = self.lock_state()?;
+        let operation = state
+            .operations
+            .get(&lease.op_id)
+            .cloned()
+            .ok_or(Error::NotFound)?;
+        if !Self::operation_matches_lease(&operation, lease) {
+            return Err(Error::Invalid);
+        }
+        if operation.status == LifecycleOperationStatus::Success {
+            let extent = state
+                .extents
+                .get(&operation.extent_id)
+                .cloned()
+                .ok_or(Error::Io)?;
+            drop(state);
+            self.emit_transition(
+                "duplicate_publish",
+                &extent,
+                &extent,
+                operation.extent_id,
+                "lost_response",
+                LifecycleOperationStatus::Success,
+                "",
+                failpoint.as_ref(),
+            )?;
+            return Ok(operation);
+        }
+        if operation.status.is_terminal() {
+            return Ok(operation);
+        }
+        let old = state
+            .extents
+            .get(&lease.extent_id)
+            .cloned()
+            .ok_or(Error::NotFound)?;
+        // A restart removes the live writable lease but retains the committed
+        // operation binding. Publication replay therefore validates stable
+        // identity without requiring `live_lease`.
+        if !Self::candidate_matches(&old, lease)
+            || old.state != ExtentLifecycleState::Committed
+            || !old.committed
+        {
+            return Err(Error::Invalid);
+        }
+        if !old.persisted {
+            let mut rejected = old.clone();
+            rejected.state = ExtentLifecycleState::Quarantined;
+            rejected.live_lease = false;
+            rejected.fenced = false;
+            state.extents.insert(lease.extent_id, rejected.clone());
+            let result = state.operations.get_mut(&lease.op_id).ok_or(Error::Io)?;
+            result.status = LifecycleOperationStatus::Eio;
+            result.error = "publish_without_persist".to_owned();
+            let result = result.clone();
+            self.persist_locked(&state)?;
+            drop(state);
+            self.emit_transition(
+                "publish_rejected",
+                &old,
+                &rejected,
+                lease.extent_id,
+                "publish_without_persist",
+                LifecycleOperationStatus::Eio,
+                "not_persisted",
+                failpoint.as_ref(),
+            )?;
+            return Ok(result);
+        }
+
+        let previous_layout = state.layouts.get(&(lease.file_id, lease.range)).cloned();
+        let retired = previous_layout
+            .as_ref()
+            .filter(|layout| layout.extent_id != lease.extent_id)
+            .and_then(|layout| {
+                state
+                    .extents
+                    .get(&layout.extent_id)
+                    .cloned()
+                    .map(|old_extent| (layout.extent_id, old_extent))
+            });
+        if let Some((retired_id, retired_old)) = &retired {
+            if retired_old.state != ExtentLifecycleState::Published {
+                return Err(Error::Io);
+            }
+            let mut retired_new = retired_old.clone();
+            retired_new.state = ExtentLifecycleState::Retired;
+            retired_new.published = false;
+            retired_new.live_lease = false;
+            retired_new.owner = 0;
+            retired_new.fenced = false;
+            state.extents.insert(*retired_id, retired_new);
+        }
+
+        state.layout_epoch = state.layout_epoch.saturating_add(1);
+        let publish_epoch = state.layout_epoch;
+        let mut published = old.clone();
+        published.state = ExtentLifecycleState::Published;
+        published.published = true;
+        published.live_lease = false;
+        published.owner = 0;
+        // Blob mode has no client mapping for the newly published extent.
+        // This is a no-mmap process fence, not a hardware revoke claim.
+        published.fenced = true;
+        state.extents.insert(lease.extent_id, published.clone());
+        state.layouts.insert(
+            (lease.file_id, lease.range),
+            LayoutRecord {
+                extent_id: lease.extent_id,
+                generation: lease.extent_generation,
+                layout_epoch: publish_epoch,
+            },
+        );
+        let result = state.operations.get_mut(&lease.op_id).ok_or(Error::Io)?;
+        result.status = LifecycleOperationStatus::Success;
+        result.layout_epoch = publish_epoch;
+        result.error.clear();
+        let result = result.clone();
+        self.persist_locked(&state)?;
+        let fault = self.arm_failpoint(
+            &mut state,
+            lease.op_id,
+            LifecycleFailpoint::AfterPublishBeforeReply,
+            failpoint.as_ref(),
+        )?;
+        drop(state);
+
+        if let Some((retired_id, retired_old)) = retired {
+            let mut retired_new = retired_old.clone();
+            retired_new.state = ExtentLifecycleState::Retired;
+            retired_new.published = false;
+            retired_new.live_lease = false;
+            retired_new.owner = 0;
+            retired_new.fenced = false;
+            self.emit_transition(
+                "retire",
+                &retired_old,
+                &retired_new,
+                retired_id,
+                "",
+                LifecycleOperationStatus::Success,
+                "",
+                failpoint.as_ref(),
+            )?;
+        }
+        self.emit_transition(
+            "publish",
+            &old,
+            &published,
+            lease.extent_id,
+            "",
+            LifecycleOperationStatus::Success,
+            "",
+            failpoint.as_ref(),
+        )?;
+        if let Some(spec) = fault {
+            self.execute_fault(spec, lease.op_id, lease.file_id, lease.range)?;
+        }
+        Ok(result)
+    }
+
+    pub fn status(&self, op_id: u64) -> Result<LifecycleOperationResult, Error> {
+        let state = self.lock_state()?;
+        let result = state
+            .operations
+            .get(&op_id)
+            .cloned()
+            .ok_or(Error::NotFound)?;
+        let extent = state.extents.get(&result.extent_id).cloned();
+        drop(state);
+        if let Some(extent) = extent {
+            self.emit_transition(
+                "status",
+                &extent,
+                &extent,
+                result.extent_id,
+                "lost_response",
+                result.status,
+                &result.error,
+                None,
+            )?;
+        } else {
+            self.emit_anchor(
+                result.op_id,
+                result.file_id,
+                result.range,
+                "status",
+                "lost_response",
+                result.status,
+                &result.error,
+                None,
+            )?;
+        }
+        Ok(result)
+    }
+
+    pub fn read(&self, file_id: u64, range: LogicalRange) -> Result<LifecycleReadResult, Error> {
+        range.validate()?;
+        let state = self.lock_state()?;
+        if !state
+            .files
+            .get(&file_id)
+            .map(|file| file.exists)
+            .unwrap_or(false)
+        {
+            return Err(Error::NotFound);
+        }
+        let layout = state
+            .layouts
+            .get(&(file_id, range))
+            .cloned()
+            .ok_or(Error::NotFound)?;
+        let extent = state
+            .extents
+            .get(&layout.extent_id)
+            .cloned()
+            .ok_or(Error::Io)?;
+        if extent.state != ExtentLifecycleState::Published
+            || !extent.committed
+            || !extent.persisted
+            || !extent.published
+            || extent.generation != layout.generation
+        {
+            return Err(Error::Io);
+        }
+        let data = self
+            .backend
+            .read(layout.extent_id, 0, 0, range.length as usize);
+        if data.len() != range.length as usize || fabric_checksum(&data) != extent.checksum {
+            return Err(Error::Io);
+        }
+        let result = LifecycleReadResult {
+            file_id,
+            range,
+            extent_id: layout.extent_id,
+            extent_generation: layout.generation,
+            layout_epoch: layout.layout_epoch,
+            checksum: extent.checksum,
+            data,
+        };
+        drop(state);
+        self.emit_transition(
+            "read",
+            &extent,
+            &extent,
+            layout.extent_id,
+            "",
+            LifecycleOperationStatus::Success,
+            "",
+            None,
+        )?;
+        Ok(result)
+    }
+}
+
+impl LifecycleStore {
+    /// Execute the no-mmap Blob workflow. The granular methods remain public
+    /// so lost-response and crash schedules can replay one named transition.
+    pub fn write_blob(
+        &self,
+        request: LifecycleReserveRequest,
+        data: &[u8],
+    ) -> Result<LifecycleOperationResult, Error> {
+        if data.len() != request.range.length as usize {
+            return Err(Error::Invalid);
+        }
+        let failpoint = request.failpoint.clone();
+        let mut result = self.reserve(request)?;
+        if result.status.is_terminal() {
+            return Ok(result);
+        }
+        let lease = result.lease().ok_or(Error::Io)?;
+        result = self.prepare(lease, failpoint.clone())?;
+        if result.status.is_terminal() {
+            return Ok(result);
+        }
+        result = self.store_blob(lease, 0, data, failpoint.clone())?;
+        if result.status.is_terminal() {
+            return Ok(result);
+        }
+        result = self.persist(lease, failpoint.clone())?;
+        if result.status.is_terminal() {
+            return Ok(result);
+        }
+        result = self.commit(lease, result.checksum, failpoint.clone())?;
+        if result.status.is_terminal() {
+            return Ok(result);
+        }
+        self.publish(lease, failpoint)
+    }
+
+    pub fn abort(
+        &self,
+        lease: LifecycleLease,
+        error: &str,
+    ) -> Result<LifecycleOperationResult, Error> {
+        let mut state = self.lock_state()?;
+        let old = state
+            .extents
+            .get(&lease.extent_id)
+            .cloned()
+            .ok_or(Error::NotFound)?;
+        if !Self::candidate_matches(&old, lease) || !old.state.is_candidate() {
+            return Err(Error::Invalid);
+        }
+        let mut new = old.clone();
+        new.state = ExtentLifecycleState::Quarantined;
+        new.live_lease = false;
+        new.published = false;
+        new.fenced = false;
+        state.extents.insert(lease.extent_id, new.clone());
+        let result = state.operations.get_mut(&lease.op_id).ok_or(Error::Io)?;
+        result.status = LifecycleOperationStatus::Eio;
+        result.error = error.to_owned();
+        let result = result.clone();
+        self.persist_locked(&state)?;
+        drop(state);
+        self.emit_transition(
+            "abort",
+            &old,
+            &new,
+            lease.extent_id,
+            "abort",
+            LifecycleOperationStatus::Eio,
+            error,
+            None,
+        )?;
+        Ok(result)
+    }
+
+    pub fn owner_died(&self, owner: u64) -> Result<usize, Error> {
+        if owner == 0 {
+            return Err(Error::Invalid);
+        }
+        let mut state = self.lock_state()?;
+        let ids: Vec<u64> = state
+            .extents
+            .iter()
+            .filter_map(|(id, extent)| {
+                (extent.owner == owner && extent.state.is_candidate()).then_some(*id)
+            })
+            .collect();
+        let mut events = Vec::new();
+        for extent_id in &ids {
+            let old = state.extents.get(extent_id).cloned().ok_or(Error::Io)?;
+            let mut new = old.clone();
+            let (event, status, error) = if old.state == ExtentLifecycleState::Committed {
+                // A disconnect can be the missing commit response. Preserve
+                // the durable operation binding and make its writable lease
+                // inactive; a reconnect with the same stable identity can
+                // query status and finish persist/publish.
+                new.live_lease = false;
+                (
+                    "client_death_preserve_committed",
+                    LifecycleOperationStatus::Pending,
+                    "committed_lease_released",
+                )
+            } else {
+                new.state = ExtentLifecycleState::Quarantined;
+                new.live_lease = false;
+                new.published = false;
+                new.fenced = false;
+                if let Some(result) = state.operations.get_mut(&old.op_id) {
+                    result.status = LifecycleOperationStatus::Eio;
+                    result.error = "owner_died".to_owned();
+                }
+                ("client_death", LifecycleOperationStatus::Eio, "owner_died")
+            };
+            state.extents.insert(*extent_id, new.clone());
+            events.push((*extent_id, old, new, event, status, error));
+        }
+        self.persist_locked(&state)?;
+        drop(state);
+        for (extent_id, old, new, event, status, error) in events {
+            self.emit_transition(
+                event,
+                &old,
+                &new,
+                extent_id,
+                "client_death",
+                status,
+                error,
+                None,
+            )?;
+        }
+        Ok(ids.len())
+    }
+
+    pub fn rename_file(&self, file_id: u64, new_name: impl Into<String>) -> Result<(), Error> {
+        let mut state = self.lock_state()?;
+        let file = state.files.get_mut(&file_id).ok_or(Error::NotFound)?;
+        if !file.exists {
+            return Err(Error::NotFound);
+        }
+        file.name = new_name.into();
+        state.namespace_epoch = state.namespace_epoch.saturating_add(1);
+        self.persist_locked(&state)?;
+        drop(state);
+        self.emit_anchor(
+            0,
+            file_id,
+            LogicalRange {
+                start: 0,
+                length: 1,
+            },
+            "rename",
+            "rename",
+            LifecycleOperationStatus::Success,
+            "stable_file_id_preserved",
+            None,
+        )
+    }
+
+    pub fn truncate_range(&self, file_id: u64, range: LogicalRange) -> Result<(), Error> {
+        range.validate()?;
+        let mut state = self.lock_state()?;
+        if !state
+            .files
+            .get(&file_id)
+            .map(|file| file.exists)
+            .unwrap_or(false)
+        {
+            return Err(Error::NotFound);
+        }
+        let mut events = Vec::new();
+        if let Some(layout) = state.layouts.remove(&(file_id, range)) {
+            let old = state
+                .extents
+                .get(&layout.extent_id)
+                .cloned()
+                .ok_or(Error::Io)?;
+            let mut new = old.clone();
+            new.state = ExtentLifecycleState::Retired;
+            new.published = false;
+            new.live_lease = false;
+            new.owner = 0;
+            new.fenced = false;
+            state.extents.insert(layout.extent_id, new.clone());
+            events.push(("truncate_retire", layout.extent_id, old, new));
+        }
+        let candidates: Vec<u64> = state
+            .extents
+            .iter()
+            .filter_map(|(id, extent)| {
+                (extent.file_id == file_id
+                    && extent.state.is_candidate()
+                    && extent.range.overlaps(range))
+                .then_some(*id)
+            })
+            .collect();
+        for extent_id in candidates {
+            let old = state.extents.get(&extent_id).cloned().ok_or(Error::Io)?;
+            let mut new = old.clone();
+            new.state = ExtentLifecycleState::Quarantined;
+            new.live_lease = false;
+            new.published = false;
+            new.fenced = false;
+            state.extents.insert(extent_id, new.clone());
+            if let Some(result) = state.operations.get_mut(&old.op_id) {
+                result.status = LifecycleOperationStatus::Stale;
+                result.error = "layout_destroyed".to_owned();
+            }
+            events.push(("truncate_quarantine", extent_id, old, new));
+        }
+        state.layout_epoch = state.layout_epoch.saturating_add(1);
+        self.persist_locked(&state)?;
+        drop(state);
+        for (event, extent_id, old, new) in events {
+            self.emit_transition(
+                event,
+                &old,
+                &new,
+                extent_id,
+                "truncate",
+                LifecycleOperationStatus::Stale,
+                "layout_destroyed",
+                None,
+            )?;
+        }
+        self.emit_anchor(
+            0,
+            file_id,
+            range,
+            "truncate",
+            "truncate",
+            LifecycleOperationStatus::Success,
+            "",
+            None,
+        )
+    }
+
+    pub fn unlink_file(&self, file_id: u64) -> Result<(), Error> {
+        let mut state = self.lock_state()?;
+        let file = state.files.get_mut(&file_id).ok_or(Error::NotFound)?;
+        if !file.exists {
+            return Ok(());
+        }
+        file.exists = false;
+        let layout_keys: Vec<(u64, LogicalRange)> = state
+            .layouts
+            .keys()
+            .filter(|(id, _)| *id == file_id)
+            .copied()
+            .collect();
+        let mut events = Vec::new();
+        for key in layout_keys {
+            let layout = state.layouts.remove(&key).ok_or(Error::Io)?;
+            let old = state
+                .extents
+                .get(&layout.extent_id)
+                .cloned()
+                .ok_or(Error::Io)?;
+            let mut new = old.clone();
+            new.state = ExtentLifecycleState::Retired;
+            new.published = false;
+            new.live_lease = false;
+            new.owner = 0;
+            new.fenced = false;
+            state.extents.insert(layout.extent_id, new.clone());
+            events.push(("unlink_retire", layout.extent_id, old, new));
+        }
+        let candidates: Vec<u64> = state
+            .extents
+            .iter()
+            .filter_map(|(id, extent)| {
+                (extent.file_id == file_id && extent.state.is_candidate()).then_some(*id)
+            })
+            .collect();
+        for extent_id in candidates {
+            let old = state.extents.get(&extent_id).cloned().ok_or(Error::Io)?;
+            let mut new = old.clone();
+            new.state = ExtentLifecycleState::Quarantined;
+            new.live_lease = false;
+            new.published = false;
+            new.fenced = false;
+            state.extents.insert(extent_id, new.clone());
+            if let Some(result) = state.operations.get_mut(&old.op_id) {
+                result.status = LifecycleOperationStatus::Stale;
+                result.error = "file_unlinked".to_owned();
+            }
+            events.push(("unlink_quarantine", extent_id, old, new));
+        }
+        state.layout_epoch = state.layout_epoch.saturating_add(1);
+        state.namespace_epoch = state.namespace_epoch.saturating_add(1);
+        self.persist_locked(&state)?;
+        drop(state);
+        for (event, extent_id, old, new) in events {
+            self.emit_transition(
+                event,
+                &old,
+                &new,
+                extent_id,
+                "unlink",
+                LifecycleOperationStatus::Stale,
+                "file_unlinked",
+                None,
+            )?;
+        }
+        self.emit_anchor(
+            0,
+            file_id,
+            LogicalRange {
+                start: 0,
+                length: 1,
+            },
+            "unlink",
+            "unlink",
+            LifecycleOperationStatus::Success,
+            "",
+            None,
+        )
+    }
+}
+
+impl LifecycleStore {
+    /// Complete the Phase D no-mmap fence. This proves that all payload stores
+    /// were server-side Blob copies and no client mapping exists; it is not a
+    /// hardware mapping-revocation primitive.
+    pub fn fence(
+        &self,
+        extent_id: u64,
+        failpoint: Option<LifecycleFailpointSpec>,
+    ) -> Result<(), Error> {
+        let mut state = self.lock_state()?;
+        let old = state
+            .extents
+            .get(&extent_id)
+            .cloned()
+            .ok_or(Error::NotFound)?;
+        if !matches!(
+            old.state,
+            ExtentLifecycleState::Retired | ExtentLifecycleState::Quarantined
+        ) {
+            return Err(Error::Invalid);
+        }
+        let fault = self.arm_failpoint(
+            &mut state,
+            old.op_id,
+            LifecycleFailpoint::RevokeInFlight,
+            failpoint.as_ref(),
+        )?;
+        if let Some(spec) = fault {
+            drop(state);
+            return self.execute_fault(spec, old.op_id, old.file_id, old.range);
+        }
+        let mut new = old.clone();
+        new.state = ExtentLifecycleState::Quarantined;
+        new.live_lease = false;
+        new.owner = 0;
+        new.published = false;
+        new.fenced = true;
+        state.extents.insert(extent_id, new.clone());
+        self.persist_locked(&state)?;
+        drop(state);
+        self.emit_transition(
+            "fence",
+            &old,
+            &new,
+            extent_id,
+            "revoke_fence",
+            LifecycleOperationStatus::Success,
+            "no_mmap_server_fence",
+            failpoint.as_ref(),
+        )
+    }
+
+    pub fn reclaim(&self, extent_id: u64) -> Result<(), Error> {
+        let mut state = self.lock_state()?;
+        let old = state
+            .extents
+            .get(&extent_id)
+            .cloned()
+            .ok_or(Error::NotFound)?;
+        if old.state != ExtentLifecycleState::Quarantined
+            || !old.fenced
+            || old.live_lease
+            || old.owner != 0
+        {
+            return Err(Error::Invalid);
+        }
+        self.backend.release_checked(extent_id)?;
+        let new = ExtentRecord::free(old.generation, old.lease_epoch);
+        state.extents.insert(extent_id, new.clone());
+        state.reusable.insert(extent_id);
+        self.persist_locked(&state)?;
+        drop(state);
+        self.emit_transition(
+            "reclaim",
+            &old,
+            &new,
+            extent_id,
+            "reclaim",
+            LifecycleOperationStatus::Success,
+            "",
+            None,
+        )
+    }
+
+    pub fn retired_or_quarantined_extents(&self) -> Result<Vec<u64>, Error> {
+        let state = self.lock_state()?;
+        Ok(state
+            .extents
+            .iter()
+            .filter_map(|(id, extent)| {
+                matches!(
+                    extent.state,
+                    ExtentLifecycleState::Retired | ExtentLifecycleState::Quarantined
+                )
+                .then_some(*id)
+            })
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::MmapFileBackend;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+    struct Fixture {
+        root: PathBuf,
+    }
+
+    impl Fixture {
+        fn new(name: &str) -> Self {
+            let sequence = TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "badfs-lifecycle-{name}-{}-{sequence}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            Self { root }
+        }
+
+        fn open(&self, run_id: &str) -> LifecycleStore {
+            let backend = Arc::new(MmapFileBackend::new(self.root.join("blocks")).unwrap());
+            LifecycleStore::open(
+                backend,
+                self.root.join("state.bin"),
+                self.root.join("trace.jsonl"),
+                run_id,
+                false,
+            )
+            .unwrap()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn request(
+        store: &LifecycleStore,
+        op_id: u64,
+        owner: u64,
+        range: LogicalRange,
+    ) -> LifecycleReserveRequest {
+        LifecycleReserveRequest {
+            op_id,
+            owner,
+            file_id: 1,
+            range,
+            expected_layout_epoch: store.layout_epoch(),
+            failpoint: None,
+        }
+    }
+
+    fn publish_value(
+        store: &LifecycleStore,
+        op_id: u64,
+        owner: u64,
+        range: LogicalRange,
+        value: &[u8],
+    ) -> LifecycleOperationResult {
+        store
+            .write_blob(request(store, op_id, owner, range), value)
+            .unwrap()
+    }
+
+    #[test]
+    fn blob_candidate_is_invisible_until_publish_and_survives_reopen() {
+        let fixture = Fixture::new("happy-reopen");
+        let range = LogicalRange::new(0, 4).unwrap();
+        let first_extent;
+        {
+            let store = fixture.open("happy-reopen");
+            store.ensure_file(1, "/file").unwrap();
+            let first = publish_value(&store, 1, 11, range, b"old!");
+            assert_eq!(first.status, LifecycleOperationStatus::Success);
+            first_extent = first.extent_id;
+            assert_eq!(store.read(1, range).unwrap().data, b"old!");
+
+            let reserved = store.reserve(request(&store, 2, 22, range)).unwrap();
+            let lease = reserved.lease().unwrap();
+            store.prepare(lease, None).unwrap();
+            store.store_blob(lease, 0, b"new!", None).unwrap();
+            store.persist(lease, None).unwrap();
+            let checksum = store.status(2).unwrap().checksum;
+            store.commit(lease, checksum, None).unwrap();
+            assert_eq!(store.read(1, range).unwrap().data, b"old!");
+            assert_eq!(
+                store.publish(lease, None).unwrap().status,
+                LifecycleOperationStatus::Success
+            );
+            assert_eq!(store.read(1, range).unwrap().data, b"new!");
+        }
+
+        let store = fixture.open("happy-reopen");
+        assert_eq!(
+            store.status(2).unwrap().status,
+            LifecycleOperationStatus::Success
+        );
+        assert_eq!(store.read(1, range).unwrap().data, b"new!");
+        assert!(store
+            .retired_or_quarantined_extents()
+            .unwrap()
+            .contains(&first_extent));
+        store.fence(first_extent, None).unwrap();
+        store.reclaim(first_extent).unwrap();
+
+        let second_range = LogicalRange::new(4096, 4).unwrap();
+        let reused = publish_value(&store, 3, 33, second_range, b"more");
+        assert_eq!(reused.extent_id, first_extent);
+        assert_eq!(reused.extent_generation, 2);
+    }
+
+    #[test]
+    fn persist_eio_never_publishes_candidate() {
+        let fixture = Fixture::new("persist-eio");
+        let store = fixture.open("persist-eio");
+        let range = LogicalRange::new(0, 4).unwrap();
+        store.ensure_file(1, "/file").unwrap();
+        publish_value(&store, 1, 11, range, b"old!");
+
+        let mut update = request(&store, 2, 22, range);
+        update.failpoint = Some(LifecycleFailpointSpec::eio(
+            LifecycleFailpoint::PersistEio,
+            7001,
+        ));
+        let result = store.write_blob(update, b"new!").unwrap();
+        assert_eq!(result.status, LifecycleOperationStatus::Eio);
+        assert_eq!(result.error, "persist_eio");
+        assert_eq!(store.read(1, range).unwrap().data, b"old!");
+        assert_eq!(store.audit().unwrap().quarantined_extents, 1);
+    }
+
+    #[test]
+    fn operation_replay_range_conflict_and_stale_lease_are_rejected() {
+        let fixture = Fixture::new("replay-conflict");
+        let store = fixture.open("replay-conflict");
+        store.ensure_file(1, "/file").unwrap();
+        let range = LogicalRange::new(0, 8).unwrap();
+        let first_request = request(&store, 1, 11, range);
+        let first = store.reserve(first_request.clone()).unwrap();
+        assert_eq!(first, store.reserve(first_request).unwrap());
+
+        let overlap = LogicalRange::new(4, 4).unwrap();
+        let conflict = store.reserve(request(&store, 2, 22, overlap)).unwrap();
+        assert_eq!(conflict.status, LifecycleOperationStatus::Conflict);
+
+        let lease = first.lease().unwrap();
+        store.prepare(lease, None).unwrap();
+        let mut forged_owner = lease;
+        forged_owner.owner = 99;
+        assert!(matches!(
+            store.store_blob(forged_owner, 0, b"12345678", None),
+            Err(Error::Invalid)
+        ));
+        let mut stale = lease;
+        stale.extent_generation = stale.extent_generation.saturating_add(1);
+        assert!(matches!(
+            store.store_blob(stale, 0, b"12345678", None),
+            Err(Error::Invalid)
+        ));
+    }
+
+    #[test]
+    fn committed_persisted_operation_can_publish_after_restart() {
+        let fixture = Fixture::new("committed-replay");
+        let range = LogicalRange::new(0, 4).unwrap();
+        let lease;
+        {
+            let store = fixture.open("committed-replay");
+            store.ensure_file(1, "/file").unwrap();
+            let reserved = store.reserve(request(&store, 1, 11, range)).unwrap();
+            lease = reserved.lease().unwrap();
+            store.prepare(lease, None).unwrap();
+            store.store_blob(lease, 0, b"data", None).unwrap();
+            store.persist(lease, None).unwrap();
+            let checksum = store.status(1).unwrap().checksum;
+            store.commit(lease, checksum, None).unwrap();
+        }
+
+        let store = fixture.open("committed-replay");
+        assert_eq!(
+            store.status(1).unwrap().status,
+            LifecycleOperationStatus::Pending
+        );
+        assert_eq!(
+            store.publish(lease, None).unwrap().status,
+            LifecycleOperationStatus::Success
+        );
+        assert_eq!(store.read(1, range).unwrap().data, b"data");
+    }
+
+    #[test]
+    fn committed_operation_survives_owner_disconnect_for_status_replay() {
+        let fixture = Fixture::new("committed-disconnect");
+        let store = fixture.open("committed-disconnect");
+        let range = LogicalRange::new(0, 4).unwrap();
+        store.ensure_file(1, "/file").unwrap();
+        let reserved = store.reserve(request(&store, 1, 11, range)).unwrap();
+        let lease = reserved.lease().unwrap();
+        store.prepare(lease, None).unwrap();
+        let stored = store.store_blob(lease, 0, b"data", None).unwrap();
+        store.persist(lease, None).unwrap();
+        store.commit(lease, stored.checksum, None).unwrap();
+
+        assert_eq!(store.owner_died(11).unwrap(), 1);
+        let status = store.status(1).unwrap();
+        assert_eq!(status.status, LifecycleOperationStatus::Pending);
+        assert_eq!(status.extent_generation, lease.extent_generation);
+        assert_eq!(
+            store.publish(lease, None).unwrap().status,
+            LifecycleOperationStatus::Success
+        );
+        assert_eq!(store.read(1, range).unwrap().data, b"data");
+    }
+
+    #[test]
+    fn exact_range_mode_rejects_incompatible_published_overlap() {
+        let fixture = Fixture::new("published-overlap");
+        let store = fixture.open("published-overlap");
+        let published_range = LogicalRange::new(0, 8).unwrap();
+        store.ensure_file(1, "/file").unwrap();
+        publish_value(&store, 1, 11, published_range, b"12345678");
+
+        let overlap = LogicalRange::new(4, 4).unwrap();
+        let result = store.reserve(request(&store, 2, 22, overlap)).unwrap();
+        assert_eq!(result.status, LifecycleOperationStatus::Conflict);
+        assert_eq!(result.error, "range_conflict");
+        assert_eq!(store.read(1, published_range).unwrap().data, b"12345678");
+    }
+
+    #[test]
+    fn uncertain_store_is_quarantined_on_restart() {
+        let fixture = Fixture::new("uncertain-restart");
+        let range = LogicalRange::new(0, 4).unwrap();
+        {
+            let store = fixture.open("uncertain-restart");
+            store.ensure_file(1, "/file").unwrap();
+            let reserved = store.reserve(request(&store, 1, 11, range)).unwrap();
+            let lease = reserved.lease().unwrap();
+            store.prepare(lease, None).unwrap();
+            store.store_blob(lease, 0, b"data", None).unwrap();
+        }
+        let store = fixture.open("uncertain-restart");
+        assert_eq!(
+            store.status(1).unwrap().status,
+            LifecycleOperationStatus::Eio
+        );
+        assert_eq!(store.audit().unwrap().quarantined_extents, 1);
+        assert!(matches!(store.read(1, range), Err(Error::NotFound)));
+    }
+
+    #[test]
+    fn truncate_and_unlink_order_candidates_and_published_layout() {
+        let fixture = Fixture::new("destructive");
+        let store = fixture.open("destructive");
+        let range = LogicalRange::new(0, 4).unwrap();
+        store.ensure_file(1, "/file").unwrap();
+        publish_value(&store, 1, 11, range, b"old!");
+        store.rename_file(1, "/renamed").unwrap();
+        let reserved = store.reserve(request(&store, 2, 22, range)).unwrap();
+        store.truncate_range(1, range).unwrap();
+        assert_eq!(
+            store.status(2).unwrap().status,
+            LifecycleOperationStatus::Stale
+        );
+        assert!(matches!(store.read(1, range), Err(Error::NotFound)));
+        assert_eq!(
+            store
+                .prepare(reserved.lease().unwrap(), None)
+                .unwrap()
+                .status,
+            LifecycleOperationStatus::Stale
+        );
+        store.unlink_file(1).unwrap();
+        assert!(matches!(store.read(1, range), Err(Error::NotFound)));
+    }
+
+    #[test]
+    fn publish_without_persist_is_a_named_negative_control() {
+        let fixture = Fixture::new("publish-mutant");
+        let store = fixture.open("publish-mutant");
+        let range = LogicalRange::new(0, 4).unwrap();
+        store.ensure_file(1, "/file").unwrap();
+        let reserved = store.reserve(request(&store, 1, 11, range)).unwrap();
+        let lease = reserved.lease().unwrap();
+        store.prepare(lease, None).unwrap();
+        let stored = store.store_blob(lease, 0, b"data", None).unwrap();
+        store.commit(lease, stored.checksum, None).unwrap();
+        let result = store.publish(lease, None).unwrap();
+        assert_eq!(result.status, LifecycleOperationStatus::Eio);
+        assert_eq!(result.error, "publish_without_persist");
+        assert!(matches!(store.read(1, range), Err(Error::NotFound)));
+    }
+
+    #[test]
+    fn request_scoped_failpoint_fires_once_and_retry_progresses() {
+        let fixture = Fixture::new("fault-limit");
+        let store = fixture.open("fault-limit");
+        let range = LogicalRange::new(0, 4).unwrap();
+        store.ensure_file(1, "/file").unwrap();
+        let mut first = request(&store, 1, 11, range);
+        first.failpoint = Some(LifecycleFailpointSpec::eio(
+            LifecycleFailpoint::AfterReserve,
+            8001,
+        ));
+        assert!(matches!(
+            store.write_blob(first.clone(), b"data"),
+            Err(Error::Io)
+        ));
+        let result = store.write_blob(first, b"data").unwrap();
+        assert_eq!(result.status, LifecycleOperationStatus::Success);
+        assert_eq!(store.read(1, range).unwrap().data, b"data");
+    }
+}

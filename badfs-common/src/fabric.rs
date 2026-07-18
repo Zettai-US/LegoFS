@@ -47,12 +47,15 @@ impl FabricCapabilities {
     pub const STAGED_IO: Self = Self(1 << 2);
     pub const TRUSTED_DIRECT_FINAL: Self = Self(1 << 3);
     pub const BATCHED_IO: Self = Self(1 << 4);
+    /// Server-owned COW lifecycle with Blob payloads and no client mapping.
+    pub const LIFECYCLE_BLOB: Self = Self(1 << 5);
     const KNOWN: Self = Self(
         Self::RPC_BLOB.0
             | Self::SHARED_REGION.0
             | Self::STAGED_IO.0
             | Self::TRUSTED_DIRECT_FINAL.0
-            | Self::BATCHED_IO.0,
+            | Self::BATCHED_IO.0
+            | Self::LIFECYCLE_BLOB.0,
     );
 
     pub fn contains(self, other: Self) -> bool {
@@ -117,8 +120,8 @@ pub fn negotiate_fabric(
     server: &FabricServerOffer,
     session_id: u64,
 ) -> FabricSession {
-    let rpc_fallback =
-        (client.capabilities & server.endpoint.capabilities) & FabricCapabilities::RPC_BLOB;
+    let rpc_fallback = (client.capabilities & server.endpoint.capabilities)
+        & (FabricCapabilities::RPC_BLOB | FabricCapabilities::LIFECYCLE_BLOB);
     let compatible = client.protocol_version == FABRIC_PROTOCOL_VERSION
         && server.endpoint.protocol_version == FABRIC_PROTOCOL_VERSION
         && client.kind == server.endpoint.kind;
@@ -155,6 +158,7 @@ pub fn negotiate_fabric(
     if trusted_local_path.is_none() {
         capabilities = capabilities
             & (FabricCapabilities::RPC_BLOB
+                | FabricCapabilities::LIFECYCLE_BLOB
                 | FabricCapabilities::SHARED_REGION
                 | FabricCapabilities::STAGED_IO
                 | FabricCapabilities::BATCHED_IO);
@@ -176,6 +180,7 @@ pub fn negotiate_fabric(
         .unwrap_or_else(|| {
             capabilities = capabilities
                 & (FabricCapabilities::RPC_BLOB
+                    | FabricCapabilities::LIFECYCLE_BLOB
                     | FabricCapabilities::SHARED_REGION
                     | FabricCapabilities::TRUSTED_DIRECT_FINAL);
             (None, None, 0)
@@ -193,6 +198,7 @@ pub fn negotiate_fabric(
         if slot_count < 2 {
             capabilities = capabilities
                 & (FabricCapabilities::RPC_BLOB
+                    | FabricCapabilities::LIFECYCLE_BLOB
                     | FabricCapabilities::SHARED_REGION
                     | FabricCapabilities::STAGED_IO
                     | FabricCapabilities::TRUSTED_DIRECT_FINAL);

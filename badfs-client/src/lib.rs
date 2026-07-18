@@ -283,7 +283,7 @@ impl BadfsConfig {
 
     fn fabric_endpoint(&self, owner: u64) -> FabricEndpoint {
         let has_local_region = self.fabric_region_id.is_some() && self.fabric_device.is_some();
-        let mut capabilities = FabricCapabilities::RPC_BLOB;
+        let mut capabilities = FabricCapabilities::RPC_BLOB | FabricCapabilities::LIFECYCLE_BLOB;
         if has_local_region {
             capabilities = capabilities | FabricCapabilities::SHARED_REGION;
             if self.trusted_direct_final {
@@ -2775,6 +2775,10 @@ mod test {
             staged_io: false,
             batched_io: false,
             trusted_direct_final: false,
+            lifecycle_blob: false,
+            lifecycle_failpoints: false,
+            lifecycle_trace_path: None,
+            lifecycle_run_id: "test".to_owned(),
             snapshot_after: usize::MAX,
             wal_enabled: true,
         };

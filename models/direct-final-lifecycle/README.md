@@ -34,3 +34,20 @@ causally reduced `minimal-counterexample.jsonl` plus hashes.
 The reducer only removes trace noise and reconstructs the violating extent's
 contiguous state chain. P's monitor and replay schedule remain the correctness
 and reproducibility authorities.
+
+## Phase D Production Refinement
+
+`badfs-common/src/lifecycle.rs` implements the same state vocabulary over a
+server-owned file-backed `BlockBackend`. The opt-in tarpc surface moves payloads
+as `Blob`; it exposes no client mapping or raw backend offset. Enable it with a
+durable `BADFS_DATA_DIR` plus `BADFS_LIFECYCLE_BLOB=1`. Process-exit failpoints
+additionally require `BADFS_LIFECYCLE_FAILPOINTS=1` and are intended only for
+the dedicated harness.
+
+The canonical production contract is `lifecycle-contract.json`. Run
+`scripts/run_lifecycle_phase_d.py` with the built
+`badfs-lifecycle-harness` binary to execute the named crash/restart matrix,
+check every JSONL trace, reject the `publish_before_persist` mutant, render the
+three offline HTML views, and seal the result files with SHA-256 hashes. This
+proves only the software/file-backed/no-mmap predecessor; it does not enable or
+prove trusted direct-final, physical CXL persistence, or mapping revocation.

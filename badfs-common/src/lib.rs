@@ -8,6 +8,7 @@ pub mod fabric;
 pub mod fabric_mapping;
 pub mod fd_table;
 pub mod file;
+pub mod lifecycle;
 pub mod locks;
 pub mod metadata;
 pub mod openset;
