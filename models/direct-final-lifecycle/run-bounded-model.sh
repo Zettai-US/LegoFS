@@ -18,8 +18,8 @@ if [[ ! -x "$dotnet_bin" ]]; then
   exit 2
 fi
 
-run_id=${PHASE_C_RUN_ID:-phase-c-$(date -u +%Y%m%dT%H%M%SZ)}
-output_root=${PHASE_C_OUTPUT_ROOT:-$model_dir/artifacts/$run_id}
+run_id=${LIFECYCLE_MODEL_RUN_ID:-bounded-model-$(date -u +%Y%m%dT%H%M%SZ)}
+output_root=${LIFECYCLE_MODEL_OUTPUT_ROOT:-$model_dir/artifacts/$run_id}
 mkdir -p "$output_root"
 
 source_root=$(git -C "$model_dir" rev-parse --show-toplevel)
@@ -27,7 +27,7 @@ source_commit=$(git -C "$source_root" rev-parse HEAD)
 model_relative=${model_dir#"$source_root"/}
 model_status=$(git -C "$source_root" status --porcelain -- "$model_relative")
 if [[ -n "$model_status" ]]; then
-  echo "Phase C evidence requires a clean committed model; dirty paths:" >&2
+  echo "bounded lifecycle evidence requires a clean committed model; dirty paths:" >&2
   printf '%s\n' "$model_status" >&2
   exit 2
 fi
@@ -124,7 +124,7 @@ if ! grep -q 'Reproduced 1 bug' "$mutant_dir/replay.log"; then
 fi
 
 printf '%s\n' \
-  "phase_c_status=PASS" \
+  "bounded_model_status=PASS" \
   "positive_tests=${#positive_tests[@]}" \
   "schedules_per_positive_test=100" \
   "mutant=REJECTED" \
