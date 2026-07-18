@@ -1,0 +1,7 @@
+PGenerated/
+PCheckerOutput/
+artifacts/
+bin/
+obj/
+__pycache__/
+*.pyc
