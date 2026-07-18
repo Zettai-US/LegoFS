@@ -113,6 +113,16 @@ def status_list(status: str, key: str) -> set[int]:
     return parse_linux_list(matches[0])
 
 
+def optional_status_list(status: str, key: str) -> set[int] | None:
+    prefix = key + ":"
+    matches = [line.split(":", 1)[1].strip() for line in status.splitlines() if line.startswith(prefix)]
+    if not matches:
+        return None
+    if len(matches) != 1:
+        raise ValidationError(f"duplicate {key} in process status")
+    return parse_linux_list(matches[0])
+
+
 def strict_descendant(path: Path, root: Path, label: str) -> Path:
     resolved = path.resolve(strict=False)
     resolved_root = root.resolve(strict=True)
@@ -220,16 +230,22 @@ def node_cpu_lists(online: Iterable[int]) -> dict[str, str | None]:
 
 def host_snapshot(run_parent: Path, allowed_root: Path, include_numa: bool) -> dict[str, Any]:
     status = Path("/proc/self/status").read_text(encoding="ascii", errors="replace")
-    online_text = Path("/sys/devices/system/node/online").read_text(encoding="ascii").strip()
-    online = parse_linux_list(online_text)
+    online_text = read_optional(Path("/sys/devices/system/node/online"))
+    if include_numa and online_text is None:
+        raise ValidationError("NUMA validation requires /sys/devices/system/node/online")
+    online = parse_linux_list(online_text) if online_text is not None else set()
+    allowed_cpus = optional_status_list(status, "Cpus_allowed_list")
+    allowed_memories = optional_status_list(status, "Mems_allowed_list")
+    if include_numa and (allowed_cpus is None or allowed_memories is None):
+        raise ValidationError("NUMA validation requires CPU and memory allowed lists")
     record: dict[str, Any] = {
         "captured_at": utc_now(),
         "hostname": platform.node(),
         "architecture": platform.machine(),
         "uname": " ".join(platform.uname()),
         "online_nodes": online_text,
-        "allowed_cpus": sorted(status_list(status, "Cpus_allowed_list")),
-        "allowed_memories": sorted(status_list(status, "Mems_allowed_list")),
+        "allowed_cpus": sorted(allowed_cpus) if allowed_cpus is not None else None,
+        "allowed_memories": sorted(allowed_memories) if allowed_memories is not None else None,
         "node_cpu_lists": node_cpu_lists(online),
         "run_filesystem": mount_record(run_parent),
         "allowed_root_filesystem": mount_record(allowed_root),

@@ -61,6 +61,11 @@ class LifecycleHostValidationTests(unittest.TestCase):
         )
         self.assertEqual(command[-2:], ["--output-dir", "/dev/shm/run"])
 
+    def test_non_numa_host_may_omit_memory_inventory(self):
+        status = "Name:\tpython\nCpus_allowed_list:\t0-7\n"
+        self.assertEqual(MODULE.optional_status_list(status, "Cpus_allowed_list"), set(range(8)))
+        self.assertIsNone(MODULE.optional_status_list(status, "Mems_allowed_list"))
+
     def test_native_paths_must_be_fresh_strict_descendants(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
