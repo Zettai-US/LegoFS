@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""Verify resident NUMA pages in an actual lifecycle v2 pool."""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import ctypes.util
+import json
+import mmap
+import os
+from pathlib import Path
+import struct
+import sys
+from typing import Any, Iterable
+
+
+CXL_MAGIC = 0xBADF5C01
+CXL_VERSION = 2
+SUPERBLOCK_BYTES = 4096
+GEOMETRY_BYTES = 64
+
+
+class PlacementError(RuntimeError):
+    pass
+
+
+def evaluate_statuses(statuses: Iterable[int], expected_node: int) -> dict[str, Any]:
+    values = list(statuses)
+    nodes: dict[str, int] = {}
+    errors: dict[str, int] = {}
+    for status in values:
+        if status < 0:
+            key = str(-status)
+            errors[key] = errors.get(key, 0) + 1
+        else:
+            key = str(status)
+            nodes[key] = nodes.get(key, 0) + 1
+    wrong = {node: count for node, count in nodes.items() if int(node) != expected_node}
+    return {
+        "queried_pages": len(values),
+        "nodes": nodes,
+        "query_errors": errors,
+        "expected_node": expected_node,
+        "wrong_nodes": wrong,
+        "accepted": bool(values) and not errors and not wrong,
+    }
+
+
+def parse_pool_geometry(prefix: bytes, file_size: int) -> dict[str, int]:
+    if len(prefix) < GEOMETRY_BYTES:
+        raise PlacementError("lifecycle pool is too short for a v2 geometry header")
+    magic, version = struct.unpack_from("<II", prefix, 0)
+    page_size, descriptor_size = struct.unpack_from("<II", prefix, 16)
+    descriptor_count = struct.unpack_from("<Q", prefix, 24)[0]
+    header_bytes = struct.unpack_from("<Q", prefix, 32)[0]
+    data_bytes = struct.unpack_from("<Q", prefix, 40)[0]
+    if magic != CXL_MAGIC:
+        raise PlacementError(f"unexpected lifecycle pool magic 0x{magic:08x}")
+    if version != CXL_VERSION:
+        raise PlacementError(f"unexpected lifecycle pool version {version}")
+    if page_size != 4096:
+        raise PlacementError(f"unexpected lifecycle extent page size {page_size}")
+    if descriptor_size != 32:
+        raise PlacementError(f"unexpected extent descriptor size {descriptor_size}")
+    if header_bytes < SUPERBLOCK_BYTES or header_bytes % page_size:
+        raise PlacementError(f"invalid lifecycle pool header size {header_bytes}")
+    if data_bytes == 0 or data_bytes % page_size:
+        raise PlacementError(f"invalid lifecycle pool data size {data_bytes}")
+    if descriptor_count != data_bytes // page_size:
+        raise PlacementError("descriptor count does not match lifecycle data pages")
+    required_bytes = header_bytes + data_bytes
+    if required_bytes > file_size:
+        raise PlacementError(
+            f"pool file is {file_size} bytes but geometry requires {required_bytes}"
+        )
+    return {
+        "magic": magic,
+        "version": version,
+        "page_size": page_size,
+        "descriptor_size": descriptor_size,
+        "descriptor_count": descriptor_count,
+        "header_bytes": header_bytes,
+        "data_bytes": data_bytes,
+        "required_bytes": required_bytes,
+        "file_size": file_size,
+    }
+
+
+def linux_libraries() -> tuple[ctypes.CDLL, ctypes.CDLL]:
+    libc = ctypes.CDLL(None, use_errno=True)
+    if not hasattr(libc, "mincore"):
+        raise PlacementError("mincore is unavailable on this platform")
+    libc.mincore.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_ubyte),
+    ]
+    libc.mincore.restype = ctypes.c_int
+    numa_name = ctypes.util.find_library("numa") or "libnuma.so.1"
+    try:
+        numa = ctypes.CDLL(numa_name, use_errno=True)
+    except OSError as error:
+        raise PlacementError(f"libnuma is unavailable: {error}") from error
+    if not hasattr(numa, "move_pages"):
+        raise PlacementError("libnuma move_pages is unavailable on this platform")
+    numa.move_pages.argtypes = [
+        ctypes.c_int,
+        ctypes.c_ulong,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.c_int,
+    ]
+    numa.move_pages.restype = ctypes.c_int
+    return libc, numa
+
+
+def query_mapping(
+    libc: ctypes.CDLL,
+    numa: ctypes.CDLL,
+    mapping: mmap.mmap,
+    length: int,
+    page_size: int,
+) -> tuple[list[int], list[int]]:
+    address = ctypes.addressof(ctypes.c_char.from_buffer(mapping))
+    page_count = (length + page_size - 1) // page_size
+    vector = (ctypes.c_ubyte * page_count)()
+    if libc.mincore(ctypes.c_void_p(address), length, vector) != 0:
+        code = ctypes.get_errno()
+        raise PlacementError(f"mincore failed: {os.strerror(code)} ({code})")
+    resident = [index for index in range(page_count) if vector[index] & 1]
+    if not resident:
+        return [], []
+
+    # Read only pages already reported resident so the measurement does not
+    # instantiate untouched pool ranges on the verifier's NUMA node.
+    for index in resident:
+        _ = mapping[min(index * page_size, length - 1)]
+    pages = (ctypes.c_void_p * len(resident))(
+        *(ctypes.c_void_p(address + index * page_size) for index in resident)
+    )
+    statuses = (ctypes.c_int * len(resident))()
+    rc = numa.move_pages(0, len(resident), pages, None, statuses, 0)
+    if rc != 0:
+        code = ctypes.get_errno()
+        raise PlacementError(f"move_pages query failed: {os.strerror(code)} ({code})")
+    return resident, list(statuses)
+
+
+def query_pool(path: Path, max_pages: int) -> tuple[dict[str, int], list[int], list[int]]:
+    if not path.is_file() or path.is_symlink():
+        raise PlacementError(f"lifecycle pool is not a regular file: {path}")
+    file_size = path.stat().st_size
+    with path.open("rb", buffering=0) as source:
+        geometry = parse_pool_geometry(source.read(GEOMETRY_BYTES), file_size)
+
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    if page_size != geometry["page_size"]:
+        raise PlacementError(
+            f"host page size {page_size} does not match lifecycle extent page size "
+            f"{geometry['page_size']}"
+        )
+    libc, numa = linux_libraries()
+    statuses: list[int] = []
+    resident_offsets: list[int] = []
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        chunk_bytes = max_pages * page_size
+        for offset in range(0, file_size, chunk_bytes):
+            length = min(chunk_bytes, file_size - offset)
+            mapping = mmap.mmap(
+                fd,
+                length,
+                flags=mmap.MAP_PRIVATE,
+                prot=mmap.PROT_READ | mmap.PROT_WRITE,
+                offset=offset,
+            )
+            try:
+                resident, chunk_status = query_mapping(
+                    libc, numa, mapping, length, page_size
+                )
+                resident_offsets.extend(offset + index * page_size for index in resident)
+                statuses.extend(chunk_status)
+            finally:
+                mapping.close()
+    finally:
+        os.close(fd)
+    return geometry, resident_offsets, statuses
+
+
+def build_verdict(
+    *,
+    path: Path,
+    geometry: dict[str, int],
+    resident_offsets: list[int],
+    statuses: list[int],
+    expected_node: int,
+    min_data_pages: int,
+) -> dict[str, Any]:
+    verdict = evaluate_statuses(statuses, expected_node)
+    header_pages = sum(offset < geometry["header_bytes"] for offset in resident_offsets)
+    data_pages = sum(
+        geometry["header_bytes"] <= offset < geometry["required_bytes"]
+        for offset in resident_offsets
+    )
+    verdict["accepted"] = (
+        verdict["accepted"] and header_pages >= 1 and data_pages >= min_data_pages
+    )
+    verdict.update(
+        {
+            "schema_version": "badfs.lifecycle.pool-numa-placement.v1",
+            "path": str(path),
+            "geometry": geometry,
+            "page_size": os.sysconf("SC_PAGE_SIZE"),
+            "resident_bytes": len(statuses) * os.sysconf("SC_PAGE_SIZE"),
+            "header_resident_pages": header_pages,
+            "data_resident_pages": data_pages,
+            "minimum_data_pages": min_data_pages,
+            "first_resident_offsets": resident_offsets[:64],
+        }
+    )
+    return verdict
+
+
+def verify_pool(
+    path: Path,
+    expected_node: int,
+    min_data_pages: int = 1,
+    max_pages: int = 16384,
+) -> dict[str, Any]:
+    geometry, resident_offsets, statuses = query_pool(path, max_pages)
+    return build_verdict(
+        path=path,
+        geometry=geometry,
+        resident_offsets=resident_offsets,
+        statuses=statuses,
+        expected_node=expected_node,
+        min_data_pages=min_data_pages,
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pool", required=True)
+    parser.add_argument("--expected-node", type=int, required=True)
+    parser.add_argument("--min-data-pages", type=int, default=1)
+    parser.add_argument("--max-pages", type=int, default=16384)
+    parser.add_argument("--output")
+    args = parser.parse_args(argv)
+    if args.expected_node < 0:
+        raise PlacementError("--expected-node must be non-negative")
+    if args.min_data_pages < 1 or args.max_pages < 1:
+        raise PlacementError("page bounds must be positive")
+    result = verify_pool(
+        Path(args.pool).resolve(),
+        args.expected_node,
+        args.min_data_pages,
+        args.max_pages,
+    )
+    text = json.dumps(result, indent=2, sort_keys=True) + "\n"
+    if args.output:
+        Path(args.output).write_text(text, encoding="utf-8")
+    else:
+        print(text, end="")
+    return 0 if result["accepted"] else 2
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except PlacementError as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        raise SystemExit(2)
