@@ -9,6 +9,9 @@ pub const CHUNK_SIZE: usize = 0x80000;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Metadata {
+    /// Stable inode/layout identity. Zero is accepted on the wire for a new
+    /// object and is replaced by the authoritative metadata server.
+    pub ino: u64,
     pub mode: u32,
     pub uid: u32,
     pub gid: u32,
@@ -17,12 +20,15 @@ pub struct Metadata {
     pub atime: i64,
     pub mtime: i64,
     pub ctime: i64,
+    /// Exact link text for symlinks; absent for regular files/directories.
+    pub symlink_target: Option<String>,
 }
 
 impl Metadata {
     pub fn new_file(mode: u32, uid: u32, gid: u32, now: i64) -> Self {
         Self {
-            mode: mode | libc::S_IFREG,
+            ino: 0,
+            mode: mode | libc::S_IFREG as u32,
             uid,
             gid,
             nlink: 1,
@@ -30,12 +36,14 @@ impl Metadata {
             atime: now,
             mtime: now,
             ctime: now,
+            symlink_target: None,
         }
     }
 
     pub fn new_dir(mode: u32, uid: u32, gid: u32, now: i64) -> Self {
         Self {
-            mode: mode | libc::S_IFDIR,
+            ino: 0,
+            mode: mode | libc::S_IFDIR as u32,
             uid,
             gid,
             nlink: 2,
@@ -43,23 +51,44 @@ impl Metadata {
             atime: now,
             mtime: now,
             ctime: now,
+            symlink_target: None,
+        }
+    }
+
+    pub fn new_symlink(target: String, uid: u32, gid: u32, now: i64) -> Self {
+        Self {
+            ino: 0,
+            mode: libc::S_IFLNK as u32 | 0o777,
+            uid,
+            gid,
+            nlink: 1,
+            size: target.as_bytes().len(),
+            atime: now,
+            mtime: now,
+            ctime: now,
+            symlink_target: Some(target),
         }
     }
 
     pub fn get_file_type(&self) -> FileType {
-        if self.mode & libc::S_IFREG != 0 {
-            return FileType::Regular;
+        match self.mode & libc::S_IFMT as u32 {
+            value if value == libc::S_IFREG as u32 => FileType::Regular,
+            value if value == libc::S_IFLNK as u32 => FileType::Symlink,
+            _ => FileType::Directory,
         }
-        FileType::Directory
     }
 
     pub fn is_dir(&self) -> bool {
-        self.mode & libc::S_IFDIR != 0
+        self.mode & libc::S_IFMT as u32 == libc::S_IFDIR as u32
+    }
+
+    pub fn is_symlink(&self) -> bool {
+        self.mode & libc::S_IFMT as u32 == libc::S_IFLNK as u32
     }
 
     pub fn set_stat(&self, stat: &mut libc::stat) {
         stat.st_dev = 0;
-        stat.st_ino = 1;
+        stat.st_ino = self.ino as _;
         stat.st_nlink = self.nlink as _;
         stat.st_mode = self.mode as _;
         stat.st_uid = self.uid as _;
@@ -76,6 +105,7 @@ impl Metadata {
         stat.st_ctime_nsec = 0;
     }
 
+    #[cfg(target_os = "linux")]
     pub fn set_statx(&self, statx: &mut libc::statx) {
         *statx = unsafe { std::mem::zeroed() };
         statx.stx_mask = libc::STATX_BASIC_STATS;
@@ -84,7 +114,7 @@ impl Metadata {
         statx.stx_uid = self.uid as _;
         statx.stx_gid = self.gid as _;
         statx.stx_mode = self.mode as _;
-        statx.stx_ino = 1;
+        statx.stx_ino = self.ino;
         statx.stx_size = self.size as _;
         statx.stx_blocks = ((self.size + 511) / 512) as _;
         statx.stx_atime.tv_sec = self.atime as _;

@@ -31,8 +31,18 @@ use std::sync::Mutex;
 /// "operation finished on behalf of the user that started it."
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub enum TxnOp {
-    UnlinkAll { path: String },
-    Rename { from: String, to: String },
+    UnlinkAll {
+        path: String,
+    },
+    Rename {
+        from: String,
+        to: String,
+    },
+    RenameWithFlags {
+        from: String,
+        to: String,
+        flags: u32,
+    },
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

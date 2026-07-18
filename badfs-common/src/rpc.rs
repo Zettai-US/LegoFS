@@ -81,7 +81,10 @@ pub trait BadfsService {
         new_file_size: usize,
     ) -> RPCResult<()>;
     async fn remove_metadata(cred: Cred, path: String) -> RPCResult<()>;
-    async fn rename(cred: Cred, from: String, to: String) -> RPCResult<()>;
+    async fn rename(cred: Cred, from: String, to: String, flags: u32) -> RPCResult<()>;
+    async fn link(cred: Cred, existing: String, new_path: String) -> RPCResult<()>;
+    async fn symlink(cred: Cred, target: String, path: String) -> RPCResult<()>;
+    async fn readlink(path: String) -> RPCResult<String>;
     async fn chmod(cred: Cred, path: String, mode: u32) -> RPCResult<()>;
     async fn chown(cred: Cred, path: String, uid: u32, gid: u32) -> RPCResult<()>;
     async fn utimens(cred: Cred, path: String, atime: i64, mtime: i64) -> RPCResult<()>;
@@ -146,6 +149,10 @@ pub trait BadfsService {
     async fn read_fabric_block(handle: FabricBlockHandle, offset: usize, length: usize) -> Blob;
     async fn write_fabric_block(handle: FabricBlockHandle, offset: usize, data: Blob) -> usize;
     async fn remove_file_block(cred: Cred, path: String) -> RPCResult<()>;
+    async fn ensure_file_layout(path: String) -> RPCResult<()>;
+    async fn link_file_layout(existing: String, new_path: String) -> RPCResult<()>;
+    async fn rename_file_layout(from: String, to: String, flags: u32) -> RPCResult<()>;
+    async fn truncate_file_layout(path: String, new_size: usize) -> RPCResult<()>;
     async fn read_dirents(father_path: String) -> Blob;
 
     /* ----- open-set tracking ----- */

@@ -14,14 +14,14 @@ use badfs_common::locks::{LockError, LockKind, LockManager, LockScope};
 use badfs_common::metadata::metadata_storage::{DashMapMetadataStorage, MetadataStorage};
 use badfs_common::metadata::metadata_wrapper::RWLockMetadataWrapper;
 use badfs_common::openset::OpenSet;
-use badfs_common::persistence::{read_snapshot, read_wal, write_snapshot, WalWriter};
+use badfs_common::persistence::{read_snapshot, read_wal, PersistenceFaults, WalWriter};
 
 use badfs_common::data::data::BLOCK_SIZE;
 use badfs_common::data::data_storage::{DashMapDataStorage, DataStorage};
 use badfs_common::metadata::metadata::Metadata;
 use badfs_common::rpc::*;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::SystemTime;
@@ -252,6 +252,7 @@ struct BadfsServerInner {
     op_counter: AtomicUsize,
     snapshot_after: usize,
     data_dir: Option<PathBuf>,
+    namespace_layout: Mutex<()>,
     fabric_offer: FabricServerOffer,
     fabric_staging_device: Option<PathBuf>,
     fabric_staging_session: Mutex<Option<Arc<ServerStagingSession>>>,
@@ -331,6 +332,13 @@ impl Drop for ServerConnectionState {
 
 impl BadfsServerInner {
     pub fn new(cfg: &ServerConfig) -> Self {
+        Self::new_with_faults(cfg, None)
+    }
+
+    fn new_with_faults(
+        cfg: &ServerConfig,
+        persistence_faults: Option<Arc<PersistenceFaults>>,
+    ) -> Self {
         let (backend, data_dir): (Arc<dyn BlockBackend>, Option<PathBuf>) = match cfg.backend_kind {
             BackendKind::Memory => (Arc::new(InMemoryBackend::new()), cfg.data_dir.clone()),
             BackendKind::Mmap => {
@@ -376,14 +384,20 @@ impl BadfsServerInner {
         };
 
         let mut metadata_storage = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
-        let data_storage = DashMapDataStorage::with_backend(backend.clone());
+        let data_storage = match &data_dir {
+            Some(dir) => {
+                std::fs::create_dir_all(dir).expect("create data dir");
+                DashMapDataStorage::with_persistent_layout(backend.clone(), dir.join("windows.bin"))
+                    .expect("recover durable layout")
+            }
+            None => DashMapDataStorage::with_backend(backend.clone()),
+        };
 
         // Recover persisted state.
         if let Some(dir) = &data_dir {
             std::fs::create_dir_all(dir).ok();
             let snap_path = dir.join("metadata.snap");
             let wal_path = dir.join("metadata.wal");
-            let windows_path = dir.join("windows.bin");
 
             if let Some(snap) = read_snapshot(&snap_path).unwrap_or(None) {
                 info!(
@@ -396,19 +410,26 @@ impl BadfsServerInner {
                 let tail = read_wal(&wal_path).unwrap_or_default();
                 if !tail.is_empty() {
                     info!("replaying {} WAL records", tail.len());
-                    for op in &tail {
-                        metadata_storage.replay_op(op);
+                    for record in &tail {
+                        metadata_storage.replay_record(record);
+                        data_storage
+                            .apply_wal_record(record)
+                            .expect("replay durable layout record");
                     }
-                }
-            }
-            if let Some(pairs) = load_window_table(&windows_path) {
-                for (window_id, path) in pairs {
-                    data_storage.restore_window(&path, window_id);
                 }
             }
 
             if cfg.wal_enabled {
-                let wal = Arc::new(WalWriter::open(&wal_path).expect("wal open"));
+                let wal = match persistence_faults.clone() {
+                    Some(faults) => WalWriter::open_after_with_faults(
+                        &wal_path,
+                        metadata_storage.last_applied_lsn(),
+                        faults,
+                    ),
+                    None => WalWriter::open_after(&wal_path, metadata_storage.last_applied_lsn()),
+                }
+                .expect("wal open");
+                let wal = Arc::new(wal);
                 metadata_storage.attach_wal(wal);
             }
         }
@@ -514,6 +535,7 @@ impl BadfsServerInner {
             op_counter: AtomicUsize::new(0),
             snapshot_after: cfg.snapshot_after,
             data_dir,
+            namespace_layout: Mutex::new(()),
             fabric_offer,
             fabric_staging_device: staging_device,
             fabric_staging_session: Mutex::new(None),
@@ -605,7 +627,9 @@ impl BadfsServerInner {
     fn release_owner_resources(&self, owner: u64) {
         self.locks.release_owner(owner);
         for path in self.opens.release_owner(owner) {
-            self.data_storage.remove(&path);
+            if let Err(error) = self.data_storage.remove(&path) {
+                log::error!("deferred data removal failed for {}: {}", path, error);
+            }
         }
     }
 
@@ -851,38 +875,52 @@ impl BadfsServerInner {
     }
 
     fn do_snapshot(&self) {
+        let _namespace_layout = self
+            .namespace_layout
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Err(error) = self.repair_layout_tail_locked() {
+            log::error!(
+                "checkpoint deferred because durable layout is behind WAL: {}",
+                error
+            );
+            return;
+        }
         let dir = match &self.data_dir {
             None => return,
             Some(d) => d,
         };
-        let snap = self.metadata_storage.snapshot();
         let snap_path = dir.join("metadata.snap");
-        if let Err(e) = write_snapshot(&snap_path, &snap) {
-            log::error!("snapshot write failed: {}", e);
-            return;
+        if let Err(e) = self.metadata_storage.checkpoint(&snap_path) {
+            log::error!("checkpoint failed: {}", e);
         }
-        if let Some(wal) = self.metadata_storage.wal() {
-            if let Err(e) = wal.truncate() {
-                log::error!("wal truncate failed: {}", e);
-            }
+    }
+
+    /// Replay every retained WAL record into the durable layout before a new
+    /// namespace mutation or metadata checkpoint. This closes the interval in
+    /// which WAL+metadata succeeded but an atomic layout replacement returned
+    /// EIO: the repair record must not be skipped by a later LSN or trimmed by
+    /// a snapshot.
+    fn repair_layout_tail_locked(&self) -> Result<(), Error> {
+        if self.metadata_storage.wal().is_none() {
+            return Ok(());
         }
-        let windows_path = dir.join("windows.bin");
-        save_window_table(&windows_path, &self.data_storage.window_paths()).ok();
+        if self.data_storage.last_applied_lsn() >= self.metadata_storage.last_applied_lsn() {
+            return Ok(());
+        }
+        let dir = match &self.data_dir {
+            Some(dir) => dir,
+            None => return Ok(()),
+        };
+        let records = read_wal(dir.join("metadata.wal")).map_err(|_| Error::Io)?;
+        for record in &records {
+            self.data_storage.apply_wal_record(record)?;
+        }
+        if self.data_storage.last_applied_lsn() < self.metadata_storage.last_applied_lsn() {
+            return Err(Error::Io);
+        }
+        Ok(())
     }
-}
-
-fn save_window_table(path: &Path, pairs: &[(u64, String)]) -> std::io::Result<()> {
-    let bytes = bincode::serialize(pairs)
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "bincode"))?;
-    badfs_common::backend::atomic_write(path, &bytes)
-}
-
-fn load_window_table(path: &Path) -> Option<Vec<(u64, String)>> {
-    if !path.exists() {
-        return None;
-    }
-    let bytes = std::fs::read(path).ok()?;
-    bincode::deserialize(&bytes).ok()
 }
 
 #[derive(Clone)]
@@ -895,6 +933,19 @@ impl BadfsServer {
     pub fn new(cfg: &ServerConfig) -> Self {
         BadfsServer {
             data: Arc::new(BadfsServerInner::new(cfg)),
+            connection: None,
+        }
+    }
+
+    /// Deterministic persistence-failure constructor used by cross-crate
+    /// contract tests. Production launch paths always use [`Self::new`].
+    #[doc(hidden)]
+    pub fn new_with_persistence_faults_for_test(
+        cfg: &ServerConfig,
+        faults: Arc<PersistenceFaults>,
+    ) -> Self {
+        BadfsServer {
+            data: Arc::new(BadfsServerInner::new_with_faults(cfg, Some(faults))),
             connection: None,
         }
     }
@@ -998,7 +1049,20 @@ impl BadfsService for BadfsServer {
         if self.data.metadata_storage.read(&path).is_some() {
             return Err(Error::Exists);
         }
-        self.data.metadata_storage.create_logged(&path, metadata);
+        {
+            let _namespace_layout = self
+                .data
+                .namespace_layout
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.data.repair_layout_tail_locked()?;
+            let record = self.data.metadata_storage.create_logged(&path, metadata)?;
+            if let Some(record) = record {
+                self.data.data_storage.apply_wal_record(&record)?;
+            } else {
+                self.data.data_storage.ensure_path(&path)?;
+            }
+        }
         self.data.bump_and_maybe_snapshot();
         Ok(())
     }
@@ -1017,9 +1081,21 @@ impl BadfsService for BadfsServer {
     ) -> RPCResult<()> {
         trace!("update_file_metadata_size {} {}", path, new_file_size);
         self.data.check(&path, &cred, libc::W_OK as u32)?;
-        self.data
-            .metadata_storage
-            .update_size_logged(&path, new_file_size);
+        {
+            let _namespace_layout = self
+                .data
+                .namespace_layout
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.data.repair_layout_tail_locked()?;
+            if let Some(record) = self
+                .data
+                .metadata_storage
+                .update_size_logged(&path, new_file_size)?
+            {
+                self.data.data_storage.apply_wal_record(&record)?;
+            }
+        }
         self.data.bump_and_maybe_snapshot();
         Ok(())
     }
@@ -1032,35 +1108,130 @@ impl BadfsService for BadfsServer {
             .read(&path)
             .ok_or(Error::NotFound)?;
         self.data.parent_writable(&path, &cred)?;
-        if meta.is_dir() {
-            let entries = self.data.metadata_storage.read_dirents(&path);
-            if !entries.is_empty() {
-                return Err(Error::NotEmpty);
-            }
-            self.data.metadata_storage.remove_logged(&path);
-        } else {
-            // Detach from the namespace immediately, but only evict data
-            // when the last opener closes (unlink-while-open semantics).
-            self.data.metadata_storage.remove_logged(&path);
-            let no_holders = self.data.opens.unlink(&path);
-            if no_holders {
-                self.data.data_storage.remove(&path);
+        {
+            let _namespace_layout = self
+                .data
+                .namespace_layout
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.data.repair_layout_tail_locked()?;
+            if meta.is_dir() {
+                let entries = self.data.metadata_storage.read_dirents(&path);
+                if !entries.is_empty() {
+                    return Err(Error::NotEmpty);
+                }
+                let record = self.data.metadata_storage.remove_logged(&path)?;
+                if let Some(record) = record {
+                    self.data.data_storage.apply_wal_record(&record)?;
+                } else {
+                    self.data.data_storage.remove(&path)?;
+                }
+            } else {
+                // The author design explicitly leaves open-but-unlinked
+                // refcount survival out of scope for this prototype, so Phase
+                // B uses eager deletion and does not advertise stronger
+                // semantics from the best-effort OpenSet tracker.
+                let record = self.data.metadata_storage.remove_logged(&path)?;
+                self.data.opens.unlink(&path);
+                if let Some(record) = record {
+                    self.data.data_storage.apply_wal_record(&record)?;
+                } else {
+                    self.data.data_storage.remove(&path)?;
+                }
             }
         }
         self.data.bump_and_maybe_snapshot();
         Ok(())
     }
 
-    async fn rename(self, _: Context, cred: Cred, from: String, to: String) -> RPCResult<()> {
-        trace!("rename {} -> {}", from, to);
+    async fn rename(
+        self,
+        _: Context,
+        cred: Cred,
+        from: String,
+        to: String,
+        flags: u32,
+    ) -> RPCResult<()> {
+        trace!("rename {} -> {} flags={}", from, to, flags);
         self.data.parent_writable(&from, &cred)?;
         self.data.parent_writable(&to, &cred)?;
-        if self.data.metadata_storage.read(&from).is_none() {
-            return Err(Error::NotFound);
+        {
+            let _namespace_layout = self
+                .data
+                .namespace_layout
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.data.repair_layout_tail_locked()?;
+            let record = self
+                .data
+                .metadata_storage
+                .rename_logged(&from, &to, flags)?;
+            if let Some(record) = record {
+                self.data.data_storage.apply_wal_record(&record)?;
+            } else {
+                self.data.data_storage.rename_path(&from, &to, flags)?;
+            }
         }
-        self.data.metadata_storage.rename_logged(&from, &to);
         self.data.bump_and_maybe_snapshot();
         Ok(())
+    }
+
+    async fn link(
+        self,
+        _: Context,
+        cred: Cred,
+        existing: String,
+        new_path: String,
+    ) -> RPCResult<()> {
+        self.data.parent_writable(&new_path, &cred)?;
+        {
+            let _namespace_layout = self
+                .data
+                .namespace_layout
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.data.repair_layout_tail_locked()?;
+            let record = self
+                .data
+                .metadata_storage
+                .link_logged(&existing, &new_path)?;
+            if let Some(record) = record {
+                self.data.data_storage.apply_wal_record(&record)?;
+            } else {
+                self.data.data_storage.link_path(&existing, &new_path)?;
+            }
+        }
+        self.data.bump_and_maybe_snapshot();
+        Ok(())
+    }
+
+    async fn symlink(self, _: Context, cred: Cred, target: String, path: String) -> RPCResult<()> {
+        self.data.parent_writable(&path, &cred)?;
+        let now = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs() as i64)
+            .unwrap_or(0);
+        {
+            let _namespace_layout = self
+                .data
+                .namespace_layout
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.data.repair_layout_tail_locked()?;
+            if let Some(record) = self
+                .data
+                .metadata_storage
+                .symlink_logged(&target, &path, cred.uid, cred.gid, now)?
+            {
+                self.data.data_storage.apply_wal_record(&record)?;
+            }
+        }
+        self.data.bump_and_maybe_snapshot();
+        Ok(())
+    }
+
+    async fn readlink(self, _: Context, path: String) -> RPCResult<String> {
+        self.data.metadata_storage.readlink(&path)
     }
 
     async fn chmod(self, _: Context, cred: Cred, path: String, mode: u32) -> RPCResult<()> {
@@ -1073,7 +1244,17 @@ impl BadfsService for BadfsServer {
         if !cred.is_root() && cred.uid != meta.uid {
             return Err(Error::PermissionDenied);
         }
-        self.data.metadata_storage.chmod_logged(&path, mode);
+        {
+            let _namespace_layout = self
+                .data
+                .namespace_layout
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.data.repair_layout_tail_locked()?;
+            if let Some(record) = self.data.metadata_storage.chmod_logged(&path, mode)? {
+                self.data.data_storage.apply_wal_record(&record)?;
+            }
+        }
         self.data.bump_and_maybe_snapshot();
         Ok(())
     }
@@ -1102,7 +1283,17 @@ impl BadfsService for BadfsServer {
                 return Err(Error::PermissionDenied);
             }
         }
-        self.data.metadata_storage.chown_logged(&path, uid, gid);
+        {
+            let _namespace_layout = self
+                .data
+                .namespace_layout
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.data.repair_layout_tail_locked()?;
+            if let Some(record) = self.data.metadata_storage.chown_logged(&path, uid, gid)? {
+                self.data.data_storage.apply_wal_record(&record)?;
+            }
+        }
         self.data.bump_and_maybe_snapshot();
         Ok(())
     }
@@ -1126,7 +1317,21 @@ impl BadfsService for BadfsServer {
                 return Err(Error::PermissionDenied);
             }
         }
-        self.data.metadata_storage.touch_logged(&path, atime, mtime);
+        {
+            let _namespace_layout = self
+                .data
+                .namespace_layout
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.data.repair_layout_tail_locked()?;
+            if let Some(record) = self
+                .data
+                .metadata_storage
+                .touch_logged(&path, atime, mtime)?
+            {
+                self.data.data_storage.apply_wal_record(&record)?;
+            }
+        }
         self.data.bump_and_maybe_snapshot();
         Ok(())
     }
@@ -1140,8 +1345,23 @@ impl BadfsService for BadfsServer {
     ) -> RPCResult<()> {
         trace!("truncate {} {}", path, new_size);
         self.data.check(&path, &cred, libc::W_OK as u32)?;
-        self.data.data_storage.truncate(&path, new_size)?;
-        self.data.metadata_storage.truncate_logged(&path, new_size);
+        {
+            let _namespace_layout = self
+                .data
+                .namespace_layout
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.data.repair_layout_tail_locked()?;
+            let record = self
+                .data
+                .metadata_storage
+                .truncate_logged(&path, new_size)?;
+            if let Some(record) = record {
+                self.data.data_storage.apply_wal_record(&record)?;
+            } else {
+                self.data.data_storage.truncate(&path, new_size)?;
+            }
+        }
         self.data.bump_and_maybe_snapshot();
         Ok(())
     }
@@ -1539,11 +1759,43 @@ impl BadfsService for BadfsServer {
         trace!("remove_file_block");
         // Defer to the open-set: an active opener keeps the data live.
         if self.data.opens.open_count(&path) == 0 {
-            self.data.data_storage.remove(&path);
+            self.data.data_storage.remove(&path)?;
         } else {
             self.data.opens.unlink(&path);
         }
         Ok(())
+    }
+
+    async fn ensure_file_layout(self, _: Context, path: String) -> RPCResult<()> {
+        self.data.data_storage.ensure_path(&path)
+    }
+
+    async fn link_file_layout(
+        self,
+        _: Context,
+        existing: String,
+        new_path: String,
+    ) -> RPCResult<()> {
+        self.data.data_storage.link_path(&existing, &new_path)
+    }
+
+    async fn rename_file_layout(
+        self,
+        _: Context,
+        from: String,
+        to: String,
+        flags: u32,
+    ) -> RPCResult<()> {
+        self.data.data_storage.rename_path(&from, &to, flags)
+    }
+
+    async fn truncate_file_layout(
+        self,
+        _: Context,
+        path: String,
+        new_size: usize,
+    ) -> RPCResult<()> {
+        self.data.data_storage.truncate(&path, new_size)
     }
 
     async fn read_dirents(self, _: Context, father_path: String) -> Blob {
@@ -1574,7 +1826,7 @@ impl BadfsService for BadfsServer {
     ) -> RPCResult<()> {
         if self.data.opens.close(&path, owner, fd) {
             // Last opener of an unlinked file: actually free the data.
-            self.data.data_storage.remove(&path);
+            self.data.data_storage.remove(&path)?;
         }
         Ok(())
     }
@@ -1670,6 +1922,7 @@ mod tests {
     use badfs_common::fabric::{fabric_checksum, CxlBufferRef};
     use badfs_common::fabric_mapping::{FabricMapAccess, FabricRegionMapping};
     use std::fs::OpenOptions;
+    use std::path::Path;
     use tarpc::server::Channel;
     use tokio_serde::formats::Bincode;
 
@@ -1711,6 +1964,458 @@ mod tests {
                 | FabricCapabilities::SHARED_REGION
                 | FabricCapabilities::STAGED_IO
                 | FabricCapabilities::BATCHED_IO,
+        }
+    }
+
+    fn persistent_config(path: &Path) -> ServerConfig {
+        ServerConfig {
+            backend_kind: BackendKind::Memory,
+            data_dir: Some(path.to_path_buf()),
+            cxl_device: None,
+            cxl_pool_size: 0,
+            cxl_window_size_blocks: 1,
+            cxl_max_windows: 1,
+            fabric_region_id: None,
+            fabric_region_size: 0,
+            fabric_device: None,
+            fabric_slot_size: 4096,
+            staged_io: false,
+            batched_io: false,
+            trusted_direct_final: false,
+            snapshot_after: usize::MAX,
+            wal_enabled: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn wal_append_eio_is_returned_by_mutating_rpc() {
+        let path = test_file();
+        std::fs::create_dir_all(&path).unwrap();
+        let faults = Arc::new(PersistenceFaults::default());
+        let server = BadfsServer::new_with_persistence_faults_for_test(
+            &persistent_config(&path),
+            faults.clone(),
+        );
+        faults.fail_next(badfs_common::persistence::PersistenceFaultPoint::WalAppend);
+
+        let result = server
+            .clone()
+            .create_metadata(
+                Context::current(),
+                Cred::root(),
+                "/rpc-must-not-exist".to_owned(),
+                Metadata::new_file(0o644, 0, 0, 1),
+            )
+            .await;
+        assert!(matches!(result, Err(Error::Io)));
+        assert!(server
+            .data
+            .metadata_storage
+            .read("/rpc-must-not-exist")
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn snapshot_repairs_layout_tail_before_trimming_wal() {
+        let data_dir = test_file();
+        let moved_dir = data_dir.with_extension("moved");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let config = persistent_config(&data_dir);
+        let server = BadfsServer::new(&config);
+
+        // Keep the already-open WAL inode usable while making the configured
+        // layout parent fail every new atomic replacement.
+        std::fs::rename(&data_dir, &moved_dir).unwrap();
+        std::fs::write(&data_dir, b"not a directory").unwrap();
+        let result = server
+            .clone()
+            .create_metadata(
+                Context::current(),
+                Cred::root(),
+                "/repair-me".to_owned(),
+                Metadata::new_file(0o644, 0, 0, 1),
+            )
+            .await;
+        assert!(matches!(result, Err(Error::Io)));
+        assert!(server.data.metadata_storage.read("/repair-me").is_some());
+        assert!(
+            server.data.data_storage.last_applied_lsn()
+                < server.data.metadata_storage.last_applied_lsn()
+        );
+
+        std::fs::remove_file(&data_dir).unwrap();
+        std::fs::rename(&moved_dir, &data_dir).unwrap();
+        server.data.do_snapshot();
+        assert_eq!(
+            server.data.data_storage.last_applied_lsn(),
+            server.data.metadata_storage.last_applied_lsn()
+        );
+        assert!(read_wal(data_dir.join("metadata.wal")).unwrap().is_empty());
+        drop(server);
+
+        let recovered = BadfsServer::new(&config);
+        assert!(recovered.data.metadata_storage.read("/repair-me").is_some());
+        assert_eq!(
+            recovered.data.data_storage.last_applied_lsn(),
+            recovered.data.metadata_storage.last_applied_lsn()
+        );
+        drop(recovered);
+        std::fs::remove_dir_all(data_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn snapshot_refuses_to_cover_a_layout_gap_missing_from_wal() {
+        let data_dir = test_file();
+        let moved_dir = data_dir.with_extension("moved");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let config = persistent_config(&data_dir);
+        let server = BadfsServer::new(&config);
+
+        std::fs::rename(&data_dir, &moved_dir).unwrap();
+        std::fs::write(&data_dir, b"not a directory").unwrap();
+        let result = server
+            .clone()
+            .create_metadata(
+                Context::current(),
+                Cred::root(),
+                "/missing-tail".to_owned(),
+                Metadata::new_file(0o644, 0, 0, 1),
+            )
+            .await;
+        assert!(matches!(result, Err(Error::Io)));
+
+        std::fs::remove_file(&data_dir).unwrap();
+        std::fs::rename(&moved_dir, &data_dir).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(data_dir.join("metadata.wal"))
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        {
+            let _namespace_layout = server
+                .data
+                .namespace_layout
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert!(matches!(
+                server.data.repair_layout_tail_locked(),
+                Err(Error::Io)
+            ));
+        }
+        server.data.do_snapshot();
+        assert!(!data_dir.join("metadata.snap").exists());
+
+        drop(server);
+        std::fs::remove_dir_all(data_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn posix_namespace_and_layout_survive_server_restart() {
+        let data_dir = test_file();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let mut config = persistent_config(&data_dir);
+        config.backend_kind = BackendKind::Mmap;
+        let server = BadfsServer::new(&config);
+        let root = Cred::root();
+
+        server
+            .clone()
+            .create_metadata(
+                Context::current(),
+                root.clone(),
+                "/original".to_owned(),
+                Metadata::new_file(0o644, 0, 0, 1),
+            )
+            .await
+            .unwrap();
+        let handles = server
+            .clone()
+            .write_file_block(
+                Context::current(),
+                root.clone(),
+                "/original".to_owned(),
+                0,
+                7,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            server
+                .clone()
+                .write_fabric_block(
+                    Context::current(),
+                    handles[0],
+                    0,
+                    Blob::new(b"durable".to_vec()),
+                )
+                .await,
+            7
+        );
+        server
+            .clone()
+            .fsync(Context::current(), root.clone(), "/original".to_owned())
+            .await
+            .unwrap();
+        server
+            .clone()
+            .link(
+                Context::current(),
+                root.clone(),
+                "/original".to_owned(),
+                "/alias".to_owned(),
+            )
+            .await
+            .unwrap();
+        server
+            .clone()
+            .symlink(
+                Context::current(),
+                root.clone(),
+                "../original".to_owned(),
+                "/symbolic".to_owned(),
+            )
+            .await
+            .unwrap();
+        server
+            .clone()
+            .rename(
+                Context::current(),
+                root,
+                "/original".to_owned(),
+                "/moved".to_owned(),
+                0,
+            )
+            .await
+            .unwrap();
+        server.data.do_snapshot();
+        drop(server);
+
+        let recovered = BadfsServer::new(&config);
+        let moved = recovered.data.metadata_storage.read("/moved").unwrap();
+        let alias = recovered.data.metadata_storage.read("/alias").unwrap();
+        assert_eq!(moved.ino, alias.ino);
+        assert_eq!(moved.nlink, 2);
+        assert_eq!(alias.nlink, 2);
+        assert_eq!(
+            recovered
+                .data
+                .metadata_storage
+                .readlink("/symbolic")
+                .unwrap(),
+            "../original"
+        );
+        let (readable, handles) = recovered
+            .clone()
+            .read_file_block(Context::current(), "/moved".to_owned(), 0, 7)
+            .await;
+        assert_eq!(readable, 7);
+        assert_eq!(
+            recovered
+                .clone()
+                .read_fabric_block(Context::current(), handles[0], 0, 7)
+                .await
+                .data,
+            b"durable"
+        );
+        drop(recovered);
+        std::fs::remove_dir_all(data_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn phase_b_crash_child() {
+        let data_dir = match std::env::var_os("BADFS_PHASE_B_CHILD_DIR") {
+            Some(path) => PathBuf::from(path),
+            None => return,
+        };
+        let mode = std::env::var("BADFS_PHASE_B_CHILD_MODE").unwrap();
+        let mut config = persistent_config(&data_dir);
+        config.backend_kind = BackendKind::Mmap;
+        let server = BadfsServer::new(&config);
+
+        match mode.as_str() {
+            "wal-durable-before-apply" => {
+                server
+                    .data
+                    .metadata_storage
+                    .wal()
+                    .unwrap()
+                    .append(&badfs_common::persistence::MetaOp::Create {
+                        path: "/after".to_owned(),
+                        metadata: Metadata::new_file(0o644, 0, 0, 2),
+                    })
+                    .unwrap();
+                assert!(server.data.metadata_storage.read("/after").is_none());
+            }
+            "snapshot-after-capture" => {
+                let captured = server.data.metadata_storage.snapshot();
+                server
+                    .clone()
+                    .create_metadata(
+                        Context::current(),
+                        Cred::root(),
+                        "/after".to_owned(),
+                        Metadata::new_file(0o644, 0, 0, 2),
+                    )
+                    .await
+                    .unwrap();
+                badfs_common::persistence::write_snapshot(
+                    data_dir.join("metadata.snap"),
+                    &captured,
+                )
+                .unwrap();
+            }
+            "snapshot-before-temp-fsync" => {
+                server
+                    .clone()
+                    .create_metadata(
+                        Context::current(),
+                        Cred::root(),
+                        "/after".to_owned(),
+                        Metadata::new_file(0o644, 0, 0, 2),
+                    )
+                    .await
+                    .unwrap();
+                assert!(server
+                    .data
+                    .metadata_storage
+                    .checkpoint_with_failpoint(
+                        data_dir.join("metadata.snap"),
+                        Some(badfs_common::backend::AtomicWriteFailPoint::BeforeTempFsync),
+                    )
+                    .is_err());
+            }
+            "snapshot-before-rename" => {
+                server
+                    .clone()
+                    .create_metadata(
+                        Context::current(),
+                        Cred::root(),
+                        "/after".to_owned(),
+                        Metadata::new_file(0o644, 0, 0, 2),
+                    )
+                    .await
+                    .unwrap();
+                assert!(server
+                    .data
+                    .metadata_storage
+                    .checkpoint_with_failpoint(
+                        data_dir.join("metadata.snap"),
+                        Some(badfs_common::backend::AtomicWriteFailPoint::BeforeRename),
+                    )
+                    .is_err());
+            }
+            "snapshot-before-parent-fsync" => {
+                server
+                    .clone()
+                    .create_metadata(
+                        Context::current(),
+                        Cred::root(),
+                        "/after".to_owned(),
+                        Metadata::new_file(0o644, 0, 0, 2),
+                    )
+                    .await
+                    .unwrap();
+                assert!(server
+                    .data
+                    .metadata_storage
+                    .checkpoint_with_failpoint(
+                        data_dir.join("metadata.snap"),
+                        Some(badfs_common::backend::AtomicWriteFailPoint::BeforeParentFsync),
+                    )
+                    .is_err());
+            }
+            "snapshot-before-trim" => {
+                server
+                    .clone()
+                    .create_metadata(
+                        Context::current(),
+                        Cred::root(),
+                        "/after".to_owned(),
+                        Metadata::new_file(0o644, 0, 0, 2),
+                    )
+                    .await
+                    .unwrap();
+                let snapshot = server.data.metadata_storage.snapshot();
+                badfs_common::persistence::write_snapshot(
+                    data_dir.join("metadata.snap"),
+                    &snapshot,
+                )
+                .unwrap();
+            }
+            "layout-after-alloc" => {
+                server.data.backend.reserve_block(777, 0, 0, 4).unwrap();
+                server.data.backend.flush(777);
+                assert!(server.data.backend.live_window_ids().contains(&777));
+            }
+            other => panic!("unknown child crash mode {other}"),
+        }
+
+        // Deliberately bypass all destructors to model a process crash at the
+        // named barrier. The parent restarts from exactly the same data dir.
+        std::process::exit(73);
+    }
+
+    #[tokio::test]
+    async fn subprocess_snapshot_and_layout_crash_points_recover() {
+        use std::process::Command;
+
+        let modes = [
+            "wal-durable-before-apply",
+            "snapshot-after-capture",
+            "snapshot-before-temp-fsync",
+            "snapshot-before-rename",
+            "snapshot-before-parent-fsync",
+            "snapshot-before-trim",
+            "layout-after-alloc",
+        ];
+        for mode in modes {
+            let data_dir = test_file();
+            std::fs::create_dir_all(&data_dir).unwrap();
+            let mut config = persistent_config(&data_dir);
+            config.backend_kind = BackendKind::Mmap;
+            let baseline = BadfsServer::new(&config);
+            baseline
+                .clone()
+                .create_metadata(
+                    Context::current(),
+                    Cred::root(),
+                    "/before".to_owned(),
+                    Metadata::new_file(0o644, 0, 0, 1),
+                )
+                .await
+                .unwrap();
+            baseline.data.do_snapshot();
+            drop(baseline);
+
+            let output = Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("rpc::tests::phase_b_crash_child")
+                .arg("--nocapture")
+                .env("BADFS_PHASE_B_CHILD_DIR", &data_dir)
+                .env("BADFS_PHASE_B_CHILD_MODE", mode)
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(73),
+                "child mode {mode} did not reach its crash barrier:\nstdout={}\nstderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+
+            let recovered = BadfsServer::new(&config);
+            assert!(recovered.data.metadata_storage.read("/before").is_some());
+            if mode.starts_with("snapshot-") || mode.starts_with("wal-") {
+                assert!(
+                    recovered.data.metadata_storage.read("/after").is_some(),
+                    "acknowledged mutation was lost at {mode}"
+                );
+            } else {
+                assert!(!recovered.data.backend.live_window_ids().contains(&777));
+            }
+            drop(recovered);
+            std::fs::remove_dir_all(data_dir).unwrap();
         }
     }
 
