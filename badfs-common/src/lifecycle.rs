@@ -287,6 +287,14 @@ pub struct LifecycleAudit {
     pub backend_live_extents: usize,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
+pub struct LifecycleFileInfo {
+    pub file_id: u64,
+    pub name: String,
+    pub exists: bool,
+    pub namespace_epoch: u64,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 struct FileRecord {
     name: String,
@@ -733,6 +741,17 @@ impl LifecycleStore {
             },
         );
         self.persist_locked(&state)
+    }
+
+    pub fn file_info(&self, file_id: u64) -> Result<LifecycleFileInfo, Error> {
+        let state = self.lock_state()?;
+        let file = state.files.get(&file_id).ok_or(Error::NotFound)?;
+        Ok(LifecycleFileInfo {
+            file_id,
+            name: file.name.clone(),
+            exists: file.exists,
+            namespace_epoch: state.namespace_epoch,
+        })
     }
 
     pub fn audit(&self) -> Result<LifecycleAudit, Error> {
@@ -3225,8 +3244,12 @@ mod tests {
         let store = fixture.open("destructive");
         let range = LogicalRange::new(0, 4).unwrap();
         store.ensure_file(1, "/file").unwrap();
+        assert_eq!(store.file_info(1).unwrap().name, "/file");
         publish_value(&store, 1, 11, range, b"old!");
         store.rename_file(1, "/renamed").unwrap();
+        let renamed = store.file_info(1).unwrap();
+        assert!(renamed.exists);
+        assert_eq!(renamed.name, "/renamed");
         let reserved = store.reserve(request(&store, 2, 22, range)).unwrap();
         store.truncate_range(1, range).unwrap();
         assert_eq!(
@@ -3242,6 +3265,7 @@ mod tests {
             LifecycleOperationStatus::Stale
         );
         store.unlink_file(1).unwrap();
+        assert!(!store.file_info(1).unwrap().exists);
         assert!(matches!(store.read(1, range), Err(Error::NotFound)));
     }
 

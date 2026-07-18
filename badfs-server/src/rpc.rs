@@ -11,9 +11,9 @@ use badfs_common::fabric::{
 };
 use badfs_common::fabric_mapping::{FabricStagingServer, FabricTransferError};
 use badfs_common::lifecycle::{
-    LifecycleAudit, LifecycleDirectGrant, LifecycleFailpointSpec, LifecycleLease,
-    LifecycleOperationResult, LifecycleReadResult, LifecycleReserveRequest, LifecycleStore,
-    LogicalRange,
+    LifecycleAudit, LifecycleDirectGrant, LifecycleFailpointSpec, LifecycleFileInfo,
+    LifecycleLease, LifecycleOperationResult, LifecycleReadResult, LifecycleReserveRequest,
+    LifecycleStore, LogicalRange,
 };
 use badfs_common::locks::{LockError, LockKind, LockManager, LockScope};
 use badfs_common::metadata::metadata_storage::{DashMapMetadataStorage, MetadataStorage};
@@ -2017,6 +2017,11 @@ impl BadfsService for BadfsServer {
     async fn lifecycle_ensure_file(self, _: Context, file_id: u64, name: String) -> RPCResult<()> {
         self.lifecycle_connection_owner()?;
         self.data.lifecycle()?.ensure_file(file_id, name)
+    }
+
+    async fn lifecycle_file_info(self, _: Context, file_id: u64) -> RPCResult<LifecycleFileInfo> {
+        self.lifecycle_connection_owner()?;
+        self.data.lifecycle()?.file_info(file_id)
     }
 
     async fn lifecycle_reserve(
