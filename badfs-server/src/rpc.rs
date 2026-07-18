@@ -11,8 +11,9 @@ use badfs_common::fabric::{
 };
 use badfs_common::fabric_mapping::{FabricStagingServer, FabricTransferError};
 use badfs_common::lifecycle::{
-    LifecycleAudit, LifecycleFailpointSpec, LifecycleLease, LifecycleOperationResult,
-    LifecycleReadResult, LifecycleReserveRequest, LifecycleStore, LogicalRange,
+    LifecycleAudit, LifecycleDirectGrant, LifecycleFailpointSpec, LifecycleLease,
+    LifecycleOperationResult, LifecycleReadResult, LifecycleReserveRequest, LifecycleStore,
+    LogicalRange,
 };
 use badfs_common::locks::{LockError, LockKind, LockManager, LockScope};
 use badfs_common::metadata::metadata_storage::{DashMapMetadataStorage, MetadataStorage};
@@ -52,6 +53,10 @@ pub struct ServerConfig {
     pub batched_io: bool,
     pub trusted_direct_final: bool,
     pub lifecycle_blob: bool,
+    pub lifecycle_direct_final: bool,
+    pub lifecycle_device: Option<String>,
+    pub lifecycle_pool_size: u64,
+    pub lifecycle_max_extents: usize,
     pub lifecycle_failpoints: bool,
     pub lifecycle_trace_path: Option<PathBuf>,
     pub lifecycle_run_id: String,
@@ -107,7 +112,20 @@ impl ServerConfig {
         let staged_io = env_bool("BADFS_FABRIC_STAGED_IO", false);
         let batched_io = staged_io && env_bool("BADFS_FABRIC_BATCHED_IO", false);
         let trusted_direct_final = env_bool("BADFS_TRUSTED_DIRECT_FINAL", false);
-        let lifecycle_blob = env_bool("BADFS_LIFECYCLE_BLOB", false);
+        let lifecycle_direct_final = env_bool("BADFS_LIFECYCLE_DIRECT_FINAL", false);
+        let lifecycle_blob = env_bool("BADFS_LIFECYCLE_BLOB", false) || lifecycle_direct_final;
+        let lifecycle_device = std::env::var("BADFS_LIFECYCLE_DEVICE")
+            .ok()
+            .map(|path| path.trim().to_owned())
+            .filter(|path| !path.is_empty());
+        let lifecycle_pool_size = std::env::var("BADFS_LIFECYCLE_POOL_SIZE")
+            .ok()
+            .map(|value| parse_size(&value))
+            .unwrap_or(256 * 1024 * 1024);
+        let lifecycle_max_extents = std::env::var("BADFS_LIFECYCLE_MAX_EXTENTS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(128);
         let lifecycle_failpoints = env_bool("BADFS_LIFECYCLE_FAILPOINTS", false);
         let lifecycle_trace_path = std::env::var("BADFS_LIFECYCLE_TRACE")
             .ok()
@@ -134,6 +152,10 @@ impl ServerConfig {
             batched_io,
             trusted_direct_final,
             lifecycle_blob,
+            lifecycle_direct_final,
+            lifecycle_device,
+            lifecycle_pool_size,
+            lifecycle_max_extents,
             lifecycle_failpoints,
             lifecycle_trace_path,
             lifecycle_run_id,
@@ -236,7 +258,8 @@ fn disable_staged_session(session: &mut FabricSession) {
         & (FabricCapabilities::RPC_BLOB
             | FabricCapabilities::LIFECYCLE_BLOB
             | FabricCapabilities::SHARED_REGION
-            | FabricCapabilities::TRUSTED_DIRECT_FINAL);
+            | FabricCapabilities::TRUSTED_DIRECT_FINAL
+            | FabricCapabilities::LIFECYCLE_DIRECT_FINAL);
     session.client_partition = None;
     session.server_partition = None;
     session.staging_slot_size = 0;
@@ -296,6 +319,9 @@ struct ConnectionRegistration {
     owner: u64,
     staged_session_id: Option<u64>,
     lifecycle_blob: bool,
+    lifecycle_direct: bool,
+    selected_region: Option<FabricRegionId>,
+    region_size: u64,
 }
 
 #[derive(Debug)]
@@ -319,6 +345,11 @@ impl ServerConnectionState {
             lifecycle_blob: session
                 .capabilities
                 .contains(FabricCapabilities::LIFECYCLE_BLOB),
+            lifecycle_direct: session
+                .capabilities
+                .contains(FabricCapabilities::LIFECYCLE_DIRECT_FINAL),
+            selected_region: session.selected_region,
+            region_size: session.region_size,
         };
         match registration.as_mut() {
             Some(current) if current.owner == next.owner => {
@@ -326,6 +357,11 @@ impl ServerConnectionState {
                     current.staged_session_id = next.staged_session_id;
                 }
                 current.lifecycle_blob |= next.lifecycle_blob;
+                if current.selected_region == next.selected_region
+                    && current.region_size == next.region_size
+                {
+                    current.lifecycle_direct |= next.lifecycle_direct;
+                }
             }
             Some(_) => {}
             None => *registration = Some(next),
@@ -418,17 +454,65 @@ impl BadfsServerInner {
             }
             None => DashMapDataStorage::with_backend(backend.clone()),
         };
+        let mut lifecycle_direct_region_size = 0;
         let lifecycle_store = if cfg.lifecycle_blob {
             data_dir.as_ref().map(|dir| {
-                let lifecycle_backend = Arc::new(
-                    MmapFileBackend::new(dir.join("lifecycle-blocks"))
-                        .expect("lifecycle mmap backend init"),
-                );
+                let lifecycle_backend: Arc<dyn BlockBackend> = if cfg.lifecycle_direct_final
+                    && !cfg.staged_io
+                    && cfg.fabric_region_id.is_some()
+                    && cfg.lifecycle_pool_size > 0
+                    && cfg.lifecycle_max_extents > 0
+                {
+                    let path = cfg
+                        .lifecycle_device
+                        .clone()
+                        .unwrap_or_else(|| dir.join("lifecycle-v2.pool").display().to_string());
+                    match CxlDaxBackend::open(
+                        &path,
+                        cfg.lifecycle_pool_size,
+                        1,
+                        cfg.lifecycle_max_extents,
+                    ) {
+                        Ok(backend) => {
+                            lifecycle_direct_region_size = backend.device_size();
+                            Arc::new(backend)
+                        }
+                        Err(error) => {
+                            warn!(
+                                "badfs: lifecycle direct-final disabled because its v2 pool could not be opened: {}",
+                                error
+                            );
+                            Arc::new(
+                                MmapFileBackend::new(dir.join("lifecycle-blocks"))
+                                    .expect("lifecycle mmap backend init"),
+                            )
+                        }
+                    }
+                } else {
+                    if cfg.lifecycle_direct_final {
+                        warn!(
+                            "badfs: lifecycle direct-final disabled; require a stable region ID, non-zero bounded pool geometry, and no simultaneous staging region"
+                        );
+                    }
+                    Arc::new(
+                        MmapFileBackend::new(dir.join("lifecycle-blocks"))
+                            .expect("lifecycle mmap backend init"),
+                    )
+                };
                 let trace_path = cfg
                     .lifecycle_trace_path
                     .clone()
                     .unwrap_or_else(|| dir.join("lifecycle-trace.jsonl"));
-                Arc::new(
+                let store = if lifecycle_direct_region_size > 0 {
+                    LifecycleStore::open_bounded(
+                        lifecycle_backend,
+                        dir.join("lifecycle-state.bin"),
+                        trace_path,
+                        cfg.lifecycle_run_id.clone(),
+                        cfg.lifecycle_failpoints,
+                        cfg.lifecycle_max_extents,
+                    )
+                } else {
                     LifecycleStore::open(
                         lifecycle_backend,
                         dir.join("lifecycle-state.bin"),
@@ -436,8 +520,8 @@ impl BadfsServerInner {
                         cfg.lifecycle_run_id.clone(),
                         cfg.lifecycle_failpoints,
                     )
-                    .expect("recover lifecycle Blob state"),
-                )
+                };
+                Arc::new(store.expect("recover lifecycle state"))
             })
         } else {
             None
@@ -521,7 +605,23 @@ impl BadfsServerInner {
             None
         };
 
+        if lifecycle_direct_region_size > 0
+            && staging_device.is_none()
+            && cfg.fabric_region_id.is_some()
+        {
+            if region_size == 0 || region_size == lifecycle_direct_region_size {
+                region_size = lifecycle_direct_region_size;
+            } else {
+                warn!(
+                    "badfs: lifecycle direct-final disabled because configured fabric size {} differs from lifecycle pool size {}",
+                    region_size, lifecycle_direct_region_size
+                );
+                lifecycle_direct_region_size = 0;
+            }
+        }
+
         if cfg.trusted_direct_final
+            && lifecycle_direct_region_size == 0
             && staging_device.is_none()
             && cfg.fabric_region_id.is_some()
             && backend_size > 0
@@ -539,6 +639,10 @@ impl BadfsServerInner {
             warn!(
                 "badfs: trusted direct-final disabled because the selected region is used for staging"
             );
+        } else if cfg.trusted_direct_final && lifecycle_direct_region_size > 0 {
+            warn!(
+                "badfs: legacy trusted direct-final disabled because the selected region belongs to the lifecycle v2 pool"
+            );
         }
         let has_shared_region = cfg.fabric_region_id.is_some() && region_size > 0;
         let mut fabric_capabilities = FabricCapabilities::RPC_BLOB;
@@ -550,6 +654,9 @@ impl BadfsServerInner {
         }
         if has_shared_region && trusted_local_path.is_some() {
             fabric_capabilities = fabric_capabilities | FabricCapabilities::TRUSTED_DIRECT_FINAL;
+        }
+        if has_shared_region && lifecycle_direct_region_size > 0 {
+            fabric_capabilities = fabric_capabilities | FabricCapabilities::LIFECYCLE_DIRECT_FINAL;
         }
         if staging_device.is_some() {
             fabric_capabilities = fabric_capabilities | FabricCapabilities::STAGED_IO;
@@ -1026,6 +1133,13 @@ impl BadfsServer {
         }
     }
 
+    /// Cross-crate contract-test constructor. Production listeners use the
+    /// private [`Self::for_connection`] path for every accepted TCP stream.
+    #[doc(hidden)]
+    pub fn for_connection_for_test(&self) -> Self {
+        self.for_connection()
+    }
+
     fn connect_fabric_for_connection(&self, endpoint: FabricEndpoint) -> FabricSession {
         let request_bytes = logical_metadata_bytes(&endpoint);
         let session = self.data.connect_fabric(endpoint);
@@ -1065,6 +1179,25 @@ impl BadfsServer {
             return Err(Error::Invalid);
         }
         Ok(registered_owner)
+    }
+
+    fn require_lifecycle_direct(
+        &self,
+        claimed_owner: u64,
+    ) -> Result<ConnectionRegistration, Error> {
+        let registration = self
+            .connection
+            .as_ref()
+            .and_then(|connection| connection.registration())
+            .filter(|registration| {
+                registration.lifecycle_blob
+                    && registration.lifecycle_direct
+                    && registration.owner == claimed_owner
+                    && registration.selected_region.is_some()
+                    && registration.region_size > 0
+            })
+            .ok_or(Error::Invalid)?;
+        Ok(registration)
     }
 
     pub fn log_stats(&self) {
@@ -1211,9 +1344,9 @@ impl BadfsService for BadfsServer {
                 }
             } else {
                 // The author design explicitly leaves open-but-unlinked
-                // refcount survival out of scope for this prototype, so Phase
-                // B uses eager deletion and does not advertise stronger
-                // semantics from the best-effort OpenSet tracker.
+                // refcount survival out of scope for this prototype. Use eager
+                // deletion and do not advertise stronger semantics from the
+                // best-effort OpenSet tracker.
                 let record = self.data.metadata_storage.remove_logged(&path)?;
                 self.data.opens.unlink(&path);
                 if let Some(record) = record {
@@ -1919,6 +2052,44 @@ impl BadfsService for BadfsServer {
             .store_blob(lease, dirty_offset, &data.data, failpoint)
     }
 
+    async fn lifecycle_direct_grant(
+        self,
+        _: Context,
+        lease: LifecycleLease,
+    ) -> RPCResult<LifecycleDirectGrant> {
+        let registration = self.require_lifecycle_direct(lease.owner)?;
+        let region_id = registration.selected_region.ok_or(Error::Invalid)?;
+        let grant = self.data.lifecycle()?.direct_grant(lease, region_id)?;
+        if grant.lease != lease
+            || grant.region_id != region_id
+            || grant.mapping_length == 0
+            || grant.mapping_length < u64::from(grant.data_length)
+            || grant
+                .mapping_offset
+                .checked_add(grant.mapping_length)
+                .filter(|end| *end <= registration.region_size)
+                .is_none()
+        {
+            return Err(Error::Io);
+        }
+        Ok(grant)
+    }
+
+    async fn lifecycle_store_direct(
+        self,
+        _: Context,
+        lease: LifecycleLease,
+        dirty_offset: u32,
+        dirty_length: u32,
+        checksum: u64,
+        failpoint: Option<LifecycleFailpointSpec>,
+    ) -> RPCResult<LifecycleOperationResult> {
+        self.require_lifecycle_direct(lease.owner)?;
+        self.data
+            .lifecycle()?
+            .store_direct(lease, dirty_offset, dirty_length, checksum, failpoint)
+    }
+
     async fn lifecycle_persist(
         self,
         _: Context,
@@ -2130,6 +2301,8 @@ pub async fn stats_loop(server: BadfsServer) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    use badfs_common::backend::CxlPoolGeometry;
     use badfs_common::fabric::{fabric_checksum, CxlBufferRef};
     use badfs_common::fabric_mapping::{FabricMapAccess, FabricRegionMapping};
     use badfs_common::lifecycle::LifecycleOperationStatus;
@@ -2162,6 +2335,10 @@ mod tests {
             batched_io: true,
             trusted_direct_final: false,
             lifecycle_blob: false,
+            lifecycle_direct_final: false,
+            lifecycle_device: None,
+            lifecycle_pool_size: 0,
+            lifecycle_max_extents: 0,
             lifecycle_failpoints: false,
             lifecycle_trace_path: None,
             lifecycle_run_id: "test".to_owned(),
@@ -2193,6 +2370,20 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn lifecycle_direct_endpoint(owner: u64, region: FabricRegionId) -> FabricEndpoint {
+        FabricEndpoint {
+            protocol_version: FABRIC_PROTOCOL_VERSION,
+            owner,
+            kind: FabricKind::Cxl,
+            supported_region_ids: vec![region],
+            capabilities: FabricCapabilities::RPC_BLOB
+                | FabricCapabilities::LIFECYCLE_BLOB
+                | FabricCapabilities::SHARED_REGION
+                | FabricCapabilities::LIFECYCLE_DIRECT_FINAL,
+        }
+    }
+
     fn persistent_config(path: &Path) -> ServerConfig {
         ServerConfig {
             backend_kind: BackendKind::Memory,
@@ -2209,6 +2400,10 @@ mod tests {
             batched_io: false,
             trusted_direct_final: false,
             lifecycle_blob: false,
+            lifecycle_direct_final: false,
+            lifecycle_device: None,
+            lifecycle_pool_size: 0,
+            lifecycle_max_extents: 0,
             lifecycle_failpoints: false,
             lifecycle_trace_path: None,
             lifecycle_run_id: "test".to_owned(),
@@ -2223,6 +2418,235 @@ mod tests {
         config.lifecycle_run_id = "rpc-contract".to_owned();
         config.lifecycle_trace_path = Some(path.join("rpc-lifecycle-trace.jsonl"));
         config
+    }
+
+    #[cfg(target_os = "linux")]
+    fn lifecycle_direct_config(path: &Path, region: FabricRegionId) -> ServerConfig {
+        let mut config = lifecycle_config(path);
+        config.fabric_region_id = Some(region);
+        config.lifecycle_direct_final = true;
+        config.lifecycle_device = Some(path.join("lifecycle-direct.pool").display().to_string());
+        config.lifecycle_max_extents = 8;
+        config.lifecycle_pool_size = CxlPoolGeometry::new(1, config.lifecycle_max_extents)
+            .unwrap()
+            .required_bytes as u64;
+        config
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn lifecycle_direct_rpc_requires_owner_capability_region_and_generation() {
+        let path = test_file();
+        std::fs::create_dir_all(&path).unwrap();
+        let region = FabricRegionId::from_u128(0xfeed);
+        let config = lifecycle_direct_config(&path, region);
+        let pool = PathBuf::from(config.lifecycle_device.clone().unwrap());
+        let server = BadfsServer::new(&config);
+        let observer = server.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
+            tarpc::server::BaseChannel::with_defaults(transport)
+                .execute(server.for_connection().serve())
+                .await;
+        });
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
+        let client = BadfsServiceClient::new(tarpc::client::Config::default(), transport).spawn();
+        let session = client
+            .connect_fabric(Context::current(), lifecycle_direct_endpoint(77, region))
+            .await
+            .unwrap();
+        assert!(session
+            .capabilities
+            .contains(FabricCapabilities::LIFECYCLE_DIRECT_FINAL));
+        assert!(session
+            .capabilities
+            .contains(FabricCapabilities::LIFECYCLE_BLOB));
+        assert_eq!(session.selected_region, Some(region));
+        assert!(session.trusted_local_path.is_none());
+
+        let range = LogicalRange::new(0, 4).unwrap();
+        client
+            .lifecycle_ensure_file(Context::current(), 1, "/direct-rpc".to_owned())
+            .await
+            .unwrap()
+            .unwrap();
+        let reserved = client
+            .lifecycle_reserve(
+                Context::current(),
+                LifecycleReserveRequest {
+                    op_id: 201,
+                    owner: 77,
+                    file_id: 1,
+                    range,
+                    expected_layout_epoch: observer.data.lifecycle().unwrap().layout_epoch(),
+                    failpoint: None,
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let lease = reserved.lease().unwrap();
+        client
+            .lifecycle_prepare(Context::current(), lease, None)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut forged = lease;
+        forged.extent_generation = forged.extent_generation.saturating_add(1);
+        assert!(matches!(
+            client
+                .lifecycle_direct_grant(Context::current(), forged)
+                .await
+                .unwrap(),
+            Err(Error::Invalid)
+        ));
+        let mut forged_owner = lease;
+        forged_owner.owner = forged_owner.owner.saturating_add(1);
+        assert!(matches!(
+            client
+                .lifecycle_direct_grant(Context::current(), forged_owner)
+                .await
+                .unwrap(),
+            Err(Error::Invalid)
+        ));
+        let grant = client
+            .lifecycle_direct_grant(Context::current(), lease)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(grant.region_id, region);
+        assert_eq!(grant.lease, lease);
+        assert_eq!(grant.data_length, 4);
+        assert!(grant.mapping_length >= 4);
+        assert!(grant.mapping_offset + grant.mapping_length <= session.region_size);
+
+        let mapping = FabricRegionMapping::open(
+            &pool,
+            grant.mapping_offset,
+            grant.mapping_length,
+            FabricMapAccess::ReadWrite,
+        )
+        .unwrap();
+        mapping.write(grant.mapping_offset, b"rpc!").unwrap();
+        let full = mapping.read(grant.mapping_offset, 4).unwrap();
+        let checksum = fabric_checksum(&full);
+        drop(mapping);
+        let sealed = client
+            .lifecycle_store_direct(Context::current(), lease, 0, 4, checksum, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sealed.checksum, checksum);
+        client
+            .lifecycle_persist(Context::current(), lease, None)
+            .await
+            .unwrap()
+            .unwrap();
+        client
+            .lifecycle_commit(Context::current(), lease, checksum, None)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Treat the successful commit response as lost: disconnect, reconnect
+        // with the same owner/region capability, query the stable result, and
+        // finish publication without allocating a second candidate.
+        drop(client);
+        tokio::time::timeout(std::time::Duration::from_secs(2), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let recovery_server = observer.clone();
+        let recovery_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
+            tarpc::server::BaseChannel::with_defaults(transport)
+                .execute(recovery_server.for_connection().serve())
+                .await;
+        });
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
+        let client = BadfsServiceClient::new(tarpc::client::Config::default(), transport).spawn();
+        let recovered_session = client
+            .connect_fabric(Context::current(), lifecycle_direct_endpoint(77, region))
+            .await
+            .unwrap();
+        assert!(recovered_session
+            .capabilities
+            .contains(FabricCapabilities::LIFECYCLE_DIRECT_FINAL));
+        let status = client
+            .lifecycle_status(Context::current(), 201)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.extent_generation, lease.extent_generation);
+        assert_eq!(status.status, LifecycleOperationStatus::Pending);
+        client
+            .lifecycle_publish(Context::current(), lease, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            client
+                .lifecycle_read(Context::current(), 1, range)
+                .await
+                .unwrap()
+                .unwrap()
+                .data,
+            b"rpc!"
+        );
+        drop(client);
+        tokio::time::timeout(std::time::Duration::from_secs(2), recovery_task)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // A region mismatch negotiates Blob fallback only; the direct RPC is
+        // therefore unavailable even if the owner value is otherwise valid.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mismatch_server = observer.clone();
+        let mismatch_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
+            tarpc::server::BaseChannel::with_defaults(transport)
+                .execute(mismatch_server.for_connection().serve())
+                .await;
+        });
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
+        let client = BadfsServiceClient::new(tarpc::client::Config::default(), transport).spawn();
+        let mismatch = client
+            .connect_fabric(
+                Context::current(),
+                lifecycle_direct_endpoint(77, FabricRegionId::from_u128(0xbeef)),
+            )
+            .await
+            .unwrap();
+        assert!(!mismatch
+            .capabilities
+            .contains(FabricCapabilities::LIFECYCLE_DIRECT_FINAL));
+        assert!(matches!(
+            client
+                .lifecycle_direct_grant(Context::current(), lease)
+                .await
+                .unwrap(),
+            Err(Error::Invalid)
+        ));
+        drop(client);
+        tokio::time::timeout(std::time::Duration::from_secs(2), mismatch_task)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(observer);
+        let _ = std::fs::remove_dir_all(path);
     }
 
     #[tokio::test]
@@ -2611,12 +3035,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn phase_b_crash_child() {
-        let data_dir = match std::env::var_os("BADFS_PHASE_B_CHILD_DIR") {
+    async fn persistence_crash_child() {
+        let data_dir = match std::env::var_os("BADFS_PERSISTENCE_CRASH_CHILD_DIR") {
             Some(path) => PathBuf::from(path),
             None => return,
         };
-        let mode = std::env::var("BADFS_PHASE_B_CHILD_MODE").unwrap();
+        let mode = std::env::var("BADFS_PERSISTENCE_CRASH_CHILD_MODE").unwrap();
         let mut config = persistent_config(&data_dir);
         config.backend_kind = BackendKind::Mmap;
         let server = BadfsServer::new(&config);
@@ -2778,10 +3202,10 @@ mod tests {
 
             let output = Command::new(std::env::current_exe().unwrap())
                 .arg("--exact")
-                .arg("rpc::tests::phase_b_crash_child")
+                .arg("rpc::tests::persistence_crash_child")
                 .arg("--nocapture")
-                .env("BADFS_PHASE_B_CHILD_DIR", &data_dir)
-                .env("BADFS_PHASE_B_CHILD_MODE", mode)
+                .env("BADFS_PERSISTENCE_CRASH_CHILD_DIR", &data_dir)
+                .env("BADFS_PERSISTENCE_CRASH_CHILD_MODE", mode)
                 .output()
                 .unwrap();
             assert_eq!(

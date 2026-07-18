@@ -7,6 +7,9 @@ use badfs_common::fabric::{
     FabricPathCounters, FabricPathStats, FabricRegionId, FabricSession, FABRIC_PROTOCOL_VERSION,
 };
 use badfs_common::fabric_mapping::{FabricMapAccess, FabricRegionMapping};
+use badfs_common::lifecycle::{
+    LifecycleFailpointSpec, LifecycleOperationResult, LifecycleReserveRequest, LogicalRange,
+};
 use badfs_common::locks::{LockKind, LockScope};
 use badfs_common::rpc::*;
 use badfs_common::txnlog::{TxnLog, TxnOp};
@@ -144,6 +147,25 @@ fn staged_mapping_spec<'a>(
     Some((local_device?, client_partition, server_partition))
 }
 
+fn lifecycle_direct_mapping_spec<'a>(
+    session: &FabricSession,
+    local_region: Option<FabricRegionId>,
+    local_device: Option<&'a str>,
+    enabled: bool,
+) -> Option<&'a str> {
+    if !enabled
+        || session.protocol_version != FABRIC_PROTOCOL_VERSION
+        || !session
+            .capabilities
+            .contains(FabricCapabilities::LIFECYCLE_DIRECT_FINAL)
+        || session.selected_region != local_region
+        || session.region_size == 0
+    {
+        return None;
+    }
+    local_device
+}
+
 struct FabricStagingMappings {
     client_write: FabricRegionMapping,
     server_read: FabricRegionMapping,
@@ -233,6 +255,8 @@ pub struct BadfsConfig {
     pub staged_io: bool,
     pub batched_io: bool,
     pub trusted_direct_final: bool,
+    pub lifecycle_direct_final: bool,
+    pub lifecycle_device: Option<String>,
 }
 
 impl BadfsConfig {
@@ -268,6 +292,12 @@ impl BadfsConfig {
         let batched_io = staged_io && env_bool("BADFS_FABRIC_BATCHED_IO", false);
         let trusted_direct_final =
             env_bool("BADFS_TRUSTED_DIRECT_FINAL", false) && fabric_mmap_enabled;
+        let lifecycle_direct_final =
+            env_bool("BADFS_LIFECYCLE_DIRECT_FINAL", false) && fabric_mmap_enabled;
+        let lifecycle_device = std::env::var("BADFS_LIFECYCLE_DEVICE")
+            .ok()
+            .map(|path| path.trim().to_owned())
+            .filter(|path| !path.is_empty());
         BadfsConfig {
             server_address,
             base_path,
@@ -278,18 +308,24 @@ impl BadfsConfig {
             staged_io,
             batched_io,
             trusted_direct_final,
+            lifecycle_direct_final,
+            lifecycle_device,
         }
     }
 
     fn fabric_endpoint(&self, owner: u64) -> FabricEndpoint {
-        let has_local_region = self.fabric_region_id.is_some() && self.fabric_device.is_some();
+        let has_local_region = self.fabric_region_id.is_some()
+            && (self.fabric_device.is_some() || self.lifecycle_device.is_some());
         let mut capabilities = FabricCapabilities::RPC_BLOB | FabricCapabilities::LIFECYCLE_BLOB;
         if has_local_region {
             capabilities = capabilities | FabricCapabilities::SHARED_REGION;
-            if self.trusted_direct_final {
+            if self.trusted_direct_final && self.fabric_device.is_some() {
                 capabilities = capabilities | FabricCapabilities::TRUSTED_DIRECT_FINAL;
             }
-            if self.staged_io {
+            if self.lifecycle_direct_final && self.lifecycle_device.is_some() {
+                capabilities = capabilities | FabricCapabilities::LIFECYCLE_DIRECT_FINAL;
+            }
+            if self.staged_io && self.fabric_device.is_some() {
                 capabilities = capabilities | FabricCapabilities::STAGED_IO;
                 if self.batched_io {
                     capabilities = capabilities | FabricCapabilities::BATCHED_IO;
@@ -338,6 +374,7 @@ pub struct BadfsClient {
     fabric_sessions: Vec<FabricSession>,
     fabric_mappings: Vec<Option<Arc<FabricMapping>>>,
     fabric_staging_mappings: Vec<Option<Arc<FabricStagingMappings>>>,
+    lifecycle_direct_devices: Vec<Option<String>>,
     fabric_counters: FabricPathCounters,
     base_path: String,
     fd_table: HashmapFDTable,
@@ -440,6 +477,18 @@ impl BadfsClient {
                 .map(Arc::new)
             })
             .collect();
+        let lifecycle_direct_devices: Vec<Option<String>> = fabric_sessions
+            .iter()
+            .map(|session| {
+                lifecycle_direct_mapping_spec(
+                    session,
+                    config.fabric_region_id,
+                    config.lifecycle_device.as_deref(),
+                    config.lifecycle_direct_final,
+                )
+                .map(str::to_owned)
+            })
+            .collect();
 
         let distributor: Box<dyn Distributor> = match std::env::var("BADFS_DISTRIBUTOR")
             .unwrap_or_default()
@@ -480,6 +529,7 @@ impl BadfsClient {
             fabric_sessions,
             fabric_mappings,
             fabric_staging_mappings,
+            lifecycle_direct_devices,
             fabric_counters: FabricPathCounters::default(),
             base_path: config.base_path.to_owned(),
             fd_table: HashmapFDTable::new(),
@@ -565,6 +615,216 @@ impl BadfsClient {
             );
         }
         Ok(stats)
+    }
+
+    pub fn lifecycle_owner(&self) -> u64 {
+        self.owner
+    }
+
+    pub async fn lifecycle_ensure_file(
+        &self,
+        server_id: usize,
+        file_id: u64,
+        name: impl Into<String>,
+    ) -> Result<()> {
+        let client = self.clients.get(server_id).ok_or(Error::Invalid)?;
+        client
+            .lifecycle_ensure_file(self.context(), file_id, name.into())
+            .await
+            .map_err(|_| Error::Io)??;
+        Ok(())
+    }
+
+    /// Execute the opt-in direct-final lifecycle write. Only the unpublished v2
+    /// candidate grant is mapped; mapping/capability absence falls back to the
+    /// lifecycle Blob RPC on the same lease, never to the legacy in-place
+    /// `write_file_block` handle.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn lifecycle_write_direct(
+        &self,
+        server_id: usize,
+        op_id: u64,
+        file_id: u64,
+        range: LogicalRange,
+        expected_layout_epoch: u64,
+        dirty_offset: u32,
+        data: &[u8],
+        failpoint: Option<LifecycleFailpointSpec>,
+    ) -> Result<LifecycleOperationResult> {
+        let dirty_length = u32::try_from(data.len()).map_err(|_| Error::Invalid)?;
+        if data.is_empty()
+            || dirty_offset
+                .checked_add(dirty_length)
+                .filter(|end| *end <= range.length)
+                .is_none()
+        {
+            return Err(Error::Invalid);
+        }
+        let client = self.clients.get(server_id).ok_or(Error::Invalid)?;
+        let session = self
+            .fabric_sessions
+            .get(server_id)
+            .cloned()
+            .ok_or(Error::Invalid)?;
+        let local_device = self
+            .lifecycle_direct_devices
+            .get(server_id)
+            .and_then(Clone::clone);
+        let request = LifecycleReserveRequest {
+            op_id,
+            owner: self.owner,
+            file_id,
+            range,
+            expected_layout_epoch,
+            failpoint: failpoint.clone(),
+        };
+
+        let mut result = client
+            .lifecycle_reserve(self.context(), request)
+            .await
+            .map_err(|_| Error::Io)??;
+        if result.status.is_terminal() {
+            return Ok(result);
+        }
+        let lease = result.lease().ok_or(Error::Io)?;
+        result = client
+            .lifecycle_prepare(self.context(), lease, failpoint.clone())
+            .await
+            .map_err(|_| Error::Io)??;
+        if result.status.is_terminal() {
+            return Ok(result);
+        }
+
+        let mut stored_direct = None;
+        if session
+            .capabilities
+            .contains(FabricCapabilities::LIFECYCLE_DIRECT_FINAL)
+        {
+            if let Some(path) = local_device.as_deref() {
+                match client
+                    .lifecycle_direct_grant(self.context(), lease)
+                    .await
+                    .map_err(|_| Error::Io)?
+                {
+                    Ok(grant) => {
+                        if grant.lease != lease
+                            || Some(grant.region_id) != session.selected_region
+                            || grant.data_length != range.length
+                            || grant.mapping_length < u64::from(grant.data_length)
+                            || grant
+                                .mapping_offset
+                                .checked_add(grant.mapping_length)
+                                .filter(|end| *end <= session.region_size)
+                                .is_none()
+                        {
+                            return Err(Error::Io);
+                        }
+                        if let Ok(mapping) = FabricRegionMapping::open(
+                            path,
+                            grant.mapping_offset,
+                            grant.mapping_length,
+                            FabricMapAccess::ReadWrite,
+                        ) {
+                            let write_offset = grant
+                                .mapping_offset
+                                .checked_add(u64::from(dirty_offset))
+                                .ok_or(Error::Invalid)?;
+                            mapping.write(write_offset, data).map_err(|_| Error::Io)?;
+                            let full = mapping
+                                .read(grant.mapping_offset, grant.data_length as usize)
+                                .map_err(|_| Error::Io)?;
+                            let checksum = fabric_checksum(&full);
+                            // Drop is the trusted software fence required by
+                            // the direct-final contract. No writable mapping
+                            // is held across the seal RPC.
+                            drop(mapping);
+                            let direct = client
+                                .lifecycle_store_direct(
+                                    self.context(),
+                                    lease,
+                                    dirty_offset,
+                                    dirty_length,
+                                    checksum,
+                                    failpoint.clone(),
+                                )
+                                .await
+                                .map_err(|_| Error::Io)??;
+                            self.fabric_counters.record_data(
+                                FabricDataPath::TrustedDirect,
+                                FabricIoDirection::Write,
+                                data.len(),
+                            );
+                            stored_direct = Some(direct);
+                        }
+                    }
+                    Err(Error::NotSupported) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+
+        result = match stored_direct {
+            Some(result) => result,
+            None => {
+                let result = client
+                    .lifecycle_store_blob(
+                        self.context(),
+                        lease,
+                        dirty_offset,
+                        Blob::new(data.to_vec()),
+                        failpoint.clone(),
+                    )
+                    .await
+                    .map_err(|_| Error::Io)??;
+                self.fabric_counters.record_data(
+                    FabricDataPath::RpcBlob,
+                    FabricIoDirection::Write,
+                    data.len(),
+                );
+                result
+            }
+        };
+        if result.status.is_terminal() {
+            return Ok(result);
+        }
+        result = client
+            .lifecycle_persist(self.context(), lease, failpoint.clone())
+            .await
+            .map_err(|_| Error::Io)??;
+        if result.status.is_terminal() {
+            return Ok(result);
+        }
+        result = client
+            .lifecycle_commit(self.context(), lease, result.checksum, failpoint.clone())
+            .await
+            .map_err(|_| Error::Io)??;
+        if result.status.is_terminal() {
+            return Ok(result);
+        }
+        let publish = client
+            .lifecycle_publish(self.context(), lease, failpoint)
+            .await;
+        match publish {
+            Ok(Ok(result)) => Ok(result),
+            Ok(Err(error)) => match client.lifecycle_status(self.context(), op_id).await {
+                Ok(Ok(status))
+                    if status.status
+                        == badfs_common::lifecycle::LifecycleOperationStatus::Success =>
+                {
+                    Ok(status)
+                }
+                _ => Err(error),
+            },
+            Err(_) => match client.lifecycle_status(self.context(), op_id).await {
+                Ok(Ok(status))
+                    if status.status
+                        == badfs_common::lifecycle::LifecycleOperationStatus::Success =>
+                {
+                    Ok(status)
+                }
+                _ => Err(Error::Io),
+            },
+        }
     }
 
     /// Best-effort graceful release. A server-side connection guard also
@@ -2776,6 +3036,10 @@ mod test {
             batched_io: false,
             trusted_direct_final: false,
             lifecycle_blob: false,
+            lifecycle_direct_final: false,
+            lifecycle_device: None,
+            lifecycle_pool_size: 0,
+            lifecycle_max_extents: 0,
             lifecycle_failpoints: false,
             lifecycle_trace_path: None,
             lifecycle_run_id: "test".to_owned(),
@@ -2803,6 +3067,7 @@ mod test {
             fabric_sessions: Vec::new(),
             fabric_mappings: vec![None],
             fabric_staging_mappings: vec![None],
+            lifecycle_direct_devices: vec![None],
             fabric_counters: FabricPathCounters::default(),
             base_path: "/contract".to_owned(),
             fd_table: HashmapFDTable::new(),
@@ -2814,6 +3079,247 @@ mod test {
             track_open_set: false,
         };
         (client, server_task, data_dir)
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn lifecycle_direct_contract_client() -> (
+        BadfsClient,
+        tokio::task::JoinHandle<()>,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ) {
+        use badfs_common::backend::CxlPoolGeometry;
+        use badfs_server::{BackendKind, BadfsServer, ServerConfig};
+        use tarpc::server::Channel;
+
+        let nonce = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let data_dir = std::env::temp_dir().join(format!(
+            "badfs-client-lifecycle-direct-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let pool = data_dir.join("lifecycle-v2.pool");
+        let trace = data_dir.join("lifecycle-direct-trace.jsonl");
+        let region = FabricRegionId::from_u128(0xcafe);
+        let max_extents = 8;
+        let config = ServerConfig {
+            backend_kind: BackendKind::Memory,
+            data_dir: Some(data_dir.clone()),
+            cxl_device: None,
+            cxl_pool_size: 0,
+            cxl_window_size_blocks: 1,
+            cxl_max_windows: 8,
+            fabric_region_id: Some(region),
+            fabric_region_size: 0,
+            fabric_device: None,
+            fabric_slot_size: 4096,
+            staged_io: false,
+            batched_io: false,
+            trusted_direct_final: false,
+            lifecycle_blob: true,
+            lifecycle_direct_final: true,
+            lifecycle_device: Some(pool.display().to_string()),
+            lifecycle_pool_size: CxlPoolGeometry::new(1, max_extents).unwrap().required_bytes
+                as u64,
+            lifecycle_max_extents: max_extents,
+            lifecycle_failpoints: false,
+            lifecycle_trace_path: Some(trace.clone()),
+            lifecycle_run_id: "client-direct-contract".to_owned(),
+            snapshot_after: usize::MAX,
+            wal_enabled: false,
+        };
+        let server = BadfsServer::new(&config).for_connection_for_test();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
+            tarpc::server::BaseChannel::with_defaults(transport)
+                .execute(server.serve())
+                .await;
+        });
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
+        let rpc = BadfsServiceClient::new(tarpc::client::Config::default(), transport).spawn();
+        let owner = make_owner_id();
+        let session = rpc
+            .connect_fabric(
+                BadfsClient::new_context(),
+                FabricEndpoint {
+                    protocol_version: FABRIC_PROTOCOL_VERSION,
+                    owner,
+                    kind: FabricKind::Cxl,
+                    supported_region_ids: vec![region],
+                    capabilities: FabricCapabilities::RPC_BLOB
+                        | FabricCapabilities::LIFECYCLE_BLOB
+                        | FabricCapabilities::SHARED_REGION
+                        | FabricCapabilities::LIFECYCLE_DIRECT_FINAL,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(session
+            .capabilities
+            .contains(FabricCapabilities::LIFECYCLE_DIRECT_FINAL));
+        let client = BadfsClient {
+            clients: vec![rpc],
+            fabric_sessions: vec![session],
+            fabric_mappings: vec![None],
+            fabric_staging_mappings: vec![None],
+            lifecycle_direct_devices: vec![Some(pool.display().to_string())],
+            fabric_counters: FabricPathCounters::default(),
+            base_path: "/contract".to_owned(),
+            fd_table: HashmapFDTable::new(),
+            distributor: Box::new(SimpleHashDistributor::new(1)),
+            cred: Cred::root(),
+            owner,
+            txnlog: None,
+            fsync_on_close: false,
+            track_open_set: false,
+        };
+        (client, server_task, data_dir, trace)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn lifecycle_direct_client_drops_mapping_before_seal_and_recovers_lost_reply() {
+        use badfs_common::lifecycle::{LifecycleFailpoint, LifecycleOperationStatus};
+
+        let (client, server_task, data_dir, trace) = lifecycle_direct_contract_client().await;
+        let range = LogicalRange::new(0, 4).unwrap();
+        client
+            .lifecycle_ensure_file(0, 1, "/client-direct")
+            .await
+            .unwrap();
+        let direct = client
+            .lifecycle_write_direct(
+                0,
+                1,
+                1,
+                range,
+                1,
+                0,
+                b"dir!",
+                Some(LifecycleFailpointSpec::eio(
+                    LifecycleFailpoint::AfterPublishBeforeReply,
+                    91_001,
+                )),
+            )
+            .await
+            .unwrap();
+        assert_eq!(direct.status, LifecycleOperationStatus::Success);
+        let stats = client.fabric_path_stats();
+        assert_eq!(stats.trusted_direct_write_ops, 1);
+        assert_eq!(stats.trusted_direct_write_bytes, 4);
+
+        let events: Vec<serde_json::Value> = std::fs::read_to_string(&trace)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let sealed = events
+            .iter()
+            .find(|event| event["op_id"] == 1 && event["event"] == "store_direct")
+            .unwrap();
+        assert_eq!(sealed["state_from"], "Prepared");
+        assert_eq!(sealed["state_to"], "Writing");
+        assert_eq!(sealed["fenced"], true);
+        assert!(events.iter().any(|event| {
+            event["op_id"] == 1
+                && event["event"] == "fault_trigger"
+                && event["fault_point"] == "publish_before_reply"
+        }));
+        assert!(events.iter().any(|event| {
+            event["op_id"] == 1 && event["event"] == "status" && event["result"] == "success"
+        }));
+
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn lifecycle_direct_client_uses_blob_fallback_on_mapping_failure() {
+        let (mut client, server_task, data_dir, trace) = lifecycle_direct_contract_client().await;
+        let range = LogicalRange::new(0, 4).unwrap();
+        client
+            .lifecycle_ensure_file(0, 1, "/client-direct")
+            .await
+            .unwrap();
+        let direct = client
+            .lifecycle_write_direct(0, 1, 1, range, 1, 0, b"dir!", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            direct.status,
+            badfs_common::lifecycle::LifecycleOperationStatus::Success
+        );
+        let direct_stats = client.fabric_path_stats();
+        assert_eq!(direct_stats.trusted_direct_write_ops, 1);
+        assert_eq!(direct_stats.trusted_direct_write_bytes, 4);
+
+        // Preserve the negotiated capability but make local path resolution
+        // fail. The helper must write through lifecycle Blob on the same new
+        // candidate and never call the legacy in-place handle RPC.
+        client.lifecycle_direct_devices[0] = Some(
+            data_dir
+                .join("missing-local-lifecycle.pool")
+                .display()
+                .to_string(),
+        );
+        let fallback = client
+            .lifecycle_write_direct(0, 2, 1, range, direct.layout_epoch, 0, b"blob", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            fallback.status,
+            badfs_common::lifecycle::LifecycleOperationStatus::Success
+        );
+        let read = client.clients[0]
+            .lifecycle_read(client.context(), 1, range)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.data, b"blob");
+        let stats = client.fabric_path_stats();
+        assert_eq!(stats.trusted_direct_write_ops, 1);
+        assert_eq!(stats.blob_write_ops, 1);
+
+        let events: Vec<serde_json::Value> = std::fs::read_to_string(&trace)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let sealed = events
+            .iter()
+            .find(|event| event["op_id"] == 1 && event["event"] == "store_direct")
+            .unwrap();
+        assert_eq!(sealed["state_from"], "Prepared");
+        assert_eq!(sealed["state_to"], "Writing");
+        assert_eq!(sealed["fenced"], true);
+        assert!(events
+            .iter()
+            .any(|event| event["op_id"] == 2 && event["event"] == "grant_direct"));
+        assert!(events
+            .iter()
+            .any(|event| event["op_id"] == 2 && event["event"] == "store"));
+        assert!(!events
+            .iter()
+            .any(|event| event["op_id"] == 2 && event["event"] == "store_direct"));
+
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[cfg(target_os = "linux")]
@@ -3187,6 +3693,53 @@ mod test {
                 Some("/client/resolved-device"),
                 false,
             ),
+            None
+        );
+    }
+
+    #[test]
+    fn lifecycle_direct_mapping_resolves_only_the_client_local_device() {
+        let region = FabricRegionId::from_u128(0x77);
+        let session = FabricSession {
+            session_id: 1,
+            client_owner: 2,
+            server_owner: 3,
+            protocol_version: FABRIC_PROTOCOL_VERSION,
+            server_epoch: 4,
+            kind: FabricKind::Cxl,
+            selected_region: Some(region),
+            capabilities: FabricCapabilities::RPC_BLOB
+                | FabricCapabilities::LIFECYCLE_BLOB
+                | FabricCapabilities::SHARED_REGION
+                | FabricCapabilities::LIFECYCLE_DIRECT_FINAL,
+            region_size: 4096,
+            trusted_local_path: None,
+            lease_epoch: 5,
+            client_partition: None,
+            server_partition: None,
+            staging_slot_size: 0,
+        };
+
+        assert_eq!(
+            lifecycle_direct_mapping_spec(
+                &session,
+                Some(region),
+                Some("/client/lifecycle-v2.pool"),
+                true,
+            ),
+            Some("/client/lifecycle-v2.pool")
+        );
+        assert_eq!(
+            lifecycle_direct_mapping_spec(
+                &session,
+                Some(FabricRegionId::from_u128(0x88)),
+                Some("/client/lifecycle-v2.pool"),
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            lifecycle_direct_mapping_spec(&session, Some(region), None, true),
             None
         );
     }

@@ -4,8 +4,8 @@ use crate::fabric::{
     CxlBufferRef, FabricBlockHandle, FabricEndpoint, FabricPathStats, FabricSession,
 };
 use crate::lifecycle::{
-    LifecycleAudit, LifecycleFailpointSpec, LifecycleLease, LifecycleOperationResult,
-    LifecycleReadResult, LifecycleReserveRequest, LogicalRange,
+    LifecycleAudit, LifecycleDirectGrant, LifecycleFailpointSpec, LifecycleLease,
+    LifecycleOperationResult, LifecycleReadResult, LifecycleReserveRequest, LogicalRange,
 };
 use crate::locks::{LockKind, LockScope};
 use crate::metadata::metadata::Metadata;
@@ -158,7 +158,7 @@ pub trait BadfsService {
     async fn rename_file_layout(from: String, to: String, flags: u32) -> RPCResult<()>;
     async fn truncate_file_layout(path: String, new_size: usize) -> RPCResult<()>;
 
-    /* ----- Phase D no-mmap lifecycle Blob path ----- */
+    /* ----- Crash-recoverable candidate lifecycle ----- */
     async fn lifecycle_ensure_file(file_id: u64, name: String) -> RPCResult<()>;
     async fn lifecycle_reserve(
         request: LifecycleReserveRequest,
@@ -171,6 +171,14 @@ pub trait BadfsService {
         lease: LifecycleLease,
         dirty_offset: u32,
         data: Blob,
+        failpoint: Option<LifecycleFailpointSpec>,
+    ) -> RPCResult<LifecycleOperationResult>;
+    async fn lifecycle_direct_grant(lease: LifecycleLease) -> RPCResult<LifecycleDirectGrant>;
+    async fn lifecycle_store_direct(
+        lease: LifecycleLease,
+        dirty_offset: u32,
+        dirty_length: u32,
+        checksum: u64,
         failpoint: Option<LifecycleFailpointSpec>,
     ) -> RPCResult<LifecycleOperationResult>;
     async fn lifecycle_persist(

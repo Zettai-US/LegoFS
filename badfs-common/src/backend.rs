@@ -36,6 +36,17 @@ pub struct CxlPoolGeometry {
     pub required_bytes: usize,
 }
 
+/// Exact page-aligned physical range owned by one backend block.
+///
+/// This is deliberately narrower than [`FabricBlockHandle`]: lifecycle-direct
+/// callers may map only the unpublished candidate allocation returned here,
+/// never the pool header or an entire final-backend device.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct BackendDirectMapping {
+    pub offset: u64,
+    pub length: u64,
+}
+
 impl CxlPoolGeometry {
     pub fn new(window_size_blocks: usize, max_windows: usize) -> std::io::Result<Self> {
         if window_size_blocks == 0 || max_windows == 0 {
@@ -192,8 +203,8 @@ pub trait BlockBackend: Send + Sync {
     fn flush(&self, window_id: u64);
     /// Persist a bounded range and return any failure to the lifecycle caller.
     /// Backends without a stronger range primitive retain their existing
-    /// whole-window flush behavior. Phase D's accepted file-backed route uses
-    /// the explicit Mmap implementation below.
+    /// whole-window flush behavior. The file-backed backend provides an
+    /// explicit implementation below.
     fn persist_range(
         &self,
         window_id: u64,
@@ -203,6 +214,11 @@ pub trait BlockBackend: Send + Sync {
     ) -> Result<(), Error> {
         self.flush(window_id);
         Ok(())
+    }
+    /// Return the exact physical pages backing one block when this backend can
+    /// safely support a bounded direct-final mapping.
+    fn direct_mapping(&self, _window_id: u64, _block_index: usize) -> Option<BackendDirectMapping> {
+        None
     }
     /// Byte offset of this block within the fabric device, when applicable.
     fn device_offset(&self, window_id: u64, block_index: usize) -> u64;
@@ -799,7 +815,7 @@ impl BlockBackend for MmapFileBackend {
             return Err(Error::Invalid);
         }
         // msync requires page-aligned addresses. Persisting the entire bounded
-        // window is conservative and keeps the Phase D guarantee explicit.
+        // window conservatively satisfies the lifecycle durability contract.
         let rc = unsafe {
             libc::msync(
                 window.map_ptr as *mut libc::c_void,
@@ -1752,6 +1768,55 @@ impl BlockBackend for CxlDaxBackend {
         }
     }
 
+    fn persist_range(
+        &self,
+        window_id: u64,
+        block_index: usize,
+        offset: usize,
+        length: usize,
+    ) -> Result<(), Error> {
+        let end = offset.checked_add(length).ok_or(Error::Invalid)?;
+        if length == 0 {
+            return Err(Error::Invalid);
+        }
+        let extent = {
+            let state = self.state.lock().map_err(|_| Error::Io)?;
+            let extent = Self::extent_for(&state, window_id, block_index).ok_or(Error::NotFound)?;
+            if end > extent.used_len || end > extent.page_count * CXL_EXTENT_PAGE_SIZE {
+                return Err(Error::Invalid);
+            }
+            extent
+        };
+
+        // Preserve data-before-descriptor/superblock ordering and surface all
+        // msync failures to the lifecycle persist gate. The descriptor is
+        // already durable at allocation time; syncing it again makes the
+        // exact persisted candidate identity explicit at this boundary.
+        unsafe {
+            self.msync_range(self.data_page_offset(extent.start_page) + offset, length)
+                .map_err(|_| Error::Io)?;
+            self.msync_range(
+                self.descriptor_offset(extent.descriptor_slot),
+                CXL_EXTENT_DESCRIPTOR_BYTES,
+            )
+            .map_err(|_| Error::Io)?;
+            self.msync_range(0, CXL_SUPERBLOCK_BYTES)
+                .map_err(|_| Error::Io)?;
+        }
+        Ok(())
+    }
+
+    fn direct_mapping(&self, window_id: u64, block_index: usize) -> Option<BackendDirectMapping> {
+        let state = self.state.lock().ok()?;
+        let extent = Self::extent_for(&state, window_id, block_index)?;
+        let offset = u64::try_from(self.data_page_offset(extent.start_page)).ok()?;
+        let length = u64::try_from(extent.page_count.checked_mul(CXL_EXTENT_PAGE_SIZE)?).ok()?;
+        offset
+            .checked_add(length)
+            .filter(|end| *end <= self.map_len as u64)?;
+        Some(BackendDirectMapping { offset, length })
+    }
+
     fn device_offset(&self, window_id: u64, block_index: usize) -> u64 {
         let state = self.state.lock().unwrap();
         Self::extent_for(&state, window_id, block_index)
@@ -2480,6 +2545,40 @@ mod tests {
         assert!(matches!(
             backend.try_reserve_block(257, 0, 0, 3_901),
             Err(crate::error::Error::NoSpace)
+        ));
+    }
+
+    #[test]
+    fn cxl_v2_direct_mapping_is_the_exact_extent_and_persist_is_fallible() {
+        let dir = tempdir();
+        let pool = dir.join("pool-direct-range.bin");
+        let geometry = CxlPoolGeometry::new(1, 1).unwrap();
+        let backend =
+            CxlDaxBackend::open(pool.to_str().unwrap(), geometry.required_bytes as u64, 1, 1)
+                .unwrap();
+
+        backend.try_reserve_block(1, 0, 0, 3_901).unwrap();
+        backend.try_reserve_block(2, 0, 0, 4_097).unwrap();
+        let first = backend.direct_mapping(1, 0).unwrap();
+        let second = backend.direct_mapping(2, 0).unwrap();
+        assert_eq!(first.offset, backend.device_offset(1, 0));
+        assert_eq!(first.length, CXL_EXTENT_PAGE_SIZE as u64);
+        assert_eq!(second.length, (2 * CXL_EXTENT_PAGE_SIZE) as u64);
+        assert!(
+            first.offset + first.length <= second.offset
+                || second.offset + second.length <= first.offset
+        );
+        assert!(first.offset + first.length <= backend.device_size());
+        assert!(backend.direct_mapping(3, 0).is_none());
+
+        backend.persist_range(1, 0, 0, 3_901).unwrap();
+        assert!(matches!(
+            backend.persist_range(1, 0, 3_900, 2),
+            Err(Error::Invalid)
+        ));
+        assert!(matches!(
+            backend.persist_range(1, 0, 0, 0),
+            Err(Error::Invalid)
         ));
     }
 

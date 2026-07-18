@@ -49,13 +49,18 @@ impl FabricCapabilities {
     pub const BATCHED_IO: Self = Self(1 << 4);
     /// Server-owned COW lifecycle with Blob payloads and no client mapping.
     pub const LIFECYCLE_BLOB: Self = Self(1 << 5);
+    /// Server-authoritative unpublished COW candidate mapped as one exact
+    /// region subrange. Unlike legacy trusted-direct, the wire never carries
+    /// a server-local device path.
+    pub const LIFECYCLE_DIRECT_FINAL: Self = Self(1 << 6);
     const KNOWN: Self = Self(
         Self::RPC_BLOB.0
             | Self::SHARED_REGION.0
             | Self::STAGED_IO.0
             | Self::TRUSTED_DIRECT_FINAL.0
             | Self::BATCHED_IO.0
-            | Self::LIFECYCLE_BLOB.0,
+            | Self::LIFECYCLE_BLOB.0
+            | Self::LIFECYCLE_DIRECT_FINAL.0,
     );
 
     pub fn contains(self, other: Self) -> bool {
@@ -161,7 +166,8 @@ pub fn negotiate_fabric(
                 | FabricCapabilities::LIFECYCLE_BLOB
                 | FabricCapabilities::SHARED_REGION
                 | FabricCapabilities::STAGED_IO
-                | FabricCapabilities::BATCHED_IO);
+                | FabricCapabilities::BATCHED_IO
+                | FabricCapabilities::LIFECYCLE_DIRECT_FINAL);
     }
 
     let (client_partition, server_partition, staging_slot_size) = selected_region
@@ -182,7 +188,8 @@ pub fn negotiate_fabric(
                 & (FabricCapabilities::RPC_BLOB
                     | FabricCapabilities::LIFECYCLE_BLOB
                     | FabricCapabilities::SHARED_REGION
-                    | FabricCapabilities::TRUSTED_DIRECT_FINAL);
+                    | FabricCapabilities::TRUSTED_DIRECT_FINAL
+                    | FabricCapabilities::LIFECYCLE_DIRECT_FINAL);
             (None, None, 0)
         });
 
@@ -201,7 +208,8 @@ pub fn negotiate_fabric(
                     | FabricCapabilities::LIFECYCLE_BLOB
                     | FabricCapabilities::SHARED_REGION
                     | FabricCapabilities::STAGED_IO
-                    | FabricCapabilities::TRUSTED_DIRECT_FINAL);
+                    | FabricCapabilities::TRUSTED_DIRECT_FINAL
+                    | FabricCapabilities::LIFECYCLE_DIRECT_FINAL);
         }
     }
 
@@ -1618,6 +1626,38 @@ mod negotiation_tests {
             .capabilities
             .contains(FabricCapabilities::TRUSTED_DIRECT_FINAL));
         assert_eq!(untrusted.trusted_local_path, None);
+    }
+
+    #[test]
+    fn lifecycle_direct_uses_region_identity_without_server_local_path() {
+        let shared = region(7);
+        let lifecycle = FabricCapabilities::RPC_BLOB
+            | FabricCapabilities::LIFECYCLE_BLOB
+            | FabricCapabilities::SHARED_REGION
+            | FabricCapabilities::LIFECYCLE_DIRECT_FINAL;
+        let server = offer(vec![shared], lifecycle, None);
+
+        let session = negotiate_fabric(
+            &endpoint(CLIENT_OWNER, vec![shared], lifecycle),
+            &server,
+            70,
+        );
+        assert_eq!(session.selected_region, Some(shared));
+        assert!(session
+            .capabilities
+            .contains(FabricCapabilities::LIFECYCLE_DIRECT_FINAL));
+        assert!(session.trusted_local_path.is_none());
+
+        let mismatch = negotiate_fabric(
+            &endpoint(CLIENT_OWNER, vec![region(8)], lifecycle),
+            &server,
+            71,
+        );
+        assert_eq!(mismatch.selected_region, None);
+        assert_eq!(
+            mismatch.capabilities,
+            FabricCapabilities::RPC_BLOB | FabricCapabilities::LIFECYCLE_BLOB
+        );
     }
 
     #[test]

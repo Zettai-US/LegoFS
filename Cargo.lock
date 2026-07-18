@@ -142,6 +142,7 @@ dependencies = [
  "log",
  "mimalloc-rust",
  "serde",
+ "serde_json",
  "tarpc",
  "tokio",
  "tokio-serde",

@@ -133,6 +133,74 @@ class LifecycleToolsTest(unittest.TestCase):
                 (root / "counterexample.txt").read_text(),
             )
 
+    def test_direct_grant_and_trusted_seal_are_accepted(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            trace = root / "trace.jsonl"
+            events = [
+                event(1, "Free", "Reserved", "reserve"),
+                event(2, "Reserved", "Prepared", "prepare"),
+                event(
+                    3,
+                    "Prepared",
+                    "Prepared",
+                    "grant_direct",
+                    persist_state="not_persisted",
+                    fenced=False,
+                ),
+                event(
+                    4,
+                    "Prepared",
+                    "Writing",
+                    "store_direct",
+                    persist_state="not_persisted",
+                    fenced=True,
+                ),
+                event(5, "Writing", "Writing", "persist", fenced=True),
+                event(6, "Writing", "Committed", "commit", fenced=True),
+                event(7, "Committed", "Published", "publish"),
+                event(8, "Published", "Published", "read", result="success"),
+            ]
+            trace.write_text(
+                "".join(json.dumps(item, sort_keys=True) + "\n" for item in events),
+                encoding="utf-8",
+            )
+            self.assertEqual(self.run_checker(root, trace).returncode, 0)
+
+    def test_direct_seal_without_trusted_fence_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            trace = root / "trace.jsonl"
+            events = [
+                event(1, "Free", "Reserved", "reserve"),
+                event(2, "Reserved", "Prepared", "prepare"),
+                event(
+                    3,
+                    "Prepared",
+                    "Prepared",
+                    "grant_direct",
+                    persist_state="not_persisted",
+                    fenced=False,
+                ),
+                event(
+                    4,
+                    "Prepared",
+                    "Writing",
+                    "store_direct",
+                    persist_state="not_persisted",
+                    fenced=False,
+                ),
+            ]
+            trace.write_text(
+                "".join(json.dumps(item, sort_keys=True) + "\n" for item in events),
+                encoding="utf-8",
+            )
+            self.assertEqual(self.run_checker(root, trace).returncode, 2)
+            self.assertIn(
+                "direct_seal_requires_grant_and_trusted_fence",
+                (root / "counterexample.txt").read_text(),
+            )
+
     def test_unfenced_quarantine_cannot_become_free(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
