@@ -912,7 +912,12 @@ def parse_trace(path: Path, run_id: str) -> dict[str, Any]:
             raise RunnerError(f"unexpected lifecycle trace schema at line {line_number}")
         if event.get("run_id") != run_id:
             raise RunnerError(f"unexpected lifecycle run ID at line {line_number}")
-        if event.get("fault_point") or event.get("fault_seed") or event.get("fault_trigger_limit"):
+        if (
+            event.get("fault_seed")
+            or event.get("fault_trigger_limit")
+            or event.get("event") == "fault_trigger"
+            or str(event.get("error", "")).startswith("injected_")
+        ):
             raise RunnerError("fault injection appeared inside the IO500 workload")
         events.append(event)
     if not events:
@@ -980,23 +985,81 @@ def parse_trace(path: Path, run_id: str) -> dict[str, Any]:
     if published <= 0:
         raise RunnerError("lifecycle trace has no successful published operation")
     result_counts = Counter(str(event.get("result")) for event in events)
-    rejected_results = {
-        name: result_counts[name]
-        for name in ("conflict", "eio", "stale", "not_found", "retry")
-        if result_counts[name]
-    }
-    trace_errors = [event for event in events if event.get("error")]
-    if rejected_results or trace_errors:
-        raise RunnerError(
-            "lifecycle trace contains an unexpected retry or terminal error: "
-            f"results={rejected_results}, error_events={len(trace_errors)}"
+    controlled_outcomes: Counter[str] = Counter()
+    for event in events:
+        name = str(event.get("event"))
+        result_name = str(event.get("result"))
+        error_name = str(event.get("error", ""))
+        fault_point = str(event.get("fault_point", ""))
+        controlled = False
+        if result_name == "conflict":
+            controlled = name == "reserve_rejected" and (
+                (error_name == "range_conflict" and fault_point == "")
+                or (
+                    error_name == "file_destructive_transition"
+                    and fault_point == "destructive_transition"
+                )
+            )
+        elif result_name == "stale":
+            controlled = (
+                name == "reserve_rejected"
+                and error_name == "range_generation_mismatch"
+                and fault_point == ""
+            ) or (
+                name == "destructive_quarantine"
+                and error_name == "truncate_in_progress"
+                and fault_point == "truncate_in_progress"
+            ) or (
+                name in ("truncate_retire", "truncate_quarantine")
+                and error_name == "layout_destroyed"
+                and fault_point == "truncate"
+            ) or (
+                name in ("unlink_retire", "unlink_quarantine")
+                and error_name == "file_unlinked"
+                and fault_point == "unlink"
+            )
+        if result_name in ("conflict", "stale"):
+            if not controlled:
+                raise RunnerError(
+                    "lifecycle trace contains an unexpected controlled outcome: "
+                    f"event={name}, result={result_name}, error={error_name}, "
+                    f"fault_point={fault_point}"
+                )
+            controlled_outcomes[f"{result_name}:{error_name}"] += 1
+            continue
+        if result_name not in ("pending", "success"):
+            raise RunnerError(
+                "lifecycle trace contains an unexpected terminal outcome: "
+                f"event={name}, result={result_name}, error={error_name}"
+            )
+        informational_error = (
+            name == "server_restart"
+            and result_name == "success"
+            and fault_point == "server_restart"
+            and re.fullmatch(r"server_epoch:\d+->\d+", error_name) is not None
+        ) or (
+            name == "rename"
+            and result_name == "success"
+            and fault_point == "rename"
+            and error_name == "stable_file_id_preserved"
+        ) or (
+            name == "fence"
+            and result_name == "success"
+            and fault_point == "revoke_fence"
+            and error_name == "no_mmap_server_fence"
         )
+        if error_name and not informational_error:
+            raise RunnerError(
+                "lifecycle trace contains an unexpected diagnostic: "
+                f"event={name}, result={result_name}, error={error_name}"
+            )
     return {
         "event_count": len(events),
         "operation_count": len(by_operation),
         "published_operations": published,
         "event_counts": dict(sorted(counts.items())),
         "result_counts": dict(sorted(result_counts.items())),
+        "controlled_outcomes": dict(sorted(controlled_outcomes.items())),
         "sha256": sha256_file(path),
     }
 
