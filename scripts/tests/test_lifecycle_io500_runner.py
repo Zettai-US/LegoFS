@@ -266,23 +266,27 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
     def test_posix_summary_aggregates_rank_activity(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
-            for index in range(2):
-                record = {
-                    "schema_version": "badfs.posix.path-summary.v1",
-                    "pid": 100 + index,
-                    "owner": 200 + index,
-                    "mpi_rank": index,
-                    "stats": posix_stats(),
-                }
-                (directory / f"posix-path-{index}.json").write_text(
-                    json.dumps(record), encoding="utf-8"
-                )
+            for rank in range(2):
+                for process in range(2):
+                    record = {
+                        "schema_version": "badfs.posix.path-summary.v1",
+                        "pid": 100 + rank * 2 + process,
+                        "owner": 200 + rank * 2 + process,
+                        "mpi_rank": rank,
+                        "stats": posix_stats(1 if process == 0 else 0),
+                    }
+                    (directory / f"posix-path-{rank}-{process}.json").write_text(
+                        json.dumps(record), encoding="utf-8"
+                    )
             summary = MODULE.parse_posix_summaries(directory)
-            self.assertEqual(summary["file_count"], 2)
+            self.assertEqual(summary["file_count"], 4)
+            self.assertEqual(summary["active_file_count"], 2)
             self.assertEqual(summary["mpi_ranks"], [0, 1])
             self.assertEqual(summary["aggregate"]["write_ops"], 2)
+            self.assertEqual(summary["rank_aggregates"][0]["stats"]["write_ops"], 1)
+            self.assertEqual(summary["rank_aggregates"][1]["stats"]["write_ops"], 1)
 
-            second = directory / "posix-path-1.json"
+            second = directory / "posix-path-1-0.json"
             record = json.loads(second.read_text(encoding="utf-8"))
             record["mpi_rank"] = 0
             second.write_text(json.dumps(record), encoding="utf-8")
