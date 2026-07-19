@@ -95,6 +95,23 @@ pub enum MetaOp {
         path: String,
         metadata: Metadata,
     },
+    /// Remove one namespace name with the pre-remove inode state. Keeping the
+    /// stable inode and link count in the WAL lets data-layout recovery decide
+    /// whether this was the final name without reconstructing stale paths.
+    RemoveWithMetadata {
+        path: String,
+        metadata: Metadata,
+    },
+    /// Rename with stable inode identities captured before namespace mutation.
+    /// `replaced` is the old destination, or the exchange peer when
+    /// `RENAME_EXCHANGE` is selected.
+    RenameWithMetadata {
+        from: String,
+        to: String,
+        flags: u32,
+        source: Metadata,
+        replaced: Option<Metadata>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

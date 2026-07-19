@@ -40,6 +40,31 @@ impl SomethingOpen {
             SomethingOpen::OpenDir(d) => d.path(),
         }
     }
+    pub fn rewrite_path_after_rename(&mut self, from: &str, to: &str, exchange: bool) {
+        fn rewrite(path: &str, from: &str, to: &str) -> Option<String> {
+            if path == from {
+                return Some(to.to_owned());
+            }
+            path.strip_prefix(from)
+                .filter(|suffix| suffix.starts_with('/'))
+                .map(|suffix| format!("{}{}", to.trim_end_matches('/'), suffix))
+        }
+
+        let path = match self {
+            SomethingOpen::OpenFile(file) => &mut file.path,
+            SomethingOpen::OpenDir(dir) => &mut dir.path,
+        };
+        let replacement = rewrite(path, from, to).or_else(|| {
+            if exchange {
+                rewrite(path, to, from)
+            } else {
+                None
+            }
+        });
+        if let Some(replacement) = replacement {
+            *path = replacement;
+        }
+    }
     pub fn flags(&self) -> i32 {
         match self {
             SomethingOpen::OpenFile(f) => f.flags(),
@@ -345,6 +370,21 @@ mod tests {
                 (FileType::Directory, "beta".to_owned())
             ]
         );
+    }
+
+    #[test]
+    fn open_paths_follow_rename_and_exchange_without_prefix_collision() {
+        let mut moved = SomethingOpen::OpenFile(OpenFile::new("/old/child", libc::O_RDWR));
+        moved.rewrite_path_after_rename("/old", "/new", false);
+        assert_eq!(moved.path(), "/new/child");
+        moved.rewrite_path_after_rename("/new", "/peer", true);
+        assert_eq!(moved.path(), "/peer/child");
+        moved.rewrite_path_after_rename("/new", "/peer", true);
+        assert_eq!(moved.path(), "/new/child");
+
+        let mut unrelated = SomethingOpen::OpenFile(OpenFile::new("/oldish", libc::O_RDWR));
+        unrelated.rewrite_path_after_rename("/old", "/new", false);
+        assert_eq!(unrelated.path(), "/oldish");
     }
 
     #[test]

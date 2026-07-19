@@ -70,6 +70,19 @@ where
     fn allocate_fd(&self) -> c_long {
         self.next_fd.fetch_add(1, Ordering::Relaxed)
     }
+
+    pub fn rewrite_paths_after_rename(&self, from: &str, to: &str, exchange: bool) {
+        let descriptors: Vec<T> = self
+            .map
+            .read()
+            .unwrap()
+            .values()
+            .map(FileDescriptorWrapper::clone)
+            .collect();
+        for descriptor in descriptors {
+            descriptor.access_mut(|open| open.rewrite_path_after_rename(from, to, exchange));
+        }
+    }
 }
 
 impl<T> FileDescriptorManager for HashMapFileDescriptorManager<T>

@@ -4,7 +4,7 @@ use badfs_common::fabric::{fabric_checksum, FabricRegionId};
 use badfs_common::fabric_mapping::{FabricMapAccess, FabricRegionMapping};
 use badfs_common::lifecycle::{
     LifecycleFailpoint, LifecycleFailpointSpec, LifecycleOperationResult, LifecycleOperationStatus,
-    LifecycleReserveRequest, LifecycleStore, LogicalRange,
+    LifecycleReserveRequest, LifecycleStore, LifecycleWritePrecondition, LogicalRange,
 };
 use serde_json::json;
 use std::path::Path;
@@ -117,7 +117,7 @@ fn request(
         owner,
         file_id: FILE_ID,
         range: RANGE,
-        expected_layout_epoch: store.layout_epoch(),
+        precondition: LifecycleWritePrecondition::LayoutEpoch(store.layout_epoch()),
         failpoint,
     }
 }
@@ -258,7 +258,7 @@ fn recover(root: &Path, failpoint: LifecycleFailpoint, data_path: DataPath) -> R
                 owner: 303,
                 file_id: REUSE_FILE_ID,
                 range: REUSE_RANGE,
-                expected_layout_epoch: store.layout_epoch(),
+                precondition: LifecycleWritePrecondition::LayoutEpoch(store.layout_epoch()),
                 failpoint: None,
             },
             b"safe",

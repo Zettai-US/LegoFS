@@ -7,7 +7,7 @@ use badfs_common::fabric_mapping::{FabricMapAccess, FabricRegionMapping};
 use badfs_common::lifecycle::{
     LifecycleAudit, LifecycleFailpoint, LifecycleFailpointSpec, LifecycleFileInfo, LifecycleLease,
     LifecycleOperationResult, LifecycleOperationStatus, LifecycleReadResult,
-    LifecycleReserveRequest, LogicalRange,
+    LifecycleReserveRequest, LifecycleWritePrecondition, LogicalRange,
 };
 use badfs_common::rpc::{BadfsService, BadfsServiceClient};
 use badfs_server::{BackendKind, BadfsServer, ServerConfig};
@@ -287,7 +287,7 @@ impl HistoryClient {
                     owner: self.owner,
                     file_id,
                     range,
-                    expected_layout_epoch,
+                    precondition: LifecycleWritePrecondition::LayoutEpoch(expected_layout_epoch),
                     failpoint: None,
                 },
             )

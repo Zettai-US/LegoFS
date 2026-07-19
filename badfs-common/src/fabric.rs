@@ -53,6 +53,9 @@ impl FabricCapabilities {
     /// region subrange. Unlike legacy trusted-direct, the wire never carries
     /// a server-local device path.
     pub const LIFECYCLE_DIRECT_FINAL: Self = Self(1 << 6);
+    /// Metadata WAL and lifecycle layout are coordinated by stable inode and
+    /// reconciled after a crash before new namespace mutations are accepted.
+    pub const LIFECYCLE_NAMESPACE_RECOVERY: Self = Self(1 << 7);
     const KNOWN: Self = Self(
         Self::RPC_BLOB.0
             | Self::SHARED_REGION.0
@@ -60,7 +63,8 @@ impl FabricCapabilities {
             | Self::TRUSTED_DIRECT_FINAL.0
             | Self::BATCHED_IO.0
             | Self::LIFECYCLE_BLOB.0
-            | Self::LIFECYCLE_DIRECT_FINAL.0,
+            | Self::LIFECYCLE_DIRECT_FINAL.0
+            | Self::LIFECYCLE_NAMESPACE_RECOVERY.0,
     );
 
     pub fn contains(self, other: Self) -> bool {
@@ -125,11 +129,17 @@ pub fn negotiate_fabric(
     server: &FabricServerOffer,
     session_id: u64,
 ) -> FabricSession {
-    let rpc_fallback = (client.capabilities & server.endpoint.capabilities)
-        & (FabricCapabilities::RPC_BLOB | FabricCapabilities::LIFECYCLE_BLOB);
     let compatible = client.protocol_version == FABRIC_PROTOCOL_VERSION
         && server.endpoint.protocol_version == FABRIC_PROTOCOL_VERSION
         && client.kind == server.endpoint.kind;
+    let rpc_fallback = (client.capabilities & server.endpoint.capabilities)
+        & (FabricCapabilities::RPC_BLOB | FabricCapabilities::LIFECYCLE_BLOB);
+    let lifecycle_namespace = if compatible {
+        (client.capabilities & server.endpoint.capabilities)
+            & FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY
+    } else {
+        FabricCapabilities::NONE
+    };
 
     let mut capabilities = if compatible {
         (client.capabilities & server.endpoint.capabilities) & FabricCapabilities::KNOWN
@@ -151,7 +161,7 @@ pub fn negotiate_fabric(
     };
 
     if selected_region.is_none() {
-        capabilities = rpc_fallback;
+        capabilities = rpc_fallback | lifecycle_namespace;
     }
     let trusted_local_path = if selected_region.is_some()
         && capabilities.contains(FabricCapabilities::TRUSTED_DIRECT_FINAL)
@@ -167,7 +177,8 @@ pub fn negotiate_fabric(
                 | FabricCapabilities::SHARED_REGION
                 | FabricCapabilities::STAGED_IO
                 | FabricCapabilities::BATCHED_IO
-                | FabricCapabilities::LIFECYCLE_DIRECT_FINAL);
+                | FabricCapabilities::LIFECYCLE_DIRECT_FINAL
+                | FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY);
     }
 
     let (client_partition, server_partition, staging_slot_size) = selected_region
@@ -189,7 +200,8 @@ pub fn negotiate_fabric(
                     | FabricCapabilities::LIFECYCLE_BLOB
                     | FabricCapabilities::SHARED_REGION
                     | FabricCapabilities::TRUSTED_DIRECT_FINAL
-                    | FabricCapabilities::LIFECYCLE_DIRECT_FINAL);
+                    | FabricCapabilities::LIFECYCLE_DIRECT_FINAL
+                    | FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY);
             (None, None, 0)
         });
 
@@ -209,7 +221,8 @@ pub fn negotiate_fabric(
                     | FabricCapabilities::SHARED_REGION
                     | FabricCapabilities::STAGED_IO
                     | FabricCapabilities::TRUSTED_DIRECT_FINAL
-                    | FabricCapabilities::LIFECYCLE_DIRECT_FINAL);
+                    | FabricCapabilities::LIFECYCLE_DIRECT_FINAL
+                    | FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY);
         }
     }
 
@@ -443,6 +456,10 @@ pub enum FabricIoDirection {
 pub struct FabricPathStats {
     pub control_ops: u64,
     pub control_metadata_bytes: u64,
+    pub legacy_read_file_block_ops: u64,
+    pub legacy_write_file_block_ops: u64,
+    pub legacy_read_fabric_block_ops: u64,
+    pub legacy_write_fabric_block_ops: u64,
     pub staged_read_ops: u64,
     pub staged_read_bytes: u64,
     pub staged_write_ops: u64,
@@ -475,6 +492,10 @@ impl FabricPathStats {
         Self {
             control_ops: add!(control_ops),
             control_metadata_bytes: add!(control_metadata_bytes),
+            legacy_read_file_block_ops: add!(legacy_read_file_block_ops),
+            legacy_write_file_block_ops: add!(legacy_write_file_block_ops),
+            legacy_read_fabric_block_ops: add!(legacy_read_fabric_block_ops),
+            legacy_write_fabric_block_ops: add!(legacy_write_fabric_block_ops),
             staged_read_ops: add!(staged_read_ops),
             staged_read_bytes: add!(staged_read_bytes),
             staged_write_ops: add!(staged_write_ops),
@@ -503,6 +524,10 @@ impl FabricPathStats {
 pub struct FabricPathCounters {
     control_ops: AtomicU64,
     control_metadata_bytes: AtomicU64,
+    legacy_read_file_block_ops: AtomicU64,
+    legacy_write_file_block_ops: AtomicU64,
+    legacy_read_fabric_block_ops: AtomicU64,
+    legacy_write_fabric_block_ops: AtomicU64,
     staged_read_ops: AtomicU64,
     staged_read_bytes: AtomicU64,
     staged_write_ops: AtomicU64,
@@ -557,6 +582,22 @@ impl FabricPathCounters {
         saturating_add(byte_counter, bytes);
     }
 
+    pub fn record_legacy_read_file_block(&self) {
+        saturating_add(&self.legacy_read_file_block_ops, 1);
+    }
+
+    pub fn record_legacy_write_file_block(&self) {
+        saturating_add(&self.legacy_write_file_block_ops, 1);
+    }
+
+    pub fn record_legacy_read_fabric_block(&self) {
+        saturating_add(&self.legacy_read_fabric_block_ops, 1);
+    }
+
+    pub fn record_legacy_write_fabric_block(&self) {
+        saturating_add(&self.legacy_write_fabric_block_ops, 1);
+    }
+
     pub fn record_rejection(&self, error: &FabricLeaseError) {
         match error {
             FabricLeaseError::StaleGeneration
@@ -588,6 +629,10 @@ impl FabricPathCounters {
         FabricPathStats {
             control_ops: load(&self.control_ops),
             control_metadata_bytes: load(&self.control_metadata_bytes),
+            legacy_read_file_block_ops: load(&self.legacy_read_file_block_ops),
+            legacy_write_file_block_ops: load(&self.legacy_write_file_block_ops),
+            legacy_read_fabric_block_ops: load(&self.legacy_read_fabric_block_ops),
+            legacy_write_fabric_block_ops: load(&self.legacy_write_fabric_block_ops),
             staged_read_ops: load(&self.staged_read_ops),
             staged_read_bytes: load(&self.staged_read_bytes),
             staged_write_ops: load(&self.staged_write_ops),
@@ -1570,6 +1615,41 @@ mod negotiation_tests {
         assert_eq!(session.selected_region, None);
         assert_eq!(session.capabilities, FabricCapabilities::RPC_BLOB);
         assert_eq!(session.region_size, 0);
+    }
+
+    #[test]
+    fn namespace_recovery_capability_is_protocol_scoped_not_region_scoped() {
+        let capabilities = FabricCapabilities::RPC_BLOB
+            | FabricCapabilities::LIFECYCLE_BLOB
+            | FabricCapabilities::SHARED_REGION
+            | FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY;
+        let server = offer(vec![region(4)], capabilities, None);
+        let client = endpoint(CLIENT_OWNER, vec![region(5)], capabilities);
+
+        let without_shared_region = negotiate_fabric(&client, &server, 2);
+
+        assert_eq!(
+            without_shared_region.protocol_version,
+            FABRIC_PROTOCOL_VERSION
+        );
+        assert_eq!(without_shared_region.selected_region, None);
+        assert_eq!(
+            without_shared_region.capabilities,
+            FabricCapabilities::RPC_BLOB
+                | FabricCapabilities::LIFECYCLE_BLOB
+                | FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY
+        );
+
+        let mut incompatible_client = client;
+        incompatible_client.protocol_version += 1;
+        let incompatible = negotiate_fabric(&incompatible_client, &server, 3);
+
+        assert_eq!(incompatible.protocol_version, 0);
+        assert_eq!(incompatible.selected_region, None);
+        assert_eq!(
+            incompatible.capabilities,
+            FabricCapabilities::RPC_BLOB | FabricCapabilities::LIFECYCLE_BLOB
+        );
     }
 
     #[test]

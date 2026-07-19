@@ -284,7 +284,8 @@ mod tests {
         assert_eq!(records.len(), 2);
         assert!(matches!(
             &records[1].op,
-            MetaOp::Remove { path } if path == "/one"
+            MetaOp::RemoveWithMetadata { path, metadata }
+                if path == "/one" && metadata.ino != 0 && metadata.nlink == 1
         ));
 
         let recovered = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
@@ -612,8 +613,13 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
         if !self.metadata_storage.contains_key(path) {
             return Err(crate::error::Error::NotFound);
         }
-        let op = MetaOp::Remove {
+        let metadata = self
+            .inner_read(path)
+            .ok_or(crate::error::Error::NotFound)?
+            .access_ref(|metadata| metadata.clone());
+        let op = MetaOp::RemoveWithMetadata {
             path: path.to_owned(),
+            metadata,
         };
         let record = self.log(&op)?;
         self.apply_remove(path);
@@ -822,10 +828,12 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
                 return Err(crate::error::Error::NotFound);
             }
         }
-        let op = MetaOp::RenameWithFlags {
+        let op = MetaOp::RenameWithMetadata {
             from: from.to_owned(),
             to: to.to_owned(),
             flags,
+            source,
+            replaced: destination,
         };
         let record = self.log(&op)?;
         self.apply_rename(from, to, flags);
@@ -975,6 +983,7 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
                 }
             }
             MetaOp::Remove { path } => self.apply_remove(path),
+            MetaOp::RemoveWithMetadata { path, .. } => self.apply_remove(path),
             MetaOp::Rename { from, to } => {
                 self.apply_rename(from, to, 0);
             }
@@ -995,6 +1004,9 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
             }
             MetaOp::Link { existing, new_path } => self.apply_link(existing, new_path),
             MetaOp::RenameWithFlags { from, to, flags } => self.apply_rename(from, to, *flags),
+            MetaOp::RenameWithMetadata {
+                from, to, flags, ..
+            } => self.apply_rename(from, to, *flags),
             MetaOp::TruncateWithMetadata { path, metadata } => {
                 if let Some(wrapper) = self.inner_read(path) {
                     wrapper.access_mut(|current| *current = metadata.clone());
