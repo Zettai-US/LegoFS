@@ -1066,9 +1066,11 @@ def parse_trace(path: Path, run_id: str) -> dict[str, Any]:
 
 def parse_posix_summaries(directory: Path) -> dict[str, Any]:
     files = sorted(directory.glob("posix-path-*.json"))
-    if len(files) != 2:
-        raise RunnerError(f"expected exactly two MPI-rank POSIX summaries, found {len(files)}")
+    if len(files) < 2:
+        raise RunnerError(f"expected POSIX summaries for two MPI ranks, found {len(files)}")
     aggregate: Counter[str] = Counter()
+    rank_aggregates: dict[int, Counter[str]] = {0: Counter(), 1: Counter()}
+    active_file_counts: Counter[int] = Counter()
     identities: set[tuple[int, int]] = set()
     ranks: set[int] = set()
     records = []
@@ -1106,6 +1108,9 @@ def parse_posix_summaries(directory: Path) -> dict[str, Any]:
             if not isinstance(value, int) or value < 0:
                 raise RunnerError(f"invalid POSIX counter {key} in {path}")
             aggregate[key] += value
+            rank_aggregates[mpi_rank][key] += value
+        if any(stats.values()):
+            active_file_counts[mpi_rank] += 1
         records.append(
             {
                 "path": str(path),
@@ -1117,7 +1122,7 @@ def parse_posix_summaries(directory: Path) -> dict[str, Any]:
         )
     if ranks != {0, 1}:
         raise RunnerError(f"POSIX summaries do not cover MPI ranks 0 and 1: {sorted(ranks)}")
-    for key in (
+    activity_keys = (
         "open_ops",
         "read_ops",
         "read_bytes",
@@ -1126,14 +1131,30 @@ def parse_posix_summaries(directory: Path) -> dict[str, Any]:
         "sync_ops",
         "close_ops",
         "unlink_ops",
-    ):
-        if aggregate[key] <= 0:
-            raise RunnerError(f"IO500 produced no intercepted POSIX activity for {key}")
+    )
+    for rank in (0, 1):
+        if active_file_counts[rank] <= 0:
+            raise RunnerError(f"MPI rank {rank} has no active POSIX summary")
+        for key in activity_keys:
+            if rank_aggregates[rank][key] <= 0:
+                raise RunnerError(
+                    f"MPI rank {rank} produced no intercepted POSIX activity for {key}"
+                )
     return {
         "schema_version": "badfs.posix.path-aggregate.v1",
         "file_count": len(files),
+        "active_file_count": sum(active_file_counts.values()),
         "mpi_ranks": sorted(ranks),
         "aggregate": dict(sorted(aggregate.items())),
+        "rank_aggregates": [
+            {
+                "mpi_rank": rank,
+                "file_count": sum(record["mpi_rank"] == rank for record in records),
+                "active_file_count": active_file_counts[rank],
+                "stats": dict(sorted(rank_aggregates[rank].items())),
+            }
+            for rank in (0, 1)
+        ],
         "records": records,
     }
 
