@@ -1443,6 +1443,7 @@ impl BadfsService for BadfsServer {
     ) -> RPCResult<()> {
         trace!("update_file_metadata_size {} {}", path, new_file_size);
         self.data.check(&path, &cred, libc::W_OK as u32)?;
+        let mut changed = false;
         {
             let _namespace_layout = self
                 .data
@@ -1450,15 +1451,29 @@ impl BadfsService for BadfsServer {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             self.data.repair_all_layout_tails_locked()?;
-            if let Some(record) = self
+            let current_size = self
                 .data
                 .metadata_storage
-                .update_size_logged(&path, new_file_size)?
-            {
-                self.data.apply_layout_record_locked(&record)?;
+                .read(&path)
+                .ok_or(Error::NotFound)?
+                .size;
+            // Write-path size publication is monotonic. A delayed writer must
+            // not shrink an EOF already extended by another client; explicit
+            // truncate uses its own destructive RPC and lifecycle ordering.
+            if new_file_size > current_size {
+                if let Some(record) = self
+                    .data
+                    .metadata_storage
+                    .update_size_logged(&path, new_file_size)?
+                {
+                    self.data.apply_layout_record_locked(&record)?;
+                }
+                changed = true;
             }
         }
-        self.data.bump_and_maybe_snapshot();
+        if changed {
+            self.data.bump_and_maybe_snapshot();
+        }
         Ok(())
     }
 
