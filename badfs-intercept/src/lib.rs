@@ -2,6 +2,9 @@
 extern crate log;
 
 use std::cell::{Cell, RefCell};
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ctor::{ctor, dtor};
@@ -9,7 +12,7 @@ use once_cell::sync::{Lazy, OnceCell};
 
 use libc::c_long;
 
-use badfs_client::BadfsClient;
+use badfs_client::{BadfsClient, PosixPathStats};
 use badfs_common::error::Error;
 
 static LOGGER_INITED: OnceCell<()> = OnceCell::new();
@@ -86,11 +89,98 @@ fn destroy() {
     let _ = TOKIO_RUNTIME.try_with(|tokio| {
         let _ = THREAD_CLIENT.try_with(|client| {
             if let Some(client) = client.borrow().as_ref() {
+                if let Err(error) = write_posix_path_summary(client) {
+                    warn!("badfs: failed to write POSIX path summary: {}", error);
+                }
                 tokio.block_on(client.shutdown());
             }
         });
     });
     let _ = THREAD_CLIENT.try_with(|client| *client.borrow_mut() = None);
+}
+
+fn write_posix_path_summary(client: &BadfsClient) -> std::io::Result<()> {
+    let Some(directory) = std::env::var_os("BADFS_POSIX_TRACE_DIR").map(PathBuf::from) else {
+        return Ok(());
+    };
+    write_posix_path_summary_record(
+        &directory,
+        std::process::id(),
+        client.lifecycle_owner(),
+        mpi_rank_from_env(),
+        client.posix_path_stats(),
+    )
+}
+
+fn mpi_rank_from_env() -> Option<u32> {
+    ["OMPI_COMM_WORLD_RANK", "PMI_RANK", "PMIX_RANK"]
+        .iter()
+        .find_map(|name| std::env::var(name).ok()?.parse().ok())
+}
+
+fn write_posix_path_summary_record(
+    directory: &Path,
+    pid: u32,
+    owner: u64,
+    mpi_rank: Option<u32>,
+    stats: PosixPathStats,
+) -> std::io::Result<()> {
+    if !std::fs::symlink_metadata(&directory)?.file_type().is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "BADFS_POSIX_TRACE_DIR is not a real directory",
+        ));
+    }
+    let path = directory.join(format!("posix-path-{pid}-{owner:016x}.json"));
+    let summary = serde_json::json!({
+        "schema_version": "badfs.posix.path-summary.v1",
+        "pid": pid,
+        "owner": owner,
+        "mpi_rank": mpi_rank,
+        "stats": stats,
+    });
+    let mut output = OpenOptions::new().write(true).create_new(true).open(path)?;
+    serde_json::to_writer(&mut output, &summary)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::Other, error))?;
+    output.write_all(b"\n")?;
+    output.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{write_posix_path_summary_record, PosixPathStats};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn posix_path_summary_is_durable_and_cannot_overwrite_an_identity() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "badfs-posix-path-summary-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let stats = PosixPathStats {
+            open_ops: 1,
+            write_ops: 2,
+            write_bytes: 3,
+            ..PosixPathStats::default()
+        };
+        write_posix_path_summary_record(&directory, 17, 29, None, stats).unwrap();
+        let path = directory.join("posix-path-17-000000000000001d.json");
+        let record: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(record["schema_version"], "badfs.posix.path-summary.v1");
+        assert_eq!(record["pid"], 17);
+        assert_eq!(record["owner"], 29);
+        assert!(record["mpi_rank"].is_null());
+        assert_eq!(record["stats"]["write_bytes"], 3);
+        assert!(write_posix_path_summary_record(&directory, 17, 29, None, stats).is_err());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
 }
 
 /// Opt an application-created thread into interception after the preload

@@ -2,6 +2,28 @@ use badfs_client::BadfsClient;
 use std::env;
 use std::time::Instant;
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum BenchMode {
+    Workload,
+    Inspect,
+}
+
+impl BenchMode {
+    fn parse(value: Option<&str>) -> Result<Self, String> {
+        match value.unwrap_or("workload") {
+            "workload" => Ok(Self::Workload),
+            "inspect" => Ok(Self::Inspect),
+            value => Err(format!(
+                "invalid BADFS_BENCH_MODE {value:?}; expected workload or inspect"
+            )),
+        }
+    }
+
+    fn from_env() -> Result<Self, String> {
+        Self::parse(env::var("BADFS_BENCH_MODE").ok().as_deref())
+    }
+}
+
 macro_rules! print_fabric_stats {
     ($prefix:expr, $server:expr, $stats:expr) => {{
         let stats = $stats;
@@ -58,10 +80,38 @@ impl Config {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    let mode = BenchMode::from_env().expect("invalid BadFS benchmark mode");
     let config = Config::from_env();
     let client = BadfsClient::new()
         .await
         .expect("failed to connect to BadFS server");
+
+    if mode == BenchMode::Inspect {
+        let server_stats = client
+            .fabric_server_stats()
+            .await
+            .expect("failed to read BadFS fabric counters");
+        let audits = client
+            .lifecycle_audits()
+            .await
+            .expect("failed to read BadFS lifecycle audit");
+        assert_eq!(
+            server_stats.len(),
+            audits.len(),
+            "fabric and lifecycle server counts differ"
+        );
+        for (server, (fabric, audit)) in server_stats.into_iter().zip(audits).enumerate() {
+            let summary = serde_json::json!({
+                "schema_version": "badfs.lifecycle.inspection.v1",
+                "server": server,
+                "fabric": fabric,
+                "audit": audit,
+            });
+            println!("badfs_lifecycle_inspection {summary}");
+        }
+        client.shutdown().await;
+        return;
+    }
 
     let mut write_buf = vec![0_u8; config.block_size];
     let mut read_buf = vec![0_u8; config.block_size];
@@ -119,11 +169,11 @@ async fn main() {
     );
 
     let client_stats = client.fabric_path_stats();
-    client.shutdown().await;
     let server_stats = client
         .fabric_server_stats()
         .await
         .expect("failed to read BadFS fabric counters");
+    client.shutdown().await;
     print_fabric_stats!("badfs_fabric_client_stats", None::<usize>, client_stats);
     for (server, stats) in server_stats.into_iter().enumerate() {
         print_fabric_stats!("badfs_fabric_server_stats", Some(server), stats);
@@ -142,4 +192,17 @@ fn mib_per_sec(bytes: usize, secs: f64) -> f64 {
         return 0.0;
     }
     bytes as f64 / (1024.0 * 1024.0) / secs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BenchMode;
+
+    #[test]
+    fn benchmark_mode_uses_semantic_values_and_rejects_unknown_input() {
+        assert_eq!(BenchMode::parse(None), Ok(BenchMode::Workload));
+        assert_eq!(BenchMode::parse(Some("workload")), Ok(BenchMode::Workload));
+        assert_eq!(BenchMode::parse(Some("inspect")), Ok(BenchMode::Inspect));
+        assert!(BenchMode::parse(Some("other")).is_err());
+    }
 }
