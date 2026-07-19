@@ -8,13 +8,14 @@ use badfs_common::fabric::{
 };
 use badfs_common::fabric_mapping::{FabricMapAccess, FabricRegionMapping};
 use badfs_common::lifecycle::{
-    LifecycleFailpointSpec, LifecycleOperationIdGrant, LifecycleOperationResult,
+    LifecycleAudit, LifecycleFailpointSpec, LifecycleOperationIdGrant, LifecycleOperationResult,
     LifecycleOperationStatus, LifecycleReserveRequest, LifecycleWritePrecondition, LogicalRange,
 };
 use badfs_common::locks::{LockKind, LockScope};
 use badfs_common::rpc::*;
 use badfs_common::txnlog::{TxnLog, TxnOp};
 use libc::c_long;
+use serde::Serialize;
 use tarpc::tokio_serde::formats::Bincode;
 
 use badfs_common::distributor::{ConsistentHashDistributor, Distributor, SimpleHashDistributor};
@@ -31,7 +32,7 @@ use std::collections::{HashMap, HashSet};
 use std::convert::TryFrom;
 use std::ffi::CStr;
 use std::os::unix::io::AsRawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -450,6 +451,104 @@ fn env_region_id(name: &str) -> Option<FabricRegionId> {
     }
 }
 
+/// Process-facing POSIX operations handled by one BadFS client. Operation
+/// counts include failed BadFS attempts; byte counts include successful I/O.
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize)]
+pub struct PosixPathStats {
+    pub open_ops: u64,
+    pub read_ops: u64,
+    pub read_bytes: u64,
+    pub write_ops: u64,
+    pub write_bytes: u64,
+    pub sync_ops: u64,
+    pub close_ops: u64,
+    pub rename_ops: u64,
+    pub truncate_ops: u64,
+    pub unlink_ops: u64,
+}
+
+#[derive(Debug, Default)]
+struct PosixPathCounters {
+    open_ops: AtomicU64,
+    read_ops: AtomicU64,
+    read_bytes: AtomicU64,
+    write_ops: AtomicU64,
+    write_bytes: AtomicU64,
+    sync_ops: AtomicU64,
+    close_ops: AtomicU64,
+    rename_ops: AtomicU64,
+    truncate_ops: AtomicU64,
+    unlink_ops: AtomicU64,
+}
+
+impl PosixPathCounters {
+    fn add(counter: &AtomicU64, value: u64) {
+        let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            Some(current.saturating_add(value))
+        });
+    }
+
+    fn record_open(&self) {
+        Self::add(&self.open_ops, 1);
+    }
+
+    fn record_read(&self, result: &Result<c_long>) {
+        Self::add(&self.read_ops, 1);
+        if let Ok(bytes) = result {
+            Self::add(
+                &self.read_bytes,
+                u64::try_from((*bytes).max(0)).unwrap_or(0),
+            );
+        }
+    }
+
+    fn record_write(&self, result: &Result<c_long>) {
+        Self::add(&self.write_ops, 1);
+        if let Ok(bytes) = result {
+            Self::add(
+                &self.write_bytes,
+                u64::try_from((*bytes).max(0)).unwrap_or(0),
+            );
+        }
+    }
+
+    fn record_sync(&self) {
+        Self::add(&self.sync_ops, 1);
+    }
+
+    fn record_close(&self) {
+        Self::add(&self.close_ops, 1);
+    }
+
+    fn record_rename(&self) {
+        Self::add(&self.rename_ops, 1);
+    }
+
+    fn record_truncate(&self) {
+        Self::add(&self.truncate_ops, 1);
+    }
+
+    fn record_unlink(&self) {
+        Self::add(&self.unlink_ops, 1);
+    }
+
+    fn snapshot(&self) -> PosixPathStats {
+        let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        PosixPathStats {
+            open_ops: load(&self.open_ops),
+            read_ops: load(&self.read_ops),
+            read_bytes: load(&self.read_bytes),
+            write_ops: load(&self.write_ops),
+            write_bytes: load(&self.write_bytes),
+            sync_ops: load(&self.sync_ops),
+            close_ops: load(&self.close_ops),
+            rename_ops: load(&self.rename_ops),
+            truncate_ops: load(&self.truncate_ops),
+            unlink_ops: load(&self.unlink_ops),
+        }
+    }
+}
+
 pub struct BadfsClient {
     clients: Vec<BadfsServiceClient>,
     #[allow(dead_code)]
@@ -458,6 +557,7 @@ pub struct BadfsClient {
     fabric_staging_mappings: Vec<Option<Arc<FabricStagingMappings>>>,
     lifecycle_direct_devices: Vec<Option<String>>,
     fabric_counters: FabricPathCounters,
+    posix_counters: PosixPathCounters,
     base_path: String,
     fd_table: HashmapFDTable,
     distributor: Box<dyn Distributor>,
@@ -622,6 +722,7 @@ impl BadfsClient {
             fabric_staging_mappings,
             lifecycle_direct_devices,
             fabric_counters: FabricPathCounters::default(),
+            posix_counters: PosixPathCounters::default(),
             base_path: config.base_path.to_owned(),
             fd_table: HashmapFDTable::new(),
             distributor,
@@ -698,6 +799,10 @@ impl BadfsClient {
         self.fabric_counters.snapshot(0, 0)
     }
 
+    pub fn posix_path_stats(&self) -> PosixPathStats {
+        self.posix_counters.snapshot()
+    }
+
     pub async fn fabric_server_stats(&self) -> Result<Vec<FabricPathStats>> {
         let mut stats = Vec::with_capacity(self.clients.len());
         for client in &self.clients {
@@ -709,6 +814,21 @@ impl BadfsClient {
             );
         }
         Ok(stats)
+    }
+
+    /// Read the authoritative lifecycle state from every configured server.
+    /// This is an observation-only operation and does not perform file I/O.
+    pub async fn lifecycle_audits(&self) -> Result<Vec<LifecycleAudit>> {
+        let mut audits = Vec::with_capacity(self.clients.len());
+        for client in &self.clients {
+            audits.push(
+                client
+                    .lifecycle_audit(self.context())
+                    .await
+                    .map_err(|_| Error::Io)??,
+            );
+        }
+        Ok(audits)
     }
 
     pub fn lifecycle_owner(&self) -> u64 {
@@ -1641,6 +1761,7 @@ impl BadfsClient {
     }
 
     async fn rename(&self, from: &str, to: &str, flags: u32) -> Result<c_long> {
+        self.posix_counters.record_rename();
         let host = self.distributor.locate_data(from);
         if host != self.distributor.locate_data(to) {
             return Err(Error::Errno(libc::EXDEV));
@@ -1726,6 +1847,7 @@ impl BadfsClient {
     }
 
     async fn truncate(&self, path: &str, new_size: i64) -> Result<c_long> {
+        self.posix_counters.record_truncate();
         if new_size < 0 {
             return Err(Error::Invalid);
         }
@@ -1805,6 +1927,7 @@ impl BadfsClient {
 
     async fn fsync(&self, fd: c_long) -> Result<c_long> {
         let file = self.fd_table.get(fd).ok_or(Error::ForwardToKernel)?;
+        self.posix_counters.record_sync();
         let (path, dirty_size) = file.access_ref(|f| (f.path().to_owned(), f.dirty_size()));
         let host = self.distributor.locate_data(&path);
         if let Some(file_size) = dirty_size {
@@ -1875,6 +1998,7 @@ impl BadfsClient {
 
     async fn close(&self, fd: c_long) -> Result<c_long> {
         let fd_wrapper = self.fd_table.get(fd).ok_or(ForwardToKernel)?;
+        self.posix_counters.record_close();
         let (is_file, dirty_size, metadata_host_id, file_path) = fd_wrapper.access_ref(|file| {
             (
                 {
@@ -1938,6 +2062,7 @@ impl BadfsClient {
     }
 
     async fn open_at(&self, path: &str, flags: c_int, mode: mode_t) -> Result<c_long> {
+        self.posix_counters.record_open();
         let mut path = path.to_owned();
         let mut symlink_count = 0usize;
         let result: Option<Metadata> = loop {
@@ -2522,10 +2647,12 @@ impl BadfsClient {
     }
 
     pub async fn read_at(&self, path: &str, offset: usize, buf: &mut [u8]) -> Result<c_long> {
-        match self.posix_data_path {
+        let result = match self.posix_data_path {
             PosixDataPath::Legacy => self.read_at_legacy(path, offset, buf).await,
             PosixDataPath::Lifecycle => self.read_at_lifecycle(path, offset, buf).await,
-        }
+        };
+        self.posix_counters.record_read(&result);
+        result
     }
 
     async fn read_at_legacy(&self, path: &str, offset: usize, buf: &mut [u8]) -> Result<c_long> {
@@ -2638,10 +2765,12 @@ impl BadfsClient {
     }
 
     pub async fn write_at(&self, path: &str, offset: usize, buf: &mut [u8]) -> Result<c_long> {
-        match self.posix_data_path {
+        let result = match self.posix_data_path {
             PosixDataPath::Legacy => self.write_at_legacy(path, offset, buf).await,
             PosixDataPath::Lifecycle => self.write_at_lifecycle(path, offset, buf).await,
-        }
+        };
+        self.posix_counters.record_write(&result);
+        result
     }
 
     async fn write_at_legacy(&self, path: &str, offset: usize, buf: &mut [u8]) -> Result<c_long> {
@@ -3218,6 +3347,7 @@ fn access_pieces_for(
 
 impl BadfsClient {
     pub async fn unlink_at(&self, path: &str) -> Result<c_long> {
+        self.posix_counters.record_unlink();
         let cred = self.cred();
         let txn_id = self
             .txnlog
@@ -3409,6 +3539,7 @@ mod test {
             fabric_staging_mappings: vec![None],
             lifecycle_direct_devices: vec![None],
             fabric_counters: FabricPathCounters::default(),
+            posix_counters: PosixPathCounters::default(),
             base_path: "/contract".to_owned(),
             fd_table: HashmapFDTable::new(),
             distributor: Box::new(SimpleHashDistributor::new(1)),
@@ -3526,6 +3657,7 @@ mod test {
             fabric_staging_mappings: vec![None],
             lifecycle_direct_devices: vec![Some(pool.display().to_string())],
             fabric_counters: FabricPathCounters::default(),
+            posix_counters: PosixPathCounters::default(),
             base_path: "/contract".to_owned(),
             fd_table: HashmapFDTable::new(),
             distributor: Box::new(SimpleHashDistributor::new(1)),
@@ -3641,6 +3773,7 @@ mod test {
                 fabric_staging_mappings: vec![None],
                 lifecycle_direct_devices: vec![None],
                 fabric_counters: FabricPathCounters::default(),
+                posix_counters: PosixPathCounters::default(),
                 base_path: "/contract".to_owned(),
                 fd_table: HashmapFDTable::new(),
                 distributor: Box::new(SimpleHashDistributor::new(1)),
@@ -3959,6 +4092,15 @@ mod test {
         );
         assert_eq!(&sparse_read, b"\0\0\0\0\0end");
 
+        let posix_stats = client.posix_path_stats();
+        assert_eq!(posix_stats.open_ops, 1);
+        assert_eq!(posix_stats.write_ops, 3);
+        assert_eq!(posix_stats.write_bytes, 11);
+        assert_eq!(posix_stats.read_ops, 2);
+        assert_eq!(posix_stats.read_bytes, 13);
+        assert_eq!(posix_stats.sync_ops, 1);
+        assert_eq!(posix_stats.close_ops, 0);
+
         let (legacy_available, legacy_handles) = client.clients[0]
             .read_file_block(
                 client.context(),
@@ -3972,18 +4114,17 @@ mod test {
         assert!(legacy_handles.is_empty());
         let server_stats = client.fabric_server_stats().await.unwrap();
         assert_eq!(server_stats.len(), 1);
-        assert_eq!(server_stats[0].blob_write_ops, 0);
+        assert_eq!(server_stats[0].blob_write_ops, 3);
+        assert_eq!(server_stats[0].blob_read_ops, 3);
         assert_eq!(server_stats[0].legacy_write_file_block_ops, 0);
         assert_eq!(server_stats[0].legacy_write_fabric_block_ops, 0);
         let client_stats = client.fabric_path_stats();
         assert_eq!(client_stats.blob_write_ops, 3);
         assert_eq!(client_stats.blob_read_ops, 3);
 
-        let audit = client.clients[0]
-            .lifecycle_audit(client.context())
-            .await
-            .unwrap()
-            .unwrap();
+        let audits = client.lifecycle_audits().await.unwrap();
+        assert_eq!(audits.len(), 1);
+        let audit = &audits[0];
         assert_eq!(audit.published_ranges, 2);
         assert_eq!(audit.pending_operations, 0);
         let events: Vec<serde_json::Value> = std::fs::read_to_string(&trace)

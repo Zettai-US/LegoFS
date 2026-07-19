@@ -127,6 +127,7 @@ name = "badfs-bench"
 version = "0.1.0"
 dependencies = [
  "badfs-client",
+ "serde_json",
  "tokio",
 ]
 
@@ -202,6 +203,7 @@ dependencies = [
  "log",
  "mimalloc-rust",
  "once_cell",
+ "serde_json",
  "tokio",
 ]
 

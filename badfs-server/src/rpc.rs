@@ -2236,9 +2236,19 @@ impl BadfsService for BadfsServer {
         failpoint: Option<LifecycleFailpointSpec>,
     ) -> RPCResult<LifecycleOperationResult> {
         self.require_lifecycle_owner(lease.owner)?;
-        self.data
+        let bytes = data.data.len();
+        let result = self
+            .data
             .lifecycle()?
-            .store_blob(lease, dirty_offset, &data.data, failpoint)
+            .store_blob(lease, dirty_offset, &data.data, failpoint);
+        if matches!(&result, Ok(operation) if !operation.status.is_terminal()) {
+            self.data.fabric_counters.record_data(
+                FabricDataPath::RpcBlob,
+                FabricIoDirection::Write,
+                bytes,
+            );
+        }
+        result
     }
 
     async fn lifecycle_direct_grant(
@@ -2274,9 +2284,21 @@ impl BadfsService for BadfsServer {
         failpoint: Option<LifecycleFailpointSpec>,
     ) -> RPCResult<LifecycleOperationResult> {
         self.require_lifecycle_direct(lease.owner)?;
-        self.data
-            .lifecycle()?
-            .store_direct(lease, dirty_offset, dirty_length, checksum, failpoint)
+        let result = self.data.lifecycle()?.store_direct(
+            lease,
+            dirty_offset,
+            dirty_length,
+            checksum,
+            failpoint,
+        );
+        if matches!(&result, Ok(operation) if !operation.status.is_terminal()) {
+            self.data.fabric_counters.record_data(
+                FabricDataPath::TrustedDirect,
+                FabricIoDirection::Write,
+                dirty_length as usize,
+            );
+        }
+        result
     }
 
     async fn lifecycle_persist(
@@ -2326,7 +2348,15 @@ impl BadfsService for BadfsServer {
         range: LogicalRange,
     ) -> RPCResult<LifecycleReadResult> {
         self.lifecycle_connection_owner()?;
-        self.data.lifecycle()?.read(file_id, range)
+        let result = self.data.lifecycle()?.read(file_id, range);
+        if let Ok(read) = &result {
+            self.data.fabric_counters.record_data(
+                FabricDataPath::RpcBlob,
+                FabricIoDirection::Read,
+                read.data.len(),
+            );
+        }
+        result
     }
 
     async fn lifecycle_rename(self, _: Context, file_id: u64, new_name: String) -> RPCResult<()> {
