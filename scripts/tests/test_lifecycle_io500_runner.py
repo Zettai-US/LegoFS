@@ -137,6 +137,19 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
             binary.write_bytes(b"prefix\0io500-isc26_v2\0suffix")
             record = MODULE.require_embedded_version(strings, binary)
             self.assertEqual(record["required"], MODULE.IO500_VERSION)
+            self.assertEqual(record["accepted"], [MODULE.IO500_VERSION])
+            binary.write_bytes(b"prefix\0io500-isc26_v2-117\0suffix")
+            record = MODULE.require_embedded_version(strings, binary)
+            self.assertEqual(record["accepted"], ["io500-isc26_v2-117"])
+            MODULE.require_matching_io500_identities(record, record)
+            with self.assertRaises(MODULE.RunnerError):
+                MODULE.require_matching_io500_identities(
+                    record,
+                    {**record, "accepted": [MODULE.IO500_VERSION]},
+                )
+            binary.write_bytes(b"prefix\0io500-isc26_v2-local\0suffix")
+            with self.assertRaises(MODULE.RunnerError):
+                MODULE.require_embedded_version(strings, binary)
             binary.write_bytes(b"prefix\0io500-older\0suffix")
             with self.assertRaises(MODULE.RunnerError):
                 MODULE.require_embedded_version(strings, binary)
@@ -169,6 +182,18 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
             args.memory_node = 3
             with self.assertRaises(MODULE.RunnerError):
                 MODULE.validate_host(args, snapshot)
+
+    def test_mount_record_only_parses_findmnt_output(self):
+        completed = {
+            "rc": 0,
+            "stdout": "tmpfs /dev/shm tmpfs rw,nosuid,nodev\n",
+            "stderr": "",
+        }
+        with mock.patch.object(MODULE, "required_command", return_value=completed):
+            record = MODULE.mount_record(Path("/dev/shm"))
+        self.assertEqual(record["filesystem"], "tmpfs")
+        self.assertEqual(record["target"], "/dev/shm")
+        self.assertEqual(record["source"], "tmpfs")
 
     def test_trace_accepts_direct_causal_chain(self):
         with tempfile.TemporaryDirectory() as temporary:
