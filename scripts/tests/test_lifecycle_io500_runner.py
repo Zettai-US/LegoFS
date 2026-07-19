@@ -198,10 +198,22 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
     def test_trace_accepts_direct_causal_chain(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "trace.jsonl"
-            write_trace(path, valid_trace())
+            events = valid_trace()
+            events[3]["fault_point"] = "trusted_unmap"
+            conflict = trace_event(0, "reserve_rejected", operation=2, result="conflict")
+            conflict["error"] = "range_conflict"
+            unlinked = trace_event(0, "unlink_retire", result="stale")
+            unlinked["fault_point"] = "unlink"
+            unlinked["error"] = "file_unlinked"
+            events.extend((conflict, unlinked))
+            for sequence, event in enumerate(events, 1):
+                event["seq"] = sequence
+            write_trace(path, events)
             summary = MODULE.parse_trace(path, "semantic-run")
             self.assertEqual(summary["published_operations"], 1)
             self.assertEqual(summary["event_counts"]["store_direct"], 1)
+            self.assertEqual(summary["controlled_outcomes"]["conflict:range_conflict"], 1)
+            self.assertEqual(summary["controlled_outcomes"]["stale:file_unlinked"], 1)
 
     def test_trace_rejects_reordered_publish_fault_and_missing_read(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -216,8 +228,24 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
 
             faulted = valid_trace()
             faulted[1]["fault_point"] = "after_prepare"
+            faulted[1]["fault_seed"] = 7
+            faulted[1]["fault_trigger_limit"] = 1
             write_trace(path, faulted)
-            with self.assertRaises(MODULE.RunnerError):
+            with self.assertRaisesRegex(MODULE.RunnerError, "fault injection"):
+                MODULE.parse_trace(path, "semantic-run")
+
+            triggered = valid_trace()
+            triggered[1]["event"] = "fault_trigger"
+            triggered[1]["error"] = "injected_eio"
+            write_trace(path, triggered)
+            with self.assertRaisesRegex(MODULE.RunnerError, "fault injection"):
+                MODULE.parse_trace(path, "semantic-run")
+
+            unexpected_conflict = valid_trace()
+            unexpected_conflict[1]["result"] = "conflict"
+            unexpected_conflict[1]["error"] = "range_conflict"
+            write_trace(path, unexpected_conflict)
+            with self.assertRaisesRegex(MODULE.RunnerError, "controlled outcome"):
                 MODULE.parse_trace(path, "semantic-run")
 
             write_trace(path, valid_trace()[:-1])
