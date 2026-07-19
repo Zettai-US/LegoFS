@@ -18,10 +18,27 @@ use badfs_common::error::Error;
 static LOGGER_INITED: OnceCell<()> = OnceCell::new();
 static TASK_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+struct ThreadClient(Option<BadfsClient>);
+
+impl Drop for ThreadClient {
+    fn drop(&mut self) {
+        if let Some(client) = self.0.as_ref() {
+            if let Err(error) = write_posix_path_summary(client) {
+                warn!(
+                    "badfs: failed to write POSIX path summary from TLS teardown: {}",
+                    error
+                );
+            }
+        }
+    }
+}
+
 thread_local! {
     // Tarpc transports are runtime-bound, so each opted-in application thread
     // owns the client that it drives with its current-thread Tokio runtime.
-    static THREAD_CLIENT: RefCell<Option<BadfsClient>> = const { RefCell::new(None) };
+    // The wrapper flushes evidence while the client still exists, even when
+    // process TLS teardown runs before the shared-library destructor.
+    static THREAD_CLIENT: RefCell<ThreadClient> = const { RefCell::new(ThreadClient(None)) };
     // thread local tokio runtime, blocking when there is a async request
     static TOKIO_RUNTIME: Lazy<tokio::runtime::Runtime> = Lazy::new(||{
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
@@ -42,7 +59,11 @@ fn init() {
         );
     });
 
-    let has_client = THREAD_CLIENT.with(|client| client.borrow().is_some());
+    // Register supporting TLS before the client, so reverse-order teardown
+    // can flush the client summary while dispatch state still exists.
+    ENABLE_INTERCEPT.with(|_| {});
+    TOKIO_RUNTIME.with(|_| {});
+    let has_client = THREAD_CLIENT.with(|client| client.borrow().0.is_some());
     if !has_client {
         let connected = TOKIO_RUNTIME.with(|tokio| {
             tokio.block_on(async {
@@ -65,7 +86,7 @@ fn init() {
             })
         });
         if let Some(client) = connected {
-            THREAD_CLIENT.with(|slot| *slot.borrow_mut() = Some(client));
+            THREAD_CLIENT.with(|slot| slot.borrow_mut().0 = Some(client));
         } else {
             // No client → no intercept. Don't take down the host process.
             return;
@@ -88,7 +109,7 @@ fn destroy() {
     uninstall_backend();
     let _ = TOKIO_RUNTIME.try_with(|tokio| {
         let _ = THREAD_CLIENT.try_with(|client| {
-            if let Some(client) = client.borrow().as_ref() {
+            if let Some(client) = client.borrow().0.as_ref() {
                 if let Err(error) = write_posix_path_summary(client) {
                     warn!("badfs: failed to write POSIX path summary: {}", error);
                 }
@@ -96,7 +117,7 @@ fn destroy() {
             }
         });
     });
-    let _ = THREAD_CLIENT.try_with(|client| *client.borrow_mut() = None);
+    let _ = THREAD_CLIENT.try_with(|client| client.borrow_mut().0 = None);
 }
 
 fn write_posix_path_summary(client: &BadfsClient) -> std::io::Result<()> {
@@ -187,7 +208,10 @@ mod tests {
 /// constructor has initialized the process-wide client and backend hook.
 #[no_mangle]
 pub extern "C" fn badfs_enable_intercept_for_current_thread() -> libc::c_int {
-    let has_client = THREAD_CLIENT.with(|client| client.borrow().is_some());
+    // Preserve the same teardown order for application-created threads.
+    ENABLE_INTERCEPT.with(|_| {});
+    TOKIO_RUNTIME.with(|_| {});
+    let has_client = THREAD_CLIENT.with(|client| client.borrow().0.is_some());
     if !has_client {
         let connected = TOKIO_RUNTIME
             .try_with(|tokio| tokio.block_on(BadfsClient::new()))
@@ -196,9 +220,9 @@ pub extern "C" fn badfs_enable_intercept_for_current_thread() -> libc::c_int {
         let Some(client) = connected else {
             return 0;
         };
-        THREAD_CLIENT.with(|slot| *slot.borrow_mut() = Some(client));
+        THREAD_CLIENT.with(|slot| slot.borrow_mut().0 = Some(client));
     }
-    if !THREAD_CLIENT.with(|client| client.borrow().is_some()) {
+    if !THREAD_CLIENT.with(|client| client.borrow().0.is_some()) {
         return 0;
     }
     ENABLE_INTERCEPT.with(|enabled| enabled.set(true));
@@ -323,7 +347,7 @@ fn dispatch_syscall(
         THREAD_CLIENT
             .try_with(|slot| {
                 let client = slot.borrow();
-                let Some(client) = client.as_ref() else {
+                let Some(client) = client.0.as_ref() else {
                     return Err(Error::ForwardToKernel);
                 };
                 tokio.block_on(client.syscall(num, a0, a1, a2, a3, a4, a5))
