@@ -667,10 +667,14 @@ impl DashMapDataStorage {
                     Vec::new()
                 }
                 MetaOp::Remove { path } => Self::remove_path_state(layout, path),
+                MetaOp::RemoveWithMetadata { path, .. } => Self::remove_path_state(layout, path),
                 MetaOp::Rename { from, to } => Self::rename_path_state(layout, from, to, 0)?,
                 MetaOp::RenameWithFlags { from, to, flags } => {
                     Self::rename_path_state(layout, from, to, *flags)?
                 }
+                MetaOp::RenameWithMetadata {
+                    from, to, flags, ..
+                } => Self::rename_path_state(layout, from, to, *flags)?,
                 _ => Vec::new(),
             };
             layout.last_applied_lsn = record.lsn;

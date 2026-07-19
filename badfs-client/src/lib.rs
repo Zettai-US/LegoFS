@@ -8,7 +8,8 @@ use badfs_common::fabric::{
 };
 use badfs_common::fabric_mapping::{FabricMapAccess, FabricRegionMapping};
 use badfs_common::lifecycle::{
-    LifecycleFailpointSpec, LifecycleOperationResult, LifecycleReserveRequest, LogicalRange,
+    LifecycleFailpointSpec, LifecycleOperationIdGrant, LifecycleOperationResult,
+    LifecycleOperationStatus, LifecycleReserveRequest, LifecycleWritePrecondition, LogicalRange,
 };
 use badfs_common::locks::{LockKind, LockScope};
 use badfs_common::rpc::*;
@@ -36,6 +37,8 @@ use std::time::{Duration, SystemTime};
 
 type Result<U> = std::result::Result<U, badfs_common::error::Error>;
 const BADFS_IOV_MAX: usize = 1024;
+const LIFECYCLE_OPERATION_ID_BATCH: u32 = 4096;
+const LIFECYCLE_WRITE_RETRY_LIMIT: usize = 64;
 
 /// Optional client-side mapping of a fabric device. When the server is backed
 /// by a real CXL/DAX device, the client maps the same device once and serves
@@ -257,10 +260,51 @@ pub struct BadfsConfig {
     pub trusted_direct_final: bool,
     pub lifecycle_direct_final: bool,
     pub lifecycle_device: Option<String>,
+    pub posix_data_path: PosixDataPath,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PosixDataPath {
+    Legacy,
+    Lifecycle,
+}
+
+impl PosixDataPath {
+    fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "legacy" => Ok(Self::Legacy),
+            "lifecycle" => Ok(Self::Lifecycle),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    fn from_env() -> Result<Self> {
+        match std::env::var("BADFS_POSIX_DATA_PATH") {
+            Ok(value) => Self::parse(&value),
+            Err(std::env::VarError::NotPresent) => Ok(Self::Legacy),
+            Err(std::env::VarError::NotUnicode(_)) => Err(Error::Invalid),
+        }
+    }
+}
+
+fn validate_posix_data_path_sessions(
+    posix_data_path: PosixDataPath,
+    sessions: &[FabricSession],
+) -> Result<()> {
+    if posix_data_path != PosixDataPath::Lifecycle {
+        return Ok(());
+    }
+    let required =
+        FabricCapabilities::LIFECYCLE_BLOB | FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY;
+    if sessions.len() == 1 && sessions[0].capabilities.contains(required) {
+        Ok(())
+    } else {
+        Err(Error::NotSupported)
+    }
 }
 
 impl BadfsConfig {
-    fn new() -> Self {
+    fn new() -> Result<Self> {
         let server_address = std::env::var("BADFS_SERVERS")
             .ok()
             .map(|servers| {
@@ -298,7 +342,12 @@ impl BadfsConfig {
             .ok()
             .map(|path| path.trim().to_owned())
             .filter(|path| !path.is_empty());
-        BadfsConfig {
+        let posix_data_path = PosixDataPath::from_env()?;
+        if posix_data_path == PosixDataPath::Lifecycle && server_address.len() != 1 {
+            log::warn!("badfs: lifecycle POSIX data path currently requires exactly one server");
+            return Err(Error::NotSupported);
+        }
+        Ok(BadfsConfig {
             server_address,
             base_path,
             fsync_on_close,
@@ -310,13 +359,16 @@ impl BadfsConfig {
             trusted_direct_final,
             lifecycle_direct_final,
             lifecycle_device,
-        }
+            posix_data_path,
+        })
     }
 
     fn fabric_endpoint(&self, owner: u64) -> FabricEndpoint {
         let has_local_region = self.fabric_region_id.is_some()
             && (self.fabric_device.is_some() || self.lifecycle_device.is_some());
-        let mut capabilities = FabricCapabilities::RPC_BLOB | FabricCapabilities::LIFECYCLE_BLOB;
+        let mut capabilities = FabricCapabilities::RPC_BLOB
+            | FabricCapabilities::LIFECYCLE_BLOB
+            | FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY;
         if has_local_region {
             capabilities = capabilities | FabricCapabilities::SHARED_REGION;
             if self.trusted_direct_final && self.fabric_device.is_some() {
@@ -343,6 +395,36 @@ impl BadfsConfig {
             },
             capabilities,
         }
+    }
+}
+
+#[derive(Debug, Default)]
+struct LifecycleOperationIdCursor {
+    next: u64,
+    end_exclusive: u64,
+}
+
+impl LifecycleOperationIdCursor {
+    fn take(&mut self) -> Option<u64> {
+        if self.next == 0 || self.next >= self.end_exclusive {
+            return None;
+        }
+        let operation_id = self.next;
+        self.next += 1;
+        Some(operation_id)
+    }
+
+    fn install(&mut self, grant: LifecycleOperationIdGrant, owner: u64) -> Result<()> {
+        if grant.owner != owner || grant.first == 0 || grant.count == 0 {
+            return Err(Error::Io);
+        }
+        let end_exclusive = grant
+            .first
+            .checked_add(u64::from(grant.count))
+            .ok_or(Error::Io)?;
+        self.next = grant.first;
+        self.end_exclusive = end_exclusive;
+        Ok(())
     }
 }
 
@@ -384,6 +466,9 @@ pub struct BadfsClient {
     txnlog: Option<Arc<TxnLog>>,
     fsync_on_close: bool,
     track_open_set: bool,
+    posix_data_path: PosixDataPath,
+    lifecycle_operation_ids: tokio::sync::Mutex<LifecycleOperationIdCursor>,
+    lifecycle_files: tokio::sync::Mutex<HashSet<u64>>,
 }
 
 /// Client identity used by the server's lock manager and open-set. Combines
@@ -403,7 +488,7 @@ fn make_owner_id() -> u64 {
 
 impl BadfsClient {
     pub async fn new() -> Result<Self> {
-        let config = BadfsConfig::new();
+        let config = BadfsConfig::new()?;
         let owner = make_owner_id();
         // Connect to every configured server, surfacing the first failure as a
         // typed error rather than panicking. The intercept crate's library
@@ -447,6 +532,12 @@ impl BadfsClient {
                     return Err(Error::Errno(libc::EIO));
                 }
             }
+        }
+        if validate_posix_data_path_sessions(config.posix_data_path, &fabric_sessions).is_err() {
+            log::warn!(
+                "badfs: lifecycle POSIX data path selected but the server lacks lifecycle Blob or namespace-recovery support"
+            );
+            return Err(Error::NotSupported);
         }
 
         let fabric_mappings: Vec<Option<Arc<FabricMapping>>> = fabric_sessions
@@ -539,6 +630,9 @@ impl BadfsClient {
             txnlog,
             fsync_on_close: config.fsync_on_close,
             track_open_set: config.track_open_set,
+            posix_data_path: config.posix_data_path,
+            lifecycle_operation_ids: tokio::sync::Mutex::new(LifecycleOperationIdCursor::default()),
+            lifecycle_files: tokio::sync::Mutex::new(HashSet::new()),
         })
     }
 
@@ -635,6 +729,56 @@ impl BadfsClient {
         Ok(())
     }
 
+    pub async fn lifecycle_grant_operation_ids(
+        &self,
+        server_id: usize,
+        count: u32,
+    ) -> Result<LifecycleOperationIdGrant> {
+        let client = self.clients.get(server_id).ok_or(Error::Invalid)?;
+        client
+            .lifecycle_grant_operation_ids(self.context(), count)
+            .await
+            .map_err(|_| Error::Io)?
+    }
+
+    async fn next_lifecycle_operation_id(&self) -> Result<u64> {
+        let mut cursor = self.lifecycle_operation_ids.lock().await;
+        if let Some(operation_id) = cursor.take() {
+            return Ok(operation_id);
+        }
+        let grant = self
+            .lifecycle_grant_operation_ids(0, LIFECYCLE_OPERATION_ID_BATCH)
+            .await?;
+        cursor.install(grant, self.owner)?;
+        cursor.take().ok_or(Error::Io)
+    }
+
+    async fn ensure_lifecycle_file(&self, file_id: u64, path: &str) -> Result<()> {
+        if file_id == 0 {
+            return Err(Error::Io);
+        }
+        let mut files = self.lifecycle_files.lock().await;
+        if files.contains(&file_id) {
+            return Ok(());
+        }
+        self.lifecycle_ensure_file(0, file_id, path).await?;
+        files.insert(file_id);
+        Ok(())
+    }
+
+    pub async fn lifecycle_range_generation(
+        &self,
+        server_id: usize,
+        file_id: u64,
+        range: LogicalRange,
+    ) -> Result<u64> {
+        let client = self.clients.get(server_id).ok_or(Error::Invalid)?;
+        client
+            .lifecycle_range_generation(self.context(), file_id, range)
+            .await
+            .map_err(|_| Error::Io)?
+    }
+
     /// Execute the opt-in direct-final lifecycle write. Only the unpublished v2
     /// candidate grant is mapped; mapping/capability absence falls back to the
     /// lifecycle Blob RPC on the same lease, never to the legacy in-place
@@ -646,7 +790,7 @@ impl BadfsClient {
         op_id: u64,
         file_id: u64,
         range: LogicalRange,
-        expected_layout_epoch: u64,
+        precondition: LifecycleWritePrecondition,
         dirty_offset: u32,
         data: &[u8],
         failpoint: Option<LifecycleFailpointSpec>,
@@ -675,7 +819,7 @@ impl BadfsClient {
             owner: self.owner,
             file_id,
             range,
-            expected_layout_epoch,
+            precondition,
             failpoint: failpoint.clone(),
         };
 
@@ -1529,6 +1673,8 @@ impl BadfsClient {
                 .await
                 .map_err(|_| Error::Io)??;
         }
+        self.fd_table
+            .rewrite_paths_after_rename(from, to, flags & 2 != 0);
         if let (Some(log), Some(id)) = (&self.txnlog, txn_id) {
             let _ = log.commit(id);
         }
@@ -1659,12 +1805,18 @@ impl BadfsClient {
 
     async fn fsync(&self, fd: c_long) -> Result<c_long> {
         let file = self.fd_table.get(fd).ok_or(Error::ForwardToKernel)?;
-        let path = file.access_ref(|f| f.path().to_owned());
+        let (path, dirty_size) = file.access_ref(|f| (f.path().to_owned(), f.dirty_size()));
         let host = self.distributor.locate_data(&path);
+        if let Some(file_size) = dirty_size {
+            self.clients[host]
+                .update_file_metadata_size(self.context(), self.cred(), path.clone(), file_size)
+                .await
+                .map_err(|_| Error::Io)??;
+        }
         self.clients[host]
             .fsync(self.context(), self.cred(), path)
             .await
-            .unwrap()?;
+            .map_err(|_| Error::Io)??;
         Ok(0)
     }
 
@@ -1736,9 +1888,10 @@ impl BadfsClient {
                 file.path().to_owned(),
             )
         });
+        let mut close_error = None;
         if is_file {
             if let Some(file_size) = dirty_size {
-                let _ = self.clients[metadata_host_id]
+                let result = self.clients[metadata_host_id]
                     .update_file_metadata_size(
                         self.context(),
                         self.cred(),
@@ -1746,11 +1899,25 @@ impl BadfsClient {
                         file_size,
                     )
                     .await;
+                if self.posix_data_path == PosixDataPath::Lifecycle {
+                    close_error = match result {
+                        Ok(Ok(())) => close_error,
+                        Ok(Err(error)) => Some(error),
+                        Err(_) => Some(Error::Io),
+                    };
+                }
             }
             if self.fsync_on_close {
-                let _ = self.clients[metadata_host_id]
+                let result = self.clients[metadata_host_id]
                     .fsync(self.context(), self.cred(), file_path.clone())
                     .await;
+                if self.posix_data_path == PosixDataPath::Lifecycle {
+                    close_error = match result {
+                        Ok(Ok(())) => close_error,
+                        Ok(Err(error)) => Some(error),
+                        Err(_) => Some(Error::Io),
+                    };
+                }
             }
             if self.track_open_set {
                 // Notify every server we are no longer holding the fd open so the
@@ -1764,7 +1931,10 @@ impl BadfsClient {
             }
         }
         self.fd_table.remove(fd);
-        Ok(0)
+        match close_error {
+            Some(error) => Err(error),
+            None => Ok(0),
+        }
     }
 
     async fn open_at(&self, path: &str, flags: c_int, mode: mode_t) -> Result<c_long> {
@@ -2195,7 +2365,143 @@ impl BadfsClient {
         Ok(total)
     }
 
+    async fn lifecycle_metadata(&self, path: &str) -> Result<Metadata> {
+        let metadata = self.clients[0]
+            .read_metadata(self.context(), path.to_owned())
+            .await
+            .map_err(|_| Error::Io)?
+            .ok_or(Error::NotFound)?;
+        if metadata.is_dir() {
+            return Err(Error::IsDir);
+        }
+        self.ensure_lifecycle_file(metadata.ino, path).await?;
+        Ok(metadata)
+    }
+
+    fn canonical_lifecycle_range(offset: usize) -> Result<(LogicalRange, usize)> {
+        let range_start = offset / BLOCK_SIZE * BLOCK_SIZE;
+        let dirty_offset = offset - range_start;
+        let start = u64::try_from(range_start).map_err(|_| Error::Invalid)?;
+        let length = u32::try_from(BLOCK_SIZE).map_err(|_| Error::Invalid)?;
+        Ok((LogicalRange::new(start, length)?, dirty_offset))
+    }
+
+    async fn read_at_lifecycle(&self, path: &str, offset: usize, buf: &mut [u8]) -> Result<c_long> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let metadata = self.lifecycle_metadata(path).await?;
+        if offset >= metadata.size {
+            return Ok(0);
+        }
+        let read_length = buf.len().min(metadata.size - offset);
+        let mut copied = 0usize;
+        while copied < read_length {
+            let position = offset.checked_add(copied).ok_or(Error::Invalid)?;
+            let (range, range_offset) = Self::canonical_lifecycle_range(position)?;
+            let copy_length = (read_length - copied).min(BLOCK_SIZE - range_offset);
+            match self.clients[0]
+                .lifecycle_read(self.context(), metadata.ino, range)
+                .await
+                .map_err(|_| Error::Io)?
+            {
+                Ok(read) => {
+                    if read.file_id != metadata.ino
+                        || read.range != range
+                        || read.data.len() != BLOCK_SIZE
+                        || fabric_checksum(&read.data) != read.checksum
+                    {
+                        return Err(Error::Io);
+                    }
+                    let range_end = range_offset
+                        .checked_add(copy_length)
+                        .ok_or(Error::Invalid)?;
+                    buf[copied..copied + copy_length]
+                        .copy_from_slice(&read.data[range_offset..range_end]);
+                    self.fabric_counters.record_data(
+                        FabricDataPath::RpcBlob,
+                        FabricIoDirection::Read,
+                        read.data.len(),
+                    );
+                }
+                Err(Error::NotFound) => {
+                    buf[copied..copied + copy_length].fill(0);
+                }
+                Err(error) => return Err(error),
+            }
+            copied += copy_length;
+        }
+        Ok(copied as c_long)
+    }
+
+    async fn write_at_lifecycle(&self, path: &str, offset: usize, buf: &[u8]) -> Result<c_long> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let metadata = self.lifecycle_metadata(path).await?;
+        let mut written = 0usize;
+        while written < buf.len() {
+            let position = offset.checked_add(written).ok_or(Error::Invalid)?;
+            let (range, range_offset) = Self::canonical_lifecycle_range(position)?;
+            let piece_length = (buf.len() - written).min(BLOCK_SIZE - range_offset);
+            let piece = &buf[written..written + piece_length];
+            let dirty_offset = u32::try_from(range_offset).map_err(|_| Error::Invalid)?;
+            let mut published = false;
+            for _ in 0..LIFECYCLE_WRITE_RETRY_LIMIT {
+                let generation = self
+                    .lifecycle_range_generation(0, metadata.ino, range)
+                    .await?;
+                let operation_id = self.next_lifecycle_operation_id().await?;
+                let result = self
+                    .lifecycle_write_direct(
+                        0,
+                        operation_id,
+                        metadata.ino,
+                        range,
+                        LifecycleWritePrecondition::RangeGeneration(generation),
+                        dirty_offset,
+                        piece,
+                        None,
+                    )
+                    .await?;
+                match result.status {
+                    LifecycleOperationStatus::Success => {
+                        published = true;
+                        break;
+                    }
+                    LifecycleOperationStatus::Stale
+                    | LifecycleOperationStatus::Conflict
+                    | LifecycleOperationStatus::Retry => tokio::task::yield_now().await,
+                    LifecycleOperationStatus::NotFound => return Err(Error::NotFound),
+                    LifecycleOperationStatus::Eio => return Err(Error::Io),
+                    LifecycleOperationStatus::Unknown | LifecycleOperationStatus::Pending => {
+                        return Err(Error::Io)
+                    }
+                }
+            }
+            if !published {
+                return Err(Error::Errno(libc::EAGAIN));
+            }
+            written += piece_length;
+        }
+        let write_end = offset.checked_add(written).ok_or(Error::Invalid)?;
+        if write_end > metadata.size {
+            self.clients[0]
+                .update_file_metadata_size(self.context(), self.cred(), path.to_owned(), write_end)
+                .await
+                .map_err(|_| Error::Io)??;
+        }
+        Ok(written as c_long)
+    }
+
     pub async fn read_at(&self, path: &str, offset: usize, buf: &mut [u8]) -> Result<c_long> {
+        match self.posix_data_path {
+            PosixDataPath::Legacy => self.read_at_legacy(path, offset, buf).await,
+            PosixDataPath::Lifecycle => self.read_at_lifecycle(path, offset, buf).await,
+        }
+    }
+
+    async fn read_at_legacy(&self, path: &str, offset: usize, buf: &mut [u8]) -> Result<c_long> {
         if buf.is_empty() {
             return Ok(0);
         }
@@ -2305,6 +2611,13 @@ impl BadfsClient {
     }
 
     pub async fn write_at(&self, path: &str, offset: usize, buf: &mut [u8]) -> Result<c_long> {
+        match self.posix_data_path {
+            PosixDataPath::Legacy => self.write_at_legacy(path, offset, buf).await,
+            PosixDataPath::Lifecycle => self.write_at_lifecycle(path, offset, buf).await,
+        }
+    }
+
+    async fn write_at_legacy(&self, path: &str, offset: usize, buf: &mut [u8]) -> Result<c_long> {
         if buf.is_empty() {
             return Ok(0);
         }
@@ -3077,6 +3390,9 @@ mod test {
             txnlog: None,
             fsync_on_close: false,
             track_open_set: false,
+            posix_data_path: PosixDataPath::Legacy,
+            lifecycle_operation_ids: tokio::sync::Mutex::new(LifecycleOperationIdCursor::default()),
+            lifecycle_files: tokio::sync::Mutex::new(HashSet::new()),
         };
         (client, server_task, data_dir)
     }
@@ -3179,8 +3495,132 @@ mod test {
             txnlog: None,
             fsync_on_close: false,
             track_open_set: false,
+            posix_data_path: PosixDataPath::Legacy,
+            lifecycle_operation_ids: tokio::sync::Mutex::new(LifecycleOperationIdCursor::default()),
+            lifecycle_files: tokio::sync::Mutex::new(HashSet::new()),
         };
         (client, server_task, data_dir, trace)
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn posix_lifecycle_clients() -> (
+        BadfsClient,
+        BadfsClient,
+        tokio::task::JoinHandle<()>,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ) {
+        use badfs_server::{BackendKind, BadfsServer, ServerConfig};
+        use tarpc::server::Channel;
+
+        let nonce = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let data_dir = std::env::temp_dir().join(format!(
+            "badfs-client-posix-lifecycle-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let trace = data_dir.join("posix-lifecycle-trace.jsonl");
+        let config = ServerConfig {
+            backend_kind: BackendKind::Memory,
+            data_dir: Some(data_dir.clone()),
+            cxl_device: None,
+            cxl_pool_size: 0,
+            cxl_window_size_blocks: 1,
+            cxl_max_windows: 8,
+            fabric_region_id: None,
+            fabric_region_size: 0,
+            fabric_device: None,
+            fabric_slot_size: 4096,
+            staged_io: false,
+            batched_io: false,
+            trusted_direct_final: false,
+            lifecycle_blob: true,
+            lifecycle_direct_final: false,
+            lifecycle_device: None,
+            lifecycle_pool_size: 0,
+            lifecycle_max_extents: 0,
+            lifecycle_failpoints: false,
+            lifecycle_trace_path: Some(trace.clone()),
+            lifecycle_run_id: "posix-lifecycle-clients".to_owned(),
+            snapshot_after: usize::MAX,
+            wal_enabled: true,
+        };
+        let server = BadfsServer::new(&config);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let mut connection_tasks = Vec::new();
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let transport =
+                    tarpc::serde_transport::Transport::from((stream, Bincode::default()));
+                let connection = server.for_connection_for_test();
+                connection_tasks.push(tokio::spawn(async move {
+                    tarpc::server::BaseChannel::with_defaults(transport)
+                        .execute(connection.serve())
+                        .await;
+                }));
+            }
+            for task in connection_tasks {
+                task.await.unwrap();
+            }
+        });
+
+        async fn connect(address: std::net::SocketAddr) -> BadfsClient {
+            let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
+            let rpc = BadfsServiceClient::new(tarpc::client::Config::default(), transport).spawn();
+            let owner = make_owner_id();
+            let session = rpc
+                .connect_fabric(
+                    BadfsClient::new_context(),
+                    FabricEndpoint {
+                        protocol_version: FABRIC_PROTOCOL_VERSION,
+                        owner,
+                        kind: FabricKind::Cxl,
+                        supported_region_ids: Vec::new(),
+                        capabilities: FabricCapabilities::RPC_BLOB
+                            | FabricCapabilities::LIFECYCLE_BLOB
+                            | FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY,
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(session
+                .capabilities
+                .contains(FabricCapabilities::LIFECYCLE_BLOB));
+            assert!(session
+                .capabilities
+                .contains(FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY));
+            BadfsClient {
+                clients: vec![rpc],
+                fabric_sessions: vec![session],
+                fabric_mappings: vec![None],
+                fabric_staging_mappings: vec![None],
+                lifecycle_direct_devices: vec![None],
+                fabric_counters: FabricPathCounters::default(),
+                base_path: "/contract".to_owned(),
+                fd_table: HashmapFDTable::new(),
+                distributor: Box::new(SimpleHashDistributor::new(1)),
+                cred: Cred::root(),
+                owner,
+                txnlog: None,
+                fsync_on_close: false,
+                track_open_set: false,
+                posix_data_path: PosixDataPath::Lifecycle,
+                lifecycle_operation_ids: tokio::sync::Mutex::new(
+                    LifecycleOperationIdCursor::default(),
+                ),
+                lifecycle_files: tokio::sync::Mutex::new(HashSet::new()),
+            }
+        }
+
+        let first = connect(address).await;
+        let second = connect(address).await;
+        (first, second, server_task, data_dir, trace)
     }
 
     #[cfg(target_os = "linux")]
@@ -3200,7 +3640,7 @@ mod test {
                 1,
                 1,
                 range,
-                1,
+                LifecycleWritePrecondition::LayoutEpoch(1),
                 0,
                 b"dir!",
                 Some(LifecycleFailpointSpec::eio(
@@ -3254,7 +3694,16 @@ mod test {
             .await
             .unwrap();
         let direct = client
-            .lifecycle_write_direct(0, 1, 1, range, 1, 0, b"dir!", None)
+            .lifecycle_write_direct(
+                0,
+                1,
+                1,
+                range,
+                LifecycleWritePrecondition::LayoutEpoch(1),
+                0,
+                b"dir!",
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -3275,7 +3724,16 @@ mod test {
                 .to_string(),
         );
         let fallback = client
-            .lifecycle_write_direct(0, 2, 1, range, direct.layout_epoch, 0, b"blob", None)
+            .lifecycle_write_direct(
+                0,
+                2,
+                1,
+                range,
+                LifecycleWritePrecondition::LayoutEpoch(direct.layout_epoch),
+                0,
+                b"blob",
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -3315,6 +3773,512 @@ mod test {
             .any(|event| event["op_id"] == 2 && event["event"] == "store_direct"));
 
         drop(client);
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn posix_data_path_parser_uses_only_semantic_values() {
+        assert_eq!(
+            PosixDataPath::parse("legacy").unwrap(),
+            PosixDataPath::Legacy
+        );
+        assert_eq!(
+            PosixDataPath::parse(" LIFECYCLE ").unwrap(),
+            PosixDataPath::Lifecycle
+        );
+        assert!(matches!(
+            PosixDataPath::parse("direct-final"),
+            Err(Error::Invalid)
+        ));
+        assert!(matches!(PosixDataPath::parse(""), Err(Error::Invalid)));
+    }
+
+    #[test]
+    fn posix_lifecycle_mode_rejects_missing_capability() {
+        fn session(capabilities: FabricCapabilities) -> FabricSession {
+            FabricSession {
+                session_id: 1,
+                client_owner: 2,
+                server_owner: 3,
+                protocol_version: FABRIC_PROTOCOL_VERSION,
+                server_epoch: 4,
+                kind: FabricKind::Cxl,
+                selected_region: None,
+                capabilities,
+                region_size: 0,
+                trusted_local_path: None,
+                lease_epoch: 5,
+                client_partition: None,
+                server_partition: None,
+                staging_slot_size: 0,
+            }
+        }
+
+        let complete = session(
+            FabricCapabilities::RPC_BLOB
+                | FabricCapabilities::LIFECYCLE_BLOB
+                | FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY,
+        );
+        assert!(validate_posix_data_path_sessions(PosixDataPath::Lifecycle, &[complete]).is_ok());
+
+        let missing_namespace =
+            session(FabricCapabilities::RPC_BLOB | FabricCapabilities::LIFECYCLE_BLOB);
+        assert!(matches!(
+            validate_posix_data_path_sessions(PosixDataPath::Lifecycle, &[missing_namespace]),
+            Err(Error::NotSupported)
+        ));
+
+        let missing_blob = session(FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY);
+        assert!(matches!(
+            validate_posix_data_path_sessions(PosixDataPath::Lifecycle, &[missing_blob]),
+            Err(Error::NotSupported)
+        ));
+        assert!(matches!(
+            validate_posix_data_path_sessions(PosixDataPath::Lifecycle, &[]),
+            Err(Error::NotSupported)
+        ));
+        assert!(validate_posix_data_path_sessions(PosixDataPath::Legacy, &[]).is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn posix_lifecycle_mode_uses_published_ranges_without_legacy_layout() {
+        let (mut client, server_task, data_dir, trace) = lifecycle_direct_contract_client().await;
+        client.posix_data_path = PosixDataPath::Lifecycle;
+        client.lifecycle_direct_devices[0] = Some(
+            data_dir
+                .join("missing-local-lifecycle.pool")
+                .display()
+                .to_string(),
+        );
+
+        let fd = client
+            .open_at("/posix-lifecycle", libc::O_CREAT | libc::O_RDWR, 0o644)
+            .await
+            .unwrap();
+        let first = b"hello";
+        assert_eq!(
+            client
+                .write_by_fd(fd, first.as_ptr(), first.len())
+                .await
+                .unwrap(),
+            first.len() as c_long
+        );
+        let tail = b"end";
+        let tail_offset = BLOCK_SIZE + 3;
+        assert_eq!(
+            client
+                .pwrite_by_fd(fd, tail.as_ptr(), tail.len(), tail_offset as i64)
+                .await
+                .unwrap(),
+            tail.len() as c_long
+        );
+        assert_eq!(client.fsync(fd).await.unwrap(), 0);
+
+        let metadata = client.clients[0]
+            .read_metadata(client.context(), "/posix-lifecycle".to_owned())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(metadata.ino, 0);
+        assert_eq!(metadata.size, tail_offset + tail.len());
+
+        let mut first_read = [0u8; 5];
+        assert_eq!(
+            client
+                .pread_by_fd(fd, first_read.as_mut_ptr(), first_read.len(), 0)
+                .await
+                .unwrap(),
+            first_read.len() as c_long
+        );
+        assert_eq!(&first_read, first);
+
+        let mut sparse_read = [0xffu8; 8];
+        assert_eq!(
+            client
+                .pread_by_fd(
+                    fd,
+                    sparse_read.as_mut_ptr(),
+                    sparse_read.len(),
+                    (BLOCK_SIZE - 2) as i64,
+                )
+                .await
+                .unwrap(),
+            sparse_read.len() as c_long
+        );
+        assert_eq!(&sparse_read, b"\0\0\0\0\0end");
+
+        let (legacy_available, legacy_handles) = client.clients[0]
+            .read_file_block(
+                client.context(),
+                "/posix-lifecycle".to_owned(),
+                0,
+                first.len(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(legacy_available, 0);
+        assert!(legacy_handles.is_empty());
+        let server_stats = client.fabric_server_stats().await.unwrap();
+        assert_eq!(server_stats.len(), 1);
+        assert_eq!(server_stats[0].blob_write_ops, 0);
+        assert_eq!(server_stats[0].legacy_write_file_block_ops, 0);
+        assert_eq!(server_stats[0].legacy_write_fabric_block_ops, 0);
+        let client_stats = client.fabric_path_stats();
+        assert_eq!(client_stats.blob_write_ops, 2);
+        assert_eq!(client_stats.blob_read_ops, 3);
+
+        let audit = client.clients[0]
+            .lifecycle_audit(client.context())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(audit.published_ranges, 2);
+        assert_eq!(audit.pending_operations, 0);
+        let events: Vec<serde_json::Value> = std::fs::read_to_string(&trace)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        for event in [
+            "reserve", "prepare", "store", "persist", "commit", "publish", "read",
+        ] {
+            assert!(
+                events.iter().any(|entry| entry["event"] == event),
+                "missing {}",
+                event
+            );
+        }
+        assert!(events
+            .iter()
+            .filter(|entry| entry["op_id"] != 0)
+            .all(|entry| {
+                entry["logical_range"] == format!("0:{BLOCK_SIZE}")
+                    || entry["logical_range"] == format!("{BLOCK_SIZE}:{BLOCK_SIZE}")
+            }));
+
+        assert_eq!(client.close(fd).await.unwrap(), 0);
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn posix_lifecycle_clients_preserve_range_versions_without_legacy_writes() {
+        let (first, second, server_task, data_dir, trace) = posix_lifecycle_clients().await;
+        let first_fd = first
+            .open_at("/shared", libc::O_CREAT | libc::O_RDWR, 0o644)
+            .await
+            .unwrap();
+        let second_fd = second
+            .open_at("/shared", libc::O_RDWR, 0o644)
+            .await
+            .unwrap();
+
+        let left = b"left";
+        let right = b"right";
+        let (left_result, right_result) = tokio::join!(
+            first.pwrite_by_fd(first_fd, left.as_ptr(), left.len(), 0),
+            second.pwrite_by_fd(
+                second_fd,
+                right.as_ptr(),
+                right.len(),
+                (BLOCK_SIZE + 7) as i64,
+            )
+        );
+        assert_eq!(left_result.unwrap(), left.len() as c_long);
+        assert_eq!(right_result.unwrap(), right.len() as c_long);
+
+        let first_version = b"AAAA";
+        let second_version = b"BBBB";
+        let (first_result, second_result) = tokio::join!(
+            first.pwrite_by_fd(first_fd, first_version.as_ptr(), first_version.len(), 0),
+            second.pwrite_by_fd(second_fd, second_version.as_ptr(), second_version.len(), 0,)
+        );
+        assert_eq!(first_result.unwrap(), first_version.len() as c_long);
+        assert_eq!(second_result.unwrap(), second_version.len() as c_long);
+        let (first_sync, second_sync) =
+            tokio::join!(first.fsync(first_fd), second.fsync(second_fd));
+        assert_eq!(first_sync.unwrap(), 0);
+        assert_eq!(second_sync.unwrap(), 0);
+
+        let mut final_version = [0u8; 4];
+        assert_eq!(
+            first
+                .pread_by_fd(first_fd, final_version.as_mut_ptr(), final_version.len(), 0,)
+                .await
+                .unwrap(),
+            final_version.len() as c_long
+        );
+        assert!(final_version == *first_version || final_version == *second_version);
+        let mut right_read = [0u8; 5];
+        assert_eq!(
+            first
+                .pread_by_fd(
+                    first_fd,
+                    right_read.as_mut_ptr(),
+                    right_read.len(),
+                    (BLOCK_SIZE + 7) as i64,
+                )
+                .await
+                .unwrap(),
+            right_read.len() as c_long
+        );
+        assert_eq!(&right_read, right);
+
+        let stats = first.fabric_server_stats().await.unwrap();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].legacy_write_file_block_ops, 0);
+        assert_eq!(stats[0].legacy_write_fabric_block_ops, 0);
+        let audit = first.clients[0]
+            .lifecycle_audit(first.context())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(audit.published_ranges, 2);
+        assert_eq!(audit.pending_operations, 0);
+
+        let events: Vec<serde_json::Value> = std::fs::read_to_string(&trace)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let successful_operations: HashSet<u64> = events
+            .iter()
+            .filter(|event| event["event"] == "publish" && event["result"] == "success")
+            .filter_map(|event| event["op_id"].as_u64())
+            .collect();
+        assert_eq!(successful_operations.len(), 4);
+        assert!(successful_operations
+            .iter()
+            .all(|operation_id| *operation_id > 0));
+
+        assert_eq!(first.close(first_fd).await.unwrap(), 0);
+        assert_eq!(second.close(second_fd).await.unwrap(), 0);
+        assert_eq!(first.rename("/shared", "/renamed", 0).await.unwrap(), 0);
+        assert!(first.clients[0]
+            .read_metadata(first.context(), "/shared".to_owned())
+            .await
+            .unwrap()
+            .is_none());
+        let renamed_file_id = first.clients[0]
+            .read_metadata(first.context(), "/renamed".to_owned())
+            .await
+            .unwrap()
+            .unwrap()
+            .ino;
+        assert_eq!(first.truncate("/renamed", 2).await.unwrap(), 0);
+        let renamed_fd = first
+            .open_at("/renamed", libc::O_RDWR, 0o644)
+            .await
+            .unwrap();
+        let mut short_read = [0xffu8; 8];
+        assert_eq!(
+            first
+                .pread_by_fd(renamed_fd, short_read.as_mut_ptr(), short_read.len(), 0,)
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(&short_read[..2], &final_version[..2]);
+        assert_eq!(first.truncate("/renamed", 8).await.unwrap(), 0);
+        let mut extended_read = [0xffu8; 8];
+        assert_eq!(
+            first
+                .pread_by_fd(
+                    renamed_fd,
+                    extended_read.as_mut_ptr(),
+                    extended_read.len(),
+                    0,
+                )
+                .await
+                .unwrap(),
+            extended_read.len() as c_long
+        );
+        assert_eq!(&extended_read[..2], &final_version[..2]);
+        assert!(extended_read[2..].iter().all(|byte| *byte == 0));
+        assert_eq!(first.close(renamed_fd).await.unwrap(), 0);
+        assert_eq!(first.unlink_at("/renamed").await.unwrap(), 0);
+        let file_info = first.clients[0]
+            .lifecycle_file_info(first.context(), renamed_file_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!file_info.exists);
+        let final_audit = first.clients[0]
+            .lifecycle_audit(first.context())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(final_audit.published_ranges, 0);
+        assert_eq!(final_audit.pending_operations, 0);
+        drop(first);
+        drop(second);
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn posix_syscall_dispatch_uses_lifecycle_publication_without_legacy_writes() {
+        use std::ffi::CString;
+
+        let (client, observer, server_task, data_dir, trace) = posix_lifecycle_clients().await;
+        let path = CString::new("/contract/syscall-lifecycle").unwrap();
+        let moved = CString::new("/contract/syscall-renamed").unwrap();
+        let fd = client
+            .syscall(
+                libc::SYS_openat as c_long,
+                libc::AT_FDCWD as c_long,
+                path.as_ptr() as c_long,
+                (libc::O_CREAT | libc::O_RDWR) as c_long,
+                0o644,
+                0,
+                0,
+            )
+            .await
+            .unwrap();
+        let payload = b"abcdef";
+        assert_eq!(
+            client
+                .syscall(
+                    libc::SYS_write as c_long,
+                    fd,
+                    payload.as_ptr() as c_long,
+                    payload.len() as c_long,
+                    0,
+                    0,
+                    0,
+                )
+                .await
+                .unwrap(),
+            payload.len() as c_long
+        );
+        assert_eq!(
+            client
+                .syscall(libc::SYS_fsync as c_long, fd, 0, 0, 0, 0, 0)
+                .await
+                .unwrap(),
+            0
+        );
+
+        let mut readback = [0u8; 6];
+        assert_eq!(
+            client
+                .syscall(
+                    libc::SYS_pread64 as c_long,
+                    fd,
+                    readback.as_mut_ptr() as c_long,
+                    readback.len() as c_long,
+                    0,
+                    0,
+                    0,
+                )
+                .await
+                .unwrap(),
+            readback.len() as c_long
+        );
+        assert_eq!(&readback, payload);
+
+        assert_eq!(
+            client
+                .syscall(libc::SYS_ftruncate as c_long, fd, 3, 0, 0, 0, 0)
+                .await
+                .unwrap(),
+            0
+        );
+        let mut truncated = [0xffu8; 6];
+        assert_eq!(
+            client
+                .syscall(
+                    libc::SYS_pread64 as c_long,
+                    fd,
+                    truncated.as_mut_ptr() as c_long,
+                    truncated.len() as c_long,
+                    0,
+                    0,
+                    0,
+                )
+                .await
+                .unwrap(),
+            3
+        );
+        assert_eq!(&truncated[..3], b"abc");
+
+        assert_eq!(
+            client
+                .syscall(
+                    libc::SYS_renameat2 as c_long,
+                    libc::AT_FDCWD as c_long,
+                    path.as_ptr() as c_long,
+                    libc::AT_FDCWD as c_long,
+                    moved.as_ptr() as c_long,
+                    0,
+                    0,
+                )
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            client
+                .syscall(libc::SYS_close as c_long, fd, 0, 0, 0, 0, 0)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            client
+                .syscall(
+                    libc::SYS_unlinkat as c_long,
+                    libc::AT_FDCWD as c_long,
+                    moved.as_ptr() as c_long,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+                .await
+                .unwrap(),
+            0
+        );
+
+        let stats = client.fabric_server_stats().await.unwrap();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].legacy_write_file_block_ops, 0);
+        assert_eq!(stats[0].legacy_write_fabric_block_ops, 0);
+        let audit = client.clients[0]
+            .lifecycle_audit(client.context())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(audit.pending_operations, 0);
+        assert_eq!(audit.published_ranges, 0);
+        let events = std::fs::read_to_string(&trace).unwrap();
+        for event in [
+            "reserve",
+            "publish",
+            "read",
+            "truncate_file",
+            "rename",
+            "unlink",
+        ] {
+            assert!(events.contains(&format!("\"event\":\"{event}\"")));
+        }
+
+        drop(client);
+        drop(observer);
         tokio::time::timeout(Duration::from_secs(2), server_task)
             .await
             .unwrap()

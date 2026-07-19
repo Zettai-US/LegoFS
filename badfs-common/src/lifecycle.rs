@@ -10,6 +10,7 @@ use crate::error::Error;
 use crate::fabric::{fabric_checksum, FabricRegionId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::convert::TryInto;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -17,7 +18,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 const LIFECYCLE_MAGIC: [u8; 8] = *b"BDFSLFC1";
-const LIFECYCLE_VERSION: u16 = 1;
+const LIFECYCLE_VERSION_V1: u16 = 1;
+const LIFECYCLE_VERSION: u16 = 2;
+const MAX_OPERATION_ID_GRANT: u32 = 65_536;
+const LIFECYCLE_RECOVERY_OWNER: u64 = u64::MAX;
 const PROCESS_EXIT_CODE: i32 = 73;
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq, Ord, PartialOrd)]
@@ -202,8 +206,22 @@ pub struct LifecycleReserveRequest {
     pub owner: u64,
     pub file_id: u64,
     pub range: LogicalRange,
-    pub expected_layout_epoch: u64,
+    pub precondition: LifecycleWritePrecondition,
     pub failpoint: Option<LifecycleFailpointSpec>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum LifecycleWritePrecondition {
+    LayoutEpoch(u64),
+    RangeGeneration(u64),
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
+pub struct LifecycleOperationIdGrant {
+    pub owner: u64,
+    pub first: u64,
+    pub count: u32,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
@@ -279,6 +297,7 @@ pub struct LifecycleAudit {
     pub server_epoch: u64,
     pub layout_epoch: u64,
     pub namespace_epoch: u64,
+    pub metadata_lsn: u64,
     pub extent_states: BTreeMap<u64, ExtentLifecycleState>,
     pub published_ranges: usize,
     pub pending_operations: usize,
@@ -293,6 +312,13 @@ pub struct LifecycleFileInfo {
     pub name: String,
     pub exists: bool,
     pub namespace_epoch: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
+pub struct LifecycleNamespaceEntry {
+    pub file_id: u64,
+    pub name: String,
+    pub size: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -360,6 +386,8 @@ struct LifecycleDurableState {
     layout_epoch: u64,
     namespace_epoch: u64,
     next_extent_id: u64,
+    next_operation_id: u64,
+    metadata_lsn: u64,
     files: BTreeMap<u64, FileRecord>,
     extents: BTreeMap<u64, ExtentRecord>,
     layouts: BTreeMap<(u64, LogicalRange), LayoutRecord>,
@@ -375,6 +403,8 @@ impl Default for LifecycleDurableState {
             layout_epoch: 1,
             namespace_epoch: 1,
             next_extent_id: 1,
+            next_operation_id: 1,
+            metadata_lsn: 0,
             files: BTreeMap::new(),
             extents: BTreeMap::new(),
             layouts: BTreeMap::new(),
@@ -385,11 +415,59 @@ impl Default for LifecycleDurableState {
     }
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct LifecycleDurableStateV1 {
+    server_epoch: u64,
+    layout_epoch: u64,
+    namespace_epoch: u64,
+    next_extent_id: u64,
+    files: BTreeMap<u64, FileRecord>,
+    extents: BTreeMap<u64, ExtentRecord>,
+    layouts: BTreeMap<(u64, LogicalRange), LayoutRecord>,
+    operations: BTreeMap<u64, LifecycleOperationResult>,
+    reusable: BTreeSet<u64>,
+    fault_counters: BTreeMap<String, FaultCounter>,
+}
+
+impl From<LifecycleDurableStateV1> for LifecycleDurableState {
+    fn from(old: LifecycleDurableStateV1) -> Self {
+        let next_operation_id = old
+            .operations
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1)
+            .max(1);
+        Self {
+            server_epoch: old.server_epoch,
+            layout_epoch: old.layout_epoch,
+            namespace_epoch: old.namespace_epoch,
+            next_extent_id: old.next_extent_id,
+            next_operation_id,
+            metadata_lsn: 0,
+            files: old.files,
+            extents: old.extents,
+            layouts: old.layouts,
+            operations: old.operations,
+            reusable: old.reusable,
+            fault_counters: old.fault_counters,
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct LifecycleEnvelope {
     magic: [u8; 8],
     version: u16,
     state: LifecycleDurableState,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct LifecycleEnvelopeV1 {
+    magic: [u8; 8],
+    version: u16,
+    state: LifecycleDurableStateV1,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -481,6 +559,7 @@ pub struct LifecycleStore {
     backend: Arc<dyn BlockBackend>,
     max_extents: Option<usize>,
     direct_grants: Mutex<BTreeSet<(u64, u64, u64, u64, u64)>>,
+    destructive_files: Mutex<BTreeSet<u64>>,
     state_path: PathBuf,
     state: Mutex<LifecycleDurableState>,
     trace: LifecycleTrace,
@@ -542,6 +621,16 @@ impl LifecycleStore {
         let trace =
             LifecycleTrace::open(trace_path.as_ref(), run_id.into()).map_err(|_| Error::Io)?;
         let mut state = Self::load_state(&state_path)?;
+        let operation_floor = state
+            .operations
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or(Error::NoSpace)?
+            .max(1);
+        state.next_operation_id = state.next_operation_id.max(operation_floor);
         if matches!(max_extents, Some(max) if state.extents.len() > max) {
             return Err(Error::Io);
         }
@@ -636,6 +725,7 @@ impl LifecycleStore {
             backend,
             max_extents,
             direct_grants: Mutex::new(BTreeSet::new()),
+            destructive_files: Mutex::new(BTreeSet::new()),
             state_path,
             state: Mutex::new(state),
             trace,
@@ -675,11 +765,36 @@ impl LifecycleStore {
             return Ok(LifecycleDurableState::default());
         }
         let bytes = std::fs::read(path).map_err(|_| Error::Io)?;
-        let envelope: LifecycleEnvelope = bincode::deserialize(&bytes).map_err(|_| Error::Io)?;
-        if envelope.magic != LIFECYCLE_MAGIC || envelope.version != LIFECYCLE_VERSION {
+        if bytes.len() < LIFECYCLE_MAGIC.len() + std::mem::size_of::<u16>()
+            || bytes[..LIFECYCLE_MAGIC.len()] != LIFECYCLE_MAGIC
+        {
             return Err(Error::Io);
         }
-        Ok(envelope.state)
+        let version_offset = LIFECYCLE_MAGIC.len();
+        let version = u16::from_le_bytes(
+            bytes[version_offset..version_offset + std::mem::size_of::<u16>()]
+                .try_into()
+                .map_err(|_| Error::Io)?,
+        );
+        match version {
+            LIFECYCLE_VERSION_V1 => {
+                let envelope: LifecycleEnvelopeV1 =
+                    bincode::deserialize(&bytes).map_err(|_| Error::Io)?;
+                if envelope.magic != LIFECYCLE_MAGIC || envelope.version != LIFECYCLE_VERSION_V1 {
+                    return Err(Error::Io);
+                }
+                Ok(envelope.state.into())
+            }
+            LIFECYCLE_VERSION => {
+                let envelope: LifecycleEnvelope =
+                    bincode::deserialize(&bytes).map_err(|_| Error::Io)?;
+                if envelope.magic != LIFECYCLE_MAGIC || envelope.version != LIFECYCLE_VERSION {
+                    return Err(Error::Io);
+                }
+                Ok(envelope.state)
+            }
+            _ => Err(Error::Io),
+        }
     }
 
     fn persist_state_path(path: &Path, state: &LifecycleDurableState) -> Result<(), Error> {
@@ -728,11 +843,56 @@ impl LifecycleStore {
             .unwrap_or(0)
     }
 
+    pub fn grant_operation_ids(
+        &self,
+        owner: u64,
+        count: u32,
+    ) -> Result<LifecycleOperationIdGrant, Error> {
+        if owner == 0 || count == 0 || count > MAX_OPERATION_ID_GRANT {
+            return Err(Error::Invalid);
+        }
+        let mut state = self.lock_state()?;
+        let first = state.next_operation_id.max(1);
+        let next = first.checked_add(u64::from(count)).ok_or(Error::NoSpace)?;
+        state.next_operation_id = next;
+        self.persist_locked(&state)?;
+        Ok(LifecycleOperationIdGrant {
+            owner,
+            first,
+            count,
+        })
+    }
+
+    pub fn range_generation(&self, file_id: u64, range: LogicalRange) -> Result<u64, Error> {
+        range.validate()?;
+        let state = self.lock_state()?;
+        if !state
+            .files
+            .get(&file_id)
+            .map(|file| file.exists)
+            .unwrap_or(false)
+        {
+            return Err(Error::NotFound);
+        }
+        Ok(state
+            .layouts
+            .get(&(file_id, range))
+            .map(|layout| layout.generation)
+            .unwrap_or(0))
+    }
+
     pub fn ensure_file(&self, file_id: u64, name: impl Into<String>) -> Result<(), Error> {
         if file_id == 0 {
             return Err(Error::Invalid);
         }
         let mut state = self.lock_state()?;
+        if let Some(file) = state.files.get(&file_id) {
+            return if file.exists {
+                Ok(())
+            } else {
+                Err(Error::NotFound)
+            };
+        }
         state.files.insert(
             file_id,
             FileRecord {
@@ -760,6 +920,7 @@ impl LifecycleStore {
             server_epoch: state.server_epoch,
             layout_epoch: state.layout_epoch,
             namespace_epoch: state.namespace_epoch,
+            metadata_lsn: state.metadata_lsn,
             extent_states: state
                 .extents
                 .iter()
@@ -784,6 +945,13 @@ impl LifecycleStore {
 
 impl LifecycleStore {
     fn validate_state(state: &LifecycleDurableState) -> Result<(), Error> {
+        let operation_id_boundary_invalid = match state.operations.keys().next_back() {
+            Some(op_id) => *op_id >= state.next_operation_id,
+            None => false,
+        };
+        if state.next_operation_id == 0 || operation_id_boundary_invalid {
+            return Err(Error::Io);
+        }
         let candidates: Vec<&ExtentRecord> = state
             .extents
             .values()
@@ -1193,7 +1361,11 @@ impl LifecycleStore {
             return Err(Error::Invalid);
         }
         request.range.validate()?;
+        let destructive_files = self.destructive_files.lock().map_err(|_| Error::Io)?;
+        let destructive_transition = request.owner != LIFECYCLE_RECOVERY_OWNER
+            && destructive_files.contains(&request.file_id);
         let mut state = self.lock_state()?;
+        drop(destructive_files);
 
         if let Some(previous) = state.operations.get(&request.op_id).cloned() {
             if previous.owner != request.owner
@@ -1230,6 +1402,33 @@ impl LifecycleStore {
             return Ok(previous);
         }
 
+        state.next_operation_id = state
+            .next_operation_id
+            .max(request.op_id.checked_add(1).ok_or(Error::NoSpace)?);
+
+        if destructive_transition {
+            let result = Self::terminal_without_extent(
+                &request,
+                LifecycleOperationStatus::Conflict,
+                state.layout_epoch,
+                "file_destructive_transition",
+            );
+            state.operations.insert(request.op_id, result.clone());
+            self.persist_locked(&state)?;
+            drop(state);
+            self.emit_anchor(
+                request.op_id,
+                request.file_id,
+                request.range,
+                "reserve_rejected",
+                "destructive_transition",
+                result.status,
+                &result.error,
+                request.failpoint.as_ref(),
+            )?;
+            return Ok(result);
+        }
+
         let file_exists = state
             .files
             .get(&request.file_id)
@@ -1257,12 +1456,25 @@ impl LifecycleStore {
             )?;
             return Ok(result);
         }
-        if request.expected_layout_epoch != state.layout_epoch {
+        let range_generation = state
+            .layouts
+            .get(&(request.file_id, request.range))
+            .map(|layout| layout.generation)
+            .unwrap_or(0);
+        let precondition_matches = match request.precondition {
+            LifecycleWritePrecondition::LayoutEpoch(expected) => expected == state.layout_epoch,
+            LifecycleWritePrecondition::RangeGeneration(expected) => expected == range_generation,
+        };
+        if !precondition_matches {
+            let error = match request.precondition {
+                LifecycleWritePrecondition::LayoutEpoch(_) => "layout_epoch_mismatch",
+                LifecycleWritePrecondition::RangeGeneration(_) => "range_generation_mismatch",
+            };
             let result = Self::terminal_without_extent(
                 &request,
                 LifecycleOperationStatus::Stale,
                 state.layout_epoch,
-                "layout_epoch_mismatch",
+                error,
             );
             state.operations.insert(request.op_id, result.clone());
             self.persist_locked(&state)?;
@@ -2457,6 +2669,250 @@ impl LifecycleStore {
         Ok(ids.len())
     }
 
+    fn begin_destructive_transition(&self, file_id: u64) -> Result<(), Error> {
+        if file_id == 0 {
+            return Err(Error::Invalid);
+        }
+        let mut files = self.destructive_files.lock().map_err(|_| Error::Io)?;
+        if !files.insert(file_id) {
+            return Err(Error::Errno(libc::EAGAIN));
+        }
+        Ok(())
+    }
+
+    fn finish_destructive_transition(&self, file_id: u64) -> Result<(), Error> {
+        let mut files = self.destructive_files.lock().map_err(|_| Error::Io)?;
+        if !files.remove(&file_id) {
+            return Err(Error::Io);
+        }
+        Ok(())
+    }
+
+    fn quarantine_file_candidates(&self, file_id: u64, reason: &str) -> Result<(), Error> {
+        let mut state = self.lock_state()?;
+        if !state
+            .files
+            .get(&file_id)
+            .map(|file| file.exists)
+            .unwrap_or(false)
+        {
+            return Err(Error::NotFound);
+        }
+        let candidate_ids: Vec<u64> = state
+            .extents
+            .iter()
+            .filter_map(|(extent_id, extent)| {
+                (extent.file_id == file_id && extent.state.is_candidate()).then_some(*extent_id)
+            })
+            .collect();
+        let mut events = Vec::new();
+        for extent_id in candidate_ids {
+            let old = state.extents.get(&extent_id).cloned().ok_or(Error::Io)?;
+            let mut new = old.clone();
+            new.state = ExtentLifecycleState::Quarantined;
+            new.live_lease = false;
+            new.published = false;
+            new.fenced = false;
+            state.extents.insert(extent_id, new.clone());
+            if let Some(result) = state.operations.get_mut(&old.op_id) {
+                result.status = LifecycleOperationStatus::Stale;
+                result.error = reason.to_owned();
+            }
+            events.push((extent_id, old, new));
+        }
+        if !events.is_empty() {
+            self.persist_locked(&state)?;
+        }
+        drop(state);
+        for (extent_id, old, new) in events {
+            self.emit_transition(
+                "destructive_quarantine",
+                &old,
+                &new,
+                extent_id,
+                reason,
+                LifecycleOperationStatus::Stale,
+                reason,
+                None,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn retire_layouts_at_or_after(&self, file_id: u64, start: u64) -> Result<(), Error> {
+        let mut state = self.lock_state()?;
+        let layout_keys: Vec<(u64, LogicalRange)> = state
+            .layouts
+            .keys()
+            .filter(|(id, range)| *id == file_id && range.start >= start)
+            .copied()
+            .collect();
+        let mut events = Vec::new();
+        for key in layout_keys {
+            let layout = state.layouts.remove(&key).ok_or(Error::Io)?;
+            let old = state
+                .extents
+                .get(&layout.extent_id)
+                .cloned()
+                .ok_or(Error::Io)?;
+            let mut new = old.clone();
+            new.state = ExtentLifecycleState::Retired;
+            new.published = false;
+            new.live_lease = false;
+            new.owner = 0;
+            new.fenced = false;
+            state.extents.insert(layout.extent_id, new.clone());
+            events.push((layout.extent_id, old, new));
+        }
+        if !events.is_empty() {
+            state.layout_epoch = state.layout_epoch.saturating_add(1);
+            self.persist_locked(&state)?;
+        }
+        drop(state);
+        for (extent_id, old, new) in events {
+            self.emit_transition(
+                "truncate_retire",
+                &old,
+                &new,
+                extent_id,
+                "truncate",
+                LifecycleOperationStatus::Stale,
+                "layout_destroyed",
+                None,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn truncate_file_inner(&self, file_id: u64, new_size: u64) -> Result<(), Error> {
+        self.quarantine_file_candidates(file_id, "truncate_in_progress")?;
+        let block_size = BLOCK_SIZE as u64;
+        let tail_offset = new_size % block_size;
+        if tail_offset != 0 {
+            let range_start = new_size - tail_offset;
+            let range = LogicalRange::new(range_start, BLOCK_SIZE as u32)?;
+            let generation = self.range_generation(file_id, range)?;
+            if generation != 0 {
+                let mut data = self.read(file_id, range)?.data;
+                if data[tail_offset as usize..].iter().any(|byte| *byte != 0) {
+                    data[tail_offset as usize..].fill(0);
+                    let operation_id = self.grant_operation_ids(LIFECYCLE_RECOVERY_OWNER, 1)?.first;
+                    let result = self.write_blob(
+                        LifecycleReserveRequest {
+                            op_id: operation_id,
+                            owner: LIFECYCLE_RECOVERY_OWNER,
+                            file_id,
+                            range,
+                            precondition: LifecycleWritePrecondition::RangeGeneration(generation),
+                            failpoint: None,
+                        },
+                        &data,
+                    )?;
+                    if result.status != LifecycleOperationStatus::Success {
+                        return Err(Error::Io);
+                    }
+                }
+            }
+        }
+        let first_removed_range = if tail_offset == 0 {
+            new_size
+        } else {
+            new_size
+                .checked_add(block_size - tail_offset)
+                .ok_or(Error::Invalid)?
+        };
+        self.retire_layouts_at_or_after(file_id, first_removed_range)?;
+        self.emit_anchor(
+            0,
+            file_id,
+            LogicalRange {
+                start: new_size,
+                length: 1,
+            },
+            "truncate_file",
+            "metadata_reconcile",
+            LifecycleOperationStatus::Success,
+            "",
+            None,
+        )
+    }
+
+    pub fn truncate_file(&self, file_id: u64, new_size: u64) -> Result<(), Error> {
+        self.begin_destructive_transition(file_id)?;
+        let result = self.truncate_file_inner(file_id, new_size);
+        let finish = self.finish_destructive_transition(file_id);
+        match (result, finish) {
+            (Err(error), _) => Err(error),
+            (Ok(()), Err(error)) => Err(error),
+            (Ok(()), Ok(())) => Ok(()),
+        }
+    }
+
+    pub fn metadata_lsn(&self) -> u64 {
+        self.state
+            .lock()
+            .map(|state| state.metadata_lsn)
+            .unwrap_or(0)
+    }
+
+    pub fn advance_metadata_lsn(&self, lsn: u64) -> Result<(), Error> {
+        let mut state = self.lock_state()?;
+        if lsn <= state.metadata_lsn {
+            return Ok(());
+        }
+        state.metadata_lsn = lsn;
+        self.persist_locked(&state)
+    }
+
+    pub fn reconcile_namespace(
+        &self,
+        entries: &[LifecycleNamespaceEntry],
+        metadata_lsn: u64,
+    ) -> Result<(), Error> {
+        let mut authoritative = BTreeMap::<u64, &LifecycleNamespaceEntry>::new();
+        for entry in entries {
+            if entry.file_id == 0 {
+                return Err(Error::Invalid);
+            }
+            authoritative
+                .entry(entry.file_id)
+                .and_modify(|current| {
+                    if entry.name < current.name {
+                        *current = entry;
+                    }
+                })
+                .or_insert(entry);
+        }
+        let lifecycle_files: Vec<(u64, bool)> = {
+            let state = self.lock_state()?;
+            state
+                .files
+                .iter()
+                .map(|(file_id, file)| (*file_id, file.exists))
+                .collect()
+        };
+        for (file_id, exists) in lifecycle_files {
+            match authoritative.get(&file_id) {
+                Some(entry) => {
+                    {
+                        let mut state = self.lock_state()?;
+                        let file = state.files.get_mut(&file_id).ok_or(Error::Io)?;
+                        if !file.exists || file.name != entry.name {
+                            file.exists = true;
+                            file.name = entry.name.clone();
+                            state.namespace_epoch = state.namespace_epoch.saturating_add(1);
+                            self.persist_locked(&state)?;
+                        }
+                    }
+                    self.truncate_file(file_id, entry.size)?;
+                }
+                None if exists => self.unlink_file(file_id)?,
+                None => {}
+            }
+        }
+        self.advance_metadata_lsn(metadata_lsn)
+    }
+
     pub fn rename_file(&self, file_id: u64, new_name: impl Into<String>) -> Result<(), Error> {
         let mut state = self.lock_state()?;
         let file = state.files.get_mut(&file_id).ok_or(Error::NotFound)?;
@@ -2561,6 +3017,17 @@ impl LifecycleStore {
     }
 
     pub fn unlink_file(&self, file_id: u64) -> Result<(), Error> {
+        self.begin_destructive_transition(file_id)?;
+        let result = self.unlink_file_inner(file_id);
+        let finish = self.finish_destructive_transition(file_id);
+        match (result, finish) {
+            (Err(error), _) => Err(error),
+            (Ok(()), Err(error)) => Err(error),
+            (Ok(()), Ok(())) => Ok(()),
+        }
+    }
+
+    fn unlink_file_inner(&self, file_id: u64) -> Result<(), Error> {
         let mut state = self.lock_state()?;
         let file = state.files.get_mut(&file_id).ok_or(Error::NotFound)?;
         if !file.exists {
@@ -2832,7 +3299,7 @@ mod tests {
             owner,
             file_id: 1,
             range,
-            expected_layout_epoch: store.layout_epoch(),
+            precondition: LifecycleWritePrecondition::LayoutEpoch(store.layout_epoch()),
             failpoint: None,
         }
     }
@@ -3304,5 +3771,246 @@ mod tests {
         let result = store.write_blob(first, b"data").unwrap();
         assert_eq!(result.status, LifecycleOperationStatus::Success);
         assert_eq!(store.read(1, range).unwrap().data, b"data");
+    }
+
+    #[test]
+    fn durable_operation_id_grants_do_not_overlap() {
+        let fixture = Fixture::new("operation-id-grants");
+        let store = fixture.open("operation-id-grants");
+
+        let first = store.grant_operation_ids(11, 3).unwrap();
+        let second = store.grant_operation_ids(22, 2).unwrap();
+        assert_eq!(
+            first,
+            LifecycleOperationIdGrant {
+                owner: 11,
+                first: 1,
+                count: 3
+            }
+        );
+        assert_eq!(
+            second,
+            LifecycleOperationIdGrant {
+                owner: 22,
+                first: 4,
+                count: 2
+            }
+        );
+        assert!(matches!(
+            store.grant_operation_ids(11, 0),
+            Err(Error::Invalid)
+        ));
+        assert!(matches!(
+            store.grant_operation_ids(11, MAX_OPERATION_ID_GRANT + 1),
+            Err(Error::Invalid)
+        ));
+
+        let range = LogicalRange::new(0, 4).unwrap();
+        store.ensure_file(1, "/file").unwrap();
+        assert_eq!(
+            store
+                .write_blob(request(&store, 100, 11, range), b"data")
+                .unwrap()
+                .status,
+            LifecycleOperationStatus::Success
+        );
+        assert_eq!(store.grant_operation_ids(33, 1).unwrap().first, 101);
+        drop(store);
+
+        let reopened = fixture.open("operation-id-grants-reopen");
+        assert_eq!(reopened.grant_operation_ids(44, 2).unwrap().first, 102);
+    }
+
+    #[test]
+    fn range_generation_allows_disjoint_progress_and_rejects_stale_replacement() {
+        let fixture = Fixture::new("range-generation");
+        let store = fixture.open("range-generation");
+        let first_range = LogicalRange::new(0, 4).unwrap();
+        let second_range = LogicalRange::new(4096, 4).unwrap();
+        store.ensure_file(1, "/file").unwrap();
+
+        let first = LifecycleReserveRequest {
+            op_id: 1,
+            owner: 11,
+            file_id: 1,
+            range: first_range,
+            precondition: LifecycleWritePrecondition::RangeGeneration(0),
+            failpoint: None,
+        };
+        let second = LifecycleReserveRequest {
+            op_id: 2,
+            owner: 22,
+            file_id: 1,
+            range: second_range,
+            precondition: LifecycleWritePrecondition::RangeGeneration(0),
+            failpoint: None,
+        };
+        assert_eq!(
+            store.write_blob(first, b"one!").unwrap().status,
+            LifecycleOperationStatus::Success
+        );
+        assert_eq!(
+            store.write_blob(second, b"two!").unwrap().status,
+            LifecycleOperationStatus::Success
+        );
+
+        let stale = store
+            .write_blob(
+                LifecycleReserveRequest {
+                    op_id: 3,
+                    owner: 33,
+                    file_id: 1,
+                    range: first_range,
+                    precondition: LifecycleWritePrecondition::RangeGeneration(0),
+                    failpoint: None,
+                },
+                b"bad!",
+            )
+            .unwrap();
+        assert_eq!(stale.status, LifecycleOperationStatus::Stale);
+        assert_eq!(stale.error, "range_generation_mismatch");
+        assert_eq!(store.read(1, first_range).unwrap().data, b"one!");
+
+        let generation = store.range_generation(1, first_range).unwrap();
+        assert_ne!(generation, 0);
+        let replacement = store
+            .write_blob(
+                LifecycleReserveRequest {
+                    op_id: 4,
+                    owner: 44,
+                    file_id: 1,
+                    range: first_range,
+                    precondition: LifecycleWritePrecondition::RangeGeneration(generation),
+                    failpoint: None,
+                },
+                b"new!",
+            )
+            .unwrap();
+        assert_eq!(replacement.status, LifecycleOperationStatus::Success);
+        assert_eq!(store.read(1, first_range).unwrap().data, b"new!");
+    }
+
+    #[test]
+    fn truncate_file_zeroes_partial_tail_and_retires_suffix_idempotently() {
+        let fixture = Fixture::new("truncate-file-size");
+        let store = fixture.open("truncate-file-size");
+        let first_range = LogicalRange::new(0, BLOCK_SIZE as u32).unwrap();
+        let second_range = LogicalRange::new(BLOCK_SIZE as u64, BLOCK_SIZE as u32).unwrap();
+        store.ensure_file(1, "/file").unwrap();
+        let first_data = vec![0x5a; BLOCK_SIZE];
+        let second_data = vec![0xa5; BLOCK_SIZE];
+        assert_eq!(
+            store
+                .write_blob(request(&store, 10, 11, first_range), &first_data)
+                .unwrap()
+                .status,
+            LifecycleOperationStatus::Success
+        );
+        assert_eq!(
+            store
+                .write_blob(request(&store, 20, 11, second_range), &second_data)
+                .unwrap()
+                .status,
+            LifecycleOperationStatus::Success
+        );
+
+        store.truncate_file(1, 4).unwrap();
+        let truncated = store.read(1, first_range).unwrap().data;
+        assert_eq!(&truncated[..4], &[0x5a; 4]);
+        assert!(truncated[4..].iter().all(|byte| *byte == 0));
+        assert!(matches!(store.read(1, second_range), Err(Error::NotFound)));
+        let live_after_first = store.audit().unwrap().backend_live_extents;
+
+        store.truncate_file(1, 4).unwrap();
+        assert_eq!(
+            store.audit().unwrap().backend_live_extents,
+            live_after_first,
+            "replaying an already-zero tail must not allocate another extent"
+        );
+    }
+
+    #[test]
+    fn unlink_fences_new_reserve_and_normal_ensure_cannot_resurrect_inode() {
+        let fixture = Fixture::new("unlink-no-resurrection");
+        let store = fixture.open("unlink-no-resurrection");
+        let range = LogicalRange::new(0, 4).unwrap();
+        store.ensure_file(1, "/file").unwrap();
+        assert_eq!(
+            store
+                .write_blob(request(&store, 1, 11, range), b"data")
+                .unwrap()
+                .status,
+            LifecycleOperationStatus::Success
+        );
+        store.unlink_file(1).unwrap();
+        assert!(matches!(
+            store.ensure_file(1, "/file-again"),
+            Err(Error::NotFound)
+        ));
+        let result = store
+            .reserve(LifecycleReserveRequest {
+                op_id: 2,
+                owner: 22,
+                file_id: 1,
+                range,
+                precondition: LifecycleWritePrecondition::RangeGeneration(0),
+                failpoint: None,
+            })
+            .unwrap();
+        assert_eq!(result.status, LifecycleOperationStatus::NotFound);
+        assert!(matches!(store.read(1, range), Err(Error::NotFound)));
+    }
+
+    #[test]
+    fn version_one_state_migrates_operation_id_boundary() {
+        let fixture = Fixture::new("lifecycle-v1-migration");
+        let range = LogicalRange::new(0, 4).unwrap();
+        let mut operations = BTreeMap::new();
+        operations.insert(
+            41,
+            LifecycleOperationResult {
+                op_id: 41,
+                owner: 11,
+                file_id: 1,
+                range,
+                extent_id: 0,
+                extent_generation: 0,
+                lease_epoch: 0,
+                layout_epoch: 1,
+                status: LifecycleOperationStatus::NotFound,
+                checksum: 0,
+                error: "file_not_found".to_owned(),
+            },
+        );
+        let old = LifecycleEnvelopeV1 {
+            magic: LIFECYCLE_MAGIC,
+            version: LIFECYCLE_VERSION_V1,
+            state: LifecycleDurableStateV1 {
+                server_epoch: 1,
+                layout_epoch: 1,
+                namespace_epoch: 1,
+                next_extent_id: 1,
+                files: BTreeMap::new(),
+                extents: BTreeMap::new(),
+                layouts: BTreeMap::new(),
+                operations,
+                reusable: BTreeSet::new(),
+                fault_counters: BTreeMap::new(),
+            },
+        };
+        std::fs::write(
+            fixture.root.join("state.bin"),
+            bincode::serialize(&old).unwrap(),
+        )
+        .unwrap();
+
+        let store = fixture.open("lifecycle-v1-migration");
+        assert_eq!(store.grant_operation_ids(22, 2).unwrap().first, 42);
+        drop(store);
+        let persisted = std::fs::read(fixture.root.join("state.bin")).unwrap();
+        assert_eq!(
+            u16::from_le_bytes([persisted[8], persisted[9]]),
+            LIFECYCLE_VERSION
+        );
     }
 }

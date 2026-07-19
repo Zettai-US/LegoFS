@@ -12,20 +12,23 @@ use badfs_common::fabric::{
 use badfs_common::fabric_mapping::{FabricStagingServer, FabricTransferError};
 use badfs_common::lifecycle::{
     LifecycleAudit, LifecycleDirectGrant, LifecycleFailpointSpec, LifecycleFileInfo,
-    LifecycleLease, LifecycleOperationResult, LifecycleReadResult, LifecycleReserveRequest,
-    LifecycleStore, LogicalRange,
+    LifecycleLease, LifecycleNamespaceEntry, LifecycleOperationIdGrant, LifecycleOperationResult,
+    LifecycleReadResult, LifecycleReserveRequest, LifecycleStore, LogicalRange,
 };
 use badfs_common::locks::{LockError, LockKind, LockManager, LockScope};
 use badfs_common::metadata::metadata_storage::{DashMapMetadataStorage, MetadataStorage};
 use badfs_common::metadata::metadata_wrapper::RWLockMetadataWrapper;
 use badfs_common::openset::OpenSet;
-use badfs_common::persistence::{read_snapshot, read_wal, PersistenceFaults, WalWriter};
+use badfs_common::persistence::{
+    read_snapshot, read_wal, MetaOp, PersistenceFaults, WalRecord, WalWriter,
+};
 
 use badfs_common::data::data::BLOCK_SIZE;
 use badfs_common::data::data_storage::{DashMapDataStorage, DataStorage};
 use badfs_common::metadata::metadata::Metadata;
 use badfs_common::rpc::*;
 
+use std::convert::TryFrom;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -571,6 +574,23 @@ impl BadfsServerInner {
             }
         }
 
+        if let Some(lifecycle) = &lifecycle_store {
+            let entries: Vec<LifecycleNamespaceEntry> = metadata_storage
+                .snapshot()
+                .entries
+                .into_iter()
+                .filter(|entry| !entry.metadata.is_dir() && !entry.metadata.is_symlink())
+                .map(|entry| LifecycleNamespaceEntry {
+                    file_id: entry.metadata.ino,
+                    name: entry.path,
+                    size: entry.metadata.size as u64,
+                })
+                .collect();
+            lifecycle
+                .reconcile_namespace(&entries, metadata_storage.last_applied_lsn())
+                .expect("reconcile lifecycle namespace with recovered metadata");
+        }
+
         let server_epoch = next_server_epoch();
         let mut region_size = cfg.fabric_region_size;
         let mut trusted_local_path = None;
@@ -648,6 +668,10 @@ impl BadfsServerInner {
         let mut fabric_capabilities = FabricCapabilities::RPC_BLOB;
         if lifecycle_store.is_some() {
             fabric_capabilities = fabric_capabilities | FabricCapabilities::LIFECYCLE_BLOB;
+        }
+        if lifecycle_store.is_some() && cfg.wal_enabled {
+            fabric_capabilities =
+                fabric_capabilities | FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY;
         }
         if has_shared_region {
             fabric_capabilities = fabric_capabilities | FabricCapabilities::SHARED_REGION;
@@ -1059,6 +1083,13 @@ impl BadfsServerInner {
             );
             return;
         }
+        if let Err(error) = self.repair_lifecycle_tail_locked() {
+            log::error!(
+                "checkpoint deferred because lifecycle layout is behind metadata: {}",
+                error
+            );
+            return;
+        }
         let dir = match &self.data_dir {
             None => return,
             Some(d) => d,
@@ -1093,6 +1124,121 @@ impl BadfsServerInner {
             return Err(Error::Io);
         }
         Ok(())
+    }
+
+    fn lifecycle_namespace_entries(&self) -> Result<Vec<LifecycleNamespaceEntry>, Error> {
+        self.metadata_storage
+            .snapshot()
+            .entries
+            .into_iter()
+            .filter(|entry| !entry.metadata.is_dir() && !entry.metadata.is_symlink())
+            .map(|entry| {
+                Ok(LifecycleNamespaceEntry {
+                    file_id: entry.metadata.ino,
+                    name: entry.path,
+                    size: u64::try_from(entry.metadata.size).map_err(|_| Error::Invalid)?,
+                })
+            })
+            .collect()
+    }
+
+    fn repair_lifecycle_tail_locked(&self) -> Result<(), Error> {
+        let Some(lifecycle) = &self.lifecycle_store else {
+            return Ok(());
+        };
+        let metadata_lsn = self.metadata_storage.last_applied_lsn();
+        if lifecycle.metadata_lsn() >= metadata_lsn {
+            return Ok(());
+        }
+        let entries = self.lifecycle_namespace_entries()?;
+        lifecycle.reconcile_namespace(&entries, metadata_lsn)?;
+        if lifecycle.metadata_lsn() < metadata_lsn {
+            return Err(Error::Io);
+        }
+        Ok(())
+    }
+
+    fn repair_all_layout_tails_locked(&self) -> Result<(), Error> {
+        self.repair_layout_tail_locked()?;
+        self.repair_lifecycle_tail_locked()
+    }
+
+    fn lifecycle_file_exists(lifecycle: &LifecycleStore, file_id: u64) -> Result<bool, Error> {
+        match lifecycle.file_info(file_id) {
+            Ok(info) => Ok(info.exists),
+            Err(Error::NotFound) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn apply_lifecycle_record_locked(&self, record: &WalRecord) -> Result<(), Error> {
+        let Some(lifecycle) = &self.lifecycle_store else {
+            return Ok(());
+        };
+        if record.lsn <= lifecycle.metadata_lsn() {
+            return Ok(());
+        }
+        match &record.op {
+            MetaOp::TruncateWithMetadata { metadata, .. }
+                if !metadata.is_dir()
+                    && !metadata.is_symlink()
+                    && Self::lifecycle_file_exists(lifecycle, metadata.ino)? =>
+            {
+                lifecycle.truncate_file(
+                    metadata.ino,
+                    u64::try_from(metadata.size).map_err(|_| Error::Invalid)?,
+                )?;
+            }
+            MetaOp::RemoveWithMetadata { metadata, .. }
+                if !metadata.is_dir()
+                    && !metadata.is_symlink()
+                    && metadata.nlink <= 1
+                    && Self::lifecycle_file_exists(lifecycle, metadata.ino)? =>
+            {
+                lifecycle.unlink_file(metadata.ino)?;
+            }
+            MetaOp::RenameWithMetadata {
+                from,
+                to,
+                flags,
+                source,
+                replaced,
+            } => {
+                const RENAME_EXCHANGE: u32 = 2;
+                if !source.is_dir()
+                    && !source.is_symlink()
+                    && Self::lifecycle_file_exists(lifecycle, source.ino)?
+                {
+                    lifecycle.rename_file(source.ino, to.clone())?;
+                }
+                if flags & RENAME_EXCHANGE != 0 {
+                    if let Some(peer) = replaced {
+                        if !peer.is_dir()
+                            && !peer.is_symlink()
+                            && Self::lifecycle_file_exists(lifecycle, peer.ino)?
+                        {
+                            lifecycle.rename_file(peer.ino, from.clone())?;
+                        }
+                    }
+                } else if let Some(old_destination) = replaced {
+                    if old_destination.ino != source.ino
+                        && !old_destination.is_dir()
+                        && !old_destination.is_symlink()
+                        && old_destination.nlink <= 1
+                        && Self::lifecycle_file_exists(lifecycle, old_destination.ino)?
+                    {
+                        lifecycle.unlink_file(old_destination.ino)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        lifecycle.advance_metadata_lsn(record.lsn)
+    }
+
+    fn apply_layout_record_locked(&self, record: &WalRecord) -> Result<(), Error> {
+        self.data_storage.apply_wal_record(record)?;
+        self.apply_lifecycle_record_locked(record)
     }
 }
 
@@ -1271,10 +1417,10 @@ impl BadfsService for BadfsServer {
                 .namespace_layout
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.data.repair_layout_tail_locked()?;
+            self.data.repair_all_layout_tails_locked()?;
             let record = self.data.metadata_storage.create_logged(&path, metadata)?;
             if let Some(record) = record {
-                self.data.data_storage.apply_wal_record(&record)?;
+                self.data.apply_layout_record_locked(&record)?;
             } else {
                 self.data.data_storage.ensure_path(&path)?;
             }
@@ -1303,13 +1449,13 @@ impl BadfsService for BadfsServer {
                 .namespace_layout
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.data.repair_layout_tail_locked()?;
+            self.data.repair_all_layout_tails_locked()?;
             if let Some(record) = self
                 .data
                 .metadata_storage
                 .update_size_logged(&path, new_file_size)?
             {
-                self.data.data_storage.apply_wal_record(&record)?;
+                self.data.apply_layout_record_locked(&record)?;
             }
         }
         self.data.bump_and_maybe_snapshot();
@@ -1330,7 +1476,7 @@ impl BadfsService for BadfsServer {
                 .namespace_layout
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.data.repair_layout_tail_locked()?;
+            self.data.repair_all_layout_tails_locked()?;
             if meta.is_dir() {
                 let entries = self.data.metadata_storage.read_dirents(&path);
                 if !entries.is_empty() {
@@ -1338,7 +1484,7 @@ impl BadfsService for BadfsServer {
                 }
                 let record = self.data.metadata_storage.remove_logged(&path)?;
                 if let Some(record) = record {
-                    self.data.data_storage.apply_wal_record(&record)?;
+                    self.data.apply_layout_record_locked(&record)?;
                 } else {
                     self.data.data_storage.remove(&path)?;
                 }
@@ -1350,7 +1496,7 @@ impl BadfsService for BadfsServer {
                 let record = self.data.metadata_storage.remove_logged(&path)?;
                 self.data.opens.unlink(&path);
                 if let Some(record) = record {
-                    self.data.data_storage.apply_wal_record(&record)?;
+                    self.data.apply_layout_record_locked(&record)?;
                 } else {
                     self.data.data_storage.remove(&path)?;
                 }
@@ -1377,13 +1523,13 @@ impl BadfsService for BadfsServer {
                 .namespace_layout
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.data.repair_layout_tail_locked()?;
+            self.data.repair_all_layout_tails_locked()?;
             let record = self
                 .data
                 .metadata_storage
                 .rename_logged(&from, &to, flags)?;
             if let Some(record) = record {
-                self.data.data_storage.apply_wal_record(&record)?;
+                self.data.apply_layout_record_locked(&record)?;
             } else {
                 self.data.data_storage.rename_path(&from, &to, flags)?;
             }
@@ -1406,13 +1552,13 @@ impl BadfsService for BadfsServer {
                 .namespace_layout
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.data.repair_layout_tail_locked()?;
+            self.data.repair_all_layout_tails_locked()?;
             let record = self
                 .data
                 .metadata_storage
                 .link_logged(&existing, &new_path)?;
             if let Some(record) = record {
-                self.data.data_storage.apply_wal_record(&record)?;
+                self.data.apply_layout_record_locked(&record)?;
             } else {
                 self.data.data_storage.link_path(&existing, &new_path)?;
             }
@@ -1433,13 +1579,13 @@ impl BadfsService for BadfsServer {
                 .namespace_layout
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.data.repair_layout_tail_locked()?;
+            self.data.repair_all_layout_tails_locked()?;
             if let Some(record) = self
                 .data
                 .metadata_storage
                 .symlink_logged(&target, &path, cred.uid, cred.gid, now)?
             {
-                self.data.data_storage.apply_wal_record(&record)?;
+                self.data.apply_layout_record_locked(&record)?;
             }
         }
         self.data.bump_and_maybe_snapshot();
@@ -1466,9 +1612,9 @@ impl BadfsService for BadfsServer {
                 .namespace_layout
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.data.repair_layout_tail_locked()?;
+            self.data.repair_all_layout_tails_locked()?;
             if let Some(record) = self.data.metadata_storage.chmod_logged(&path, mode)? {
-                self.data.data_storage.apply_wal_record(&record)?;
+                self.data.apply_layout_record_locked(&record)?;
             }
         }
         self.data.bump_and_maybe_snapshot();
@@ -1505,9 +1651,9 @@ impl BadfsService for BadfsServer {
                 .namespace_layout
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.data.repair_layout_tail_locked()?;
+            self.data.repair_all_layout_tails_locked()?;
             if let Some(record) = self.data.metadata_storage.chown_logged(&path, uid, gid)? {
-                self.data.data_storage.apply_wal_record(&record)?;
+                self.data.apply_layout_record_locked(&record)?;
             }
         }
         self.data.bump_and_maybe_snapshot();
@@ -1539,13 +1685,13 @@ impl BadfsService for BadfsServer {
                 .namespace_layout
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.data.repair_layout_tail_locked()?;
+            self.data.repair_all_layout_tails_locked()?;
             if let Some(record) = self
                 .data
                 .metadata_storage
                 .touch_logged(&path, atime, mtime)?
             {
-                self.data.data_storage.apply_wal_record(&record)?;
+                self.data.apply_layout_record_locked(&record)?;
             }
         }
         self.data.bump_and_maybe_snapshot();
@@ -1567,13 +1713,13 @@ impl BadfsService for BadfsServer {
                 .namespace_layout
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.data.repair_layout_tail_locked()?;
+            self.data.repair_all_layout_tails_locked()?;
             let record = self
                 .data
                 .metadata_storage
                 .truncate_logged(&path, new_size)?;
             if let Some(record) = record {
-                self.data.data_storage.apply_wal_record(&record)?;
+                self.data.apply_layout_record_locked(&record)?;
             } else {
                 self.data.data_storage.truncate(&path, new_size)?;
             }
@@ -1884,6 +2030,7 @@ impl BadfsService for BadfsServer {
         length: usize,
     ) -> (usize, Vec<badfs_common::fabric::FabricBlockHandle>) {
         trace!("read_file_block {} {} {}", path, offset, length);
+        self.data.fabric_counters.record_legacy_read_file_block();
         let request_bytes = logical_metadata_bytes(&(&path, offset, length));
         let result = self.data.data_storage.read_access(&path, offset, length);
         self.data
@@ -1901,6 +2048,7 @@ impl BadfsService for BadfsServer {
         length: usize,
     ) -> RPCResult<Vec<badfs_common::fabric::FabricBlockHandle>> {
         trace!("write_file_block {} {} {}", path, offset, length);
+        self.data.fabric_counters.record_legacy_write_file_block();
         let request_bytes = logical_metadata_bytes(&(&cred, &path, offset, length));
         // It's legitimate for a fresh-create write to land before metadata is
         // visible to the permission check; tolerate that by skipping the check
@@ -1931,6 +2079,7 @@ impl BadfsService for BadfsServer {
         length: usize,
     ) -> Blob {
         trace!("read_fabric_block");
+        self.data.fabric_counters.record_legacy_read_fabric_block();
         let request_bytes = logical_metadata_bytes(&(handle, offset, length));
         let data = self
             .data
@@ -1955,6 +2104,7 @@ impl BadfsService for BadfsServer {
         data: Blob,
     ) -> usize {
         trace!("write_fabric_block");
+        self.data.fabric_counters.record_legacy_write_fabric_block();
         let request_bytes = logical_metadata_bytes(&(handle, offset, data.data.len()));
         let written = self
             .data
@@ -2022,6 +2172,25 @@ impl BadfsService for BadfsServer {
     async fn lifecycle_file_info(self, _: Context, file_id: u64) -> RPCResult<LifecycleFileInfo> {
         self.lifecycle_connection_owner()?;
         self.data.lifecycle()?.file_info(file_id)
+    }
+
+    async fn lifecycle_grant_operation_ids(
+        self,
+        _: Context,
+        count: u32,
+    ) -> RPCResult<LifecycleOperationIdGrant> {
+        let owner = self.lifecycle_connection_owner()?;
+        self.data.lifecycle()?.grant_operation_ids(owner, count)
+    }
+
+    async fn lifecycle_range_generation(
+        self,
+        _: Context,
+        file_id: u64,
+        range: LogicalRange,
+    ) -> RPCResult<u64> {
+        self.lifecycle_connection_owner()?;
+        self.data.lifecycle()?.range_generation(file_id, range)
     }
 
     async fn lifecycle_reserve(
@@ -2371,7 +2540,9 @@ mod tests {
             owner,
             kind: FabricKind::Cxl,
             supported_region_ids: Vec::new(),
-            capabilities: FabricCapabilities::RPC_BLOB | FabricCapabilities::LIFECYCLE_BLOB,
+            capabilities: FabricCapabilities::RPC_BLOB
+                | FabricCapabilities::LIFECYCLE_BLOB
+                | FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY,
         }
     }
 
@@ -2384,6 +2555,7 @@ mod tests {
             supported_region_ids: vec![region],
             capabilities: FabricCapabilities::RPC_BLOB
                 | FabricCapabilities::LIFECYCLE_BLOB
+                | FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY
                 | FabricCapabilities::SHARED_REGION
                 | FabricCapabilities::LIFECYCLE_DIRECT_FINAL,
         }
@@ -2423,6 +2595,33 @@ mod tests {
         config.lifecycle_run_id = "rpc-contract".to_owned();
         config.lifecycle_trace_path = Some(path.join("rpc-lifecycle-trace.jsonl"));
         config
+    }
+
+    #[test]
+    fn namespace_recovery_capability_requires_durable_metadata_wal() {
+        let path = test_file();
+        std::fs::create_dir_all(&path).unwrap();
+        let mut config = lifecycle_config(&path);
+        config.wal_enabled = false;
+        let without_wal = BadfsServer::new(&config)
+            .data
+            .connect_fabric(lifecycle_endpoint(77));
+        assert!(without_wal
+            .capabilities
+            .contains(FabricCapabilities::LIFECYCLE_BLOB));
+        assert!(!without_wal
+            .capabilities
+            .contains(FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY));
+        drop(without_wal);
+
+        config.wal_enabled = true;
+        let with_wal = BadfsServer::new(&config)
+            .data
+            .connect_fabric(lifecycle_endpoint(78));
+        assert!(with_wal
+            .capabilities
+            .contains(FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY));
+        let _ = std::fs::remove_dir_all(path);
     }
 
     #[cfg(target_os = "linux")]
@@ -2470,6 +2669,9 @@ mod tests {
         assert!(session
             .capabilities
             .contains(FabricCapabilities::LIFECYCLE_BLOB));
+        assert!(session
+            .capabilities
+            .contains(FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY));
         assert_eq!(session.selected_region, Some(region));
         assert!(session.trusted_local_path.is_none());
 
@@ -2487,7 +2689,9 @@ mod tests {
                     owner: 77,
                     file_id: 1,
                     range,
-                    expected_layout_epoch: observer.data.lifecycle().unwrap().layout_epoch(),
+                    precondition: badfs_common::lifecycle::LifecycleWritePrecondition::LayoutEpoch(
+                        observer.data.lifecycle().unwrap().layout_epoch(),
+                    ),
                     failpoint: None,
                 },
             )
@@ -2685,12 +2889,28 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        let grant = client
+            .lifecycle_grant_operation_ids(Context::current(), 2)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(grant.owner, session.client_owner);
+        assert_eq!(grant.first, 1);
+        assert_eq!(grant.count, 2);
+        assert_eq!(
+            client
+                .lifecycle_range_generation(Context::current(), 1, range)
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
         let request = LifecycleReserveRequest {
             op_id: 101,
             owner: session.client_owner,
             file_id: 1,
             range,
-            expected_layout_epoch: 1,
+            precondition: badfs_common::lifecycle::LifecycleWritePrecondition::LayoutEpoch(1),
             failpoint: None,
         };
         let mut forged = request.clone();
@@ -2788,6 +3008,14 @@ mod tests {
         assert_eq!(published.status, LifecycleOperationStatus::Success);
         assert_eq!(
             client
+                .lifecycle_range_generation(Context::current(), 1, range)
+                .await
+                .unwrap()
+                .unwrap(),
+            published.extent_generation
+        );
+        assert_eq!(
+            client
                 .lifecycle_read(Context::current(), 1, range)
                 .await
                 .unwrap()
@@ -2801,6 +3029,302 @@ mod tests {
             .unwrap()
             .unwrap();
         drop(observer);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[tokio::test]
+    async fn metadata_wal_coordinates_lifecycle_truncate_rename_unlink_and_restart() {
+        let path = test_file();
+        std::fs::create_dir_all(&path).unwrap();
+        let config = lifecycle_config(&path);
+        let server = BadfsServer::new(&config);
+        server
+            .clone()
+            .create_metadata(Context::current(), Cred::root(), "/file".to_owned(), {
+                let mut metadata = Metadata::new_file(0o644, 0, 0, 1);
+                metadata.size = BLOCK_SIZE;
+                metadata
+            })
+            .await
+            .unwrap();
+        let metadata = server.data.metadata_storage.read("/file").unwrap();
+        let first_range = LogicalRange::new(0, BLOCK_SIZE as u32).unwrap();
+        let second_range = LogicalRange::new(BLOCK_SIZE as u64, BLOCK_SIZE as u32).unwrap();
+        let lifecycle = server.data.lifecycle().unwrap();
+        lifecycle.ensure_file(metadata.ino, "/file").unwrap();
+        for (operation_id, range, byte) in [(100, first_range, 0x5a), (101, second_range, 0xa5)] {
+            let result = lifecycle
+                .write_blob(
+                    LifecycleReserveRequest {
+                        op_id: operation_id,
+                        owner: 77,
+                        file_id: metadata.ino,
+                        range,
+                        precondition:
+                            badfs_common::lifecycle::LifecycleWritePrecondition::RangeGeneration(0),
+                        failpoint: None,
+                    },
+                    &vec![byte; BLOCK_SIZE],
+                )
+                .unwrap();
+            assert_eq!(result.status, LifecycleOperationStatus::Success);
+        }
+
+        server
+            .clone()
+            .truncate(Context::current(), Cred::root(), "/file".to_owned(), 4)
+            .await
+            .unwrap();
+        let truncated = lifecycle.read(metadata.ino, first_range).unwrap().data;
+        assert_eq!(&truncated[..4], &[0x5a; 4]);
+        assert!(truncated[4..].iter().all(|byte| *byte == 0));
+        assert!(matches!(
+            lifecycle.read(metadata.ino, second_range),
+            Err(Error::NotFound)
+        ));
+        assert_eq!(
+            lifecycle.metadata_lsn(),
+            server.data.metadata_storage.last_applied_lsn()
+        );
+
+        server
+            .clone()
+            .rename(
+                Context::current(),
+                Cred::root(),
+                "/file".to_owned(),
+                "/moved".to_owned(),
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(lifecycle.file_info(metadata.ino).unwrap().name, "/moved");
+        server
+            .clone()
+            .remove_metadata(Context::current(), Cred::root(), "/moved".to_owned())
+            .await
+            .unwrap();
+        assert!(!lifecycle.file_info(metadata.ino).unwrap().exists);
+        assert_eq!(
+            lifecycle.metadata_lsn(),
+            server.data.metadata_storage.last_applied_lsn()
+        );
+
+        drop(server);
+        let recovered = BadfsServer::new(&config);
+        assert!(recovered.data.metadata_storage.read("/moved").is_none());
+        let recovered_lifecycle = recovered.data.lifecycle().unwrap();
+        assert!(!recovered_lifecycle.file_info(metadata.ino).unwrap().exists);
+        assert_eq!(
+            recovered_lifecycle.metadata_lsn(),
+            recovered.data.metadata_storage.last_applied_lsn()
+        );
+        drop(recovered);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[tokio::test]
+    async fn hard_link_alias_keeps_lifecycle_data_until_final_unlink() {
+        let path = test_file();
+        std::fs::create_dir_all(&path).unwrap();
+        let mut config = lifecycle_config(&path);
+        config.backend_kind = BackendKind::Mmap;
+        let server = BadfsServer::new(&config);
+        server
+            .clone()
+            .create_metadata(Context::current(), Cred::root(), "/file".to_owned(), {
+                let mut metadata = Metadata::new_file(0o644, 0, 0, 1);
+                metadata.size = 4;
+                metadata
+            })
+            .await
+            .unwrap();
+        let file_id = server.data.metadata_storage.read("/file").unwrap().ino;
+        let range = LogicalRange::new(0, BLOCK_SIZE as u32).unwrap();
+        let lifecycle = server.data.lifecycle().unwrap();
+        lifecycle.ensure_file(file_id, "/file").unwrap();
+        let mut data = vec![0; BLOCK_SIZE];
+        data[..4].copy_from_slice(b"data");
+        assert_eq!(
+            lifecycle
+                .write_blob(
+                    LifecycleReserveRequest {
+                        op_id: 100,
+                        owner: 77,
+                        file_id,
+                        range,
+                        precondition:
+                            badfs_common::lifecycle::LifecycleWritePrecondition::RangeGeneration(
+                                0,
+                            ),
+                        failpoint: None,
+                    },
+                    &data,
+                )
+                .unwrap()
+                .status,
+            LifecycleOperationStatus::Success
+        );
+
+        server
+            .clone()
+            .link(
+                Context::current(),
+                Cred::root(),
+                "/file".to_owned(),
+                "/alias".to_owned(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(server.data.metadata_storage.read("/file").unwrap().nlink, 2);
+        server
+            .clone()
+            .remove_metadata(Context::current(), Cred::root(), "/file".to_owned())
+            .await
+            .unwrap();
+        let alias = server.data.metadata_storage.read("/alias").unwrap();
+        assert_eq!(alias.ino, file_id);
+        assert_eq!(alias.nlink, 1);
+        assert!(lifecycle.file_info(file_id).unwrap().exists);
+        assert_eq!(&lifecycle.read(file_id, range).unwrap().data[..4], b"data");
+        drop(server);
+
+        let recovered = BadfsServer::new(&config);
+        let lifecycle = recovered.data.lifecycle().unwrap();
+        assert_eq!(
+            recovered.data.metadata_storage.read("/alias").unwrap().ino,
+            file_id
+        );
+        assert!(lifecycle.file_info(file_id).unwrap().exists);
+        assert_eq!(&lifecycle.read(file_id, range).unwrap().data[..4], b"data");
+        recovered
+            .clone()
+            .remove_metadata(Context::current(), Cred::root(), "/alias".to_owned())
+            .await
+            .unwrap();
+        assert!(!lifecycle.file_info(file_id).unwrap().exists);
+        drop(recovered);
+
+        let final_recovery = BadfsServer::new(&config);
+        assert!(final_recovery
+            .data
+            .metadata_storage
+            .read("/alias")
+            .is_none());
+        assert!(
+            !final_recovery
+                .data
+                .lifecycle()
+                .unwrap()
+                .file_info(file_id)
+                .unwrap()
+                .exists
+        );
+        drop(final_recovery);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[tokio::test]
+    async fn restart_reconciles_metadata_wal_ahead_of_lifecycle_layout() {
+        let path = test_file();
+        std::fs::create_dir_all(&path).unwrap();
+        let mut config = lifecycle_config(&path);
+        config.backend_kind = BackendKind::Mmap;
+        let server = BadfsServer::new(&config);
+        server
+            .clone()
+            .create_metadata(Context::current(), Cred::root(), "/file".to_owned(), {
+                let mut metadata = Metadata::new_file(0o644, 0, 0, 1);
+                metadata.size = BLOCK_SIZE;
+                metadata
+            })
+            .await
+            .unwrap();
+        let file_id = server.data.metadata_storage.read("/file").unwrap().ino;
+        let range = LogicalRange::new(0, BLOCK_SIZE as u32).unwrap();
+        let lifecycle = server.data.lifecycle().unwrap();
+        lifecycle.ensure_file(file_id, "/file").unwrap();
+        assert_eq!(
+            lifecycle
+                .write_blob(
+                    LifecycleReserveRequest {
+                        op_id: 100,
+                        owner: 77,
+                        file_id,
+                        range,
+                        precondition:
+                            badfs_common::lifecycle::LifecycleWritePrecondition::RangeGeneration(0),
+                        failpoint: None,
+                    },
+                    &vec![0x5a; BLOCK_SIZE],
+                )
+                .unwrap()
+                .status,
+            LifecycleOperationStatus::Success
+        );
+
+        let rename_record = server
+            .data
+            .metadata_storage
+            .rename_logged("/file", "/moved", 0)
+            .unwrap()
+            .unwrap();
+        server
+            .data
+            .data_storage
+            .apply_wal_record(&rename_record)
+            .unwrap();
+        assert!(lifecycle.metadata_lsn() < rename_record.lsn);
+        assert_eq!(lifecycle.file_info(file_id).unwrap().name, "/file");
+        drop(server);
+
+        let server = BadfsServer::new(&config);
+        let lifecycle = server.data.lifecycle().unwrap();
+        assert_eq!(lifecycle.file_info(file_id).unwrap().name, "/moved");
+        assert_eq!(lifecycle.metadata_lsn(), rename_record.lsn);
+        let truncate_record = server
+            .data
+            .metadata_storage
+            .truncate_logged("/moved", 2)
+            .unwrap()
+            .unwrap();
+        server
+            .data
+            .data_storage
+            .apply_wal_record(&truncate_record)
+            .unwrap();
+        assert!(lifecycle.metadata_lsn() < truncate_record.lsn);
+        drop(server);
+
+        let server = BadfsServer::new(&config);
+        let lifecycle = server.data.lifecycle().unwrap();
+        let truncated = lifecycle.read(file_id, range).unwrap().data;
+        assert_eq!(&truncated[..2], &[0x5a; 2]);
+        assert!(truncated[2..].iter().all(|byte| *byte == 0));
+        assert_eq!(lifecycle.metadata_lsn(), truncate_record.lsn);
+        let remove_record = server
+            .data
+            .metadata_storage
+            .remove_logged("/moved")
+            .unwrap()
+            .unwrap();
+        server
+            .data
+            .data_storage
+            .apply_wal_record(&remove_record)
+            .unwrap();
+        assert!(lifecycle.metadata_lsn() < remove_record.lsn);
+        drop(server);
+
+        let recovered = BadfsServer::new(&config);
+        let lifecycle = recovered.data.lifecycle().unwrap();
+        assert!(!lifecycle.file_info(file_id).unwrap().exists);
+        assert!(matches!(
+            lifecycle.read(file_id, range),
+            Err(Error::NotFound)
+        ));
+        assert_eq!(lifecycle.metadata_lsn(), remove_record.lsn);
+        drop(recovered);
         let _ = std::fs::remove_dir_all(path);
     }
 

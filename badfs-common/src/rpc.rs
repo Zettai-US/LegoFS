@@ -5,8 +5,8 @@ use crate::fabric::{
 };
 use crate::lifecycle::{
     LifecycleAudit, LifecycleDirectGrant, LifecycleFailpointSpec, LifecycleFileInfo,
-    LifecycleLease, LifecycleOperationResult, LifecycleReadResult, LifecycleReserveRequest,
-    LogicalRange,
+    LifecycleLease, LifecycleOperationIdGrant, LifecycleOperationResult, LifecycleReadResult,
+    LifecycleReserveRequest, LogicalRange,
 };
 use crate::locks::{LockKind, LockScope};
 use crate::metadata::metadata::Metadata;
@@ -162,6 +162,8 @@ pub trait BadfsService {
     /* ----- Crash-recoverable candidate lifecycle ----- */
     async fn lifecycle_ensure_file(file_id: u64, name: String) -> RPCResult<()>;
     async fn lifecycle_file_info(file_id: u64) -> RPCResult<LifecycleFileInfo>;
+    async fn lifecycle_grant_operation_ids(count: u32) -> RPCResult<LifecycleOperationIdGrant>;
+    async fn lifecycle_range_generation(file_id: u64, range: LogicalRange) -> RPCResult<u64>;
     async fn lifecycle_reserve(
         request: LifecycleReserveRequest,
     ) -> RPCResult<LifecycleOperationResult>;
