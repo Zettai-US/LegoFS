@@ -305,6 +305,24 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
         self.assertEqual(environment["PMIX_MCA_gds"], "hash")
         self.assertEqual(environment["PMIX_MCA_psec"], "native")
 
+    def test_fresh_namespace_root_uses_the_real_server_identity(self):
+        args = MODULE.argparse.Namespace(server_port=3345, run_id="semantic-run")
+        with (
+            mock.patch.object(MODULE.os, "geteuid", return_value=1234),
+            mock.patch.object(MODULE.os, "getegid", return_value=5678),
+        ):
+            environment = MODULE.server_environment(
+                args,
+                None,
+                data_dir=Path("/runtime/server"),
+                pool=Path("/runtime/lifecycle.pool"),
+                trace=Path("/runtime/trace.jsonl"),
+                region_id="0123456789abcdef0123456789abcdef",
+            )
+        self.assertEqual(environment["BADFS_ROOT_UID"], "1234")
+        self.assertEqual(environment["BADFS_ROOT_GID"], "5678")
+        self.assertEqual(environment["BADFS_ROOT_MODE"], "0755")
+
     def test_owned_cleanup_rejects_wrong_token_and_removes_exact_root(self):
         with tempfile.TemporaryDirectory() as temporary:
             run_root = Path(temporary) / "owned-run"
