@@ -299,6 +299,12 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
         self.assertIn("LD_PRELOAD=/runtime/lib/libbadfs_intercept.so", values)
         self.assertFalse(any("UNRELATED_SECRET" in value for value in values))
 
+    def test_mpi_runtime_uses_supported_local_transport_and_pmix_modules(self):
+        environment = MODULE.mpi_runtime_environment()
+        self.assertEqual(environment["OMPI_MCA_btl"], "self,tcp,vader")
+        self.assertEqual(environment["PMIX_MCA_gds"], "hash")
+        self.assertEqual(environment["PMIX_MCA_psec"], "native")
+
     def test_owned_cleanup_rejects_wrong_token_and_removes_exact_root(self):
         with tempfile.TemporaryDirectory() as temporary:
             run_root = Path(temporary) / "owned-run"

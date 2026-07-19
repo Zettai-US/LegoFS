@@ -1071,6 +1071,21 @@ def workload_rank_environment(environment: dict[str, str], intercept: Path) -> l
     return [f"{key}={value}" for key, value in sorted(rank_values.items())]
 
 
+def mpi_runtime_environment() -> dict[str, str]:
+    environment = clean_subprocess_env()
+    environment.update(
+        {
+            "OMPI_MCA_pml": "ob1",
+            "OMPI_MCA_btl": "self,tcp,vader",
+            "OMPI_MCA_mtl": "^ofi",
+            "PMIX_MCA_gds": "hash",
+            "PMIX_MCA_psec": "native",
+            "HWLOC_COMPONENTS": "-opencl",
+        }
+    )
+    return environment
+
+
 def run_io500(
     args: argparse.Namespace,
     paths: RuntimePaths,
@@ -1102,15 +1117,7 @@ def run_io500(
             str(config),
         ]
     )
-    mpi_environment = clean_subprocess_env()
-    mpi_environment.update(
-        {
-            "OMPI_MCA_pml": "ob1",
-            "OMPI_MCA_btl": "self,tcp,sm",
-            "OMPI_MCA_mtl": "^ofi",
-            "HWLOC_COMPONENTS": "-opencl",
-        }
-    )
+    mpi_environment = mpi_runtime_environment()
     with log.open("wb", buffering=0) as output:
         process = subprocess.Popen(
             command,
