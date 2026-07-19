@@ -2378,6 +2378,29 @@ impl BadfsClient {
         Ok(metadata)
     }
 
+    async fn update_lifecycle_visible_size(&self, path: &str, new_size: usize) -> Result<()> {
+        let mut last_error = Error::Io;
+        for _ in 0..LIFECYCLE_WRITE_RETRY_LIMIT {
+            match self.clients[0]
+                .update_file_metadata_size(self.context(), self.cred(), path.to_owned(), new_size)
+                .await
+            {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(error)) => last_error = error,
+                Err(_) => last_error = Error::Io,
+            }
+            match self.clients[0]
+                .read_metadata(self.context(), path.to_owned())
+                .await
+            {
+                Ok(Some(metadata)) if metadata.size >= new_size => return Ok(()),
+                Ok(None) => return Err(Error::NotFound),
+                _ => tokio::task::yield_now().await,
+            }
+        }
+        Err(last_error)
+    }
+
     fn canonical_lifecycle_range(offset: usize) -> Result<(LogicalRange, usize)> {
         let range_start = offset / BLOCK_SIZE * BLOCK_SIZE;
         let dirty_offset = offset - range_start;
@@ -2438,7 +2461,9 @@ impl BadfsClient {
         if buf.is_empty() {
             return Ok(0);
         }
+        offset.checked_add(buf.len()).ok_or(Error::Invalid)?;
         let metadata = self.lifecycle_metadata(path).await?;
+        let mut visible_size = metadata.size;
         let mut written = 0usize;
         while written < buf.len() {
             let position = offset.checked_add(written).ok_or(Error::Invalid)?;
@@ -2446,50 +2471,52 @@ impl BadfsClient {
             let piece_length = (buf.len() - written).min(BLOCK_SIZE - range_offset);
             let piece = &buf[written..written + piece_length];
             let dirty_offset = u32::try_from(range_offset).map_err(|_| Error::Invalid)?;
-            let mut published = false;
-            for _ in 0..LIFECYCLE_WRITE_RETRY_LIMIT {
-                let generation = self
-                    .lifecycle_range_generation(0, metadata.ino, range)
-                    .await?;
-                let operation_id = self.next_lifecycle_operation_id().await?;
-                let result = self
-                    .lifecycle_write_direct(
-                        0,
-                        operation_id,
-                        metadata.ino,
-                        range,
-                        LifecycleWritePrecondition::RangeGeneration(generation),
-                        dirty_offset,
-                        piece,
-                        None,
-                    )
-                    .await?;
-                match result.status {
-                    LifecycleOperationStatus::Success => {
-                        published = true;
-                        break;
-                    }
-                    LifecycleOperationStatus::Stale
-                    | LifecycleOperationStatus::Conflict
-                    | LifecycleOperationStatus::Retry => tokio::task::yield_now().await,
-                    LifecycleOperationStatus::NotFound => return Err(Error::NotFound),
-                    LifecycleOperationStatus::Eio => return Err(Error::Io),
-                    LifecycleOperationStatus::Unknown | LifecycleOperationStatus::Pending => {
-                        return Err(Error::Io)
+            let piece_result: Result<()> = async {
+                for _ in 0..LIFECYCLE_WRITE_RETRY_LIMIT {
+                    let generation = self
+                        .lifecycle_range_generation(0, metadata.ino, range)
+                        .await?;
+                    let operation_id = self.next_lifecycle_operation_id().await?;
+                    let result = self
+                        .lifecycle_write_direct(
+                            0,
+                            operation_id,
+                            metadata.ino,
+                            range,
+                            LifecycleWritePrecondition::RangeGeneration(generation),
+                            dirty_offset,
+                            piece,
+                            None,
+                        )
+                        .await?;
+                    match result.status {
+                        LifecycleOperationStatus::Success => return Ok(()),
+                        LifecycleOperationStatus::Stale
+                        | LifecycleOperationStatus::Conflict
+                        | LifecycleOperationStatus::Retry => tokio::task::yield_now().await,
+                        LifecycleOperationStatus::NotFound => return Err(Error::NotFound),
+                        LifecycleOperationStatus::Eio => return Err(Error::Io),
+                        LifecycleOperationStatus::Unknown | LifecycleOperationStatus::Pending => {
+                            return Err(Error::Io)
+                        }
                     }
                 }
+                Err(Error::Errno(libc::EAGAIN))
             }
-            if !published {
-                return Err(Error::Errno(libc::EAGAIN));
+            .await;
+            if let Err(error) = piece_result {
+                return if written == 0 {
+                    Err(error)
+                } else {
+                    Ok(written as c_long)
+                };
+            }
+            let piece_end = position.checked_add(piece_length).ok_or(Error::Invalid)?;
+            if piece_end > visible_size {
+                self.update_lifecycle_visible_size(path, piece_end).await?;
+                visible_size = piece_end;
             }
             written += piece_length;
-        }
-        let write_end = offset.checked_add(written).ok_or(Error::Invalid)?;
-        if write_end > metadata.size {
-            self.clients[0]
-                .update_file_metadata_size(self.context(), self.cred(), path.to_owned(), write_end)
-                .await
-                .map_err(|_| Error::Io)??;
         }
         Ok(written as c_long)
     }
@@ -3404,6 +3431,18 @@ mod test {
         std::path::PathBuf,
         std::path::PathBuf,
     ) {
+        lifecycle_direct_contract_client_with_max_extents(8).await
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn lifecycle_direct_contract_client_with_max_extents(
+        max_extents: usize,
+    ) -> (
+        BadfsClient,
+        tokio::task::JoinHandle<()>,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ) {
         use badfs_common::backend::CxlPoolGeometry;
         use badfs_server::{BackendKind, BadfsServer, ServerConfig};
         use tarpc::server::Channel;
@@ -3420,7 +3459,6 @@ mod test {
         let pool = data_dir.join("lifecycle-v2.pool");
         let trace = data_dir.join("lifecycle-direct-trace.jsonl");
         let region = FabricRegionId::from_u128(0xcafe);
-        let max_extents = 8;
         let config = ServerConfig {
             backend_kind: BackendKind::Memory,
             data_dir: Some(data_dir.clone()),
@@ -3445,7 +3483,7 @@ mod test {
             lifecycle_trace_path: Some(trace.clone()),
             lifecycle_run_id: "client-direct-contract".to_owned(),
             snapshot_after: usize::MAX,
-            wal_enabled: false,
+            wal_enabled: true,
         };
         let server = BadfsServer::new(&config).for_connection_for_test();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3471,6 +3509,7 @@ mod test {
                     supported_region_ids: vec![region],
                     capabilities: FabricCapabilities::RPC_BLOB
                         | FabricCapabilities::LIFECYCLE_BLOB
+                        | FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY
                         | FabricCapabilities::SHARED_REGION
                         | FabricCapabilities::LIFECYCLE_DIRECT_FINAL,
                 },
@@ -3868,6 +3907,14 @@ mod test {
                 .unwrap(),
             first.len() as c_long
         );
+        let overwrite = b"XYZ";
+        assert_eq!(
+            client
+                .pwrite_by_fd(fd, overwrite.as_ptr(), overwrite.len(), 1)
+                .await
+                .unwrap(),
+            overwrite.len() as c_long
+        );
         let tail = b"end";
         let tail_offset = BLOCK_SIZE + 3;
         assert_eq!(
@@ -3895,7 +3942,7 @@ mod test {
                 .unwrap(),
             first_read.len() as c_long
         );
-        assert_eq!(&first_read, first);
+        assert_eq!(&first_read, b"hXYZo");
 
         let mut sparse_read = [0xffu8; 8];
         assert_eq!(
@@ -3929,7 +3976,7 @@ mod test {
         assert_eq!(server_stats[0].legacy_write_file_block_ops, 0);
         assert_eq!(server_stats[0].legacy_write_fabric_block_ops, 0);
         let client_stats = client.fabric_path_stats();
-        assert_eq!(client_stats.blob_write_ops, 2);
+        assert_eq!(client_stats.blob_write_ops, 3);
         assert_eq!(client_stats.blob_read_ops, 3);
 
         let audit = client.clients[0]
@@ -3972,6 +4019,90 @@ mod test {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    async fn multi_range_write_failure_returns_only_durable_visible_prefix() {
+        let (mut client, server_task, data_dir, _trace) =
+            lifecycle_direct_contract_client_with_max_extents(1).await;
+        client.posix_data_path = PosixDataPath::Lifecycle;
+
+        let fd = client
+            .open_at("/partial-write", libc::O_CREAT | libc::O_RDWR, 0o644)
+            .await
+            .unwrap();
+        let payload = vec![0x5a; BLOCK_SIZE + 4];
+        assert_eq!(
+            client
+                .write_by_fd(fd, payload.as_ptr(), payload.len())
+                .await
+                .unwrap(),
+            BLOCK_SIZE as c_long
+        );
+
+        let metadata = client.clients[0]
+            .read_metadata(client.context(), "/partial-write".to_owned())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(metadata.size, BLOCK_SIZE);
+        let mut beyond_eof = [0xffu8; 4];
+        assert_eq!(
+            client
+                .pread_by_fd(
+                    fd,
+                    beyond_eof.as_mut_ptr(),
+                    beyond_eof.len(),
+                    BLOCK_SIZE as i64,
+                )
+                .await
+                .unwrap(),
+            0
+        );
+
+        assert_eq!(
+            client
+                .truncate(
+                    "/partial-write",
+                    i64::try_from(BLOCK_SIZE + beyond_eof.len()).unwrap(),
+                )
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            client
+                .pread_by_fd(
+                    fd,
+                    beyond_eof.as_mut_ptr(),
+                    beyond_eof.len(),
+                    BLOCK_SIZE as i64,
+                )
+                .await
+                .unwrap(),
+            beyond_eof.len() as c_long
+        );
+        assert_eq!(beyond_eof, [0; 4]);
+
+        let stats = client.fabric_server_stats().await.unwrap();
+        assert_eq!(stats[0].legacy_write_file_block_ops, 0);
+        assert_eq!(stats[0].legacy_write_fabric_block_ops, 0);
+        let audit = client.clients[0]
+            .lifecycle_audit(client.context())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(audit.published_ranges, 1);
+        assert_eq!(audit.pending_operations, 0);
+
+        assert_eq!(client.close(fd).await.unwrap(), 0);
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
     async fn posix_lifecycle_clients_preserve_range_versions_without_legacy_writes() {
         let (first, second, server_task, data_dir, trace) = posix_lifecycle_clients().await;
         let first_fd = first
@@ -3996,6 +4127,26 @@ mod test {
         );
         assert_eq!(left_result.unwrap(), left.len() as c_long);
         assert_eq!(right_result.unwrap(), right.len() as c_long);
+        let expected_size = BLOCK_SIZE + 7 + right.len();
+        first.clients[0]
+            .update_file_metadata_size(
+                first.context(),
+                first.cred(),
+                "/shared".to_owned(),
+                left.len(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            first.clients[0]
+                .read_metadata(first.context(), "/shared".to_owned())
+                .await
+                .unwrap()
+                .unwrap()
+                .size,
+            expected_size
+        );
 
         let first_version = b"AAAA";
         let second_version = b"BBBB";
