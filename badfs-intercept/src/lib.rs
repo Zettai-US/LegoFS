@@ -400,7 +400,9 @@ extern "C" fn intercept_hook(
     }
 }
 
-#[cfg(all(target_arch = "riscv64", not(feature = "syscall-intercept-backend")))]
+// Direct ecalls use the syscall hook, while glibc directory helpers also need
+// the libc symbol wrappers to keep synthetic BadFS descriptors inside BadFS.
+#[cfg(target_arch = "riscv64")]
 mod riscv64_preload {
     use super::{dispatch_syscall, DispatchResult};
     use libc::{c_char, c_int, c_long, c_uint, c_ulong, c_void, mode_t, off_t, size_t, ssize_t};
