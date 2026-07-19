@@ -209,9 +209,25 @@ def resolve_file(path: str, label: str, *, executable: bool) -> Path:
 def require_embedded_version(strings: Path, binary: Path) -> dict[str, Any]:
     output = required_command([str(strings), str(binary)], timeout=120)["stdout"]
     versions = sorted(set(re.findall(r"io500-[A-Za-z0-9_.-]+", output)))
-    if IO500_VERSION not in versions:
+    accepted = [
+        version
+        for version in versions
+        if version == IO500_VERSION
+        or re.fullmatch(re.escape(IO500_VERSION) + r"-[1-9][0-9]*", version)
+    ]
+    if not accepted:
         raise RunnerError(f"{binary} does not embed required version {IO500_VERSION}")
-    return {"required": IO500_VERSION, "observed": versions}
+    return {"required": IO500_VERSION, "accepted": accepted, "observed": versions}
+
+
+def require_matching_io500_identities(
+    program: dict[str, Any], verifier: dict[str, Any]
+) -> None:
+    if program["accepted"] != verifier["accepted"]:
+        raise RunnerError(
+            "IO500 program and verifier embed different accepted identities: "
+            f"{program['accepted']} != {verifier['accepted']}"
+        )
 
 
 def parse_linux_list(value: str) -> set[int]:
@@ -541,6 +557,9 @@ def preflight(args: argparse.Namespace, paths: RuntimePaths) -> dict[str, Any]:
             "file": required_command(["file", str(path)])["stdout"].strip(),
         }
     mpi_version = required_command([str(paths.mpirun), "--version"], timeout=60)
+    io500_version = require_embedded_version(paths.strings, paths.io500)
+    verifier_version = require_embedded_version(paths.strings, paths.verifier)
+    require_matching_io500_identities(io500_version, verifier_version)
     return {
         "schema_version": RUN_SCHEMA,
         "verdict": "accepted",
@@ -557,8 +576,8 @@ def preflight(args: argparse.Namespace, paths: RuntimePaths) -> dict[str, Any]:
         "host": snapshot,
         "artifacts": artifacts,
         "versions": {
-            "io500": require_embedded_version(paths.strings, paths.io500),
-            "verifier": require_embedded_version(paths.strings, paths.verifier),
+            "io500": io500_version,
+            "verifier": verifier_version,
             "mpi": mpi_version["stdout"].splitlines()[:20],
         },
         "config": validate_config_source(paths.config_source),
