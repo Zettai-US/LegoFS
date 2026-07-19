@@ -3513,6 +3513,9 @@ mod test {
             lifecycle_failpoints: false,
             lifecycle_trace_path: None,
             lifecycle_run_id: "test".to_owned(),
+            root_uid: 0,
+            root_gid: 0,
+            root_mode: 0o755,
             snapshot_after: usize::MAX,
             wal_enabled: true,
         };
@@ -3613,6 +3616,9 @@ mod test {
             lifecycle_failpoints: false,
             lifecycle_trace_path: Some(trace.clone()),
             lifecycle_run_id: "client-direct-contract".to_owned(),
+            root_uid: 0,
+            root_gid: 0,
+            root_mode: 0o755,
             snapshot_after: usize::MAX,
             wal_enabled: true,
         };
@@ -3716,6 +3722,9 @@ mod test {
             lifecycle_failpoints: false,
             lifecycle_trace_path: Some(trace.clone()),
             lifecycle_run_id: "posix-lifecycle-clients".to_owned(),
+            root_uid: 0,
+            root_gid: 0,
+            root_mode: 0o755,
             snapshot_after: usize::MAX,
             wal_enabled: true,
         };

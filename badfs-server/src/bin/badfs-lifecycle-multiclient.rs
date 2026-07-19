@@ -1126,6 +1126,9 @@ fn server_config(
         lifecycle_failpoints: true,
         lifecycle_trace_path: Some(trace_path.to_path_buf()),
         lifecycle_run_id: "lifecycle-multiclient".to_owned(),
+        root_uid: 0,
+        root_gid: 0,
+        root_mode: 0o755,
         snapshot_after: 10_000,
         wal_enabled: false,
     }

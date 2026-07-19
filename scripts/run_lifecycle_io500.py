@@ -609,6 +609,9 @@ def server_environment(
             "BADFS_LIFECYCLE_FAILPOINTS": "0",
             "BADFS_LIFECYCLE_TRACE": str(trace),
             "BADFS_LIFECYCLE_RUN_ID": args.run_id,
+            "BADFS_ROOT_UID": str(os.geteuid()),
+            "BADFS_ROOT_GID": str(os.getegid()),
+            "BADFS_ROOT_MODE": "0755",
             "RUST_LOG": "warn,tarpc=error",
         }
     )

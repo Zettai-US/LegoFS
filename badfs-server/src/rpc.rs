@@ -63,6 +63,9 @@ pub struct ServerConfig {
     pub lifecycle_failpoints: bool,
     pub lifecycle_trace_path: Option<PathBuf>,
     pub lifecycle_run_id: String,
+    pub root_uid: u32,
+    pub root_gid: u32,
+    pub root_mode: u32,
     pub snapshot_after: usize,
     pub wal_enabled: bool,
 }
@@ -135,6 +138,9 @@ impl ServerConfig {
             .map(PathBuf::from);
         let lifecycle_run_id = std::env::var("BADFS_LIFECYCLE_RUN_ID")
             .unwrap_or_else(|_| "badfs-lifecycle".to_owned());
+        let root_uid = env_u32("BADFS_ROOT_UID", 0);
+        let root_gid = env_u32("BADFS_ROOT_GID", 0);
+        let root_mode = env_mode("BADFS_ROOT_MODE", 0o755);
         let snapshot_after = std::env::var("BADFS_SNAPSHOT_EVERY")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -162,6 +168,9 @@ impl ServerConfig {
             lifecycle_failpoints,
             lifecycle_trace_path,
             lifecycle_run_id,
+            root_uid,
+            root_gid,
+            root_mode,
             snapshot_after,
             wal_enabled,
         }
@@ -175,6 +184,28 @@ fn env_bool(name: &str, default: bool) -> bool {
             "0" | "false" | "no" | "off" => false,
             _ => default,
         },
+        Err(_) => default,
+    }
+}
+
+fn env_u32(name: &str, default: u32) -> u32 {
+    match std::env::var(name) {
+        Ok(value) => value
+            .parse()
+            .unwrap_or_else(|_| panic!("{name} must be an unsigned 32-bit integer")),
+        Err(_) => default,
+    }
+}
+
+fn env_mode(name: &str, default: u32) -> u32 {
+    match std::env::var(name) {
+        Ok(value) => {
+            let digits = value.strip_prefix("0o").unwrap_or(&value);
+            let mode = u32::from_str_radix(digits, 8)
+                .unwrap_or_else(|_| panic!("{name} must be an octal mode"));
+            assert!(mode <= 0o7777, "{name} exceeds the POSIX permission bits");
+            mode
+        }
         Err(_) => default,
     }
 }
@@ -533,13 +564,16 @@ impl BadfsServerInner {
             warn!("badfs: lifecycle Blob disabled because BADFS_DATA_DIR is unset");
         }
 
-        // Recover persisted state.
+        // Recover persisted state. Root bootstrap applies only when neither
+        // the snapshot nor WAL contains an existing namespace.
+        let mut recovered_namespace = false;
         if let Some(dir) = &data_dir {
             std::fs::create_dir_all(dir).ok();
             let snap_path = dir.join("metadata.snap");
             let wal_path = dir.join("metadata.wal");
 
             if let Some(snap) = read_snapshot(&snap_path).unwrap_or(None) {
+                recovered_namespace = true;
                 info!(
                     "recovering metadata snapshot ({} entries)",
                     snap.entries.len()
@@ -549,6 +583,7 @@ impl BadfsServerInner {
             if cfg.wal_enabled {
                 let tail = read_wal(&wal_path).unwrap_or_default();
                 if !tail.is_empty() {
+                    recovered_namespace = true;
                     info!("replaying {} WAL records", tail.len());
                     for record in &tail {
                         metadata_storage.replay_record(record);
@@ -571,6 +606,19 @@ impl BadfsServerInner {
                 .expect("wal open");
                 let wal = Arc::new(wal);
                 metadata_storage.attach_wal(wal);
+            }
+        }
+
+        if !recovered_namespace {
+            if cfg.root_uid != 0 || cfg.root_gid != 0 {
+                metadata_storage
+                    .chown_logged("/", cfg.root_uid, cfg.root_gid)
+                    .expect("initialize root ownership");
+            }
+            if cfg.root_mode != 0o755 {
+                metadata_storage
+                    .chmod_logged("/", cfg.root_mode)
+                    .expect("initialize root mode");
             }
         }
 
@@ -2561,6 +2609,9 @@ mod tests {
             lifecycle_failpoints: false,
             lifecycle_trace_path: None,
             lifecycle_run_id: "test".to_owned(),
+            root_uid: 0,
+            root_gid: 0,
+            root_mode: 0o755,
             snapshot_after: usize::MAX,
             wal_enabled: false,
         }
@@ -2629,6 +2680,9 @@ mod tests {
             lifecycle_failpoints: false,
             lifecycle_trace_path: None,
             lifecycle_run_id: "test".to_owned(),
+            root_uid: 0,
+            root_gid: 0,
+            root_mode: 0o755,
             snapshot_after: usize::MAX,
             wal_enabled: true,
         }
@@ -2640,6 +2694,35 @@ mod tests {
         config.lifecycle_run_id = "rpc-contract".to_owned();
         config.lifecycle_trace_path = Some(path.join("rpc-lifecycle-trace.jsonl"));
         config
+    }
+
+    #[test]
+    fn fresh_root_bootstrap_is_wal_backed_and_recovery_wins() {
+        let path = test_file();
+        std::fs::create_dir_all(&path).unwrap();
+        let mut config = persistent_config(&path);
+        config.root_uid = 1000;
+        config.root_gid = 1001;
+        config.root_mode = 0o750;
+
+        {
+            let server = BadfsServer::new(&config);
+            let root = server.data.metadata_storage.read("/").unwrap();
+            assert_eq!(root.uid, 1000);
+            assert_eq!(root.gid, 1001);
+            assert_eq!(root.mode & 0o7777, 0o750);
+        }
+
+        config.root_uid = 2000;
+        config.root_gid = 2001;
+        config.root_mode = 0o777;
+        let recovered = BadfsServer::new(&config);
+        let root = recovered.data.metadata_storage.read("/").unwrap();
+        assert_eq!(root.uid, 1000);
+        assert_eq!(root.gid, 1001);
+        assert_eq!(root.mode & 0o7777, 0o750);
+        drop(recovered);
+        let _ = std::fs::remove_dir_all(path);
     }
 
     #[test]
