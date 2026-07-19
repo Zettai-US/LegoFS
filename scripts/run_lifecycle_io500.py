@@ -43,6 +43,7 @@ POOL_HEADER_BYTES = (
 ) * EXTENT_PAGE_BYTES
 POOL_BYTES = POOL_HEADER_BYTES + POOL_DATA_BYTES
 CONFIG_SOURCE = Path(__file__).with_name("lifecycle-io500-bounded.ini")
+DIRECTORY_SMOKE_SOURCE = Path(__file__).with_name("posix_directory_smoke.py")
 CONFIG_SOURCE_SHA256 = "3d1dfca10ecc1dc87d995095ebdd7d565941f1bce24fe737b328d9481e6740b8"
 IO500_VERSION = "io500-isc26_v2"
 RUN_SCHEMA = "badfs.lifecycle.io500-run.v1"
@@ -116,6 +117,7 @@ class RuntimePaths:
     strings: Path
     source_archive: Path
     config_source: Path
+    directory_smoke: Path
     placement_verifier: Path | None
     numactl: Path | None
 
@@ -498,6 +500,9 @@ def resolve_paths(args: argparse.Namespace) -> RuntimePaths:
         strings=resolve_file(strings_command, "binary string reader", executable=True),
         source_archive=resolve_file(args.source_archive, "source archive", executable=False),
         config_source=config_source,
+        directory_smoke=resolve_file(
+            str(DIRECTORY_SMOKE_SOURCE), "POSIX directory smoke", executable=False
+        ),
         placement_verifier=placement,
         numactl=numactl,
     )
@@ -528,6 +533,7 @@ def preflight(args: argparse.Namespace, paths: RuntimePaths) -> dict[str, Any]:
         ("environment_launcher", paths.env),
         ("binary_string_reader", paths.strings),
         ("source_archive", paths.source_archive),
+        ("posix_directory_smoke", paths.directory_smoke),
     ):
         artifacts[name] = {
             "path": str(path),
@@ -697,6 +703,45 @@ def run_inspector(
     if result["rc"] != 0:
         raise RunnerError(f"lifecycle inspector failed rc={result['rc']}")
     return parse_inspection(result["stdout"])
+
+
+def run_directory_smoke(
+    args: argparse.Namespace,
+    paths: RuntimePaths,
+    environment: dict[str, str],
+    base_path: Path,
+    output_path: Path,
+) -> dict[str, Any]:
+    command = [
+        *numa_prefix(args, paths),
+        sys.executable,
+        str(paths.directory_smoke),
+        str(base_path),
+    ]
+    smoke_environment = dict(environment)
+    smoke_environment.pop("BADFS_POSIX_TRACE_DIR", None)
+    smoke_environment["LD_PRELOAD"] = str(paths.intercept)
+    result = command_result(command, env=smoke_environment, timeout=120)
+    output_path.write_text(result["stdout"], encoding="utf-8")
+    output_path.with_suffix(".stderr").write_text(result["stderr"], encoding="utf-8")
+    combined = result["stdout"] + result["stderr"]
+    if result["rc"] != 0 or CLIENT_ERROR_PATTERN.search(combined):
+        raise RunnerError(f"POSIX directory smoke failed rc={result['rc']}")
+    records = [line for line in result["stdout"].splitlines() if line.strip()]
+    if len(records) != 1:
+        raise RunnerError("POSIX directory smoke did not emit exactly one record")
+    try:
+        record = json.loads(records[0])
+    except json.JSONDecodeError as error:
+        raise RunnerError(f"invalid POSIX directory smoke JSON: {error}") from error
+    if (
+        record.get("schema_version") != "badfs.posix.directory-smoke.v1"
+        or record.get("entry") != "payload.bin"
+        or record.get("size") != 0
+        or record.get("cleaned") is not True
+    ):
+        raise RunnerError(f"unexpected POSIX directory smoke record: {record}")
+    return {"command": command, "record": record}
 
 
 def parse_inspection(output: str) -> dict[str, Any]:
@@ -1298,6 +1343,13 @@ def run_workload(args: argparse.Namespace, paths: RuntimePaths, preflight_record
             args, paths, client_env, paths.bundle / "inspection-before.log"
         )
         validate_fresh_inspection(fresh)
+        directory_smoke = run_directory_smoke(
+            args,
+            paths,
+            client_env,
+            base_path,
+            paths.bundle / "posix-directory-smoke.log",
+        )
         pool_before = pool_snapshot(pool)
         if pool_before["allocated_pages"] != 0 or pool_before["live_extents"] != 0:
             raise RunnerError("fresh lifecycle pool is already allocated")
@@ -1429,6 +1481,7 @@ def run_workload(args: argparse.Namespace, paths: RuntimePaths, preflight_record
             },
             "inspection_before": fresh,
             "inspection_after": final,
+            "posix_directory_smoke": directory_smoke,
             "trace": trace_summary,
             "posix_path": posix_summary,
             "pool_before": pool_before,

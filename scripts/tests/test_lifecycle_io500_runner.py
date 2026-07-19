@@ -323,6 +323,48 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
         self.assertEqual(environment["BADFS_ROOT_GID"], "5678")
         self.assertEqual(environment["BADFS_ROOT_MODE"], "0755")
 
+    def test_directory_smoke_preloads_interceptor_without_rank_summary(self):
+        args = MODULE.argparse.Namespace(claim="native-riscv64-file-backed")
+        paths = MODULE.argparse.Namespace(
+            directory_smoke=Path("/runtime/posix_directory_smoke.py"),
+            intercept=Path("/runtime/libbadfs_intercept.so"),
+        )
+        completed = {
+            "rc": 0,
+            "stdout": json.dumps(
+                {
+                    "schema_version": "badfs.posix.directory-smoke.v1",
+                    "realpath": "/runtime/namespace/directory-smoke",
+                    "entry": "payload.bin",
+                    "size": 0,
+                    "cleaned": True,
+                }
+            )
+            + "\n",
+            "stderr": "",
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "directory-smoke.log"
+            with mock.patch.object(
+                MODULE, "command_result", return_value=completed
+            ) as execute:
+                record = MODULE.run_directory_smoke(
+                    args,
+                    paths,
+                    {
+                        "BADFS_POSIX_TRACE_DIR": "/runtime/rank-summaries",
+                        "RUST_LOG": "warn",
+                    },
+                    Path("/runtime/namespace"),
+                    output,
+                )
+        launched_environment = execute.call_args.kwargs["env"]
+        self.assertNotIn("BADFS_POSIX_TRACE_DIR", launched_environment)
+        self.assertEqual(
+            launched_environment["LD_PRELOAD"], "/runtime/libbadfs_intercept.so"
+        )
+        self.assertTrue(record["record"]["cleaned"])
+
     def test_owned_cleanup_rejects_wrong_token_and_removes_exact_root(self):
         with tempfile.TemporaryDirectory() as temporary:
             run_root = Path(temporary) / "owned-run"
@@ -345,6 +387,7 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
             SCRIPT,
             SCRIPT.with_suffix(".sh"),
             MODULE.CONFIG_SOURCE,
+            MODULE.DIRECTORY_SMOKE_SOURCE,
             root / "badfs-bench/src/main.rs",
             root / "badfs-client/src/lib.rs",
             root / "badfs-intercept/src/lib.rs",

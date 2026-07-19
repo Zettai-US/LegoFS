@@ -377,6 +377,12 @@ class SyscallInterceptRiscvContractTest(unittest.TestCase):
         self.assertIn('$ROOT/../syscall_intercept-riscv', qemu)
         self.assertIn("build-syscall-intercept-riscv.sh", qemu)
 
+    def test_syscall_backend_keeps_riscv_libc_directory_helpers(self) -> None:
+        intercept_rs = INTERCEPT_RS.read_text(encoding="utf-8")
+        self.assertIn('#[cfg(target_arch = "riscv64")]', intercept_rs)
+        for helper in ("opendir", "readdir", "dirfd", "fstatat"):
+            self.assertIn(f'pub unsafe extern "C" fn {helper}(', intercept_rs)
+
     def test_build_legofs_forwards_readonly_sysint_paths_via_env(self) -> None:
         build = BUILD_LEGOFS.read_text(encoding="ascii")
         self.assertIn(
