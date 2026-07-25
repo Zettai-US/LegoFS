@@ -367,21 +367,42 @@ fn dispatch_syscall(
     target_arch = "x86_64",
     all(target_arch = "riscv64", feature = "syscall-intercept-backend")
 ))]
+type InterceptHookPoint = Option<
+    extern "C" fn(
+        num: c_long,
+        a0: c_long,
+        a1: c_long,
+        a2: c_long,
+        a3: c_long,
+        a4: c_long,
+        a5: c_long,
+        result: &mut c_long,
+    ) -> InterceptResult,
+>;
+
+#[cfg(all(
+    not(test),
+    any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        all(target_arch = "riscv64", feature = "syscall-intercept-backend")
+    )
+))]
 #[link(name = "syscall_intercept")]
 extern "C" {
-    static mut intercept_hook_point: Option<
-        extern "C" fn(
-            num: c_long,
-            a0: c_long,
-            a1: c_long,
-            a2: c_long,
-            a3: c_long,
-            a4: c_long,
-            a5: c_long,
-            result: &mut c_long,
-        ) -> InterceptResult,
-    >;
+    static mut intercept_hook_point: InterceptHookPoint;
 }
+
+#[cfg(all(
+    test,
+    any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        all(target_arch = "riscv64", feature = "syscall-intercept-backend")
+    )
+))]
+#[allow(non_upper_case_globals)]
+static mut intercept_hook_point: InterceptHookPoint = None;
 
 #[cfg(any(
     target_arch = "x86",

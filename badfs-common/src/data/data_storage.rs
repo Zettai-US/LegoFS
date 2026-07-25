@@ -286,6 +286,76 @@ impl DashMapDataStorage {
         &self.backend
     }
 
+    pub fn has_persistent_windows(&self) -> bool {
+        self.layout
+            .read()
+            .map(|layout| !layout.file_windows.is_empty())
+            .unwrap_or(false)
+    }
+
+    pub fn has_persistent_windows_for_path(&self, filename: &str) -> bool {
+        self.layout
+            .read()
+            .map(|layout| {
+                let Some(file_id) = layout.path_files.get(filename) else {
+                    return false;
+                };
+                layout
+                    .file_windows
+                    .keys()
+                    .any(|(candidate, _)| candidate == file_id)
+            })
+            .unwrap_or(false)
+    }
+
+    pub fn read_logical_range(
+        &self,
+        filename: &str,
+        offset: usize,
+        length: usize,
+    ) -> Result<Vec<u8>, Error> {
+        let end = offset.checked_add(length).ok_or(Error::Invalid)?;
+        let mut out = vec![0u8; length];
+        if length == 0 {
+            return Ok(out);
+        }
+        let chunk_blocks = self.chunk_blocks();
+        let start_block_id = offset / BLOCK_SIZE;
+        let stop_block_id = block_count_for(end).saturating_sub(1);
+        let layout = self.layout.read().map_err(|_| Error::Io)?;
+        let Some(file_id) = layout.path_files.get(filename).copied() else {
+            return Ok(out);
+        };
+        for block_index in start_block_id..=stop_block_id {
+            let chunk_index = block_index / chunk_blocks;
+            let local_block_index = block_index % chunk_blocks;
+            let Some(window_id) = layout.file_windows.get(&(file_id, chunk_index)).copied() else {
+                continue;
+            };
+            let block_start = block_index * BLOCK_SIZE;
+            let block_end = block_start + BLOCK_SIZE;
+            let copy_start = offset.max(block_start);
+            let copy_end = end.min(block_end);
+            if copy_start >= copy_end {
+                continue;
+            }
+            let block_offset = copy_start - block_start;
+            let copy_len = copy_end - copy_start;
+            let block_len = self.backend.block_len(window_id, local_block_index);
+            if block_offset >= block_len {
+                continue;
+            }
+            let read_len = copy_len.min(block_len - block_offset);
+            let data = self
+                .backend
+                .read(window_id, local_block_index, block_offset, read_len);
+            let out_offset = copy_start - offset;
+            let actual = data.len().min(read_len);
+            out[out_offset..out_offset + actual].copy_from_slice(&data[..actual]);
+        }
+        Ok(out)
+    }
+
     /// Reserve backend state before publishing a new durable layout mapping.
     /// A crash between those steps leaves a backend-only orphan, which startup
     /// recovery can reclaim. Publishing the layout first would instead create
