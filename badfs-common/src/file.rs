@@ -15,6 +15,12 @@ pub enum SomethingOpen {
     OpenDir(OpenDir),
 }
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct OpenFileIdentity {
+    pub file_id: u64,
+    pub visible_size: usize,
+}
+
 impl SomethingOpen {
     pub fn is_readable(&self) -> bool {
         match self {
@@ -94,6 +100,12 @@ impl SomethingOpen {
             f.record_write_end(end);
         }
     }
+    pub fn identity(&self) -> Option<OpenFileIdentity> {
+        match self {
+            SomethingOpen::OpenFile(f) => f.identity(),
+            SomethingOpen::OpenDir(_) => None,
+        }
+    }
     pub fn dirty_size(&self) -> Option<usize> {
         match self {
             SomethingOpen::OpenFile(f) => f.dirty_size(),
@@ -117,6 +129,7 @@ pub struct OpenFile {
     path: String,
     flags: i32,
     offset: usize,
+    identity: Option<OpenFileIdentity>,
     dirty: bool,
     max_written_offset: usize,
 }
@@ -133,10 +146,15 @@ pub struct OpenDir {
 
 impl OpenFile {
     pub fn new(path: &str, flags: i32) -> Self {
+        Self::new_with_identity(path, flags, None)
+    }
+
+    pub fn new_with_identity(path: &str, flags: i32, identity: Option<OpenFileIdentity>) -> Self {
         OpenFile {
             path: path.to_owned(),
             flags,
             offset: 0,
+            identity,
             dirty: false,
             max_written_offset: 0,
         }
@@ -159,6 +177,9 @@ impl OpenFile {
     pub fn offset(&self) -> usize {
         self.offset
     }
+    pub fn identity(&self) -> Option<OpenFileIdentity> {
+        self.identity
+    }
     pub fn set_offset(&mut self, offset: usize) {
         self.offset = offset
     }
@@ -168,6 +189,9 @@ impl OpenFile {
     pub fn record_write_end(&mut self, end: usize) {
         self.dirty = true;
         self.max_written_offset = self.max_written_offset.max(end);
+        if let Some(identity) = &mut self.identity {
+            identity.visible_size = identity.visible_size.max(end);
+        }
     }
     pub fn dirty_size(&self) -> Option<usize> {
         self.dirty.then_some(self.max_written_offset)

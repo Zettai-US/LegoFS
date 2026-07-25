@@ -25,7 +25,9 @@ use badfs_common::error::Error;
 use badfs_common::error::Error::ForwardToKernel;
 use badfs_common::fd_table::fd_table::HashmapFDTable;
 use badfs_common::fd_table::fd_wrapper::{FileDescriptorManager, FileDescriptorWrapper};
-use badfs_common::file::{DirEntries, FileType, OpenDir, OpenFile, SomethingOpen};
+use badfs_common::file::{
+    DirEntries, FileType, OpenDir, OpenFile, OpenFileIdentity, SomethingOpen,
+};
 use badfs_common::metadata::metadata::Metadata;
 use libc::{c_char, c_int, mode_t};
 use std::collections::{HashMap, HashSet};
@@ -282,7 +284,13 @@ impl PosixDataPath {
     fn from_env() -> Result<Self> {
         match std::env::var("BADFS_POSIX_DATA_PATH") {
             Ok(value) => Self::parse(&value),
-            Err(std::env::VarError::NotPresent) => Ok(Self::Legacy),
+            Err(std::env::VarError::NotPresent) => {
+                if env_bool("BADFS_LIFECYCLE_DEFAULT_CUTOVER", false) {
+                    Ok(Self::Lifecycle)
+                } else {
+                    Ok(Self::Legacy)
+                }
+            }
             Err(std::env::VarError::NotUnicode(_)) => Err(Error::Invalid),
         }
     }
@@ -364,9 +372,23 @@ impl BadfsConfig {
         })
     }
 
+    fn local_region_id(&self) -> Option<FabricRegionId> {
+        if self.lifecycle_direct_final {
+            self.lifecycle_device.as_ref().and_then(|path| {
+                derived_region_id_for_path(path, self.fabric_region_id, "lifecycle direct-final")
+            })
+        } else if self.trusted_direct_final || self.staged_io {
+            self.fabric_device.as_ref().and_then(|path| {
+                derived_region_id_for_path(path, self.fabric_region_id, "fabric mapping")
+            })
+        } else {
+            None
+        }
+    }
+
     fn fabric_endpoint(&self, owner: u64) -> FabricEndpoint {
-        let has_local_region = self.fabric_region_id.is_some()
-            && (self.fabric_device.is_some() || self.lifecycle_device.is_some());
+        let local_region = self.local_region_id();
+        let has_local_region = local_region.is_some();
         let mut capabilities = FabricCapabilities::RPC_BLOB
             | FabricCapabilities::LIFECYCLE_BLOB
             | FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY;
@@ -390,7 +412,7 @@ impl BadfsConfig {
             owner,
             kind: FabricKind::Cxl,
             supported_region_ids: if has_local_region {
-                vec![self.fabric_region_id.unwrap()]
+                vec![local_region.unwrap()]
             } else {
                 Vec::new()
             },
@@ -446,6 +468,39 @@ fn env_region_id(name: &str) -> Option<FabricRegionId> {
         Ok(region) => Some(region),
         Err(error) => {
             log::warn!("badfs: ignoring invalid {}: {}", name, error);
+            None
+        }
+    }
+}
+
+fn derived_region_id_for_path(
+    path: &str,
+    expected: Option<FabricRegionId>,
+    label: &str,
+) -> Option<FabricRegionId> {
+    match FabricRegionId::derive_from_local_path(path) {
+        Ok(derived) => {
+            if let Some(expected) = expected {
+                if expected != derived {
+                    log::warn!(
+                        "badfs: {} disabled because BADFS_FABRIC_REGION_ID {} does not match locally derived region {} for {}",
+                        label,
+                        expected,
+                        derived,
+                        path
+                    );
+                    return None;
+                }
+            }
+            Some(derived)
+        }
+        Err(error) => {
+            log::warn!(
+                "badfs: {} disabled because region identity could not be derived from {}: {}",
+                label,
+                path,
+                error
+            );
             None
         }
     }
@@ -587,6 +642,10 @@ fn make_owner_id() -> u64 {
 }
 
 impl BadfsClient {
+    fn lifecycle_fd_identity_enabled(&self) -> bool {
+        true
+    }
+
     pub async fn new() -> Result<Self> {
         let config = BadfsConfig::new()?;
         let owner = make_owner_id();
@@ -612,6 +671,7 @@ impl BadfsClient {
                 .push(BadfsServiceClient::new(tarpc::client::Config::default(), transport).spawn());
         }
 
+        let local_region = config.local_region_id();
         let fabric_endpoint = config.fabric_endpoint(owner);
         let fabric_replies = futures::future::join_all(
             result
@@ -645,7 +705,7 @@ impl BadfsClient {
             .map(|session| {
                 trusted_mapping_spec(
                     session,
-                    config.fabric_region_id,
+                    local_region,
                     config.fabric_device.as_deref(),
                     config.trusted_direct_final,
                 )
@@ -658,7 +718,7 @@ impl BadfsClient {
             .map(|session| {
                 staged_mapping_spec(
                     session,
-                    config.fabric_region_id,
+                    local_region,
                     config.fabric_device.as_deref(),
                     config.staged_io,
                 )
@@ -673,7 +733,7 @@ impl BadfsClient {
             .map(|session| {
                 lifecycle_direct_mapping_spec(
                     session,
-                    config.fabric_region_id,
+                    local_region,
                     config.lifecycle_device.as_deref(),
                     config.lifecycle_direct_final,
                 )
@@ -1928,13 +1988,31 @@ impl BadfsClient {
     async fn fsync(&self, fd: c_long) -> Result<c_long> {
         let file = self.fd_table.get(fd).ok_or(Error::ForwardToKernel)?;
         self.posix_counters.record_sync();
-        let (path, dirty_size) = file.access_ref(|f| (f.path().to_owned(), f.dirty_size()));
+        let (path, dirty_size, identity) =
+            file.access_ref(|f| (f.path().to_owned(), f.dirty_size(), f.identity()));
         let host = self.distributor.locate_data(&path);
+        let lifecycle_fd_identity = self.posix_data_path == PosixDataPath::Lifecycle
+            && self.lifecycle_fd_identity_enabled();
         if let Some(file_size) = dirty_size {
-            self.clients[host]
-                .update_file_metadata_size(self.context(), self.cred(), path.clone(), file_size)
-                .await
-                .map_err(|_| Error::Io)??;
+            if lifecycle_fd_identity {
+                let identity = identity.ok_or(Error::NotFound)?;
+                self.update_lifecycle_visible_size_by_file_id(identity.file_id, file_size)
+                    .await?;
+            } else {
+                self.clients[host]
+                    .update_file_metadata_size(self.context(), self.cred(), path.clone(), file_size)
+                    .await
+                    .map_err(|_| Error::Io)??;
+            }
+        }
+        if lifecycle_fd_identity {
+            if let Some(identity) = identity {
+                self.clients[0]
+                    .lifecycle_file_info(self.context(), identity.file_id)
+                    .await
+                    .map_err(|_| Error::Io)??;
+            }
+            return Ok(0);
         }
         self.clients[host]
             .fsync(self.context(), self.cred(), path)
@@ -1999,48 +2077,81 @@ impl BadfsClient {
     async fn close(&self, fd: c_long) -> Result<c_long> {
         let fd_wrapper = self.fd_table.get(fd).ok_or(ForwardToKernel)?;
         self.posix_counters.record_close();
-        let (is_file, dirty_size, metadata_host_id, file_path) = fd_wrapper.access_ref(|file| {
-            (
-                {
-                    match file {
-                        SomethingOpen::OpenFile(_) => true,
-                        SomethingOpen::OpenDir(_) => false,
-                    }
-                },
-                file.dirty_size(),
-                self.distributor.locate_data(file.path()),
-                file.path().to_owned(),
-            )
-        });
+        let (is_file, dirty_size, metadata_host_id, file_path, identity) =
+            fd_wrapper.access_ref(|file| {
+                (
+                    {
+                        match file {
+                            SomethingOpen::OpenFile(_) => true,
+                            SomethingOpen::OpenDir(_) => false,
+                        }
+                    },
+                    file.dirty_size(),
+                    self.distributor.locate_data(file.path()),
+                    file.path().to_owned(),
+                    file.identity(),
+                )
+            });
         let mut close_error = None;
+        let lifecycle_fd_identity = self.posix_data_path == PosixDataPath::Lifecycle
+            && self.lifecycle_fd_identity_enabled();
         if is_file {
             if let Some(file_size) = dirty_size {
-                let result = self.clients[metadata_host_id]
-                    .update_file_metadata_size(
-                        self.context(),
-                        self.cred(),
-                        file_path.clone(),
-                        file_size,
-                    )
-                    .await;
-                if self.posix_data_path == PosixDataPath::Lifecycle {
-                    close_error = match result {
-                        Ok(Ok(())) => close_error,
-                        Ok(Err(error)) => Some(error),
-                        Err(_) => Some(Error::Io),
+                if lifecycle_fd_identity {
+                    let result = match identity {
+                        Some(identity) => {
+                            self.update_lifecycle_visible_size_by_file_id(
+                                identity.file_id,
+                                file_size,
+                            )
+                            .await
+                        }
+                        None => Err(Error::NotFound),
                     };
+                    if let Err(error) = result {
+                        close_error = Some(error);
+                    }
+                } else {
+                    let result = self.clients[metadata_host_id]
+                        .update_file_metadata_size(
+                            self.context(),
+                            self.cred(),
+                            file_path.clone(),
+                            file_size,
+                        )
+                        .await;
+                    if self.posix_data_path == PosixDataPath::Lifecycle {
+                        close_error = match result {
+                            Ok(Ok(())) => close_error,
+                            Ok(Err(error)) => Some(error),
+                            Err(_) => Some(Error::Io),
+                        };
+                    }
                 }
             }
             if self.fsync_on_close {
-                let result = self.clients[metadata_host_id]
-                    .fsync(self.context(), self.cred(), file_path.clone())
-                    .await;
-                if self.posix_data_path == PosixDataPath::Lifecycle {
-                    close_error = match result {
-                        Ok(Ok(())) => close_error,
-                        Ok(Err(error)) => Some(error),
-                        Err(_) => Some(Error::Io),
-                    };
+                if lifecycle_fd_identity {
+                    if let Some(identity) = identity {
+                        let result = self.clients[0]
+                            .lifecycle_file_info(self.context(), identity.file_id)
+                            .await;
+                        close_error = match result {
+                            Ok(Ok(_)) => close_error,
+                            Ok(Err(error)) => Some(error),
+                            Err(_) => Some(Error::Io),
+                        };
+                    }
+                } else {
+                    let result = self.clients[metadata_host_id]
+                        .fsync(self.context(), self.cred(), file_path.clone())
+                        .await;
+                    if self.posix_data_path == PosixDataPath::Lifecycle {
+                        close_error = match result {
+                            Ok(Ok(())) => close_error,
+                            Ok(Err(error)) => Some(error),
+                            Err(_) => Some(Error::Io),
+                        };
+                    }
                 }
             }
             if self.track_open_set {
@@ -2106,9 +2217,25 @@ impl BadfsClient {
                     return Err(Error::NotFound);
                 }
                 self.mknod(&path, mode | libc::S_IFREG).await?;
+                let identity = if self.posix_data_path == PosixDataPath::Lifecycle {
+                    let host = self.distributor.locate_data(&path);
+                    let metadata = self.clients[host]
+                        .read_metadata(self.context(), path.to_owned())
+                        .await
+                        .map_err(|_| Error::Io)?
+                        .ok_or(Error::NotFound)?;
+                    Some(OpenFileIdentity {
+                        file_id: metadata.ino,
+                        visible_size: metadata.size,
+                    })
+                } else {
+                    None
+                };
                 let fd = self
                     .fd_table
-                    .add(SomethingOpen::OpenFile(OpenFile::new(&path, flags)));
+                    .add(SomethingOpen::OpenFile(OpenFile::new_with_identity(
+                        &path, flags, identity,
+                    )));
                 if self.track_open_set {
                     let cred = self.cred();
                     let owner = self.owner;
@@ -2126,7 +2253,19 @@ impl BadfsClient {
                         {
                             self.truncate(&path, 0).await?;
                         }
-                        SomethingOpen::OpenFile(OpenFile::new(&path, flags))
+                        let visible_size = if flags & libc::O_TRUNC != 0
+                            && (flags & libc::O_ACCMODE) != libc::O_RDONLY
+                        {
+                            0
+                        } else {
+                            metadata.size
+                        };
+                        let identity = (self.posix_data_path == PosixDataPath::Lifecycle)
+                            .then_some(OpenFileIdentity {
+                                file_id: metadata.ino,
+                                visible_size,
+                            });
+                        SomethingOpen::OpenFile(OpenFile::new_with_identity(&path, flags, identity))
                     }
                     FileType::Directory => {
                         let results = futures::future::join_all(
@@ -2206,14 +2345,26 @@ impl BadfsClient {
                     }
                 })?;
         }
-        let layout_results = futures::future::join_all(
-            self.clients
-                .iter()
-                .map(|client| client.ensure_file_layout(self.context(), path.into())),
-        )
-        .await;
-        for result in layout_results {
-            result.map_err(|_| Error::Io)??;
+        if self.posix_data_path == PosixDataPath::Lifecycle {
+            if !is_dir {
+                let host = self.distributor.locate_data(path);
+                let metadata = self.clients[host]
+                    .read_metadata(self.context(), path.to_owned())
+                    .await
+                    .map_err(|_| Error::Io)?
+                    .ok_or(Error::Io)?;
+                self.ensure_lifecycle_file(metadata.ino, path).await?;
+            }
+        } else {
+            let layout_results = futures::future::join_all(
+                self.clients
+                    .iter()
+                    .map(|client| client.ensure_file_layout(self.context(), path.into())),
+            )
+            .await;
+            for result in layout_results {
+                result.map_err(|_| Error::Io)??;
+            }
         }
         Ok(())
     }
@@ -2367,13 +2518,32 @@ impl BadfsClient {
 
     async fn read_by_fd(&self, fd: c_long, buf: *mut u8, count: usize) -> Result<c_long> {
         let file = self.fd_table.get(fd).ok_or(Error::ForwardToKernel)?;
-        let (path, offset, readable) =
-            file.access_ref(|file| (file.path().to_owned(), file.offset(), file.is_readable()));
+        let (path, offset, readable, identity) = file.access_ref(|file| {
+            (
+                file.path().to_owned(),
+                file.offset(),
+                file.is_readable(),
+                file.identity(),
+            )
+        });
         if !readable {
             return Err(Error::Errno(libc::EBADF));
         }
         let buf = unsafe { std::slice::from_raw_parts_mut(buf, count) };
-        let len = self.read_at(&path, offset, buf).await?;
+        let lifecycle_fd_identity = self.posix_data_path == PosixDataPath::Lifecycle
+            && self.lifecycle_fd_identity_enabled();
+        let result = if lifecycle_fd_identity {
+            let identity = identity.ok_or(Error::NotFound)?;
+            let visible_size = self.lifecycle_visible_size_for_open(identity).await?;
+            self.read_at_lifecycle_file(identity.file_id, visible_size, offset, buf)
+                .await
+        } else {
+            self.read_at(&path, offset, buf).await
+        };
+        if lifecycle_fd_identity {
+            self.posix_counters.record_read(&result);
+        }
+        let len = result?;
         file.access_mut(|file| file.add_offset(len as isize));
         Ok(len)
     }
@@ -2389,18 +2559,38 @@ impl BadfsClient {
             return Err(Error::Invalid);
         }
         let file = self.fd_table.get(fd).ok_or(Error::ForwardToKernel)?;
-        let (path, readable) = file.access_ref(|file| (file.path().to_owned(), file.is_readable()));
+        let (path, readable, identity) =
+            file.access_ref(|file| (file.path().to_owned(), file.is_readable(), file.identity()));
         if !readable {
             return Err(Error::Errno(libc::EBADF));
         }
         let buf = unsafe { std::slice::from_raw_parts_mut(buf, count) };
-        self.read_at(&path, offset as usize, buf).await
+        let lifecycle_fd_identity = self.posix_data_path == PosixDataPath::Lifecycle
+            && self.lifecycle_fd_identity_enabled();
+        let result = if lifecycle_fd_identity {
+            let identity = identity.ok_or(Error::NotFound)?;
+            let visible_size = self.lifecycle_visible_size_for_open(identity).await?;
+            self.read_at_lifecycle_file(identity.file_id, visible_size, offset as usize, buf)
+                .await
+        } else {
+            self.read_at(&path, offset as usize, buf).await
+        };
+        if lifecycle_fd_identity {
+            self.posix_counters.record_read(&result);
+        }
+        result
     }
 
     async fn write_by_fd(&self, fd: c_long, buf: *const u8, count: usize) -> Result<c_long> {
         let file = self.fd_table.get(fd).ok_or(Error::ForwardToKernel)?;
-        let (path, offset, writable) =
-            file.access_ref(|file| (file.path().to_owned(), file.offset(), file.is_writable()));
+        let (path, offset, writable, identity) = file.access_ref(|file| {
+            (
+                file.path().to_owned(),
+                file.offset(),
+                file.is_writable(),
+                file.identity(),
+            )
+        });
         if !writable {
             return Err(Error::Errno(libc::EBADF));
         }
@@ -2409,7 +2599,20 @@ impl BadfsClient {
             let buf = buf as *mut u8;
             std::slice::from_raw_parts_mut(buf, count)
         };
-        let len = self.write_at(&path, offset, buf).await?;
+        let lifecycle_fd_identity = self.posix_data_path == PosixDataPath::Lifecycle
+            && self.lifecycle_fd_identity_enabled();
+        let result = if lifecycle_fd_identity {
+            let identity = identity.ok_or(Error::NotFound)?;
+            let mut visible_size = self.lifecycle_visible_size_for_open(identity).await?;
+            self.write_at_lifecycle_file(identity.file_id, &mut visible_size, offset, buf, true)
+                .await
+        } else {
+            self.write_at(&path, offset, buf).await
+        };
+        if lifecycle_fd_identity {
+            self.posix_counters.record_write(&result);
+        }
+        let len = result?;
         file.access_mut(|file| {
             file.add_offset(len as isize);
             file.record_write_end(offset + len as usize);
@@ -2428,12 +2631,32 @@ impl BadfsClient {
             return Err(Error::Invalid);
         }
         let file = self.fd_table.get(fd).ok_or(Error::ForwardToKernel)?;
-        let (path, writable) = file.access_ref(|file| (file.path().to_owned(), file.is_writable()));
+        let (path, writable, identity) =
+            file.access_ref(|file| (file.path().to_owned(), file.is_writable(), file.identity()));
         if !writable {
             return Err(Error::Errno(libc::EBADF));
         }
         let buf = unsafe { std::slice::from_raw_parts_mut(buf as *mut u8, count) };
-        let len = self.write_at(&path, offset as usize, buf).await?;
+        let lifecycle_fd_identity = self.posix_data_path == PosixDataPath::Lifecycle
+            && self.lifecycle_fd_identity_enabled();
+        let result = if lifecycle_fd_identity {
+            let identity = identity.ok_or(Error::NotFound)?;
+            let mut visible_size = self.lifecycle_visible_size_for_open(identity).await?;
+            self.write_at_lifecycle_file(
+                identity.file_id,
+                &mut visible_size,
+                offset as usize,
+                buf,
+                true,
+            )
+            .await
+        } else {
+            self.write_at(&path, offset as usize, buf).await
+        };
+        if lifecycle_fd_identity {
+            self.posix_counters.record_write(&result);
+        }
+        let len = result?;
         file.access_mut(|file| file.record_write_end(offset as usize + len as usize));
         Ok(len)
     }
@@ -2503,27 +2726,72 @@ impl BadfsClient {
         Ok(metadata)
     }
 
-    async fn update_lifecycle_visible_size(&self, path: &str, new_size: usize) -> Result<()> {
+    async fn update_lifecycle_visible_size_by_file_id(
+        &self,
+        file_id: u64,
+        new_size: usize,
+    ) -> Result<()> {
         let mut last_error = Error::Io;
         for _ in 0..LIFECYCLE_WRITE_RETRY_LIMIT {
             match self.clients[0]
-                .update_file_metadata_size(self.context(), self.cred(), path.to_owned(), new_size)
+                .update_file_metadata_size_by_inode(self.context(), self.cred(), file_id, new_size)
                 .await
             {
                 Ok(Ok(())) => return Ok(()),
+                Ok(Err(Error::NotFound)) => {
+                    // An open-but-unlinked descriptor has no namespace metadata
+                    // left to update. The lifecycle file remains readable by
+                    // this open handle until the final close unlinks it.
+                    match self.clients[0]
+                        .lifecycle_file_info(self.context(), file_id)
+                        .await
+                        .map_err(|_| Error::Io)?
+                    {
+                        Ok(info) if info.exists => return Ok(()),
+                        Ok(_) | Err(Error::NotFound) => return Err(Error::NotFound),
+                        Err(error) => return Err(error),
+                    }
+                }
                 Ok(Err(error)) => last_error = error,
                 Err(_) => last_error = Error::Io,
             }
             match self.clients[0]
-                .read_metadata(self.context(), path.to_owned())
+                .read_metadata_by_inode(self.context(), file_id)
                 .await
             {
                 Ok(Some(metadata)) if metadata.size >= new_size => return Ok(()),
-                Ok(None) => return Err(Error::NotFound),
+                Ok(None) => match self.clients[0]
+                    .lifecycle_file_info(self.context(), file_id)
+                    .await
+                    .map_err(|_| Error::Io)?
+                {
+                    Ok(info) if info.exists => return Ok(()),
+                    Ok(_) | Err(Error::NotFound) => return Err(Error::NotFound),
+                    Err(error) => return Err(error),
+                },
                 _ => tokio::task::yield_now().await,
             }
         }
         Err(last_error)
+    }
+
+    async fn lifecycle_visible_size_for_open(&self, identity: OpenFileIdentity) -> Result<usize> {
+        match self.clients[0]
+            .read_metadata_by_inode(self.context(), identity.file_id)
+            .await
+        {
+            Ok(Some(metadata)) => Ok(metadata.size),
+            Ok(None) => match self.clients[0]
+                .lifecycle_file_info(self.context(), identity.file_id)
+                .await
+                .map_err(|_| Error::Io)?
+            {
+                Ok(info) if info.exists => Ok(identity.visible_size),
+                Ok(_) | Err(Error::NotFound) => Err(Error::NotFound),
+                Err(error) => Err(error),
+            },
+            Err(_) => Err(Error::Io),
+        }
     }
 
     fn canonical_lifecycle_range(offset: usize) -> Result<(LogicalRange, usize)> {
@@ -2539,22 +2807,36 @@ impl BadfsClient {
             return Ok(0);
         }
         let metadata = self.lifecycle_metadata(path).await?;
-        if offset >= metadata.size {
+        self.read_at_lifecycle_file(metadata.ino, metadata.size, offset, buf)
+            .await
+    }
+
+    async fn read_at_lifecycle_file(
+        &self,
+        file_id: u64,
+        visible_size: usize,
+        offset: usize,
+        buf: &mut [u8],
+    ) -> Result<c_long> {
+        if buf.is_empty() {
             return Ok(0);
         }
-        let read_length = buf.len().min(metadata.size - offset);
+        if offset >= visible_size {
+            return Ok(0);
+        }
+        let read_length = buf.len().min(visible_size - offset);
         let mut copied = 0usize;
         while copied < read_length {
             let position = offset.checked_add(copied).ok_or(Error::Invalid)?;
             let (range, range_offset) = Self::canonical_lifecycle_range(position)?;
             let copy_length = (read_length - copied).min(BLOCK_SIZE - range_offset);
             match self.clients[0]
-                .lifecycle_read(self.context(), metadata.ino, range)
+                .lifecycle_read(self.context(), file_id, range)
                 .await
                 .map_err(|_| Error::Io)?
             {
                 Ok(read) => {
-                    if read.file_id != metadata.ino
+                    if read.file_id != file_id
                         || read.range != range
                         || read.data.len() != BLOCK_SIZE
                         || fabric_checksum(&read.data) != read.checksum
@@ -2589,6 +2871,22 @@ impl BadfsClient {
         offset.checked_add(buf.len()).ok_or(Error::Invalid)?;
         let metadata = self.lifecycle_metadata(path).await?;
         let mut visible_size = metadata.size;
+        self.write_at_lifecycle_file(metadata.ino, &mut visible_size, offset, buf, true)
+            .await
+    }
+
+    async fn write_at_lifecycle_file(
+        &self,
+        file_id: u64,
+        visible_size: &mut usize,
+        offset: usize,
+        buf: &[u8],
+        update_namespace_size: bool,
+    ) -> Result<c_long> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        offset.checked_add(buf.len()).ok_or(Error::Invalid)?;
         let mut written = 0usize;
         while written < buf.len() {
             let position = offset.checked_add(written).ok_or(Error::Invalid)?;
@@ -2598,15 +2896,13 @@ impl BadfsClient {
             let dirty_offset = u32::try_from(range_offset).map_err(|_| Error::Invalid)?;
             let piece_result: Result<()> = async {
                 for _ in 0..LIFECYCLE_WRITE_RETRY_LIMIT {
-                    let generation = self
-                        .lifecycle_range_generation(0, metadata.ino, range)
-                        .await?;
+                    let generation = self.lifecycle_range_generation(0, file_id, range).await?;
                     let operation_id = self.next_lifecycle_operation_id().await?;
                     let result = self
                         .lifecycle_write_direct(
                             0,
                             operation_id,
-                            metadata.ino,
+                            file_id,
                             range,
                             LifecycleWritePrecondition::RangeGeneration(generation),
                             dirty_offset,
@@ -2637,9 +2933,12 @@ impl BadfsClient {
                 };
             }
             let piece_end = position.checked_add(piece_length).ok_or(Error::Invalid)?;
-            if piece_end > visible_size {
-                self.update_lifecycle_visible_size(path, piece_end).await?;
-                visible_size = piece_end;
+            if piece_end > *visible_size {
+                if update_namespace_size {
+                    self.update_lifecycle_visible_size_by_file_id(file_id, piece_end)
+                        .await?;
+                }
+                *visible_size = piece_end;
             }
             written += piece_length;
         }
@@ -2714,7 +3013,7 @@ impl BadfsClient {
                     piece.length,
                 )
                 .await
-                .map_err(|_| Error::Io)?;
+                .map_err(|_| Error::Io)??;
             let read_length = available.min(piece.length);
             let Some(handle) = handles.into_iter().next() else {
                 break;
@@ -3513,6 +3812,8 @@ mod test {
             lifecycle_failpoints: false,
             lifecycle_trace_path: None,
             lifecycle_run_id: "test".to_owned(),
+            persistent_cxl_g3_required: false,
+            persistent_cxl_g3_contract: None,
             root_uid: 0,
             root_gid: 0,
             root_mode: 0o755,
@@ -3592,7 +3893,6 @@ mod test {
         std::fs::create_dir_all(&data_dir).unwrap();
         let pool = data_dir.join("lifecycle-v2.pool");
         let trace = data_dir.join("lifecycle-direct-trace.jsonl");
-        let region = FabricRegionId::from_u128(0xcafe);
         let config = ServerConfig {
             backend_kind: BackendKind::Memory,
             data_dir: Some(data_dir.clone()),
@@ -3600,7 +3900,7 @@ mod test {
             cxl_pool_size: 0,
             cxl_window_size_blocks: 1,
             cxl_max_windows: 8,
-            fabric_region_id: Some(region),
+            fabric_region_id: None,
             fabric_region_size: 0,
             fabric_device: None,
             fabric_slot_size: 4096,
@@ -3616,6 +3916,8 @@ mod test {
             lifecycle_failpoints: false,
             lifecycle_trace_path: Some(trace.clone()),
             lifecycle_run_id: "client-direct-contract".to_owned(),
+            persistent_cxl_g3_required: false,
+            persistent_cxl_g3_contract: None,
             root_uid: 0,
             root_gid: 0,
             root_mode: 0o755,
@@ -3623,6 +3925,7 @@ mod test {
             wal_enabled: true,
         };
         let server = BadfsServer::new(&config).for_connection_for_test();
+        let region = FabricRegionId::derive_from_local_path(&pool).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server_task = tokio::spawn(async move {
@@ -3722,6 +4025,8 @@ mod test {
             lifecycle_failpoints: false,
             lifecycle_trace_path: Some(trace.clone()),
             lifecycle_run_id: "posix-lifecycle-clients".to_owned(),
+            persistent_cxl_g3_required: false,
+            persistent_cxl_g3_contract: None,
             root_uid: 0,
             root_gid: 0,
             root_mode: 0o755,
@@ -4110,7 +4415,7 @@ mod test {
         assert_eq!(posix_stats.sync_ops, 1);
         assert_eq!(posix_stats.close_ops, 0);
 
-        let (legacy_available, legacy_handles) = client.clients[0]
+        let legacy_read = client.clients[0]
             .read_file_block(
                 client.context(),
                 "/posix-lifecycle".to_owned(),
@@ -4119,8 +4424,7 @@ mod test {
             )
             .await
             .unwrap();
-        assert_eq!(legacy_available, 0);
-        assert!(legacy_handles.is_empty());
+        assert!(matches!(legacy_read, Err(Error::Invalid)));
         let server_stats = client.fabric_server_stats().await.unwrap();
         assert_eq!(server_stats.len(), 1);
         assert_eq!(server_stats[0].blob_write_ops, 3);
@@ -4160,6 +4464,130 @@ mod test {
 
         assert_eq!(client.close(fd).await.unwrap(), 0);
         drop(client);
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn open_lifecycle_fd_uses_inode_after_cross_client_rename_and_unlink() {
+        let (mut first, mut second, server_task, data_dir, _trace) =
+            posix_lifecycle_clients().await;
+        first.track_open_set = true;
+        second.track_open_set = true;
+
+        let rename_fd = first
+            .open_at("/open-rename", libc::O_CREAT | libc::O_RDWR, 0o644)
+            .await
+            .unwrap();
+        let rename_initial = b"rename-open-before-v1";
+        let rename_after = b"rename-open-after!-v1";
+        assert_eq!(
+            first
+                .pwrite_by_fd(rename_fd, rename_initial.as_ptr(), rename_initial.len(), 0)
+                .await
+                .unwrap(),
+            rename_initial.len() as c_long
+        );
+        assert_eq!(first.fsync(rename_fd).await.unwrap(), 0);
+        assert_eq!(
+            second
+                .rename("/open-rename", "/open-renamed", 0)
+                .await
+                .unwrap(),
+            0
+        );
+
+        let mut rename_read = vec![0xff; rename_initial.len()];
+        assert_eq!(
+            first
+                .pread_by_fd(rename_fd, rename_read.as_mut_ptr(), rename_read.len(), 0)
+                .await
+                .unwrap(),
+            rename_read.len() as c_long
+        );
+        assert_eq!(&rename_read, rename_initial);
+        assert_eq!(
+            first
+                .pwrite_by_fd(rename_fd, rename_after.as_ptr(), rename_after.len(), 0)
+                .await
+                .unwrap(),
+            rename_after.len() as c_long
+        );
+        assert_eq!(first.fsync(rename_fd).await.unwrap(), 0);
+        assert_eq!(first.close(rename_fd).await.unwrap(), 0);
+
+        let verify_fd = second
+            .open_at("/open-renamed", libc::O_RDONLY, 0o644)
+            .await
+            .unwrap();
+        let mut verify_read = vec![0xff; rename_after.len()];
+        assert_eq!(
+            second
+                .pread_by_fd(verify_fd, verify_read.as_mut_ptr(), verify_read.len(), 0)
+                .await
+                .unwrap(),
+            verify_read.len() as c_long
+        );
+        assert_eq!(&verify_read, rename_after);
+        assert_eq!(second.close(verify_fd).await.unwrap(), 0);
+
+        let unlink_fd = first
+            .open_at("/open-unlink", libc::O_CREAT | libc::O_RDWR, 0o644)
+            .await
+            .unwrap();
+        let unlink_file_id = first.clients[0]
+            .read_metadata(first.context(), "/open-unlink".to_owned())
+            .await
+            .unwrap()
+            .unwrap()
+            .ino;
+        let unlink_initial = b"unlink-open-before-v1";
+        let unlink_after = b"unlink-open-after!-v1";
+        assert_eq!(
+            first
+                .pwrite_by_fd(unlink_fd, unlink_initial.as_ptr(), unlink_initial.len(), 0)
+                .await
+                .unwrap(),
+            unlink_initial.len() as c_long
+        );
+        assert_eq!(first.fsync(unlink_fd).await.unwrap(), 0);
+        assert_eq!(second.unlink_at("/open-unlink").await.unwrap(), 0);
+
+        let mut unlink_read = vec![0xff; unlink_initial.len()];
+        assert_eq!(
+            first
+                .pread_by_fd(unlink_fd, unlink_read.as_mut_ptr(), unlink_read.len(), 0)
+                .await
+                .unwrap(),
+            unlink_read.len() as c_long
+        );
+        assert_eq!(&unlink_read, unlink_initial);
+        assert_eq!(
+            first
+                .pwrite_by_fd(unlink_fd, unlink_after.as_ptr(), unlink_after.len(), 0)
+                .await
+                .unwrap(),
+            unlink_after.len() as c_long
+        );
+        assert_eq!(first.fsync(unlink_fd).await.unwrap(), 0);
+        assert_eq!(first.close(unlink_fd).await.unwrap(), 0);
+        assert!(matches!(
+            second.open_at("/open-unlink", libc::O_RDONLY, 0o644).await,
+            Err(Error::NotFound)
+        ));
+        let file_info = second.clients[0]
+            .lifecycle_file_info(second.context(), unlink_file_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!file_info.exists);
+
+        drop(first);
+        drop(second);
         tokio::time::timeout(Duration::from_secs(2), server_task)
             .await
             .unwrap()

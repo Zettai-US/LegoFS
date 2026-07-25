@@ -21,7 +21,7 @@ const LIFECYCLE_MAGIC: [u8; 8] = *b"BDFSLFC1";
 const LIFECYCLE_VERSION_V1: u16 = 1;
 const LIFECYCLE_VERSION: u16 = 2;
 const MAX_OPERATION_ID_GRANT: u32 = 65_536;
-const LIFECYCLE_RECOVERY_OWNER: u64 = u64::MAX;
+pub const LIFECYCLE_RECOVERY_OWNER: u64 = u64::MAX;
 const PROCESS_EXIT_CODE: i32 = 73;
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq, Ord, PartialOrd)]
@@ -341,6 +341,8 @@ struct ExtentRecord {
     published: bool,
     live_lease: bool,
     fenced: bool,
+    #[serde(default)]
+    direct_mapped: bool,
     checksum: u64,
 }
 
@@ -362,6 +364,7 @@ impl ExtentRecord {
             published: false,
             live_lease: false,
             fenced: true,
+            direct_mapped: false,
             checksum: 0,
         }
     }
@@ -914,6 +917,55 @@ impl LifecycleStore {
         })
     }
 
+    pub fn published_prefix_covers(&self, file_id: u64, size: u64) -> Result<bool, Error> {
+        if size == 0 {
+            return Ok(true);
+        }
+        let state = self.lock_state()?;
+        if !state
+            .files
+            .get(&file_id)
+            .map(|file| file.exists)
+            .unwrap_or(false)
+        {
+            return Ok(false);
+        }
+        let mut covered_until = 0u64;
+        while covered_until < size {
+            let mut advanced = false;
+            for ((candidate, range), layout) in &state.layouts {
+                if *candidate != file_id {
+                    continue;
+                }
+                let range_end = range
+                    .start
+                    .checked_add(u64::from(range.length))
+                    .ok_or(Error::Invalid)?;
+                if range.start > covered_until || range_end <= covered_until {
+                    continue;
+                }
+                let Some(extent) = state.extents.get(&layout.extent_id) else {
+                    return Ok(false);
+                };
+                if extent.state != ExtentLifecycleState::Published
+                    || !extent.committed
+                    || !extent.persisted
+                    || !extent.published
+                    || extent.generation != layout.generation
+                {
+                    return Ok(false);
+                }
+                covered_until = covered_until.max(range_end).min(size);
+                advanced = true;
+                break;
+            }
+            if !advanced {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     pub fn audit(&self) -> Result<LifecycleAudit, Error> {
         let state = self.lock_state()?;
         Ok(LifecycleAudit {
@@ -991,6 +1043,7 @@ impl LifecycleStore {
                         || extent.persisted
                         || extent.published
                         || !extent.fenced
+                        || extent.direct_mapped
                     {
                         return Err(Error::Io);
                     }
@@ -1580,6 +1633,7 @@ impl LifecycleStore {
             published: false,
             live_lease: true,
             fenced: false,
+            direct_mapped: false,
             checksum: 0,
         };
         state.reusable.remove(&extent_id);
@@ -1728,7 +1782,7 @@ impl LifecycleStore {
         lease: LifecycleLease,
         region_id: FabricRegionId,
     ) -> Result<LifecycleDirectGrant, Error> {
-        let state = self.lock_state()?;
+        let mut state = self.lock_state()?;
         let operation = state
             .operations
             .get(&lease.op_id)
@@ -1762,12 +1816,16 @@ impl LifecycleStore {
         {
             return Err(Error::Io);
         }
+        let mut granted = extent.clone();
+        granted.direct_mapped = true;
+        state.extents.insert(lease.extent_id, granted.clone());
+        self.persist_locked(&state)?;
         self.remember_direct_grant(lease)?;
         drop(state);
         self.emit_transition(
             "grant_direct",
             &extent,
-            &extent,
+            &granted,
             lease.extent_id,
             "",
             LifecycleOperationStatus::Pending,
@@ -3147,6 +3205,9 @@ impl LifecycleStore {
         new.owner = 0;
         new.published = false;
         new.fenced = true;
+        if new.direct_mapped {
+            return Err(Error::NotSupported);
+        }
         state.extents.insert(extent_id, new.clone());
         self.persist_locked(&state)?;
         drop(state);
@@ -3451,6 +3512,67 @@ mod tests {
         assert_eq!(rejected.error, "checksum_mismatch_at_publish");
         assert_eq!(store.read(1, range).unwrap().data, b"old!");
         assert_eq!(store.audit().unwrap().quarantined_extents, 3);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn direct_mapped_retired_extent_requires_hardware_revoke_before_reuse() {
+        let fixture = Fixture::new("direct-revoke-gate");
+        let (store, pool) = fixture.open_direct("direct-revoke-gate");
+        let region = FabricRegionId::from_u128(0x7777);
+        let range = LogicalRange::new(0, 4).unwrap();
+        store.ensure_file(1, "/file").unwrap();
+
+        let first = store.reserve(request(&store, 1, 11, range)).unwrap();
+        let first_lease = first.lease().unwrap();
+        store.prepare(first_lease, None).unwrap();
+        let first_grant = store.direct_grant(first_lease, region).unwrap();
+        let stale_mapping = FabricRegionMapping::open(
+            &pool,
+            first_grant.mapping_offset,
+            first_grant.mapping_length,
+            FabricMapAccess::ReadWrite,
+        )
+        .unwrap();
+        stale_mapping
+            .write(first_grant.mapping_offset, b"old!")
+            .unwrap();
+        let full = stale_mapping
+            .read(first_grant.mapping_offset, first_grant.data_length as usize)
+            .unwrap();
+        let first_checksum = fabric_checksum(&full);
+        // Deliberately keep `stale_mapping` alive across seal, publish, retire,
+        // and attempted reuse. The server cannot revoke this mapping in
+        // software, so direct-mapped physical ranges must not enter reusable.
+        store
+            .store_direct(first_lease, 0, 4, first_checksum, None)
+            .unwrap();
+        store.persist(first_lease, None).unwrap();
+        store.commit(first_lease, first_checksum, None).unwrap();
+        store.publish(first_lease, None).unwrap();
+        assert_eq!(store.read(1, range).unwrap().data, b"old!");
+
+        let replacement = publish_value(&store, 2, 22, range, b"new!");
+        assert_ne!(replacement.extent_id, first_lease.extent_id);
+        assert_eq!(store.read(1, range).unwrap().data, b"new!");
+        assert!(store
+            .retired_or_quarantined_extents()
+            .unwrap()
+            .contains(&first_lease.extent_id));
+        assert!(matches!(
+            store.fence(first_lease.extent_id, None),
+            Err(Error::NotSupported)
+        ));
+        assert!(matches!(
+            store.reclaim(first_lease.extent_id),
+            Err(Error::Invalid)
+        ));
+        assert_eq!(store.audit().unwrap().reusable_extents, 0);
+
+        stale_mapping
+            .write(first_grant.mapping_offset, b"evil")
+            .unwrap();
+        assert_eq!(store.read(1, range).unwrap().data, b"new!");
     }
 
     #[test]

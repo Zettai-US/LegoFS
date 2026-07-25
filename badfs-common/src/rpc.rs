@@ -80,9 +80,15 @@ pub trait BadfsService {
     /* ----- metadata ----- */
     async fn create_metadata(cred: Cred, path: String, metadata: Metadata) -> RPCResult<()>;
     async fn read_metadata(path: String) -> Option<Metadata>;
+    async fn read_metadata_by_inode(file_id: u64) -> Option<Metadata>;
     async fn update_file_metadata_size(
         cred: Cred,
         path: String,
+        new_file_size: usize,
+    ) -> RPCResult<()>;
+    async fn update_file_metadata_size_by_inode(
+        cred: Cred,
+        file_id: u64,
         new_file_size: usize,
     ) -> RPCResult<()>;
     async fn remove_metadata(cred: Cred, path: String) -> RPCResult<()>;
@@ -144,7 +150,7 @@ pub trait BadfsService {
         path: String,
         offset: usize,
         length: usize,
-    ) -> (usize, Vec<FabricBlockHandle>);
+    ) -> RPCResult<(usize, Vec<FabricBlockHandle>)>;
     async fn write_file_block(
         cred: Cred,
         path: String,

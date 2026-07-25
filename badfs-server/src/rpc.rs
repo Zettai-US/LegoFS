@@ -1,24 +1,25 @@
 use badfs_common::backend::{
-    BlockBackend, CxlDaxBackend, CxlPgasBackend, InMemoryBackend, MmapFileBackend,
+    atomic_write, BlockBackend, CxlDaxBackend, CxlPgasBackend, InMemoryBackend, MmapFileBackend,
 };
 use badfs_common::cred::Cred;
 use badfs_common::error::Error;
 use badfs_common::fabric::{
-    fabric_batch_limit, negotiate_fabric, CxlBufferRef, FabricCapabilities, FabricDataPath,
-    FabricEndpoint, FabricIoDirection, FabricKind, FabricLeaseError, FabricPartitionRange,
-    FabricPathCounters, FabricPathStats, FabricRegionId, FabricServerOffer, FabricSession,
-    FABRIC_PROTOCOL_VERSION, FABRIC_STAGING_ALIGNMENT,
+    fabric_batch_limit, fabric_checksum, negotiate_fabric, CxlBufferRef, FabricCapabilities,
+    FabricDataPath, FabricEndpoint, FabricIoDirection, FabricKind, FabricLeaseError,
+    FabricPartitionRange, FabricPathCounters, FabricPathStats, FabricRegionId, FabricServerOffer,
+    FabricSession, FABRIC_PROTOCOL_VERSION, FABRIC_STAGING_ALIGNMENT,
 };
 use badfs_common::fabric_mapping::{FabricStagingServer, FabricTransferError};
 use badfs_common::lifecycle::{
     LifecycleAudit, LifecycleDirectGrant, LifecycleFailpointSpec, LifecycleFileInfo,
     LifecycleLease, LifecycleNamespaceEntry, LifecycleOperationIdGrant, LifecycleOperationResult,
-    LifecycleReadResult, LifecycleReserveRequest, LifecycleStore, LogicalRange,
+    LifecycleOperationStatus, LifecycleReadResult, LifecycleReserveRequest, LifecycleStore,
+    LifecycleWritePrecondition, LogicalRange, LIFECYCLE_RECOVERY_OWNER,
 };
 use badfs_common::locks::{LockError, LockKind, LockManager, LockScope};
 use badfs_common::metadata::metadata_storage::{DashMapMetadataStorage, MetadataStorage};
 use badfs_common::metadata::metadata_wrapper::RWLockMetadataWrapper;
-use badfs_common::openset::OpenSet;
+use badfs_common::openset::{OpenRelease, OpenSet};
 use badfs_common::persistence::{
     read_snapshot, read_wal, MetaOp, PersistenceFaults, WalRecord, WalWriter,
 };
@@ -29,13 +30,15 @@ use badfs_common::metadata::metadata::Metadata;
 use badfs_common::rpc::*;
 
 use std::convert::TryFrom;
-use std::path::PathBuf;
+use std::os::unix::fs::FileTypeExt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::SystemTime;
 use tarpc::context::Context;
 
 use log::{info, trace, warn};
+use serde::{Deserialize, Serialize};
 
 static SESSION_ID: AtomicU64 = AtomicU64::new(1);
 static SERVER_EPOCH_NONCE: AtomicU64 = AtomicU64::new(1);
@@ -63,6 +66,8 @@ pub struct ServerConfig {
     pub lifecycle_failpoints: bool,
     pub lifecycle_trace_path: Option<PathBuf>,
     pub lifecycle_run_id: String,
+    pub persistent_cxl_g3_required: bool,
+    pub persistent_cxl_g3_contract: Option<PathBuf>,
     pub root_uid: u32,
     pub root_gid: u32,
     pub root_mode: u32,
@@ -119,7 +124,9 @@ impl ServerConfig {
         let batched_io = staged_io && env_bool("BADFS_FABRIC_BATCHED_IO", false);
         let trusted_direct_final = env_bool("BADFS_TRUSTED_DIRECT_FINAL", false);
         let lifecycle_direct_final = env_bool("BADFS_LIFECYCLE_DIRECT_FINAL", false);
-        let lifecycle_blob = env_bool("BADFS_LIFECYCLE_BLOB", false) || lifecycle_direct_final;
+        let lifecycle_blob = env_bool("BADFS_LIFECYCLE_BLOB", false)
+            || lifecycle_direct_final
+            || env_bool("BADFS_LIFECYCLE_DEFAULT_CUTOVER", false);
         let lifecycle_device = std::env::var("BADFS_LIFECYCLE_DEVICE")
             .ok()
             .map(|path| path.trim().to_owned())
@@ -138,6 +145,10 @@ impl ServerConfig {
             .map(PathBuf::from);
         let lifecycle_run_id = std::env::var("BADFS_LIFECYCLE_RUN_ID")
             .unwrap_or_else(|_| "badfs-lifecycle".to_owned());
+        let persistent_cxl_g3_required = env_bool("BADFS_REQUIRE_PERSISTENT_CXL_G3", false);
+        let persistent_cxl_g3_contract = std::env::var("BADFS_PERSISTENT_CXL_G3_CONTRACT")
+            .ok()
+            .map(PathBuf::from);
         let root_uid = env_u32("BADFS_ROOT_UID", 0);
         let root_gid = env_u32("BADFS_ROOT_GID", 0);
         let root_mode = env_mode("BADFS_ROOT_MODE", 0o755);
@@ -168,6 +179,8 @@ impl ServerConfig {
             lifecycle_failpoints,
             lifecycle_trace_path,
             lifecycle_run_id,
+            persistent_cxl_g3_required,
+            persistent_cxl_g3_contract,
             root_uid,
             root_gid,
             root_mode,
@@ -238,6 +251,186 @@ fn parse_size(s: &str) -> u64 {
         "T" => n * 1024u64.pow(4),
         _ => n,
     }
+}
+
+fn derived_region_id_for_path(
+    path: &std::path::Path,
+    expected: Option<FabricRegionId>,
+    label: &str,
+) -> Option<FabricRegionId> {
+    match FabricRegionId::derive_from_local_path(path) {
+        Ok(derived) => {
+            if let Some(expected) = expected {
+                if expected != derived {
+                    warn!(
+                        "badfs: {} disabled because BADFS_FABRIC_REGION_ID {} does not match locally derived region {} for {}",
+                        label,
+                        expected,
+                        derived,
+                        path.display()
+                    );
+                    return None;
+                }
+            }
+            Some(derived)
+        }
+        Err(error) => {
+            warn!(
+                "badfs: {} disabled because region identity could not be derived from {}: {}",
+                label,
+                path.display(),
+                error
+            );
+            None
+        }
+    }
+}
+
+fn persistent_cxl_g3_candidate_paths(cfg: &ServerConfig) -> Vec<String> {
+    let mut paths = Vec::new();
+    if cfg.lifecycle_direct_final {
+        if let Some(path) = &cfg.lifecycle_device {
+            paths.push(path.clone());
+        }
+    }
+    if matches!(cfg.backend_kind, BackendKind::Cxl) || cfg.trusted_direct_final {
+        if let Some(path) = &cfg.cxl_device {
+            paths.push(path.clone());
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+fn json_string<'a>(value: &'a serde_json::Value, field: &str) -> Result<&'a str, String> {
+    value
+        .get(field)
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("persistent CXL G3 contract missing non-empty {field}"))
+}
+
+fn reject_ambiguous_persistence_text(field: &str, value: &str) -> Result<(), String> {
+    let lowered = value.to_ascii_lowercase();
+    for rejected in [
+        "volatile",
+        "simulator",
+        "file-backed",
+        "file backed",
+        "mmap",
+        "tmpfs",
+    ] {
+        if lowered.contains(rejected) {
+            return Err(format!(
+                "persistent CXL G3 contract {field} is not a hardware persistence domain: {value}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_persistent_cxl_g3_contract(cfg: &ServerConfig) -> Result<(), String> {
+    if !cfg.persistent_cxl_g3_required {
+        return Ok(());
+    }
+    if matches!(cfg.backend_kind, BackendKind::CxlPgas) {
+        return Err(
+            "BADFS_REQUIRE_PERSISTENT_CXL_G3 rejects cxl-pgas/CXLMemSim simulator backends"
+                .to_owned(),
+        );
+    }
+    let candidate_paths = persistent_cxl_g3_candidate_paths(cfg);
+    if candidate_paths.is_empty() {
+        return Err(
+            "BADFS_REQUIRE_PERSISTENT_CXL_G3 requires a selected CXL/DAX final-storage device"
+                .to_owned(),
+        );
+    }
+    let contract_path = cfg.persistent_cxl_g3_contract.as_ref().ok_or_else(|| {
+        "BADFS_REQUIRE_PERSISTENT_CXL_G3 requires BADFS_PERSISTENT_CXL_G3_CONTRACT".to_owned()
+    })?;
+    let bytes = std::fs::read(contract_path).map_err(|error| {
+        format!(
+            "failed to read BADFS_PERSISTENT_CXL_G3_CONTRACT {}: {error}",
+            contract_path.display()
+        )
+    })?;
+    let contract: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
+        format!(
+            "invalid BADFS_PERSISTENT_CXL_G3_CONTRACT JSON {}: {error}",
+            contract_path.display()
+        )
+    })?;
+    if contract
+        .get("schema_version")
+        .and_then(|value| value.as_u64())
+        != Some(1)
+    {
+        return Err("persistent CXL G3 contract requires schema_version=1".to_owned());
+    }
+    if json_string(&contract, "claim_id")? != "LEGOFS-PERSISTENT-CXL-G3" {
+        return Err("persistent CXL G3 contract has wrong claim_id".to_owned());
+    }
+    if json_string(&contract, "guarantee_domain")? != "G3" {
+        return Err("persistent CXL G3 contract must declare guarantee_domain=G3".to_owned());
+    }
+    let device_path = json_string(&contract, "device_path")?;
+    if !candidate_paths
+        .iter()
+        .any(|candidate| paths_refer_to_same_object(candidate, device_path))
+    {
+        return Err(format!(
+            "persistent CXL G3 contract device_path {device_path} does not match selected backend devices {:?}",
+            candidate_paths
+        ));
+    }
+    let metadata = std::fs::metadata(device_path).map_err(|error| {
+        format!("persistent CXL G3 contract device_path {device_path} is not readable: {error}")
+    })?;
+    let file_type = metadata.file_type();
+    if !(file_type.is_char_device() || file_type.is_block_device()) {
+        return Err(format!(
+            "persistent CXL G3 contract device_path {device_path} is not a DAX/PMEM character or block device"
+        ));
+    }
+    let device_path_obj = Path::new(device_path);
+    let path_text = device_path_obj.to_string_lossy();
+    if !(path_text.starts_with("/dev/dax") || path_text.starts_with("/dev/pmem")) {
+        return Err(format!(
+            "persistent CXL G3 contract device_path {device_path} is not an accepted /dev/dax* or /dev/pmem* device"
+        ));
+    }
+    for field in [
+        "device_kind",
+        "persistence_domain",
+        "flush_fence_path",
+        "failure_procedure",
+    ] {
+        let text = json_string(&contract, field)?;
+        reject_ambiguous_persistence_text(field, text)?;
+    }
+    if contract
+        .get("data_before_metadata_ordering")
+        .and_then(|value| value.as_bool())
+        != Some(true)
+    {
+        return Err(
+            "persistent CXL G3 contract must set data_before_metadata_ordering=true".to_owned(),
+        );
+    }
+    if contract
+        .get("owner_approved_failure_domain_test")
+        .and_then(|value| value.as_bool())
+        != Some(true)
+    {
+        return Err(
+            "persistent CXL G3 contract must record owner_approved_failure_domain_test=true"
+                .to_owned(),
+        );
+    }
+    Ok(())
 }
 
 fn staging_partition_ranges(
@@ -322,10 +515,169 @@ fn next_server_epoch() -> u64 {
     epoch.max(1)
 }
 
+const DATA_DOMAIN_MARKER_FILE: &str = "data-domain.json";
+const DATA_DOMAIN_MARKER_VERSION: u16 = 1;
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum DataDomainOwner {
+    Legacy,
+    Migrating,
+    Lifecycle,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct DataDomainMarker {
+    version: u16,
+    owner: DataDomainOwner,
+    metadata_lsn: u64,
+}
+
+impl DataDomainMarker {
+    fn new(owner: DataDomainOwner, metadata_lsn: u64) -> Self {
+        Self {
+            version: DATA_DOMAIN_MARKER_VERSION,
+            owner,
+            metadata_lsn,
+        }
+    }
+}
+
+fn data_domain_marker_path(data_dir: &std::path::Path) -> PathBuf {
+    data_dir.join(DATA_DOMAIN_MARKER_FILE)
+}
+
+fn read_data_domain_marker(data_dir: &std::path::Path) -> Result<Option<DataDomainMarker>, Error> {
+    let path = data_domain_marker_path(data_dir);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(&path).map_err(|_| Error::Io)?;
+    let marker: DataDomainMarker = serde_json::from_slice(&bytes).map_err(|_| Error::Io)?;
+    if marker.version != DATA_DOMAIN_MARKER_VERSION {
+        return Err(Error::Invalid);
+    }
+    Ok(Some(marker))
+}
+
+fn write_data_domain_marker(
+    data_dir: &std::path::Path,
+    owner: DataDomainOwner,
+    metadata_lsn: u64,
+) -> Result<(), Error> {
+    let marker = DataDomainMarker::new(owner, metadata_lsn);
+    let bytes = serde_json::to_vec_pretty(&marker).map_err(|_| Error::Io)?;
+    atomic_write(data_domain_marker_path(data_dir), &bytes).map_err(|_| Error::Io)
+}
+
+fn prepare_legacy_data_domain(data_dir: &std::path::Path, metadata_lsn: u64) -> DataDomainOwner {
+    match read_data_domain_marker(data_dir).expect("read data-domain marker") {
+        None => {
+            write_data_domain_marker(data_dir, DataDomainOwner::Legacy, metadata_lsn)
+                .expect("write legacy data-domain marker");
+            DataDomainOwner::Legacy
+        }
+        Some(marker) if marker.owner == DataDomainOwner::Legacy => DataDomainOwner::Legacy,
+        Some(_) => panic!("lifecycle-owned data directory requires BADFS_LIFECYCLE_BLOB=1"),
+    }
+}
+
+fn prepare_lifecycle_data_domain(
+    data_dir: &std::path::Path,
+    data_storage: &DashMapDataStorage,
+    lifecycle: &LifecycleStore,
+    entries: &[LifecycleNamespaceEntry],
+    metadata_lsn: u64,
+) -> Result<DataDomainOwner, Error> {
+    let marker = read_data_domain_marker(data_dir)?;
+    let needs_migration = match marker.as_ref().map(|marker| marker.owner) {
+        None => data_storage.has_persistent_windows(),
+        Some(DataDomainOwner::Legacy | DataDomainOwner::Migrating) => true,
+        Some(DataDomainOwner::Lifecycle) => {
+            for entry in entries {
+                if entry.size == 0 || !data_storage.has_persistent_windows_for_path(&entry.name) {
+                    continue;
+                }
+                if !lifecycle.published_prefix_covers(entry.file_id, entry.size)? {
+                    return Err(Error::Invalid);
+                }
+            }
+            false
+        }
+    };
+    if !needs_migration {
+        if marker.is_none() {
+            write_data_domain_marker(data_dir, DataDomainOwner::Lifecycle, metadata_lsn)?;
+        }
+        return Ok(DataDomainOwner::Lifecycle);
+    }
+
+    write_data_domain_marker(data_dir, DataDomainOwner::Migrating, metadata_lsn)?;
+    migrate_legacy_data_to_lifecycle(data_storage, lifecycle, entries)?;
+    write_data_domain_marker(data_dir, DataDomainOwner::Lifecycle, metadata_lsn)?;
+    Ok(DataDomainOwner::Lifecycle)
+}
+
+fn migrate_legacy_data_to_lifecycle(
+    data_storage: &DashMapDataStorage,
+    lifecycle: &LifecycleStore,
+    entries: &[LifecycleNamespaceEntry],
+) -> Result<(), Error> {
+    for entry in entries {
+        lifecycle.ensure_file(entry.file_id, entry.name.clone())?;
+        let mut offset = 0usize;
+        let size = usize::try_from(entry.size).map_err(|_| Error::Invalid)?;
+        while offset < size {
+            let copy_len = (size - offset).min(BLOCK_SIZE);
+            let legacy = data_storage.read_logical_range(&entry.name, offset, copy_len)?;
+            let mut full_range = vec![0u8; BLOCK_SIZE];
+            full_range[..legacy.len()].copy_from_slice(&legacy);
+            let range = LogicalRange::new(offset as u64, BLOCK_SIZE as u32)?;
+            if let Ok(existing) = lifecycle.read(entry.file_id, range) {
+                if existing.data == full_range {
+                    offset = offset.checked_add(copy_len).ok_or(Error::Invalid)?;
+                    continue;
+                }
+            }
+            if full_range.iter().all(|byte| *byte == 0) {
+                offset = offset.checked_add(copy_len).ok_or(Error::Invalid)?;
+                continue;
+            }
+            let generation = lifecycle.range_generation(entry.file_id, range)?;
+            let op_id = lifecycle
+                .grant_operation_ids(LIFECYCLE_RECOVERY_OWNER, 1)?
+                .first;
+            let result = lifecycle.reserve(LifecycleReserveRequest {
+                op_id,
+                owner: LIFECYCLE_RECOVERY_OWNER,
+                file_id: entry.file_id,
+                range,
+                precondition: LifecycleWritePrecondition::RangeGeneration(generation),
+                failpoint: None,
+            })?;
+            let lease = result.lease().ok_or(Error::Io)?;
+            let prepared = lifecycle.prepare(lease, None)?;
+            if prepared.status.is_terminal() {
+                return Err(Error::Io);
+            }
+            lifecycle.store_blob(lease, 0, &full_range, None)?;
+            lifecycle.persist(lease, None)?;
+            lifecycle.commit(lease, fabric_checksum(&full_range), None)?;
+            let published = lifecycle.publish(lease, None)?;
+            if published.status != LifecycleOperationStatus::Success {
+                return Err(Error::Io);
+            }
+            offset = offset.checked_add(copy_len).ok_or(Error::Invalid)?;
+        }
+    }
+    Ok(())
+}
+
 struct BadfsServerInner {
     metadata_storage: DashMapMetadataStorage<RWLockMetadataWrapper>,
     data_storage: DashMapDataStorage,
     lifecycle_store: Option<Arc<LifecycleStore>>,
+    data_domain: DataDomainOwner,
     backend: Arc<dyn BlockBackend>,
     op_counter: AtomicUsize,
     snapshot_after: usize,
@@ -435,6 +787,8 @@ impl BadfsServerInner {
         cfg: &ServerConfig,
         persistence_faults: Option<Arc<PersistenceFaults>>,
     ) -> Self {
+        validate_persistent_cxl_g3_contract(cfg)
+            .expect("persistent CXL G3 contract validation failed");
         let (backend, data_dir): (Arc<dyn BlockBackend>, Option<PathBuf>) = match cfg.backend_kind {
             BackendKind::Memory => (Arc::new(InMemoryBackend::new()), cfg.data_dir.clone()),
             BackendKind::Mmap => {
@@ -489,11 +843,11 @@ impl BadfsServerInner {
             None => DashMapDataStorage::with_backend(backend.clone()),
         };
         let mut lifecycle_direct_region_size = 0;
+        let mut lifecycle_direct_region_id = None;
         let lifecycle_store = if cfg.lifecycle_blob {
             data_dir.as_ref().map(|dir| {
                 let lifecycle_backend: Arc<dyn BlockBackend> = if cfg.lifecycle_direct_final
                     && !cfg.staged_io
-                    && cfg.fabric_region_id.is_some()
                     && cfg.lifecycle_pool_size > 0
                     && cfg.lifecycle_max_extents > 0
                 {
@@ -508,7 +862,14 @@ impl BadfsServerInner {
                         cfg.lifecycle_max_extents,
                     ) {
                         Ok(backend) => {
-                            lifecycle_direct_region_size = backend.device_size();
+                            if let Some(region_id) = derived_region_id_for_path(
+                                std::path::Path::new(&path),
+                                cfg.fabric_region_id,
+                                "lifecycle direct-final",
+                            ) {
+                                lifecycle_direct_region_size = backend.device_size();
+                                lifecycle_direct_region_id = Some(region_id);
+                            }
                             Arc::new(backend)
                         }
                         Err(error) => {
@@ -525,7 +886,7 @@ impl BadfsServerInner {
                 } else {
                     if cfg.lifecycle_direct_final {
                         warn!(
-                            "badfs: lifecycle direct-final disabled; require a stable region ID, non-zero bounded pool geometry, and no simultaneous staging region"
+                            "badfs: lifecycle direct-final disabled; require a locally attestable backing object, non-zero bounded pool geometry, and no simultaneous staging region"
                         );
                     }
                     Arc::new(
@@ -622,29 +983,45 @@ impl BadfsServerInner {
             }
         }
 
-        if let Some(lifecycle) = &lifecycle_store {
-            let entries: Vec<LifecycleNamespaceEntry> = metadata_storage
-                .snapshot()
-                .entries
-                .into_iter()
-                .filter(|entry| !entry.metadata.is_dir() && !entry.metadata.is_symlink())
-                .map(|entry| LifecycleNamespaceEntry {
-                    file_id: entry.metadata.ino,
-                    name: entry.path,
-                    size: entry.metadata.size as u64,
-                })
-                .collect();
+        let entries: Vec<LifecycleNamespaceEntry> = metadata_storage
+            .snapshot()
+            .entries
+            .into_iter()
+            .filter(|entry| !entry.metadata.is_dir() && !entry.metadata.is_symlink())
+            .map(|entry| LifecycleNamespaceEntry {
+                file_id: entry.metadata.ino,
+                name: entry.path,
+                size: entry.metadata.size as u64,
+            })
+            .collect();
+
+        let data_domain = if let Some(lifecycle) = &lifecycle_store {
             lifecycle
                 .reconcile_namespace(&entries, metadata_storage.last_applied_lsn())
                 .expect("reconcile lifecycle namespace with recovered metadata");
-        }
+            match data_dir.as_ref() {
+                Some(dir) => prepare_lifecycle_data_domain(
+                    dir,
+                    &data_storage,
+                    lifecycle,
+                    &entries,
+                    metadata_storage.last_applied_lsn(),
+                )
+                .expect("prepare lifecycle data-domain"),
+                None => DataDomainOwner::Legacy,
+            }
+        } else {
+            match data_dir.as_ref() {
+                Some(dir) => prepare_legacy_data_domain(dir, metadata_storage.last_applied_lsn()),
+                None => DataDomainOwner::Legacy,
+            }
+        };
 
         let server_epoch = next_server_epoch();
         let mut region_size = cfg.fabric_region_size;
         let mut trusted_local_path = None;
         let backend_size = backend.device_size();
         let staging_device = if cfg.staged_io
-            && cfg.fabric_region_id.is_some()
             && region_size > 0
             && cfg.fabric_device.is_some()
             && backend
@@ -661,10 +1038,14 @@ impl BadfsServerInner {
             }
             None
         };
+        let staging_region_id = staging_device.as_ref().and_then(|path| {
+            derived_region_id_for_path(path, cfg.fabric_region_id, "staged fabric")
+        });
         let staging_ranges = staging_device
             .as_ref()
+            .and_then(|_| staging_region_id)
             .and_then(|_| staging_partition_ranges(region_size, cfg.fabric_slot_size));
-        let staging_device = if staging_ranges.is_some() {
+        let staging_device = if staging_ranges.is_some() && staging_region_id.is_some() {
             staging_device
         } else {
             if cfg.staged_io && staging_device.is_some() {
@@ -675,7 +1056,7 @@ impl BadfsServerInner {
 
         if lifecycle_direct_region_size > 0
             && staging_device.is_none()
-            && cfg.fabric_region_id.is_some()
+            && lifecycle_direct_region_id.is_some()
         {
             if region_size == 0 || region_size == lifecycle_direct_region_size {
                 region_size = lifecycle_direct_region_size;
@@ -691,12 +1072,21 @@ impl BadfsServerInner {
         if cfg.trusted_direct_final
             && lifecycle_direct_region_size == 0
             && staging_device.is_none()
-            && cfg.fabric_region_id.is_some()
             && backend_size > 0
         {
             if region_size == 0 || region_size == backend_size {
-                region_size = backend_size;
-                trusted_local_path = backend.device_path().map(str::to_owned);
+                if let Some(path) = backend.device_path() {
+                    if derived_region_id_for_path(
+                        std::path::Path::new(path),
+                        cfg.fabric_region_id,
+                        "trusted direct-final",
+                    )
+                    .is_some()
+                    {
+                        region_size = backend_size;
+                        trusted_local_path = Some(path.to_owned());
+                    }
+                }
             } else {
                 warn!(
                     "badfs: trusted direct-final disabled because configured fabric size {} differs from backend size {}",
@@ -712,7 +1102,18 @@ impl BadfsServerInner {
                 "badfs: legacy trusted direct-final disabled because the selected region belongs to the lifecycle v2 pool"
             );
         }
-        let has_shared_region = cfg.fabric_region_id.is_some() && region_size > 0;
+        let shared_region_id = lifecycle_direct_region_id
+            .or(staging_region_id)
+            .or_else(|| {
+                trusted_local_path.as_ref().and_then(|path| {
+                    derived_region_id_for_path(
+                        std::path::Path::new(path),
+                        cfg.fabric_region_id,
+                        "trusted direct-final",
+                    )
+                })
+            });
+        let has_shared_region = shared_region_id.is_some() && region_size > 0;
         let mut fabric_capabilities = FabricCapabilities::RPC_BLOB;
         if lifecycle_store.is_some() {
             fabric_capabilities = fabric_capabilities | FabricCapabilities::LIFECYCLE_BLOB;
@@ -745,7 +1146,7 @@ impl BadfsServerInner {
                 owner: server_epoch,
                 kind: FabricKind::Cxl,
                 supported_region_ids: if has_shared_region {
-                    vec![cfg.fabric_region_id.unwrap()]
+                    vec![shared_region_id.unwrap()]
                 } else {
                     Vec::new()
                 },
@@ -767,6 +1168,7 @@ impl BadfsServerInner {
             metadata_storage,
             data_storage,
             lifecycle_store,
+            data_domain,
             backend,
             op_counter: AtomicUsize::new(0),
             snapshot_after: cfg.snapshot_after,
@@ -867,9 +1269,14 @@ impl BadfsServerInner {
                 log::error!("lifecycle owner cleanup failed for {}: {}", owner, error);
             }
         }
-        for path in self.opens.release_owner(owner) {
-            if let Err(error) = self.data_storage.remove(&path) {
-                log::error!("deferred data removal failed for {}: {}", path, error);
+        for release in self.opens.release_owner(owner) {
+            let release_path = release.path.clone();
+            if let Err(error) = self.release_open_storage(release) {
+                log::error!(
+                    "deferred data removal failed for {}: {}",
+                    release_path,
+                    error
+                );
             }
         }
     }
@@ -930,6 +1337,14 @@ impl BadfsServerInner {
             .map_err(map_fabric_transfer_error)
     }
 
+    fn ensure_legacy_data_domain(&self) -> Result<(), Error> {
+        if self.data_domain == DataDomainOwner::Legacy {
+            Ok(())
+        } else {
+            Err(Error::Invalid)
+        }
+    }
+
     fn commit_staged_write(
         &self,
         session_id: u64,
@@ -938,6 +1353,7 @@ impl BadfsServerInner {
         offset: usize,
         reference: &CxlBufferRef,
     ) -> Result<usize, Error> {
+        self.ensure_legacy_data_domain()?;
         let staging = self.staging_session(session_id)?;
         let length = reference.length as usize;
         let block_offset = offset % BLOCK_SIZE;
@@ -994,6 +1410,7 @@ impl BadfsServerInner {
         offset: usize,
         length: u32,
     ) -> Result<Option<CxlBufferRef>, Error> {
+        self.ensure_legacy_data_domain()?;
         let staging = self.staging_session(session_id)?;
         let length = length as usize;
         let block_offset = offset % BLOCK_SIZE;
@@ -1154,6 +1571,9 @@ impl BadfsServerInner {
     /// EIO: the repair record must not be skipped by a later LSN or trimmed by
     /// a snapshot.
     fn repair_layout_tail_locked(&self) -> Result<(), Error> {
+        if self.data_domain != DataDomainOwner::Legacy {
+            return Ok(());
+        }
         if self.metadata_storage.wal().is_none() {
             return Ok(());
         }
@@ -1219,6 +1639,15 @@ impl BadfsServerInner {
         }
     }
 
+    fn release_open_storage(&self, release: OpenRelease) -> Result<(), Error> {
+        if let (Some(lifecycle), Some(file_id)) = (&self.lifecycle_store, release.file_id) {
+            if Self::lifecycle_file_exists(lifecycle, file_id)? {
+                return lifecycle.unlink_file(file_id);
+            }
+        }
+        self.data_storage.remove(&release.path)
+    }
+
     fn apply_lifecycle_record_locked(&self, record: &WalRecord) -> Result<(), Error> {
         let Some(lifecycle) = &self.lifecycle_store else {
             return Ok(());
@@ -1227,6 +1656,9 @@ impl BadfsServerInner {
             return Ok(());
         }
         match &record.op {
+            MetaOp::Create { path, metadata } if !metadata.is_dir() && !metadata.is_symlink() => {
+                lifecycle.ensure_file(metadata.ino, path.clone())?;
+            }
             MetaOp::TruncateWithMetadata { metadata, .. }
                 if !metadata.is_dir()
                     && !metadata.is_symlink()
@@ -1237,13 +1669,15 @@ impl BadfsServerInner {
                     u64::try_from(metadata.size).map_err(|_| Error::Invalid)?,
                 )?;
             }
-            MetaOp::RemoveWithMetadata { metadata, .. }
+            MetaOp::RemoveWithMetadata { path, metadata }
                 if !metadata.is_dir()
                     && !metadata.is_symlink()
                     && metadata.nlink <= 1
                     && Self::lifecycle_file_exists(lifecycle, metadata.ino)? =>
             {
-                lifecycle.unlink_file(metadata.ino)?;
+                if self.opens.unlink_file(path, metadata.ino) {
+                    lifecycle.unlink_file(metadata.ino)?;
+                }
             }
             MetaOp::RenameWithMetadata {
                 from,
@@ -1284,8 +1718,23 @@ impl BadfsServerInner {
         lifecycle.advance_metadata_lsn(record.lsn)
     }
 
+    fn apply_unlogged_create_locked(&self, path: &str) -> Result<(), Error> {
+        let metadata = self.metadata_storage.read(path).ok_or(Error::Io)?;
+        if metadata.is_dir() || metadata.is_symlink() {
+            return Ok(());
+        }
+        if self.data_domain == DataDomainOwner::Legacy {
+            self.data_storage.ensure_path(path)
+        } else {
+            let lifecycle = self.lifecycle_store.as_ref().ok_or(Error::Invalid)?;
+            lifecycle.ensure_file(metadata.ino, path.to_owned())
+        }
+    }
+
     fn apply_layout_record_locked(&self, record: &WalRecord) -> Result<(), Error> {
-        self.data_storage.apply_wal_record(record)?;
+        if self.data_domain == DataDomainOwner::Legacy {
+            self.data_storage.apply_wal_record(record)?;
+        }
         self.apply_lifecycle_record_locked(record)
     }
 }
@@ -1470,7 +1919,7 @@ impl BadfsService for BadfsServer {
             if let Some(record) = record {
                 self.data.apply_layout_record_locked(&record)?;
             } else {
-                self.data.data_storage.ensure_path(&path)?;
+                self.data.apply_unlogged_create_locked(&path)?;
             }
         }
         self.data.bump_and_maybe_snapshot();
@@ -1480,6 +1929,14 @@ impl BadfsService for BadfsServer {
     async fn read_metadata(self, _: Context, path: String) -> Option<Metadata> {
         trace!("read_metadata {}", path);
         self.data.metadata_storage.read(&path)
+    }
+
+    async fn read_metadata_by_inode(self, _: Context, file_id: u64) -> Option<Metadata> {
+        trace!("read_metadata_by_inode {}", file_id);
+        self.data
+            .metadata_storage
+            .read_by_inode(file_id)
+            .map(|(_, metadata)| metadata)
     }
 
     async fn update_file_metadata_size(
@@ -1525,6 +1982,49 @@ impl BadfsService for BadfsServer {
         Ok(())
     }
 
+    async fn update_file_metadata_size_by_inode(
+        self,
+        _: Context,
+        cred: Cred,
+        file_id: u64,
+        new_file_size: usize,
+    ) -> RPCResult<()> {
+        trace!(
+            "update_file_metadata_size_by_inode {} {}",
+            file_id,
+            new_file_size
+        );
+        let Some((_, metadata)) = self.data.metadata_storage.read_by_inode(file_id) else {
+            return Err(Error::NotFound);
+        };
+        if !cred.check_access(metadata.mode, metadata.uid, metadata.gid, libc::W_OK as u32) {
+            return Err(Error::PermissionDenied);
+        }
+        let mut changed = false;
+        {
+            let _namespace_layout = self
+                .data
+                .namespace_layout
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.data.repair_all_layout_tails_locked()?;
+            if new_file_size > metadata.size {
+                if let Some(record) = self
+                    .data
+                    .metadata_storage
+                    .update_size_by_inode_logged(file_id, new_file_size)?
+                {
+                    self.data.apply_layout_record_locked(&record)?;
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            self.data.bump_and_maybe_snapshot();
+        }
+        Ok(())
+    }
+
     async fn remove_metadata(self, _: Context, cred: Cred, path: String) -> RPCResult<()> {
         trace!("remove_metadata {}", path);
         let meta = self
@@ -1557,9 +2057,12 @@ impl BadfsService for BadfsServer {
                 // deletion and do not advertise stronger semantics from the
                 // best-effort OpenSet tracker.
                 let record = self.data.metadata_storage.remove_logged(&path)?;
-                self.data.opens.unlink(&path);
                 if let Some(record) = record {
                     self.data.apply_layout_record_locked(&record)?;
+                } else if self.data.data_domain != DataDomainOwner::Legacy {
+                    if self.data.opens.unlink_file(&path, meta.ino) {
+                        self.data.lifecycle()?.unlink_file(meta.ino)?;
+                    }
                 } else {
                     self.data.data_storage.remove(&path)?;
                 }
@@ -2091,15 +2594,16 @@ impl BadfsService for BadfsServer {
         path: String,
         offset: usize,
         length: usize,
-    ) -> (usize, Vec<badfs_common::fabric::FabricBlockHandle>) {
+    ) -> RPCResult<(usize, Vec<badfs_common::fabric::FabricBlockHandle>)> {
         trace!("read_file_block {} {} {}", path, offset, length);
         self.data.fabric_counters.record_legacy_read_file_block();
         let request_bytes = logical_metadata_bytes(&(&path, offset, length));
+        self.data.ensure_legacy_data_domain()?;
         let result = self.data.data_storage.read_access(&path, offset, length);
         self.data
             .fabric_counters
             .record_control(request_bytes.saturating_add(logical_metadata_bytes(&result)));
-        result
+        Ok(result)
     }
 
     async fn write_file_block(
@@ -2113,6 +2617,7 @@ impl BadfsService for BadfsServer {
         trace!("write_file_block {} {} {}", path, offset, length);
         self.data.fabric_counters.record_legacy_write_file_block();
         let request_bytes = logical_metadata_bytes(&(&cred, &path, offset, length));
+        self.data.ensure_legacy_data_domain()?;
         // It's legitimate for a fresh-create write to land before metadata is
         // visible to the permission check; tolerate that by skipping the check
         // when the path is unknown.
@@ -2186,6 +2691,7 @@ impl BadfsService for BadfsServer {
 
     async fn remove_file_block(self, _: Context, _cred: Cred, path: String) -> RPCResult<()> {
         trace!("remove_file_block");
+        self.data.ensure_legacy_data_domain()?;
         // Defer to the open-set: an active opener keeps the data live.
         if self.data.opens.open_count(&path) == 0 {
             self.data.data_storage.remove(&path)?;
@@ -2196,6 +2702,7 @@ impl BadfsService for BadfsServer {
     }
 
     async fn ensure_file_layout(self, _: Context, path: String) -> RPCResult<()> {
+        self.data.ensure_legacy_data_domain()?;
         self.data.data_storage.ensure_path(&path)
     }
 
@@ -2205,6 +2712,7 @@ impl BadfsService for BadfsServer {
         existing: String,
         new_path: String,
     ) -> RPCResult<()> {
+        self.data.ensure_legacy_data_domain()?;
         self.data.data_storage.link_path(&existing, &new_path)
     }
 
@@ -2215,6 +2723,7 @@ impl BadfsService for BadfsServer {
         to: String,
         flags: u32,
     ) -> RPCResult<()> {
+        self.data.ensure_legacy_data_domain()?;
         self.data.data_storage.rename_path(&from, &to, flags)
     }
 
@@ -2224,6 +2733,7 @@ impl BadfsService for BadfsServer {
         path: String,
         new_size: usize,
     ) -> RPCResult<()> {
+        self.data.ensure_legacy_data_domain()?;
         self.data.data_storage.truncate(&path, new_size)
     }
 
@@ -2461,7 +2971,12 @@ impl BadfsService for BadfsServer {
         fd: i64,
         path: String,
     ) -> RPCResult<()> {
-        self.data.opens.open(&path, owner, fd);
+        let file_id = self
+            .data
+            .metadata_storage
+            .read(&path)
+            .map(|metadata| metadata.ino);
+        self.data.opens.open(&path, owner, fd, file_id);
         Ok(())
     }
 
@@ -2473,9 +2988,9 @@ impl BadfsService for BadfsServer {
         fd: i64,
         path: String,
     ) -> RPCResult<()> {
-        if self.data.opens.close(&path, owner, fd) {
+        if let Some(release) = self.data.opens.close(&path, owner, fd) {
             // Last opener of an unlinked file: actually free the data.
-            self.data.data_storage.remove(&path)?;
+            self.data.release_open_storage(release)?;
         }
         Ok(())
     }
@@ -2586,7 +3101,12 @@ mod tests {
         std::env::temp_dir().join(format!("badfs-staged-rpc-{}-{nonce}", std::process::id()))
     }
 
+    fn staged_region_id(path: &Path) -> FabricRegionId {
+        FabricRegionId::derive_from_local_path(path).expect("derive staged test region id")
+    }
+
     fn staged_config(path: &Path) -> ServerConfig {
+        let region_id = staged_region_id(path);
         ServerConfig {
             backend_kind: BackendKind::Memory,
             data_dir: None,
@@ -2594,7 +3114,7 @@ mod tests {
             cxl_pool_size: 0,
             cxl_window_size_blocks: 1,
             cxl_max_windows: 1,
-            fabric_region_id: Some(FabricRegionId::from_u128(91)),
+            fabric_region_id: Some(region_id),
             fabric_region_size: 16 * 1024,
             fabric_device: Some(path.to_string_lossy().into_owned()),
             fabric_slot_size: 4096,
@@ -2609,6 +3129,8 @@ mod tests {
             lifecycle_failpoints: false,
             lifecycle_trace_path: None,
             lifecycle_run_id: "test".to_owned(),
+            persistent_cxl_g3_required: false,
+            persistent_cxl_g3_contract: None,
             root_uid: 0,
             root_gid: 0,
             root_mode: 0o755,
@@ -2617,12 +3139,12 @@ mod tests {
         }
     }
 
-    fn staged_endpoint(owner: u64) -> FabricEndpoint {
+    fn staged_endpoint(owner: u64, region_id: FabricRegionId) -> FabricEndpoint {
         FabricEndpoint {
             protocol_version: FABRIC_PROTOCOL_VERSION,
             owner,
             kind: FabricKind::Cxl,
-            supported_region_ids: vec![FabricRegionId::from_u128(91)],
+            supported_region_ids: vec![region_id],
             capabilities: FabricCapabilities::RPC_BLOB
                 | FabricCapabilities::SHARED_REGION
                 | FabricCapabilities::STAGED_IO
@@ -2680,6 +3202,8 @@ mod tests {
             lifecycle_failpoints: false,
             lifecycle_trace_path: None,
             lifecycle_run_id: "test".to_owned(),
+            persistent_cxl_g3_required: false,
+            persistent_cxl_g3_contract: None,
             root_uid: 0,
             root_gid: 0,
             root_mode: 0o755,
@@ -2694,6 +3218,186 @@ mod tests {
         config.lifecycle_run_id = "rpc-contract".to_owned();
         config.lifecycle_trace_path = Some(path.join("rpc-lifecycle-trace.jsonl"));
         config
+    }
+
+    #[tokio::test]
+    async fn lifecycle_startup_migrates_legacy_domain_and_rejects_legacy_layout_rpc() {
+        let path = test_file();
+        std::fs::create_dir_all(&path).unwrap();
+        let mut legacy_config = persistent_config(&path);
+        legacy_config.backend_kind = BackendKind::Mmap;
+        let legacy = BadfsServer::new(&legacy_config);
+        let payload = b"legacy-domain-payload";
+
+        BadfsService::create_metadata(
+            legacy.clone(),
+            Context::current(),
+            Cred::root(),
+            "/file".to_owned(),
+            Metadata::new_file(0o644, 0, 0, 1),
+        )
+        .await
+        .unwrap();
+        let handles = BadfsService::write_file_block(
+            legacy.clone(),
+            Context::current(),
+            Cred::root(),
+            "/file".to_owned(),
+            0,
+            payload.len(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(handles.len(), 1);
+        assert_eq!(
+            BadfsService::write_fabric_block(
+                legacy.clone(),
+                Context::current(),
+                handles[0],
+                0,
+                Blob::new(payload.to_vec()),
+            )
+            .await,
+            payload.len()
+        );
+        BadfsService::update_file_metadata_size(
+            legacy.clone(),
+            Context::current(),
+            Cred::root(),
+            "/file".to_owned(),
+            payload.len(),
+        )
+        .await
+        .unwrap();
+        drop(legacy);
+
+        let mut lifecycle_config = lifecycle_config(&path);
+        lifecycle_config.backend_kind = BackendKind::Mmap;
+        let migrated = BadfsServer::new(&lifecycle_config);
+        assert_eq!(migrated.data.data_domain, DataDomainOwner::Lifecycle);
+        assert_eq!(
+            read_data_domain_marker(&path).unwrap().unwrap().owner,
+            DataDomainOwner::Lifecycle
+        );
+        let metadata = migrated.data.metadata_storage.read("/file").unwrap();
+        let range = LogicalRange::new(0, BLOCK_SIZE as u32).unwrap();
+        let read = migrated
+            .data
+            .lifecycle()
+            .unwrap()
+            .read(metadata.ino, range)
+            .unwrap();
+        assert_eq!(&read.data[..payload.len()], payload);
+        assert!(read.data[payload.len()..].iter().all(|byte| *byte == 0));
+        let legacy_read = BadfsService::read_file_block(
+            migrated.clone(),
+            Context::current(),
+            "/file".to_owned(),
+            0,
+            payload.len(),
+        )
+        .await;
+        assert!(matches!(legacy_read, Err(Error::Invalid)));
+        let legacy_write = BadfsService::write_file_block(
+            migrated.clone(),
+            Context::current(),
+            Cred::root(),
+            "/file".to_owned(),
+            0,
+            payload.len(),
+        )
+        .await;
+        assert!(matches!(legacy_write, Err(Error::Invalid)));
+        drop(migrated);
+
+        write_data_domain_marker(&path, DataDomainOwner::Migrating, 0).unwrap();
+        let resumed = BadfsServer::new(&lifecycle_config);
+        assert_eq!(
+            read_data_domain_marker(&path).unwrap().unwrap().owner,
+            DataDomainOwner::Lifecycle
+        );
+        let metadata = resumed.data.metadata_storage.read("/file").unwrap();
+        let read = resumed
+            .data
+            .lifecycle()
+            .unwrap()
+            .read(metadata.ino, range)
+            .unwrap();
+        assert_eq!(&read.data[..payload.len()], payload);
+        drop(resumed);
+
+        let restarted = BadfsServer::new(&lifecycle_config);
+        let metadata = restarted.data.metadata_storage.read("/file").unwrap();
+        let read = restarted
+            .data
+            .lifecycle()
+            .unwrap()
+            .read(metadata.ino, range)
+            .unwrap();
+        assert_eq!(&read.data[..payload.len()], payload);
+        drop(restarted);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn lifecycle_startup_rejects_interrupted_lifecycle_marker_without_published_data() {
+        let path = test_file();
+        std::fs::create_dir_all(&path).unwrap();
+        let mut legacy_config = persistent_config(&path);
+        legacy_config.backend_kind = BackendKind::Mmap;
+        let legacy = BadfsServer::new(&legacy_config);
+        let payload = b"interrupted-default-cutover";
+
+        BadfsService::create_metadata(
+            legacy.clone(),
+            Context::current(),
+            Cred::root(),
+            "/file".to_owned(),
+            Metadata::new_file(0o644, 0, 0, 1),
+        )
+        .await
+        .unwrap();
+        let handles = BadfsService::write_file_block(
+            legacy.clone(),
+            Context::current(),
+            Cred::root(),
+            "/file".to_owned(),
+            0,
+            payload.len(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(handles.len(), 1);
+        assert_eq!(
+            BadfsService::write_fabric_block(
+                legacy.clone(),
+                Context::current(),
+                handles[0],
+                0,
+                Blob::new(payload.to_vec()),
+            )
+            .await,
+            payload.len()
+        );
+        BadfsService::update_file_metadata_size(
+            legacy.clone(),
+            Context::current(),
+            Cred::root(),
+            "/file".to_owned(),
+            payload.len(),
+        )
+        .await
+        .unwrap();
+        drop(legacy);
+
+        write_data_domain_marker(&path, DataDomainOwner::Lifecycle, 0).unwrap();
+        let mut lifecycle_config = lifecycle_config(&path);
+        lifecycle_config.backend_kind = BackendKind::Mmap;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            BadfsServer::new(&lifecycle_config)
+        }));
+        assert!(result.is_err());
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
@@ -2753,9 +3457,9 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn lifecycle_direct_config(path: &Path, region: FabricRegionId) -> ServerConfig {
+    fn lifecycle_direct_config(path: &Path) -> ServerConfig {
         let mut config = lifecycle_config(path);
-        config.fabric_region_id = Some(region);
+        config.fabric_region_id = None;
         config.lifecycle_direct_final = true;
         config.lifecycle_device = Some(path.join("lifecycle-direct.pool").display().to_string());
         config.lifecycle_max_extents = 8;
@@ -2766,14 +3470,79 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn persistent_cxl_g3_gate_is_inactive_unless_required() {
+        let path = test_file();
+        std::fs::create_dir_all(&path).unwrap();
+        let config = lifecycle_direct_config(&path);
+        validate_persistent_cxl_g3_contract(&config).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn persistent_cxl_g3_requirement_rejects_missing_contract() {
+        let path = test_file();
+        std::fs::create_dir_all(&path).unwrap();
+        let mut config = lifecycle_direct_config(&path);
+        config.persistent_cxl_g3_required = true;
+        let error = validate_persistent_cxl_g3_contract(&config).unwrap_err();
+        assert!(error.contains("BADFS_PERSISTENT_CXL_G3_CONTRACT"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn persistent_cxl_g3_requirement_rejects_file_backed_contract() {
+        let path = test_file();
+        std::fs::create_dir_all(&path).unwrap();
+        let mut config = lifecycle_direct_config(&path);
+        let pool = PathBuf::from(config.lifecycle_device.clone().unwrap());
+        std::fs::write(&pool, b"not-a-hardware-device").unwrap();
+        let contract_path = path.join("forged-g3-contract.json");
+        std::fs::write(
+            &contract_path,
+            serde_json::json!({
+                "schema_version": 1,
+                "claim_id": "LEGOFS-PERSISTENT-CXL-G3",
+                "guarantee_domain": "G3",
+                "device_path": pool.display().to_string(),
+                "device_kind": "cxl-dax",
+                "persistence_domain": "vendor-adr-domain",
+                "flush_fence_path": "vendor-cache-flush-and-fabric-fence",
+                "failure_procedure": "owner-approved power-failure test",
+                "data_before_metadata_ordering": true,
+                "owner_approved_failure_domain_test": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        config.persistent_cxl_g3_required = true;
+        config.persistent_cxl_g3_contract = Some(contract_path);
+        let error = validate_persistent_cxl_g3_contract(&config).unwrap_err();
+        assert!(error.contains("not a DAX/PMEM character or block device"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn persistent_cxl_g3_requirement_rejects_simulator_backend() {
+        let path = test_file();
+        std::fs::create_dir_all(&path).unwrap();
+        let mut config = persistent_config(&path);
+        config.backend_kind = BackendKind::CxlPgas;
+        config.cxl_device = Some(path.join("cxlmemsim-shm").display().to_string());
+        config.persistent_cxl_g3_required = true;
+        let error = validate_persistent_cxl_g3_contract(&config).unwrap_err();
+        assert!(error.contains("cxl-pgas"));
+    }
+
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn lifecycle_direct_rpc_requires_owner_capability_region_and_generation() {
         let path = test_file();
         std::fs::create_dir_all(&path).unwrap();
-        let region = FabricRegionId::from_u128(0xfeed);
-        let config = lifecycle_direct_config(&path, region);
+        let config = lifecycle_direct_config(&path);
         let pool = PathBuf::from(config.lifecycle_device.clone().unwrap());
         let server = BadfsServer::new(&config);
+        let region = FabricRegionId::derive_from_local_path(&pool).unwrap();
         let observer = server.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -3677,7 +4446,8 @@ mod tests {
         let (readable, handles) = recovered
             .clone()
             .read_file_block(Context::current(), "/moved".to_owned(), 0, 7)
-            .await;
+            .await
+            .unwrap();
         assert_eq!(readable, 7);
         assert_eq!(
             recovered
@@ -3898,9 +4668,10 @@ mod tests {
             .open(&path)
             .unwrap();
         file.set_len(16 * 1024).unwrap();
+        let region_id = staged_region_id(&path);
         let server = BadfsServer::new(&staged_config(&path));
 
-        let session = server.data.connect_fabric(staged_endpoint(101));
+        let session = server.data.connect_fabric(staged_endpoint(101, region_id));
         assert!(session.capabilities.contains(FabricCapabilities::STAGED_IO));
         let client_partition = session.client_partition.unwrap();
         let server_partition = session.server_partition.unwrap();
@@ -3972,7 +4743,7 @@ mod tests {
         assert_eq!(stats.blob_read_ops, 0);
         assert_eq!(stats.active_leases, 0);
 
-        let fallback = server.data.connect_fabric(staged_endpoint(102));
+        let fallback = server.data.connect_fabric(staged_endpoint(102, region_id));
         assert!(!fallback
             .capabilities
             .contains(FabricCapabilities::STAGED_IO));
@@ -3991,9 +4762,10 @@ mod tests {
             .open(&path)
             .unwrap();
         file.set_len(16 * 1024).unwrap();
+        let region_id = staged_region_id(&path);
         let server = BadfsServer::new(&staged_config(&path));
         let connection = server.for_connection();
-        let session = connection.connect_fabric_for_connection(staged_endpoint(103));
+        let session = connection.connect_fabric_for_connection(staged_endpoint(103, region_id));
         let _pending = connection
             .data
             .reserve_staged_write(session.session_id, 8)
@@ -4008,7 +4780,7 @@ mod tests {
         assert_eq!(stats.active_leases, 1);
         assert_eq!(stats.quarantined_slots, 1);
 
-        let fallback = server.data.connect_fabric(staged_endpoint(104));
+        let fallback = server.data.connect_fabric(staged_endpoint(104, region_id));
         assert!(!fallback
             .capabilities
             .contains(FabricCapabilities::STAGED_IO));
@@ -4062,7 +4834,8 @@ mod tests {
             0,
             payload.len(),
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(available, payload.len());
         let blob = BadfsService::read_fabric_block(
             server.clone(),
@@ -4101,6 +4874,7 @@ mod tests {
             .open(&path)
             .unwrap();
         file.set_len(16 * 1024).unwrap();
+        let region_id = staged_region_id(&path);
         let server = BadfsServer::new(&staged_config(&path));
         let observer = server.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4117,7 +4891,7 @@ mod tests {
         let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
         let client = BadfsServiceClient::new(tarpc::client::Config::default(), transport).spawn();
         let session = client
-            .connect_fabric(Context::current(), staged_endpoint(105))
+            .connect_fabric(Context::current(), staged_endpoint(105, region_id))
             .await
             .unwrap();
         client
@@ -4152,14 +4926,15 @@ mod tests {
             .open(&path)
             .unwrap();
         file.set_len(16 * 1024).unwrap();
+        let region_id = staged_region_id(&path);
         let server = BadfsServer::new(&staged_config(&path));
         let connection = server.for_connection();
-        let session = connection.connect_fabric_for_connection(staged_endpoint(106));
+        let session = connection.connect_fabric_for_connection(staged_endpoint(106, region_id));
 
         connection
             .data
             .opens
-            .open("/still-open", session.client_owner, 17);
+            .open("/still-open", session.client_owner, 17, None);
         let _lost_reserve_response = connection
             .data
             .reserve_staged_write(session.session_id, 8)
@@ -4180,7 +4955,9 @@ mod tests {
         assert_eq!(stats.active_leases, 1);
         assert_eq!(stats.quarantined_slots, 1);
 
-        let fallback = connection.data.connect_fabric(staged_endpoint(107));
+        let fallback = connection
+            .data
+            .connect_fabric(staged_endpoint(107, region_id));
         assert!(!fallback
             .capabilities
             .contains(FabricCapabilities::STAGED_IO));
@@ -4199,10 +4976,14 @@ mod tests {
             .open(&path)
             .unwrap();
         file.set_len(16 * 1024).unwrap();
+        let region_id = staged_region_id(&path);
         let server = BadfsServer::new(&staged_config(&path)).for_connection();
-        let session =
-            BadfsService::connect_fabric(server.clone(), Context::current(), staged_endpoint(108))
-                .await;
+        let session = BadfsService::connect_fabric(
+            server.clone(),
+            Context::current(),
+            staged_endpoint(108, region_id),
+        )
+        .await;
         assert!(session
             .capabilities
             .contains(FabricCapabilities::BATCHED_IO));

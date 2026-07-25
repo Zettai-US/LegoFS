@@ -1126,6 +1126,8 @@ fn server_config(
         lifecycle_failpoints: true,
         lifecycle_trace_path: Some(trace_path.to_path_buf()),
         lifecycle_run_id: "lifecycle-multiclient".to_owned(),
+        persistent_cxl_g3_required: false,
+        persistent_cxl_g3_contract: None,
         root_uid: 0,
         root_gid: 0,
         root_mode: 0o755,
@@ -1218,7 +1220,14 @@ async fn main() -> AppResult<()> {
     let server_root = output.join("server");
     let pool_path = server_root.join("lifecycle.pool");
     let trace_path = output.join("trace.jsonl");
-    let region_id = FabricRegionId::from_u128(0x6c_69_66_65_63_79_63_6c_65_2d_6d_63_2d_30_31);
+    let pool_file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(&pool_path)?;
+    pool_file.set_len(POOL_SIZE)?;
+    drop(pool_file);
+    let region_id = FabricRegionId::derive_from_local_path(&pool_path)?;
     let handler = BadfsServer::new(&server_config(
         &server_root,
         &pool_path,

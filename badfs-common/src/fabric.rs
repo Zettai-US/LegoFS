@@ -369,6 +369,61 @@ impl FabricRegionId {
     pub fn as_bytes(&self) -> &[u8; 16] {
         &self.0
     }
+
+    /// Derive a local, independently observed region identity from the backing
+    /// object rather than trusting a caller-supplied string. For file-backed
+    /// and device-backed test routes this intentionally uses kernel object
+    /// identity (device, inode, rdev, file type, and current length), not the
+    /// path text. Real shared-CXL routes can replace this with a hardware
+    /// region attestation source while keeping the same fail-closed contract.
+    #[cfg(unix)]
+    pub fn derive_from_local_path(path: impl AsRef<std::path::Path>) -> std::io::Result<Self> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+        let metadata = std::fs::metadata(path)?;
+        let file_type = metadata.file_type();
+        let kind = if file_type.is_file() {
+            1u64
+        } else if file_type.is_char_device() {
+            2
+        } else if file_type.is_block_device() {
+            3
+        } else {
+            0
+        };
+        let hi = stable_region_mix(
+            metadata.dev()
+                ^ metadata.rdev().rotate_left(17)
+                ^ metadata.len().rotate_left(31)
+                ^ kind.rotate_left(7),
+        );
+        let lo = stable_region_mix(
+            metadata.ino()
+                ^ metadata.dev().rotate_left(29)
+                ^ metadata.rdev().rotate_left(11)
+                ^ metadata.len(),
+        );
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&hi.to_be_bytes());
+        bytes[8..].copy_from_slice(&lo.to_be_bytes());
+        Ok(Self(bytes))
+    }
+
+    #[cfg(not(unix))]
+    pub fn derive_from_local_path(_path: impl AsRef<std::path::Path>) -> std::io::Result<Self> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "fabric region derivation is only implemented on Unix targets",
+        ))
+    }
+}
+
+fn stable_region_mix(mut value: u64) -> u64 {
+    value ^= 0x6261_6466_732d_7267;
+    value = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
 }
 
 #[derive(Debug, Clone, Copy, Error, Eq, PartialEq)]

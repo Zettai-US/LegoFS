@@ -576,6 +576,19 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
             .as_secs() as i64
     }
 
+    pub fn read_by_inode(&self, ino: u64) -> Option<(String, Metadata)> {
+        let mut matches = self
+            .metadata_storage
+            .iter()
+            .filter_map(|entry| {
+                let metadata = entry.value().access_ref(|metadata| metadata.clone());
+                (metadata.ino == ino).then(|| (entry.key().clone(), metadata))
+            })
+            .collect::<Vec<_>>();
+        matches.sort_by(|left, right| left.0.cmp(&right.0));
+        matches.into_iter().next()
+    }
+
     /// Append one logical Create record before publishing either the inode or
     /// its parent dirent.
     pub fn create_logged(
@@ -638,6 +651,43 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
             metadata.mtime = now;
             metadata.ctime = now;
         })
+    }
+
+    pub fn update_size_by_inode_logged(
+        &self,
+        ino: u64,
+        new_size: usize,
+    ) -> Result<Option<WalRecord>, crate::error::Error> {
+        let _mutation = self.mutation.lock().map_err(|_| crate::error::Error::Io)?;
+        let mut matches = self
+            .metadata_storage
+            .iter()
+            .filter_map(|entry| {
+                let metadata = entry.value().access_ref(|metadata| metadata.clone());
+                (metadata.ino == ino)
+                    .then(|| (entry.key().clone(), entry.value().clone(), metadata))
+            })
+            .collect::<Vec<_>>();
+        matches.sort_by(|left, right| left.0.cmp(&right.0));
+        let (path, wrapper, mut metadata) = matches
+            .into_iter()
+            .next()
+            .ok_or(crate::error::Error::NotFound)?;
+        if metadata.size >= new_size {
+            return Ok(None);
+        }
+        let now = Self::now();
+        metadata.size = new_size;
+        metadata.mtime = now;
+        metadata.ctime = now;
+        let op = MetaOp::SetMetadata {
+            path,
+            metadata: metadata.clone(),
+        };
+        let record = self.log(&op)?;
+        wrapper.access_mut(|current| *current = metadata.clone());
+        self.finish_record(record.as_ref());
+        Ok(record)
     }
 
     pub fn truncate_logged(
