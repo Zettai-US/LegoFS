@@ -7,3 +7,6 @@ __pycache__/
 *.py[cod]
 .io500-runs/
 io500.*.btr
+.worktmp/
+__pycache__/
+*.py[cod]

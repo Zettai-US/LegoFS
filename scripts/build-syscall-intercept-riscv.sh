@@ -16,10 +16,12 @@ Usage: build-syscall-intercept-riscv.sh [--prepare-only|--verify-only|--help]
 Validate, patch, and build the pinned alpha-unito RISC-V syscall interceptor.
 
 Environment:
-  SYSINT_ROOT        Pinned source checkout or manifested source tree
-  SYSINT_BUILD_ROOT  Owned source-copy and build root
-  SYSINT_JOBS        Build jobs (default: 2)
-  RISCV_CC           RISC-V C compiler
+  SYSINT_ROOT             Pinned source checkout or manifested source tree
+  SYSINT_CAPSTONE_MIRROR  Persistent Git mirror containing CAPSTONE_COMMIT
+  SYSINT_BUILD_ROOT       Owned source-copy and build root
+  SYSINT_JOBS             Build jobs (default: 2)
+  RISCV_CC                RISC-V C compiler
+  LDFLAGS                 linker flags (default on riscv64: -fuse-ld=bfd)
 EOF
 }
 
@@ -43,9 +45,13 @@ readonly BUILD_ROOT=${SYSINT_BUILD_ROOT:-$SCRIPT_DIR/../.worktmp/syscall-interce
 readonly SOURCE_COPY=${SYSINT_SOURCE_COPY:-$BUILD_ROOT/source}
 readonly BUILD_DIR=${SYSINT_BUILD_DIR:-$BUILD_ROOT/build}
 readonly MANIFEST=$BUILD_ROOT/manifest.txt
+readonly CAPSTONE_MIRROR=${SYSINT_CAPSTONE_MIRROR:-}
 SYSINT_JOBS=${SYSINT_JOBS:-2}
+LDFLAGS=${LDFLAGS:--fuse-ld=bfd}
+export LDFLAGS
 SOURCE_KIND=
 SOURCE_REAL=
+CAPSTONE_MIRROR_REAL=
 
 fail() {
     printf 'syscall_intercept_build=FAIL reason=%s\n' "$*" >&2
@@ -85,6 +91,38 @@ validate_source() {
         fail "repository mismatch: expected $SYSINT_REPOSITORY, got $actual_repository"
     [[ "$actual_commit" == "$SYSINT_COMMIT" ]] ||
         fail "commit mismatch: expected $SYSINT_COMMIT, got $actual_commit"
+}
+
+validate_capstone_mirror() {
+    local actual_repository is_bare
+
+    [[ -n "$CAPSTONE_MIRROR" ]] ||
+        fail "SYSINT_CAPSTONE_MIRROR is required; refusing network fallback"
+    [[ -d "$CAPSTONE_MIRROR" ]] ||
+        fail "missing Capstone mirror: $CAPSTONE_MIRROR"
+    CAPSTONE_MIRROR_REAL=$(cd "$CAPSTONE_MIRROR" && pwd -P)
+
+    is_bare=$(git --git-dir="$CAPSTONE_MIRROR_REAL" \
+        rev-parse --is-bare-repository 2>/dev/null || true)
+    if [[ "$is_bare" == true ]]; then
+        actual_repository=$(git --git-dir="$CAPSTONE_MIRROR_REAL" \
+            remote get-url origin 2>/dev/null) ||
+            fail "Capstone mirror has no origin: $CAPSTONE_MIRROR_REAL"
+        git --git-dir="$CAPSTONE_MIRROR_REAL" \
+            cat-file -e "${CAPSTONE_COMMIT}^{commit}" 2>/dev/null ||
+            fail "Capstone mirror lacks pinned commit: $CAPSTONE_COMMIT"
+    else
+        actual_repository=$(git -c "safe.directory=$CAPSTONE_MIRROR_REAL" \
+            -C "$CAPSTONE_MIRROR_REAL" remote get-url origin 2>/dev/null) ||
+            fail "Capstone mirror is not a Git repository: $CAPSTONE_MIRROR_REAL"
+        git -c "safe.directory=$CAPSTONE_MIRROR_REAL" \
+            -C "$CAPSTONE_MIRROR_REAL" \
+            cat-file -e "${CAPSTONE_COMMIT}^{commit}" 2>/dev/null ||
+            fail "Capstone mirror lacks pinned commit: $CAPSTONE_COMMIT"
+    fi
+
+    [[ "$actual_repository" == "$CAPSTONE_REPOSITORY" ]] ||
+        fail "Capstone repository mismatch: expected $CAPSTONE_REPOSITORY, got $actual_repository"
 }
 
 prepare_source() {
@@ -170,6 +208,8 @@ verify_build() {
     {
         printf 'source_repository=%s\n' "$SYSINT_REPOSITORY"
         printf 'source_commit=%s\n' "$SYSINT_COMMIT"
+        printf 'capstone_repository=%s\n' "$CAPSTONE_REPOSITORY"
+        printf 'capstone_commit=%s\n' "$CAPSTONE_COMMIT"
         printf 'compiler=%s\n' "$compiler_line"
         printf 'library=%s\n' "$library"
         printf 'elf_machine=RISC-V\n'
@@ -214,9 +254,22 @@ fi
 [[ -x "$RISCV_CC" ]] || RISCV_CC=$(command -v "$RISCV_CC") ||
     fail "missing RISC-V compiler: $RISCV_CC"
 
+validate_capstone_mirror
+printf 'capstone_repository=%s\n' "$CAPSTONE_REPOSITORY"
+printf 'capstone_commit=%s\n' "$CAPSTONE_COMMIT"
+printf 'capstone_mirror=%s\n' "$CAPSTONE_MIRROR_REAL"
+
 rm -rf -- "$BUILD_DIR"
 mkdir -p "$BUILD_DIR"
-CC="$RISCV_CC" cmake -S "$SOURCE_COPY" -B "$BUILD_DIR" \
+env \
+    GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_KEY_0="url.file://$CAPSTONE_MIRROR_REAL.insteadOf" \
+    GIT_CONFIG_VALUE_0="$CAPSTONE_REPOSITORY" \
+    GIT_ALLOW_PROTOCOL=file \
+    CMAKE_BUILD_PARALLEL_LEVEL="$SYSINT_JOBS" \
+    MAKEFLAGS="-j$SYSINT_JOBS" \
+    CC="$RISCV_CC" \
+    cmake -S "$SOURCE_COPY" -B "$BUILD_DIR" \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_SYSTEM_NAME=Linux \
     -DCMAKE_SYSTEM_PROCESSOR=riscv64 \
@@ -225,7 +278,10 @@ CC="$RISCV_CC" cmake -S "$SOURCE_COPY" -B "$BUILD_DIR" \
     -DBUILD_EXAMPLES=OFF \
     -DSTATIC_CAPSTONE=ON \
     -DTREAT_WARNINGS_AS_ERRORS=OFF
-cmake --build "$BUILD_DIR" -j "$SYSINT_JOBS" --target syscall_intercept_shared
+env \
+    CMAKE_BUILD_PARALLEL_LEVEL="$SYSINT_JOBS" \
+    MAKEFLAGS="-j$SYSINT_JOBS" \
+    cmake --build "$BUILD_DIR" -j "$SYSINT_JOBS" --target syscall_intercept_shared
 
 verify_build
 printf '%s\n' 'syscall_intercept_build=PASS'
