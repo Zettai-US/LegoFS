@@ -26,6 +26,8 @@ INTERCEPT_RS = REPO / "badfs-intercept" / "src" / "lib.rs"
 
 EXPECTED_REPOSITORY = "https://github.com/alpha-unito/syscall_intercept.git"
 EXPECTED_COMMIT = "7dbdf6ab9c576f96843ef2553b7efc7d15cf66b4"
+EXPECTED_CAPSTONE_REPOSITORY = "https://github.com/capstone-engine/capstone.git"
+EXPECTED_CAPSTONE_COMMIT = "accf4df62f1fba6f92cae692985d27063552601c"
 
 
 def parse_lock(path: Path) -> dict[str, str]:
@@ -52,6 +54,15 @@ def write_manifest_source(root: Path, repository: str, commit: str) -> None:
     (root / "CMakeLists.txt").write_text(
         """
 include(CheckLanguage)
+execute_process(
+        COMMAND ${CMAKE_COMMAND}
+        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/capstone"
+)
+
+execute_process(COMMAND make
+        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/capstone"
+)
+
 set_target_properties(syscall_intercept_shared syscall_intercept_static
 	PROPERTIES
 	OUTPUT_NAME syscall_intercept)
@@ -104,6 +115,8 @@ class SyscallInterceptRiscvContractTest(unittest.TestCase):
             {
                 "SYSINT_REPOSITORY": EXPECTED_REPOSITORY,
                 "SYSINT_COMMIT": EXPECTED_COMMIT,
+                "CAPSTONE_REPOSITORY": EXPECTED_CAPSTONE_REPOSITORY,
+                "CAPSTONE_COMMIT": EXPECTED_CAPSTONE_COMMIT,
             },
         )
 
@@ -183,9 +196,15 @@ class SyscallInterceptRiscvContractTest(unittest.TestCase):
             self.assertEqual(original_asm.count("72"), 7)
             self.assertNotIn("80", original_asm)
             self.assertIn("check_language(CXX)", original_cmake)
+            self.assertIn("execute_process(COMMAND make", original_cmake)
             self.assertEqual(patched_asm.count("80"), 7)
             self.assertNotIn("72", patched_asm)
             self.assertNotIn("check_language(CXX)", patched_cmake)
+            self.assertNotIn("execute_process(COMMAND make", patched_cmake)
+            self.assertIn("${CMAKE_COMMAND} --build .", patched_cmake)
+            self.assertIn(
+                "--parallel $ENV{CMAKE_BUILD_PARALLEL_LEVEL}", patched_cmake
+            )
 
     def test_build_mode_verifies_riscv_library_and_writes_manifest(self) -> None:
         with tempfile.TemporaryDirectory(prefix="sysint-build-test-") as temp:
@@ -194,14 +213,47 @@ class SyscallInterceptRiscvContractTest(unittest.TestCase):
             build_root = tempdir / "work"
             fake_bin = tempdir / "bin"
             fake_bin.mkdir()
+            capstone_mirror = tempdir / "capstone.git"
+            capstone_mirror.mkdir()
+            capstone_mirror_real = capstone_mirror.resolve()
             tool_log = tempdir / "tools.log"
             write_manifest_source(source, EXPECTED_REPOSITORY, EXPECTED_COMMIT)
+
+            real_git = shutil.which("git")
+            self.assertIsNotNone(real_git)
+            write_executable(
+                fake_bin / "git",
+                r"""
+                #!/bin/sh
+                if [ "$1" = "--git-dir=$FAKE_CAPSTONE_MIRROR" ]; then
+                    case "$2 $3 $4" in
+                        "rev-parse --is-bare-repository ")
+                            echo true
+                            exit 0
+                            ;;
+                        "remote get-url origin")
+                            echo "$FAKE_CAPSTONE_REPOSITORY"
+                            exit 0
+                            ;;
+                        "cat-file -e "*)
+                            [ "$4" = "$FAKE_CAPSTONE_COMMIT^{commit}" ]
+                            exit
+                            ;;
+                    esac
+                fi
+                exec "$REAL_GIT" "$@"
+                """,
+            )
 
             write_executable(
                 fake_bin / "cmake",
                 r"""
                 #!/bin/sh
                 printf '%s\n' "$*" >>"$FAKE_TOOL_LOG"
+                printf 'git_key=%s git_value=%s protocols=%s parallel=%s makeflags=%s\n' \
+                    "$GIT_CONFIG_KEY_0" "$GIT_CONFIG_VALUE_0" \
+                    "$GIT_ALLOW_PROTOCOL" "$CMAKE_BUILD_PARALLEL_LEVEL" \
+                    "$MAKEFLAGS" >>"$FAKE_TOOL_LOG"
                 if [ "$1" = "--build" ]; then
                     build=$2
                     printf 'fake' >"$build/libsyscall_intercept.so.0.1.0"
@@ -256,7 +308,12 @@ class SyscallInterceptRiscvContractTest(unittest.TestCase):
                 {
                     "PATH": f"{fake_bin}:{env['PATH']}",
                     "FAKE_TOOL_LOG": str(tool_log),
+                    "FAKE_CAPSTONE_MIRROR": str(capstone_mirror_real),
+                    "FAKE_CAPSTONE_REPOSITORY": EXPECTED_CAPSTONE_REPOSITORY,
+                    "FAKE_CAPSTONE_COMMIT": EXPECTED_CAPSTONE_COMMIT,
+                    "REAL_GIT": str(real_git),
                     "SYSINT_ROOT": str(source),
+                    "SYSINT_CAPSTONE_MIRROR": str(capstone_mirror),
                     "SYSINT_BUILD_ROOT": str(build_root),
                     "RISCV_CC": str(fake_bin / "riscv64-linux-gnu-gcc"),
                 }
@@ -278,10 +335,21 @@ class SyscallInterceptRiscvContractTest(unittest.TestCase):
             self.assertIn("-DCMAKE_SYSTEM_PROCESSOR=riscv64", calls)
             self.assertIn("-DSTATIC_CAPSTONE=ON", calls)
             self.assertIn(f"--build {build_root / 'build'} -j 2", calls)
+            self.assertIn(
+                f"git_key=url.file://{capstone_mirror_real}.insteadOf", calls
+            )
+            self.assertIn(
+                f"git_value={EXPECTED_CAPSTONE_REPOSITORY}", calls
+            )
+            self.assertIn("protocols=file parallel=2 makeflags=-j2", calls)
 
             manifest = (build_root / "manifest.txt").read_text(encoding="ascii")
             self.assertIn(f"source_repository={EXPECTED_REPOSITORY}", manifest)
             self.assertIn(f"source_commit={EXPECTED_COMMIT}", manifest)
+            self.assertIn(
+                f"capstone_repository={EXPECTED_CAPSTONE_REPOSITORY}", manifest
+            )
+            self.assertIn(f"capstone_commit={EXPECTED_CAPSTONE_COMMIT}", manifest)
             self.assertIn("elf_machine=RISC-V", manifest)
             self.assertIn("sha256=deadbeef", manifest)
 
@@ -294,6 +362,44 @@ class SyscallInterceptRiscvContractTest(unittest.TestCase):
     def test_git_source_copy_comes_from_the_pinned_commit(self) -> None:
         script = BUILD_SCRIPT.read_text(encoding="ascii")
         self.assertIn('archive --format=tar "$SYSINT_COMMIT"', script)
+
+    def test_build_requires_pinned_capstone_mirror_without_network_fallback(self) -> None:
+        script = BUILD_SCRIPT.read_text(encoding="ascii")
+        self.assertIn("SYSINT_CAPSTONE_MIRROR", script)
+        self.assertIn("refusing network fallback", script)
+        self.assertIn('cat-file -e "${CAPSTONE_COMMIT}^{commit}"', script)
+        self.assertIn("GIT_ALLOW_PROTOCOL=file", script)
+        self.assertIn('CMAKE_BUILD_PARALLEL_LEVEL="$SYSINT_JOBS"', script)
+        self.assertIn('MAKEFLAGS="-j$SYSINT_JOBS"', script)
+        self.assertIn('LDFLAGS=${LDFLAGS:--fuse-ld=bfd}', script)
+
+    def test_build_fails_fast_when_capstone_mirror_is_missing(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sysint-mirror-gate-test-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "upstream"
+            build_root = tempdir / "work"
+            write_manifest_source(source, EXPECTED_REPOSITORY, EXPECTED_COMMIT)
+            env = os.environ.copy()
+            env.pop("SYSINT_CAPSTONE_MIRROR", None)
+            env.update(
+                {
+                    "SYSINT_ROOT": str(source),
+                    "SYSINT_BUILD_ROOT": str(build_root),
+                    "RISCV_CC": shutil.which("true") or "/usr/bin/true",
+                }
+            )
+            result = subprocess.run(
+                ["bash", str(BUILD_SCRIPT)],
+                cwd=REPO,
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                check=False,
+            )
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn("refusing network fallback", result.stdout)
+            self.assertFalse((build_root / "build").exists())
 
     def test_conformance_runner_declares_all_upstream_tests(self) -> None:
         self.assertTrue(CHECK_SCRIPT.is_file(), f"missing check script: {CHECK_SCRIPT}")
@@ -349,13 +455,23 @@ class SyscallInterceptRiscvContractTest(unittest.TestCase):
         check_basic = CHECK_BASIC.read_text(encoding="ascii")
         qemu = QEMU_SCRIPT.read_text(encoding="ascii")
 
-        self.assertIn("BADFS_RISCV_INTERCEPT_BACKEND:-libc", build)
+        self.assertIn("riscv64) DEFAULT_INTERCEPT_BACKEND=syscall", build)
+        self.assertIn(
+            "BADFS_RISCV_INTERCEPT_BACKEND:-$DEFAULT_INTERCEPT_BACKEND", build
+        )
+        self.assertIn("--print-intercept-backend", build)
         self.assertIn("badfs-intercept/syscall-intercept-backend", build)
         self.assertIn("build-syscall-intercept-riscv.sh", build)
         self.assertIn("intercept_backend=%s", build)
         self.assertIn("libsyscall_intercept.so.0.1.0", build)
         self.assertIn("SYSINT_BUILD_DIR:-$SYSINT_BUILD_ROOT/build", build)
         self.assertIn("LIBSYSCALL_INTERCEPT_LIB_DIR=$SYSINT_BUILD_DIR", build)
+        self.assertIn("dependencies/capstone-5.0.6.git", build)
+        self.assertIn('SYSINT_CAPSTONE_MIRROR="$SYSINT_CAPSTONE_MIRROR"', build)
+        self.assertIn('SYSINT_JOBS=${SYSINT_JOBS:-$JOBS}', build)
+        self.assertIn('LDFLAGS=${LDFLAGS:--fuse-ld=bfd}', build)
+        self.assertIn("printf 'ldflags=%s", build)
+        self.assertIn("    env \\", build)
         self.assertIn('readelf -d "$INTERCEPT_SO"', build)
         self.assertIn("built preload does not match requested backend", build)
 
@@ -372,10 +488,68 @@ class SyscallInterceptRiscvContractTest(unittest.TestCase):
         self.assertIn("libsyscall_intercept.so.0", check_env)
         self.assertIn('$RELEASE_DIR/libsyscall_intercept.so.0"', check_env)
         self.assertIn("intercept_backend=%s", check_env)
+        self.assertIn('pgrep -x "$process_name"', check_env)
+        self.assertNotIn("pgrep -af", check_env)
         self.assertIn("LD_LIBRARY_PATH", check_basic)
         self.assertIn('$RELEASE_DIR/libsyscall_intercept.so.0"', check_basic)
+        self.assertIn('pgrep -x "$process_name"', check_basic)
+        self.assertNotIn("pgrep -af", check_basic)
+        self.assertIn("directory_check=PASS", check_basic)
+        self.assertIn("realpath(directory_path, resolved)", check_basic)
+        self.assertIn("opendir(directory_path)", check_basic)
+        self.assertIn("fstatat(directory_fd", check_basic)
+        self.assertIn('#[cfg(target_arch = "riscv64")]', intercept_rs)
         self.assertIn('$ROOT/../syscall_intercept-riscv', qemu)
         self.assertIn("build-syscall-intercept-riscv.sh", qemu)
+
+    def test_build_legofs_auto_selects_backend_by_native_architecture(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="badfs-build-arch-test-") as temp:
+            fake_bin = Path(temp) / "bin"
+            fake_bin.mkdir()
+            fake_uname = fake_bin / "uname"
+
+            def resolve(arch: str, override: str | None = None) -> subprocess.CompletedProcess:
+                write_executable(
+                    fake_uname,
+                    f"""
+                    #!/usr/bin/env bash
+                    [[ "${{1:-}}" == -m ]] || exit 64
+                    printf '%s\\n' {arch!r}
+                    """,
+                )
+                env = os.environ.copy()
+                env["PATH"] = f"{fake_bin}{os.pathsep}{env['PATH']}"
+                if override is None:
+                    env.pop("BADFS_RISCV_INTERCEPT_BACKEND", None)
+                else:
+                    env["BADFS_RISCV_INTERCEPT_BACKEND"] = override
+                return subprocess.run(
+                    ["bash", str(BUILD_LEGOFS), "--print-intercept-backend"],
+                    cwd=REPO,
+                    env=env,
+                    text=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    check=False,
+                )
+
+            riscv_auto = resolve("riscv64")
+            self.assertEqual(riscv_auto.returncode, 0, riscv_auto.stdout)
+            self.assertIn("build_arch=riscv64", riscv_auto.stdout)
+            self.assertIn(
+                "BADFS_RISCV_INTERCEPT_BACKEND=syscall", riscv_auto.stdout
+            )
+
+            riscv_libc = resolve("riscv64", "libc")
+            self.assertEqual(riscv_libc.returncode, 0, riscv_libc.stdout)
+            self.assertIn("BADFS_RISCV_INTERCEPT_BACKEND=libc", riscv_libc.stdout)
+
+            non_riscv_auto = resolve("x86_64")
+            self.assertEqual(non_riscv_auto.returncode, 0, non_riscv_auto.stdout)
+            self.assertIn("build_arch=x86_64", non_riscv_auto.stdout)
+            self.assertIn(
+                "BADFS_RISCV_INTERCEPT_BACKEND=libc", non_riscv_auto.stdout
+            )
 
     @unittest.skipUnless(shutil.which("rustc"), "rustc is required")
     def test_riscv_build_script_requires_explicit_linkable_library(self) -> None:
