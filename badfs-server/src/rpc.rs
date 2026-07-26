@@ -23,6 +23,11 @@ use badfs_common::openset::{OpenRelease, OpenSet};
 use badfs_common::persistence::{
     read_snapshot, read_wal, MetaOp, PersistenceFaults, WalRecord, WalWriter,
 };
+use badfs_common::range_persist::{
+    ExternalCommandRangePersistProvider, MsyncRangePersistProvider, RangePersistProvider,
+    RangePersistTrace, DEFAULT_EXTERNAL_TIMEOUT_MS, MAX_EXTERNAL_TIMEOUT_MS,
+    MIN_EXTERNAL_TIMEOUT_MS,
+};
 
 use badfs_common::data::data::BLOCK_SIZE;
 use badfs_common::data::data_storage::{DashMapDataStorage, DataStorage};
@@ -34,7 +39,7 @@ use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use tarpc::context::Context;
 
 use log::{info, trace, warn};
@@ -51,6 +56,11 @@ pub struct ServerConfig {
     pub cxl_pool_size: u64,
     pub cxl_window_size_blocks: usize,
     pub cxl_max_windows: usize,
+    pub cxl_map_alignment: usize,
+    pub cxl_persist_mode: CxlPersistMode,
+    pub cxl_persist_helper: Option<PathBuf>,
+    pub cxl_persist_timeout_ms: u64,
+    pub cxl_persist_trace_path: Option<PathBuf>,
     pub fabric_region_id: Option<FabricRegionId>,
     pub fabric_region_size: u64,
     pub fabric_device: Option<String>,
@@ -66,6 +76,8 @@ pub struct ServerConfig {
     pub lifecycle_failpoints: bool,
     pub lifecycle_trace_path: Option<PathBuf>,
     pub lifecycle_run_id: String,
+    pub lifecycle_device_required: bool,
+    pub lifecycle_direct_required: bool,
     pub persistent_cxl_g3_required: bool,
     pub persistent_cxl_g3_contract: Option<PathBuf>,
     pub root_uid: u32,
@@ -73,6 +85,12 @@ pub struct ServerConfig {
     pub root_mode: u32,
     pub snapshot_after: usize,
     pub wal_enabled: bool,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum CxlPersistMode {
+    Msync,
+    External,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -107,6 +125,47 @@ impl ServerConfig {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(1024);
+        let cxl_map_alignment = std::env::var("BADFS_CXL_MAP_ALIGNMENT")
+            .ok()
+            .map(|value| parse_size(&value))
+            .map(|value| {
+                usize::try_from(value)
+                    .ok()
+                    .filter(|value| *value > 0)
+                    .unwrap_or_else(|| {
+                        panic!("BADFS_CXL_MAP_ALIGNMENT must be a positive native-size value")
+                    })
+            })
+            .unwrap_or(4096);
+        let cxl_persist_mode = match std::env::var("BADFS_CXL_PERSIST_MODE")
+            .unwrap_or_else(|_| "msync".to_owned())
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "msync" => CxlPersistMode::Msync,
+            "external" => CxlPersistMode::External,
+            _ => panic!("BADFS_CXL_PERSIST_MODE must be msync or external"),
+        };
+        let cxl_persist_helper = std::env::var("BADFS_CXL_PERSIST_HELPER")
+            .ok()
+            .map(PathBuf::from);
+        let cxl_persist_timeout_ms = std::env::var("BADFS_CXL_PERSIST_TIMEOUT_MS")
+            .ok()
+            .map(|value| {
+                value.parse::<u64>().unwrap_or_else(|_| {
+                    panic!("BADFS_CXL_PERSIST_TIMEOUT_MS must be an unsigned integer")
+                })
+            })
+            .unwrap_or(DEFAULT_EXTERNAL_TIMEOUT_MS);
+        assert!(
+            (MIN_EXTERNAL_TIMEOUT_MS..=MAX_EXTERNAL_TIMEOUT_MS)
+                .contains(&cxl_persist_timeout_ms),
+            "BADFS_CXL_PERSIST_TIMEOUT_MS must be between {MIN_EXTERNAL_TIMEOUT_MS} and {MAX_EXTERNAL_TIMEOUT_MS}"
+        );
+        let cxl_persist_trace_path = std::env::var("BADFS_CXL_PERSIST_TRACE")
+            .ok()
+            .map(PathBuf::from);
         let fabric_region_id = env_region_id("BADFS_FABRIC_REGION_ID");
         let fabric_region_size = std::env::var("BADFS_FABRIC_REGION_SIZE")
             .ok()
@@ -123,14 +182,19 @@ impl ServerConfig {
         let staged_io = env_bool("BADFS_FABRIC_STAGED_IO", false);
         let batched_io = staged_io && env_bool("BADFS_FABRIC_BATCHED_IO", false);
         let trusted_direct_final = env_bool("BADFS_TRUSTED_DIRECT_FINAL", false);
-        let lifecycle_direct_final = env_bool("BADFS_LIFECYCLE_DIRECT_FINAL", false);
-        let lifecycle_blob = env_bool("BADFS_LIFECYCLE_BLOB", false)
-            || lifecycle_direct_final
-            || env_bool("BADFS_LIFECYCLE_DEFAULT_CUTOVER", false);
         let lifecycle_device = std::env::var("BADFS_LIFECYCLE_DEVICE")
             .ok()
             .map(|path| path.trim().to_owned())
             .filter(|path| !path.is_empty());
+        let lifecycle_device_required = env_bool_strict("BADFS_LIFECYCLE_DEVICE_REQUIRED", false);
+        let lifecycle_direct_required = env_bool_strict("BADFS_LIFECYCLE_DIRECT_REQUIRED", false);
+        let lifecycle_direct_final =
+            env_bool("BADFS_LIFECYCLE_DIRECT_FINAL", false) || lifecycle_direct_required;
+        let lifecycle_blob = env_bool("BADFS_LIFECYCLE_BLOB", false)
+            || lifecycle_direct_final
+            || lifecycle_device_required
+            || lifecycle_device.is_some()
+            || env_bool("BADFS_LIFECYCLE_DEFAULT_CUTOVER", false);
         let lifecycle_pool_size = std::env::var("BADFS_LIFECYCLE_POOL_SIZE")
             .ok()
             .map(|value| parse_size(&value))
@@ -164,6 +228,11 @@ impl ServerConfig {
             cxl_pool_size,
             cxl_window_size_blocks,
             cxl_max_windows,
+            cxl_map_alignment,
+            cxl_persist_mode,
+            cxl_persist_helper,
+            cxl_persist_timeout_ms,
+            cxl_persist_trace_path,
             fabric_region_id,
             fabric_region_size,
             fabric_device,
@@ -179,6 +248,8 @@ impl ServerConfig {
             lifecycle_failpoints,
             lifecycle_trace_path,
             lifecycle_run_id,
+            lifecycle_device_required,
+            lifecycle_direct_required,
             persistent_cxl_g3_required,
             persistent_cxl_g3_contract,
             root_uid,
@@ -198,6 +269,46 @@ fn env_bool(name: &str, default: bool) -> bool {
             _ => default,
         },
         Err(_) => default,
+    }
+}
+
+fn env_bool_strict(name: &str, default: bool) -> bool {
+    match std::env::var(name) {
+        Ok(value) => match value.to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            _ => panic!("{name} must be a boolean"),
+        },
+        Err(_) => default,
+    }
+}
+
+pub fn build_range_persist_provider(
+    cfg: &ServerConfig,
+) -> Result<Arc<dyn RangePersistProvider>, String> {
+    let strict_trace = cfg.lifecycle_device_required
+        || cfg.lifecycle_direct_required
+        || cfg.cxl_persist_mode == CxlPersistMode::External;
+    let trace = cfg
+        .cxl_persist_trace_path
+        .as_ref()
+        .map(|path| RangePersistTrace::new(path, strict_trace).map(Arc::new))
+        .transpose()
+        .map_err(|error| format!("range persistence trace initialization failed: {error}"))?;
+    match cfg.cxl_persist_mode {
+        CxlPersistMode::Msync => Ok(Arc::new(MsyncRangePersistProvider::new(trace))),
+        CxlPersistMode::External => {
+            let helper = cfg.cxl_persist_helper.as_ref().ok_or_else(|| {
+                "BADFS_CXL_PERSIST_MODE=external requires BADFS_CXL_PERSIST_HELPER".to_owned()
+            })?;
+            ExternalCommandRangePersistProvider::new(
+                helper,
+                Duration::from_millis(cfg.cxl_persist_timeout_ms),
+                trace,
+            )
+            .map(|provider| Arc::new(provider) as Arc<dyn RangePersistProvider>)
+            .map_err(|error| format!("range persistence helper initialization failed: {error}"))
+        }
     }
 }
 
@@ -844,38 +955,127 @@ impl BadfsServerInner {
         };
         let mut lifecycle_direct_region_size = 0;
         let mut lifecycle_direct_region_id = None;
+        let mut lifecycle_backend_bounded = false;
         let lifecycle_store = if cfg.lifecycle_blob {
             data_dir.as_ref().map(|dir| {
-                let lifecycle_backend: Arc<dyn BlockBackend> = if cfg.lifecycle_direct_final
-                    && !cfg.staged_io
-                    && cfg.lifecycle_pool_size > 0
-                    && cfg.lifecycle_max_extents > 0
-                {
-                    let path = cfg
-                        .lifecycle_device
-                        .clone()
-                        .unwrap_or_else(|| dir.join("lifecycle-v2.pool").display().to_string());
-                    match CxlDaxBackend::open(
-                        &path,
-                        cfg.lifecycle_pool_size,
-                        1,
-                        cfg.lifecycle_max_extents,
-                    ) {
-                        Ok(backend) => {
-                            if let Some(region_id) = derived_region_id_for_path(
-                                std::path::Path::new(&path),
-                                cfg.fabric_region_id,
-                                "lifecycle direct-final",
-                            ) {
-                                lifecycle_direct_region_size = backend.device_size();
-                                lifecycle_direct_region_id = Some(region_id);
+                let wants_device_backend = cfg.lifecycle_device.is_some()
+                    || cfg.lifecycle_device_required
+                    || cfg.lifecycle_direct_final;
+                let strict_backend =
+                    cfg.lifecycle_device_required || cfg.lifecycle_direct_required;
+                let lifecycle_backend: Arc<dyn BlockBackend> = if wants_device_backend {
+                    let attempt = (|| -> Result<(CxlDaxBackend, String), String> {
+                        if cfg.staged_io {
+                            return Err(
+                                "lifecycle device backend cannot share the staging region"
+                                    .to_owned(),
+                            );
+                        }
+                        if cfg.lifecycle_pool_size == 0 || cfg.lifecycle_max_extents == 0 {
+                            return Err(
+                                "lifecycle device backend requires non-zero bounded pool geometry"
+                                    .to_owned(),
+                            );
+                        }
+                        let path = match &cfg.lifecycle_device {
+                            Some(path) => path.clone(),
+                            None if cfg.lifecycle_device_required => {
+                                return Err(
+                                    "BADFS_LIFECYCLE_DEVICE_REQUIRED requires BADFS_LIFECYCLE_DEVICE"
+                                        .to_owned(),
+                                );
                             }
+                            None => dir.join("lifecycle-v3.pool").display().to_string(),
+                        };
+                        if cfg.lifecycle_device_required {
+                            let metadata = std::fs::metadata(&path).map_err(|error| {
+                                format!("required lifecycle device {path} cannot be inspected: {error}")
+                            })?;
+                            if !metadata.file_type().is_char_device() {
+                                return Err(format!(
+                                    "required lifecycle device {path} is not a character device"
+                                ));
+                            }
+                        }
+                        let provider = build_range_persist_provider(cfg)?;
+                        CxlDaxBackend::open_aligned(
+                            &path,
+                            cfg.lifecycle_pool_size,
+                            1,
+                            cfg.lifecycle_max_extents,
+                            cfg.cxl_map_alignment,
+                            provider,
+                        )
+                        .map(|backend| (backend, path))
+                        .map_err(|error| format!("lifecycle device backend init failed: {error}"))
+                    })();
+                    match attempt {
+                        Ok((backend, path)) => {
+                            let metadata = std::fs::metadata(&path)
+                                .expect("inspect initialized lifecycle backend");
+                            let file_type = if metadata.file_type().is_char_device() {
+                                "character-device"
+                            } else if metadata.file_type().is_file() {
+                                "regular-file"
+                            } else {
+                                "other"
+                            };
+                            if cfg.lifecycle_direct_final {
+                                lifecycle_direct_region_id = derived_region_id_for_path(
+                                    std::path::Path::new(&path),
+                                    cfg.fabric_region_id,
+                                    "lifecycle direct-final",
+                                );
+                                if lifecycle_direct_region_id.is_some() {
+                                    lifecycle_direct_region_size = backend.device_size();
+                                } else if cfg.lifecycle_direct_required {
+                                    panic!(
+                                        "BADFS_LIFECYCLE_DIRECT_REQUIRED could not establish region identity"
+                                    );
+                                }
+                            }
+                            let geometry = backend.geometry();
+                            let identity = backend.device_identity();
+                            info!(
+                                "BADFS_LIFECYCLE_BACKEND={}",
+                                serde_json::json!({
+                                    "schema_version": "badfs.lifecycle-backend.v1",
+                                    "backend_kind": "cxl-dax",
+                                    "file_type": file_type,
+                                    "device_major": identity.major,
+                                    "device_minor": identity.minor,
+                                    "pool_length": backend.device_size(),
+                                    "layout_version": geometry.layout_version,
+                                    "header_bytes": geometry.header_bytes,
+                                    "logical_data_bytes": geometry.logical_data_bytes,
+                                    "physical_data_bytes": geometry.data_bytes,
+                                    "descriptor_count": geometry.descriptor_count,
+                                    "map_alignment": geometry.map_alignment,
+                                    "logical_block_size": geometry.logical_block_size,
+                                    "slot_size": geometry.slot_size,
+                                    "persist_provider_kind": backend.persist_provider_kind(),
+                                    "direct_capability": lifecycle_direct_region_id.is_some(),
+                                })
+                            );
+                            lifecycle_backend_bounded = true;
                             Arc::new(backend)
+                        }
+                        Err(error) if strict_backend => {
+                            panic!("required lifecycle device backend unavailable: {error}")
                         }
                         Err(error) => {
                             warn!(
-                                "badfs: lifecycle direct-final disabled because its v2 pool could not be opened: {}",
+                                "badfs: lifecycle device backend unavailable; using mmap backend: {}",
                                 error
+                            );
+                            info!(
+                                "BADFS_LIFECYCLE_BACKEND={}",
+                                serde_json::json!({
+                                    "schema_version": "badfs.lifecycle-backend.v1",
+                                    "backend_kind": "mmap-file",
+                                    "fallback_reason": error,
+                                    "direct_capability": false,
+                                })
                             );
                             Arc::new(
                                 MmapFileBackend::new(dir.join("lifecycle-blocks"))
@@ -884,11 +1084,14 @@ impl BadfsServerInner {
                         }
                     }
                 } else {
-                    if cfg.lifecycle_direct_final {
-                        warn!(
-                            "badfs: lifecycle direct-final disabled; require a locally attestable backing object, non-zero bounded pool geometry, and no simultaneous staging region"
-                        );
-                    }
+                    info!(
+                        "BADFS_LIFECYCLE_BACKEND={}",
+                        serde_json::json!({
+                            "schema_version": "badfs.lifecycle-backend.v1",
+                            "backend_kind": "mmap-file",
+                            "direct_capability": false,
+                        })
+                    );
                     Arc::new(
                         MmapFileBackend::new(dir.join("lifecycle-blocks"))
                             .expect("lifecycle mmap backend init"),
@@ -898,7 +1101,7 @@ impl BadfsServerInner {
                     .lifecycle_trace_path
                     .clone()
                     .unwrap_or_else(|| dir.join("lifecycle-trace.jsonl"));
-                let store = if lifecycle_direct_region_size > 0 {
+                let store = if lifecycle_backend_bounded {
                     LifecycleStore::open_bounded(
                         lifecycle_backend,
                         dir.join("lifecycle-state.bin"),
@@ -922,7 +1125,15 @@ impl BadfsServerInner {
             None
         };
         if cfg.lifecycle_blob && lifecycle_store.is_none() {
+            if cfg.lifecycle_device_required || cfg.lifecycle_direct_required {
+                panic!("required lifecycle backend needs BADFS_DATA_DIR");
+            }
             warn!("badfs: lifecycle Blob disabled because BADFS_DATA_DIR is unset");
+        }
+        if cfg.lifecycle_direct_required
+            && (lifecycle_direct_region_id.is_none() || lifecycle_direct_region_size == 0)
+        {
+            panic!("BADFS_LIFECYCLE_DIRECT_REQUIRED could not enable direct capability");
         }
 
         // Recover persisted state. Root bootstrap applies only when neither
@@ -1068,6 +1279,9 @@ impl BadfsServerInner {
                 lifecycle_direct_region_size = 0;
             }
         }
+        if cfg.lifecycle_direct_required && lifecycle_direct_region_size == 0 {
+            panic!("BADFS_LIFECYCLE_DIRECT_REQUIRED lost its negotiated region geometry");
+        }
 
         if cfg.trusted_direct_final
             && lifecycle_direct_region_size == 0
@@ -1099,7 +1313,7 @@ impl BadfsServerInner {
             );
         } else if cfg.trusted_direct_final && lifecycle_direct_region_size > 0 {
             warn!(
-                "badfs: legacy trusted direct-final disabled because the selected region belongs to the lifecycle v2 pool"
+                "badfs: legacy trusted direct-final disabled because the selected region belongs to the lifecycle pool"
             );
         }
         let shared_region_id = lifecycle_direct_region_id
@@ -1858,9 +2072,13 @@ impl BadfsServer {
             stats.write_fabric_bytes,
         );
         info!(
-            "badfs fabric stats: control_ops={} control_metadata_bytes={} staged_read_ops={} staged_read_bytes={} staged_write_ops={} staged_write_bytes={} trusted_direct_read_ops={} trusted_direct_read_bytes={} trusted_direct_write_ops={} trusted_direct_write_bytes={} blob_read_ops={} blob_read_bytes={} blob_write_ops={} blob_write_bytes={} stale_ref_rejections={} epoch_rejections={} checksum_failures={} lease_rejections={} quarantine_events={} owner_teardowns={} active_leases={} quarantined_slots={}",
+            "badfs fabric stats: control_ops={} control_metadata_bytes={} legacy_read_file_block_ops={} legacy_write_file_block_ops={} legacy_read_fabric_block_ops={} legacy_write_fabric_block_ops={} staged_read_ops={} staged_read_bytes={} staged_write_ops={} staged_write_bytes={} trusted_direct_read_ops={} trusted_direct_read_bytes={} trusted_direct_write_ops={} trusted_direct_write_bytes={} blob_read_ops={} blob_read_bytes={} blob_write_ops={} blob_write_bytes={} stale_ref_rejections={} epoch_rejections={} checksum_failures={} lease_rejections={} quarantine_events={} owner_teardowns={} active_leases={} quarantined_slots={}",
             fabric.control_ops,
             fabric.control_metadata_bytes,
+            fabric.legacy_read_file_block_ops,
+            fabric.legacy_write_file_block_ops,
+            fabric.legacy_read_fabric_block_ops,
+            fabric.legacy_write_fabric_block_ops,
             fabric.staged_read_ops,
             fabric.staged_read_bytes,
             fabric.staged_write_ops,
@@ -3088,6 +3306,7 @@ mod tests {
     use badfs_common::fabric::{fabric_checksum, CxlBufferRef};
     use badfs_common::fabric_mapping::{FabricMapAccess, FabricRegionMapping};
     use badfs_common::lifecycle::LifecycleOperationStatus;
+    use std::convert::TryInto;
     use std::fs::OpenOptions;
     use std::path::Path;
     use tarpc::server::Channel;
@@ -3114,6 +3333,11 @@ mod tests {
             cxl_pool_size: 0,
             cxl_window_size_blocks: 1,
             cxl_max_windows: 1,
+            cxl_map_alignment: 4096,
+            cxl_persist_mode: CxlPersistMode::Msync,
+            cxl_persist_helper: None,
+            cxl_persist_timeout_ms: DEFAULT_EXTERNAL_TIMEOUT_MS,
+            cxl_persist_trace_path: None,
             fabric_region_id: Some(region_id),
             fabric_region_size: 16 * 1024,
             fabric_device: Some(path.to_string_lossy().into_owned()),
@@ -3129,6 +3353,8 @@ mod tests {
             lifecycle_failpoints: false,
             lifecycle_trace_path: None,
             lifecycle_run_id: "test".to_owned(),
+            lifecycle_device_required: false,
+            lifecycle_direct_required: false,
             persistent_cxl_g3_required: false,
             persistent_cxl_g3_contract: None,
             root_uid: 0,
@@ -3187,6 +3413,11 @@ mod tests {
             cxl_pool_size: 0,
             cxl_window_size_blocks: 1,
             cxl_max_windows: 1,
+            cxl_map_alignment: 4096,
+            cxl_persist_mode: CxlPersistMode::Msync,
+            cxl_persist_helper: None,
+            cxl_persist_timeout_ms: DEFAULT_EXTERNAL_TIMEOUT_MS,
+            cxl_persist_trace_path: None,
             fabric_region_id: None,
             fabric_region_size: 0,
             fabric_device: None,
@@ -3202,6 +3433,8 @@ mod tests {
             lifecycle_failpoints: false,
             lifecycle_trace_path: None,
             lifecycle_run_id: "test".to_owned(),
+            lifecycle_device_required: false,
+            lifecycle_direct_required: false,
             persistent_cxl_g3_required: false,
             persistent_cxl_g3_contract: None,
             root_uid: 0,
@@ -3467,6 +3700,57 @@ mod tests {
             .unwrap()
             .required_bytes as u64;
         config
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn explicit_lifecycle_device_selects_aligned_backend_without_direct_capability() {
+        let path = test_file();
+        std::fs::create_dir_all(&path).unwrap();
+        let pool = path.join("lifecycle-device.pool");
+        let alignment = 2 * 1024 * 1024;
+        let geometry = CxlPoolGeometry::new_aligned(1, 4, alignment).unwrap();
+        let mut config = lifecycle_config(&path);
+        config.lifecycle_device = Some(pool.display().to_string());
+        config.lifecycle_pool_size = geometry.required_bytes as u64;
+        config.lifecycle_max_extents = 4;
+        config.cxl_map_alignment = alignment;
+
+        let server = BadfsServer::new(&config);
+        assert!(server.data.lifecycle_store.is_some());
+        assert!(!server
+            .data
+            .fabric_offer
+            .endpoint
+            .capabilities
+            .contains(FabricCapabilities::LIFECYCLE_DIRECT_FINAL));
+        let header = std::fs::read(&pool).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(header[0..4].try_into().unwrap()),
+            0xBADF_5C01
+        );
+        assert_eq!(u32::from_le_bytes(header[4..8].try_into().unwrap()), 3);
+        drop(server);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn required_lifecycle_device_rejects_regular_file_before_serving() {
+        let path = test_file();
+        std::fs::create_dir_all(&path).unwrap();
+        let pool = path.join("not-a-device.pool");
+        std::fs::write(&pool, []).unwrap();
+        let mut config = lifecycle_config(&path);
+        config.lifecycle_device = Some(pool.display().to_string());
+        config.lifecycle_device_required = true;
+        config.lifecycle_pool_size = 8 * 1024 * 1024;
+        config.lifecycle_max_extents = 2;
+
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| BadfsServer::new(&config)));
+        assert!(result.is_err());
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[cfg(target_os = "linux")]

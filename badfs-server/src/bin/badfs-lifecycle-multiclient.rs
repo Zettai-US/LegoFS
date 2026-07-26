@@ -10,7 +10,7 @@ use badfs_common::lifecycle::{
     LifecycleReserveRequest, LifecycleWritePrecondition, LogicalRange,
 };
 use badfs_common::rpc::{BadfsService, BadfsServiceClient};
-use badfs_server::{BackendKind, BadfsServer, ServerConfig};
+use badfs_server::{BackendKind, BadfsServer, CxlPersistMode, ServerConfig};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1111,6 +1111,11 @@ fn server_config(
         cxl_pool_size: 0,
         cxl_window_size_blocks: 1,
         cxl_max_windows: 1,
+        cxl_map_alignment: 4096,
+        cxl_persist_mode: CxlPersistMode::Msync,
+        cxl_persist_helper: None,
+        cxl_persist_timeout_ms: 5000,
+        cxl_persist_trace_path: None,
         fabric_region_id: Some(region_id),
         fabric_region_size: POOL_SIZE,
         fabric_device: None,
@@ -1126,6 +1131,8 @@ fn server_config(
         lifecycle_failpoints: true,
         lifecycle_trace_path: Some(trace_path.to_path_buf()),
         lifecycle_run_id: "lifecycle-multiclient".to_owned(),
+        lifecycle_device_required: false,
+        lifecycle_direct_required: false,
         persistent_cxl_g3_required: false,
         persistent_cxl_g3_contract: None,
         root_uid: 0,
@@ -1146,17 +1153,32 @@ async fn serve(listener: tokio::net::TcpListener, handler: BadfsServer) -> AppRe
     }
 }
 
-fn parse_output_dir() -> AppResult<PathBuf> {
+struct RunOptions {
+    output: PathBuf,
+    server_from_env: bool,
+}
+
+fn parse_options() -> AppResult<RunOptions> {
     let mut args = std::env::args_os().skip(1);
-    let flag = args
-        .next()
-        .ok_or_else(|| other_error("usage: badfs-lifecycle-multiclient --output-dir PATH"))?;
+    let flag = args.next().ok_or_else(|| {
+        other_error("usage: badfs-lifecycle-multiclient --output-dir PATH [--server-from-env]")
+    })?;
     let path = args
         .next()
         .ok_or_else(|| other_error("missing --output-dir value"))?;
     require(flag == "--output-dir", "expected --output-dir")?;
+    let server_from_env = match args.next() {
+        Some(value) => {
+            require(value == "--server-from-env", "unexpected extra argument")?;
+            true
+        }
+        None => false,
+    };
     require(args.next().is_none(), "unexpected extra arguments")?;
-    Ok(PathBuf::from(path))
+    Ok(RunOptions {
+        output: PathBuf::from(path),
+        server_from_env,
+    })
 }
 
 fn prepare_output(path: &Path) -> AppResult<()> {
@@ -1215,25 +1237,73 @@ fn other_error(message: impl Into<String>) -> Box<dyn Error + Send + Sync> {
 
 #[tokio::main]
 async fn main() -> AppResult<()> {
-    let output = parse_output_dir()?;
+    let options = parse_options()?;
+    let output = options.output;
     prepare_output(&output)?;
     let server_root = output.join("server");
-    let pool_path = server_root.join("lifecycle.pool");
     let trace_path = output.join("trace.jsonl");
-    let pool_file = std::fs::OpenOptions::new()
-        .create_new(true)
-        .read(true)
-        .write(true)
-        .open(&pool_path)?;
-    pool_file.set_len(POOL_SIZE)?;
-    drop(pool_file);
-    let region_id = FabricRegionId::derive_from_local_path(&pool_path)?;
-    let handler = BadfsServer::new(&server_config(
-        &server_root,
-        &pool_path,
-        &trace_path,
-        region_id,
-    ));
+    let (config, pool_path, region_id, pool_size, max_extents) = if options.server_from_env {
+        let mut config = ServerConfig::from_env();
+        let pool_path = config
+            .lifecycle_device
+            .as_ref()
+            .map(PathBuf::from)
+            .ok_or_else(|| other_error("server-from-env requires a lifecycle device"))?;
+        require(
+            pool_path.exists(),
+            "configured lifecycle device does not exist",
+        )?;
+        let region_id = FabricRegionId::derive_from_local_path(&pool_path).map_err(|error| {
+            other_error(format!(
+                "cannot derive lifecycle region identity from {}: {error}",
+                pool_path.display()
+            ))
+        })?;
+        if let Some(expected) = config.fabric_region_id {
+            require(
+                expected == region_id,
+                "configured fabric region identity does not match the lifecycle device",
+            )?;
+        }
+        config.fabric_region_id = Some(region_id);
+        require(
+            config.lifecycle_device_required && config.lifecycle_direct_required,
+            "server-from-env requires strict device and direct selection",
+        )?;
+        require(
+            config.cxl_persist_mode == CxlPersistMode::External,
+            "server-from-env requires the external persistence provider",
+        )?;
+        require(
+            config.lifecycle_trace_path.as_deref() == Some(trace_path.as_path()),
+            "server-from-env lifecycle trace must be inside the output directory",
+        )?;
+        require(
+            config.lifecycle_pool_size > 0 && config.lifecycle_max_extents > 0,
+            "server-from-env lifecycle geometry must be non-zero",
+        )?;
+        let pool_size = config.lifecycle_pool_size;
+        let max_extents = config.lifecycle_max_extents;
+        (config, pool_path, region_id, pool_size, max_extents)
+    } else {
+        let pool_path = server_root.join("lifecycle.pool");
+        let pool_file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&pool_path)?;
+        pool_file.set_len(POOL_SIZE)?;
+        drop(pool_file);
+        let region_id = FabricRegionId::derive_from_local_path(&pool_path)?;
+        (
+            server_config(&server_root, &pool_path, &trace_path, region_id),
+            pool_path,
+            region_id,
+            POOL_SIZE,
+            MAX_EXTENTS,
+        )
+    };
+    let handler = BadfsServer::new(&config);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let server_task = tokio::spawn(serve(listener, handler));
@@ -1260,7 +1330,7 @@ async fn main() -> AppResult<()> {
     require(
         final_audit.pending_operations == 0
             && final_audit.reusable_extents == 0
-            && final_audit.backend_live_extents <= MAX_EXTENTS,
+            && final_audit.backend_live_extents <= max_extents,
         "final lifecycle audit crossed the bounded no-reuse envelope",
     )?;
     let owners = BTreeMap::from([(a.process, a.owner), (b.process, b.owner)]);
@@ -1269,8 +1339,8 @@ async fn main() -> AppResult<()> {
         verdict: "accepted",
         owners,
         region_id: region_id.to_string(),
-        pool_size: POOL_SIZE,
-        max_extents: MAX_EXTENTS,
+        pool_size,
+        max_extents,
         cases,
         direct_owners,
         direct_grants,

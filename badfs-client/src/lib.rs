@@ -8,8 +8,9 @@ use badfs_common::fabric::{
 };
 use badfs_common::fabric_mapping::{FabricMapAccess, FabricRegionMapping};
 use badfs_common::lifecycle::{
-    LifecycleAudit, LifecycleFailpointSpec, LifecycleOperationIdGrant, LifecycleOperationResult,
-    LifecycleOperationStatus, LifecycleReserveRequest, LifecycleWritePrecondition, LogicalRange,
+    LifecycleAudit, LifecycleDirectGrant, LifecycleFailpointSpec, LifecycleOperationIdGrant,
+    LifecycleOperationResult, LifecycleOperationStatus, LifecycleReserveRequest,
+    LifecycleWritePrecondition, LogicalRange,
 };
 use badfs_common::locks::{LockKind, LockScope};
 use badfs_common::rpc::*;
@@ -33,15 +34,103 @@ use libc::{c_char, c_int, mode_t};
 use std::collections::{HashMap, HashSet};
 use std::convert::TryFrom;
 use std::ffi::CStr;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::io::AsRawFd;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 type Result<U> = std::result::Result<U, badfs_common::error::Error>;
 const BADFS_IOV_MAX: usize = 1024;
 const LIFECYCLE_OPERATION_ID_BATCH: u32 = 4096;
 const LIFECYCLE_WRITE_RETRY_LIMIT: usize = 64;
+const DIRECT_TRACE_SCHEMA: &str = "badfs.direct-map-trace.v1";
+
+struct DirectMapTrace {
+    path: PathBuf,
+    strict: bool,
+    sequence: AtomicU64,
+    start: Instant,
+    writer: Mutex<()>,
+}
+
+#[derive(Clone, Copy)]
+struct DirectDeviceFacts {
+    major: u32,
+    minor: u32,
+    file_type: &'static str,
+}
+
+impl DirectMapTrace {
+    fn new(path: PathBuf, strict: bool) -> Result<Self> {
+        if !path.is_absolute() {
+            return Err(Error::Invalid);
+        }
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|_| Error::Io)?;
+        Ok(Self {
+            path,
+            strict,
+            sequence: AtomicU64::new(1),
+            start: Instant::now(),
+            writer: Mutex::new(()),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append(
+        &self,
+        event: &str,
+        owner: u64,
+        op_id: u64,
+        grant: LifecycleDirectGrant,
+        alignment: u64,
+        device_major: Option<u32>,
+        device_minor: Option<u32>,
+        file_type: Option<&str>,
+        rc: i32,
+        raw_errno: Option<i32>,
+    ) -> Result<()> {
+        let _guard = self.writer.lock().map_err(|_| Error::Io)?;
+        let mut encoded = serde_json::to_vec(&serde_json::json!({
+            "schema_version": DIRECT_TRACE_SCHEMA,
+            "seq": self.sequence.fetch_add(1, Ordering::Relaxed),
+            "monotonic_ns": self.start.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            "pid": std::process::id(),
+            "event": event,
+            "owner": owner,
+            "op_id": op_id,
+            "device_major": device_major,
+            "device_minor": device_minor,
+            "file_type": file_type,
+            "offset": grant.mapping_offset,
+            "length": grant.mapping_length,
+            "alignment": alignment,
+            "rc": rc,
+            "raw_errno": raw_errno,
+        }))
+        .map_err(|_| Error::Io)?;
+        encoded.push(b'\n');
+        let result = OpenOptions::new()
+            .append(true)
+            .open(&self.path)
+            .and_then(|mut file| file.write_all(&encoded));
+        match result {
+            Ok(()) => Ok(()),
+            Err(_) if !self.strict => {
+                log::warn!("badfs: direct mapping trace write failed");
+                Ok(())
+            }
+            Err(_) => Err(Error::Io),
+        }
+    }
+}
 
 /// Optional client-side mapping of a fabric device. When the server is backed
 /// by a real CXL/DAX device, the client maps the same device once and serves
@@ -262,7 +351,10 @@ pub struct BadfsConfig {
     pub batched_io: bool,
     pub trusted_direct_final: bool,
     pub lifecycle_direct_final: bool,
+    pub lifecycle_direct_required: bool,
     pub lifecycle_device: Option<String>,
+    pub cxl_map_alignment: u64,
+    pub cxl_direct_trace_path: Option<PathBuf>,
     pub posix_data_path: PosixDataPath,
 }
 
@@ -345,12 +437,36 @@ impl BadfsConfig {
         let batched_io = staged_io && env_bool("BADFS_FABRIC_BATCHED_IO", false);
         let trusted_direct_final =
             env_bool("BADFS_TRUSTED_DIRECT_FINAL", false) && fabric_mmap_enabled;
-        let lifecycle_direct_final =
-            env_bool("BADFS_LIFECYCLE_DIRECT_FINAL", false) && fabric_mmap_enabled;
+        let lifecycle_direct_required = env_bool_checked("BADFS_LIFECYCLE_DIRECT_REQUIRED", false)?;
+        if lifecycle_direct_required && !fabric_mmap_enabled {
+            return Err(Error::NotSupported);
+        }
+        let lifecycle_direct_final = (env_bool("BADFS_LIFECYCLE_DIRECT_FINAL", false)
+            || lifecycle_direct_required)
+            && fabric_mmap_enabled;
         let lifecycle_device = std::env::var("BADFS_LIFECYCLE_DEVICE")
             .ok()
             .map(|path| path.trim().to_owned())
             .filter(|path| !path.is_empty());
+        if lifecycle_direct_required && lifecycle_device.is_none() {
+            return Err(Error::NotSupported);
+        }
+        let cxl_map_alignment = std::env::var("BADFS_CXL_MAP_ALIGNMENT")
+            .ok()
+            .map(|value| value.parse::<u64>().map_err(|_| Error::Invalid))
+            .transpose()?
+            .unwrap_or(4096);
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page_size <= 0
+            || cxl_map_alignment < page_size as u64
+            || !cxl_map_alignment.is_power_of_two()
+            || !cxl_map_alignment.is_multiple_of(page_size as u64)
+        {
+            return Err(Error::Invalid);
+        }
+        let cxl_direct_trace_path = std::env::var("BADFS_CXL_DIRECT_TRACE")
+            .ok()
+            .map(PathBuf::from);
         let posix_data_path = PosixDataPath::from_env()?;
         if posix_data_path == PosixDataPath::Lifecycle && server_address.len() != 1 {
             log::warn!("badfs: lifecycle POSIX data path currently requires exactly one server");
@@ -367,7 +483,10 @@ impl BadfsConfig {
             batched_io,
             trusted_direct_final,
             lifecycle_direct_final,
+            lifecycle_direct_required,
             lifecycle_device,
+            cxl_map_alignment,
+            cxl_direct_trace_path,
             posix_data_path,
         })
     }
@@ -459,6 +578,17 @@ fn env_bool(name: &str, default: bool) -> bool {
             _ => default,
         },
         Err(_) => default,
+    }
+}
+
+fn env_bool_checked(name: &str, default: bool) -> Result<bool> {
+    match std::env::var(name) {
+        Ok(value) => match value.to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Ok(true),
+            "0" | "false" | "no" | "off" => Ok(false),
+            _ => Err(Error::Invalid),
+        },
+        Err(_) => Ok(default),
     }
 }
 
@@ -611,6 +741,9 @@ pub struct BadfsClient {
     fabric_mappings: Vec<Option<Arc<FabricMapping>>>,
     fabric_staging_mappings: Vec<Option<Arc<FabricStagingMappings>>>,
     lifecycle_direct_devices: Vec<Option<String>>,
+    lifecycle_direct_required: bool,
+    cxl_map_alignment: u64,
+    cxl_direct_trace: Option<Arc<DirectMapTrace>>,
     fabric_counters: FabricPathCounters,
     posix_counters: PosixPathCounters,
     base_path: String,
@@ -648,6 +781,17 @@ impl BadfsClient {
 
     pub async fn new() -> Result<Self> {
         let config = BadfsConfig::new()?;
+        let cxl_direct_trace = match config.cxl_direct_trace_path.clone() {
+            Some(path) => match DirectMapTrace::new(path, config.lifecycle_direct_required) {
+                Ok(trace) => Some(Arc::new(trace)),
+                Err(error) if config.lifecycle_direct_required => return Err(error),
+                Err(_) => {
+                    log::warn!("badfs: direct mapping trace initialization failed");
+                    None
+                }
+            },
+            None => None,
+        };
         let owner = make_owner_id();
         // Connect to every configured server, surfacing the first failure as a
         // typed error rather than panicking. The intercept crate's library
@@ -740,6 +884,15 @@ impl BadfsClient {
                 .map(str::to_owned)
             })
             .collect();
+        if config.lifecycle_direct_required
+            && (lifecycle_direct_devices.len() != 1
+                || lifecycle_direct_devices.iter().any(Option::is_none))
+        {
+            log::warn!(
+                "badfs: required lifecycle direct capability was not negotiated; declining intercept"
+            );
+            return Err(Error::NotSupported);
+        }
 
         let distributor: Box<dyn Distributor> = match std::env::var("BADFS_DISTRIBUTOR")
             .unwrap_or_default()
@@ -781,6 +934,9 @@ impl BadfsClient {
             fabric_mappings,
             fabric_staging_mappings,
             lifecycle_direct_devices,
+            lifecycle_direct_required: config.lifecycle_direct_required,
+            cxl_map_alignment: config.cxl_map_alignment,
+            cxl_direct_trace,
             fabric_counters: FabricPathCounters::default(),
             posix_counters: PosixPathCounters::default(),
             base_path: config.base_path.to_owned(),
@@ -946,6 +1102,136 @@ impl BadfsClient {
         Ok(())
     }
 
+    fn trace_direct_map_event(
+        &self,
+        event: &str,
+        op_id: u64,
+        grant: LifecycleDirectGrant,
+        facts: Option<DirectDeviceFacts>,
+        result: &std::io::Result<()>,
+    ) -> Result<()> {
+        let Some(trace) = &self.cxl_direct_trace else {
+            return Ok(());
+        };
+        let (rc, raw_errno) = match result {
+            Ok(()) => (0, None),
+            Err(error) => (-1, error.raw_os_error()),
+        };
+        trace.append(
+            event,
+            self.owner,
+            op_id,
+            grant,
+            self.cxl_map_alignment,
+            facts.map(|facts| facts.major),
+            facts.map(|facts| facts.minor),
+            facts.map(|facts| facts.file_type),
+            rc,
+            raw_errno,
+        )
+    }
+
+    fn open_lifecycle_direct_mapping(
+        &self,
+        path: &str,
+        op_id: u64,
+        grant: LifecycleDirectGrant,
+    ) -> Result<(FabricRegionMapping, DirectDeviceFacts)> {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true);
+        let file = match options.open(path) {
+            Ok(file) => {
+                self.trace_direct_map_event("open", op_id, grant, None, &Ok(()))?;
+                file
+            }
+            Err(error) => {
+                self.trace_direct_map_event(
+                    "open",
+                    op_id,
+                    grant,
+                    None,
+                    &Err(std::io::Error::from_raw_os_error(
+                        error.raw_os_error().unwrap_or(libc::EIO),
+                    )),
+                )?;
+                return Err(Error::Io);
+            }
+        };
+        let metadata = match file.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                self.trace_direct_map_event(
+                    "fstat",
+                    op_id,
+                    grant,
+                    None,
+                    &Err(std::io::Error::from_raw_os_error(
+                        error.raw_os_error().unwrap_or(libc::EIO),
+                    )),
+                )?;
+                return Err(Error::Io);
+            }
+        };
+        let file_type = if metadata.file_type().is_char_device() {
+            "character-device"
+        } else if metadata.file_type().is_file() {
+            "regular-file"
+        } else {
+            "other"
+        };
+        let facts = DirectDeviceFacts {
+            major: libc::major(metadata.rdev()) as u32,
+            minor: libc::minor(metadata.rdev()) as u32,
+            file_type,
+        };
+        self.trace_direct_map_event("fstat", op_id, grant, Some(facts), &Ok(()))?;
+        if self.lifecycle_direct_required && !metadata.file_type().is_char_device() {
+            self.trace_direct_map_event(
+                "mmap",
+                op_id,
+                grant,
+                Some(facts),
+                &Err(std::io::Error::from_raw_os_error(libc::ENODEV)),
+            )?;
+            return Err(Error::Io);
+        }
+        let mapping = match FabricRegionMapping::open_file_aligned(
+            &file,
+            grant.mapping_offset,
+            grant.mapping_length,
+            FabricMapAccess::ReadWrite,
+            self.cxl_map_alignment,
+        ) {
+            Ok(mapping) => mapping,
+            Err(error) => {
+                self.trace_direct_map_event(
+                    "mmap",
+                    op_id,
+                    grant,
+                    Some(facts),
+                    &Err(std::io::Error::from_raw_os_error(
+                        error.raw_os_error().unwrap_or(libc::EIO),
+                    )),
+                )?;
+                return Err(Error::Io);
+            }
+        };
+        self.trace_direct_map_event("mmap", op_id, grant, Some(facts), &Ok(()))?;
+        Ok((mapping, facts))
+    }
+
+    fn drop_lifecycle_direct_mapping(
+        &self,
+        mapping: FabricRegionMapping,
+        op_id: u64,
+        grant: LifecycleDirectGrant,
+        facts: DirectDeviceFacts,
+    ) -> Result<()> {
+        let result = mapping.unmap();
+        self.trace_direct_map_event("drop", op_id, grant, Some(facts), &result)?;
+        result.map_err(|_| Error::Io)
+    }
+
     pub async fn lifecycle_range_generation(
         &self,
         server_id: usize,
@@ -959,10 +1245,10 @@ impl BadfsClient {
             .map_err(|_| Error::Io)?
     }
 
-    /// Execute the opt-in direct-final lifecycle write. Only the unpublished v2
-    /// candidate grant is mapped; mapping/capability absence falls back to the
-    /// lifecycle Blob RPC on the same lease, never to the legacy in-place
-    /// `write_file_block` handle.
+    /// Execute the opt-in direct-final lifecycle write. Only the unpublished
+    /// candidate grant is mapped. Mapping/capability absence either fails
+    /// closed or, when policy allows it, falls back to lifecycle Blob on the
+    /// same lease; it never reaches the legacy in-place handle.
     #[allow(clippy::too_many_arguments)]
     pub async fn lifecycle_write_direct(
         &self,
@@ -994,6 +1280,14 @@ impl BadfsClient {
             .lifecycle_direct_devices
             .get(server_id)
             .and_then(Clone::clone);
+        if self.lifecycle_direct_required
+            && (!session
+                .capabilities
+                .contains(FabricCapabilities::LIFECYCLE_DIRECT_FINAL)
+                || local_device.is_none())
+        {
+            return Err(Error::Io);
+        }
         let request = LifecycleReserveRequest {
             op_id,
             owner: self.owner,
@@ -1035,6 +1329,8 @@ impl BadfsClient {
                             || Some(grant.region_id) != session.selected_region
                             || grant.data_length != range.length
                             || grant.mapping_length < u64::from(grant.data_length)
+                            || !grant.mapping_offset.is_multiple_of(self.cxl_map_alignment)
+                            || !grant.mapping_length.is_multiple_of(self.cxl_map_alignment)
                             || grant
                                 .mapping_offset
                                 .checked_add(grant.mapping_length)
@@ -1043,48 +1339,51 @@ impl BadfsClient {
                         {
                             return Err(Error::Io);
                         }
-                        if let Ok(mapping) = FabricRegionMapping::open(
-                            path,
-                            grant.mapping_offset,
-                            grant.mapping_length,
-                            FabricMapAccess::ReadWrite,
-                        ) {
-                            let write_offset = grant
-                                .mapping_offset
-                                .checked_add(u64::from(dirty_offset))
-                                .ok_or(Error::Invalid)?;
-                            mapping.write(write_offset, data).map_err(|_| Error::Io)?;
-                            let full = mapping
-                                .read(grant.mapping_offset, grant.data_length as usize)
-                                .map_err(|_| Error::Io)?;
-                            let checksum = fabric_checksum(&full);
-                            // Drop is the trusted software fence required by
-                            // the direct-final contract. No writable mapping
-                            // is held across the seal RPC.
-                            drop(mapping);
-                            let direct = client
-                                .lifecycle_store_direct(
-                                    self.context(),
-                                    lease,
-                                    dirty_offset,
-                                    dirty_length,
-                                    checksum,
-                                    failpoint.clone(),
-                                )
-                                .await
-                                .map_err(|_| Error::Io)??;
-                            self.fabric_counters.record_data(
-                                FabricDataPath::TrustedDirect,
-                                FabricIoDirection::Write,
-                                data.len(),
-                            );
-                            stored_direct = Some(direct);
+                        match self.open_lifecycle_direct_mapping(path, op_id, grant) {
+                            Ok((mapping, facts)) => {
+                                let write_offset = grant
+                                    .mapping_offset
+                                    .checked_add(u64::from(dirty_offset))
+                                    .ok_or(Error::Invalid)?;
+                                mapping.write(write_offset, data).map_err(|_| Error::Io)?;
+                                let full = mapping
+                                    .read(grant.mapping_offset, grant.data_length as usize)
+                                    .map_err(|_| Error::Io)?;
+                                let checksum = fabric_checksum(&full);
+                                // Drop is the trusted software fence required by
+                                // the direct-final contract. No writable mapping
+                                // is held across the seal RPC.
+                                self.drop_lifecycle_direct_mapping(mapping, op_id, grant, facts)?;
+                                let direct = client
+                                    .lifecycle_store_direct(
+                                        self.context(),
+                                        lease,
+                                        dirty_offset,
+                                        dirty_length,
+                                        checksum,
+                                        failpoint.clone(),
+                                    )
+                                    .await
+                                    .map_err(|_| Error::Io)??;
+                                self.fabric_counters.record_data(
+                                    FabricDataPath::TrustedDirect,
+                                    FabricIoDirection::Write,
+                                    data.len(),
+                                );
+                                stored_direct = Some(direct);
+                            }
+                            Err(error) if self.lifecycle_direct_required => return Err(error),
+                            Err(_) => {}
                         }
                     }
-                    Err(Error::NotSupported) => {}
+                    Err(Error::NotSupported) if !self.lifecycle_direct_required => {}
                     Err(error) => return Err(error),
                 }
             }
+        }
+
+        if stored_direct.is_none() && self.lifecycle_direct_required {
+            return Err(Error::Io);
         }
 
         result = match stored_direct {
@@ -3797,6 +4096,11 @@ mod test {
             cxl_pool_size: 0,
             cxl_window_size_blocks: 1,
             cxl_max_windows: 8,
+            cxl_map_alignment: 4096,
+            cxl_persist_mode: badfs_server::CxlPersistMode::Msync,
+            cxl_persist_helper: None,
+            cxl_persist_timeout_ms: 5000,
+            cxl_persist_trace_path: None,
             fabric_region_id: None,
             fabric_region_size: 0,
             fabric_device: None,
@@ -3812,6 +4116,8 @@ mod test {
             lifecycle_failpoints: false,
             lifecycle_trace_path: None,
             lifecycle_run_id: "test".to_owned(),
+            lifecycle_device_required: false,
+            lifecycle_direct_required: false,
             persistent_cxl_g3_required: false,
             persistent_cxl_g3_contract: None,
             root_uid: 0,
@@ -3842,6 +4148,9 @@ mod test {
             fabric_mappings: vec![None],
             fabric_staging_mappings: vec![None],
             lifecycle_direct_devices: vec![None],
+            lifecycle_direct_required: false,
+            cxl_map_alignment: 4096,
+            cxl_direct_trace: None,
             fabric_counters: FabricPathCounters::default(),
             posix_counters: PosixPathCounters::default(),
             base_path: "/contract".to_owned(),
@@ -3891,7 +4200,7 @@ mod test {
             std::process::id()
         ));
         std::fs::create_dir_all(&data_dir).unwrap();
-        let pool = data_dir.join("lifecycle-v2.pool");
+        let pool = data_dir.join("lifecycle-aligned.pool");
         let trace = data_dir.join("lifecycle-direct-trace.jsonl");
         let config = ServerConfig {
             backend_kind: BackendKind::Memory,
@@ -3900,6 +4209,11 @@ mod test {
             cxl_pool_size: 0,
             cxl_window_size_blocks: 1,
             cxl_max_windows: 8,
+            cxl_map_alignment: 4096,
+            cxl_persist_mode: badfs_server::CxlPersistMode::Msync,
+            cxl_persist_helper: None,
+            cxl_persist_timeout_ms: 5000,
+            cxl_persist_trace_path: None,
             fabric_region_id: None,
             fabric_region_size: 0,
             fabric_device: None,
@@ -3916,6 +4230,8 @@ mod test {
             lifecycle_failpoints: false,
             lifecycle_trace_path: Some(trace.clone()),
             lifecycle_run_id: "client-direct-contract".to_owned(),
+            lifecycle_device_required: false,
+            lifecycle_direct_required: false,
             persistent_cxl_g3_required: false,
             persistent_cxl_g3_contract: None,
             root_uid: 0,
@@ -3965,6 +4281,9 @@ mod test {
             fabric_mappings: vec![None],
             fabric_staging_mappings: vec![None],
             lifecycle_direct_devices: vec![Some(pool.display().to_string())],
+            lifecycle_direct_required: false,
+            cxl_map_alignment: 4096,
+            cxl_direct_trace: None,
             fabric_counters: FabricPathCounters::default(),
             posix_counters: PosixPathCounters::default(),
             base_path: "/contract".to_owned(),
@@ -4010,6 +4329,11 @@ mod test {
             cxl_pool_size: 0,
             cxl_window_size_blocks: 1,
             cxl_max_windows: 8,
+            cxl_map_alignment: 4096,
+            cxl_persist_mode: badfs_server::CxlPersistMode::Msync,
+            cxl_persist_helper: None,
+            cxl_persist_timeout_ms: 5000,
+            cxl_persist_trace_path: None,
             fabric_region_id: None,
             fabric_region_size: 0,
             fabric_device: None,
@@ -4025,6 +4349,8 @@ mod test {
             lifecycle_failpoints: false,
             lifecycle_trace_path: Some(trace.clone()),
             lifecycle_run_id: "posix-lifecycle-clients".to_owned(),
+            lifecycle_device_required: false,
+            lifecycle_direct_required: false,
             persistent_cxl_g3_required: false,
             persistent_cxl_g3_contract: None,
             root_uid: 0,
@@ -4086,6 +4412,9 @@ mod test {
                 fabric_mappings: vec![None],
                 fabric_staging_mappings: vec![None],
                 lifecycle_direct_devices: vec![None],
+                lifecycle_direct_required: false,
+                cxl_map_alignment: 4096,
+                cxl_direct_trace: None,
                 fabric_counters: FabricPathCounters::default(),
                 posix_counters: PosixPathCounters::default(),
                 base_path: "/contract".to_owned(),
@@ -4257,6 +4586,74 @@ mod test {
         assert!(!events
             .iter()
             .any(|event| event["op_id"] == 2 && event["event"] == "store_direct"));
+
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn lifecycle_direct_required_rejects_mapping_failure_without_blob_fallback() {
+        let (mut client, server_task, data_dir, lifecycle_trace) =
+            lifecycle_direct_contract_client().await;
+        let direct_trace = data_dir.join("direct-map-trace.jsonl");
+        client.lifecycle_direct_required = true;
+        client.cxl_map_alignment = 4096;
+        client.cxl_direct_trace = Some(Arc::new(
+            DirectMapTrace::new(direct_trace.clone(), true).unwrap(),
+        ));
+        client.lifecycle_direct_devices[0] = Some(
+            data_dir
+                .join("missing-required-device")
+                .display()
+                .to_string(),
+        );
+        let range = LogicalRange::new(0, 4).unwrap();
+        client
+            .lifecycle_ensure_file(0, 1, "/client-direct-required")
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            client
+                .lifecycle_write_direct(
+                    0,
+                    1,
+                    1,
+                    range,
+                    LifecycleWritePrecondition::LayoutEpoch(1),
+                    0,
+                    b"data",
+                    None,
+                )
+                .await,
+            Err(Error::Io)
+        ));
+        assert_eq!(client.fabric_path_stats().blob_write_ops, 0);
+        let map_events: Vec<serde_json::Value> = std::fs::read_to_string(&direct_trace)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(map_events
+            .iter()
+            .any(|event| { event["op_id"] == 1 && event["event"] == "open" && event["rc"] == -1 }));
+        let lifecycle_events: Vec<serde_json::Value> = std::fs::read_to_string(&lifecycle_trace)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(!lifecycle_events.iter().any(|event| {
+            event["op_id"] == 1
+                && matches!(
+                    event["event"].as_str(),
+                    Some("store" | "persist" | "commit" | "publish")
+                )
+        }));
 
         drop(client);
         tokio::time::timeout(Duration::from_secs(2), server_task)
