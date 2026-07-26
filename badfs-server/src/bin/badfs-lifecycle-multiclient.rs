@@ -1,13 +1,14 @@
 use badfs_common::error::Error as BadfsError;
 use badfs_common::fabric::{
-    fabric_checksum, FabricCapabilities, FabricEndpoint, FabricKind, FabricRegionId,
-    FABRIC_PROTOCOL_VERSION,
+    fabric_checksum, FabricCapabilities, FabricEndpoint, FabricKind, FabricPathStats,
+    FabricRegionId, FABRIC_PROTOCOL_VERSION,
 };
 use badfs_common::fabric_mapping::{FabricMapAccess, FabricRegionMapping};
 use badfs_common::lifecycle::{
     LifecycleAudit, LifecycleFailpoint, LifecycleFailpointSpec, LifecycleFileInfo, LifecycleLease,
-    LifecycleOperationResult, LifecycleOperationStatus, LifecycleReadResult,
-    LifecycleReserveRequest, LifecycleWritePrecondition, LogicalRange,
+    LifecycleOperationResult, LifecycleOperationStatus, LifecycleReadGrant,
+    LifecycleReadLeaseStatus, LifecycleReadResult, LifecycleReserveRequest,
+    LifecycleWritePrecondition, LogicalRange,
 };
 use badfs_common::rpc::{BadfsService, BadfsServiceClient};
 use badfs_server::{BackendKind, BadfsServer, CxlPersistMode, ServerConfig};
@@ -16,9 +17,13 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt::Write as _;
-use std::io;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write as IoWrite};
 use std::net::SocketAddr;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex};
 use tarpc::context;
 use tarpc::server::{self, Channel};
 use tokio_serde::formats::Bincode;
@@ -206,12 +211,51 @@ struct Candidate {
     checksum: u64,
 }
 
+struct DirectReadTrace {
+    file: Mutex<File>,
+    next_sequence: AtomicU64,
+}
+
+impl DirectReadTrace {
+    fn create(path: &Path) -> AppResult<Self> {
+        let file = OpenOptions::new()
+            .create_new(true)
+            .append(true)
+            .open(path)?;
+        Ok(Self {
+            file: Mutex::new(file),
+            next_sequence: AtomicU64::new(1),
+        })
+    }
+
+    fn record(&self, mut event: Value) -> AppResult<()> {
+        let sequence = self.next_sequence.fetch_add(1, AtomicOrdering::Relaxed);
+        let object = event
+            .as_object_mut()
+            .ok_or_else(|| other_error("direct-read trace event is not an object"))?;
+        object.insert("seq".to_owned(), json!(sequence));
+        let mut encoded = serde_json::to_vec(&event)?;
+        encoded.push(b'\n');
+        let mut file = self
+            .file
+            .lock()
+            .map_err(|_| other_error("trace lock poisoned"))?;
+        file.write_all(&encoded)?;
+        file.flush()?;
+        Ok(())
+    }
+}
+
 struct HistoryClient {
     process: u64,
     owner: u64,
     rpc: BadfsServiceClient,
     region_id: FabricRegionId,
     pool_path: PathBuf,
+    region_size: u64,
+    map_alignment: u64,
+    direct_read: bool,
+    direct_read_trace: Option<Arc<DirectReadTrace>>,
 }
 
 impl HistoryClient {
@@ -221,19 +265,27 @@ impl HistoryClient {
         owner: u64,
         region_id: FabricRegionId,
         pool_path: PathBuf,
+        region_size: u64,
+        map_alignment: u64,
+        direct_read: bool,
+        direct_read_trace: Option<Arc<DirectReadTrace>>,
     ) -> AppResult<Self> {
         let stream = tokio::net::TcpStream::connect(address).await?;
         let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
         let rpc = BadfsServiceClient::new(tarpc::client::Config::default(), transport).spawn();
+        let mut capabilities = FabricCapabilities::RPC_BLOB
+            | FabricCapabilities::LIFECYCLE_BLOB
+            | FabricCapabilities::SHARED_REGION
+            | FabricCapabilities::LIFECYCLE_DIRECT_FINAL;
+        if direct_read {
+            capabilities = capabilities | FabricCapabilities::LIFECYCLE_DIRECT_READ;
+        }
         let endpoint = FabricEndpoint {
             protocol_version: FABRIC_PROTOCOL_VERSION,
             owner,
             kind: FabricKind::Cxl,
             supported_region_ids: vec![region_id],
-            capabilities: FabricCapabilities::RPC_BLOB
-                | FabricCapabilities::LIFECYCLE_BLOB
-                | FabricCapabilities::SHARED_REGION
-                | FabricCapabilities::LIFECYCLE_DIRECT_FINAL,
+            capabilities,
         };
         let session = rpc.connect_fabric(context::current(), endpoint).await?;
         require(
@@ -241,7 +293,11 @@ impl HistoryClient {
                 && session.selected_region == Some(region_id)
                 && session
                     .capabilities
-                    .contains(FabricCapabilities::LIFECYCLE_DIRECT_FINAL),
+                    .contains(FabricCapabilities::LIFECYCLE_DIRECT_FINAL)
+                && (!direct_read
+                    || session
+                        .capabilities
+                        .contains(FabricCapabilities::LIFECYCLE_DIRECT_READ)),
             "lifecycle direct capability was not negotiated",
         )?;
         Ok(Self {
@@ -250,6 +306,10 @@ impl HistoryClient {
             rpc,
             region_id,
             pool_path,
+            region_size,
+            map_alignment,
+            direct_read,
+            direct_read_trace,
         })
     }
 
@@ -397,6 +457,9 @@ impl HistoryClient {
         file_id: u64,
         range: LogicalRange,
     ) -> AppResult<Option<LifecycleReadResult>> {
+        if self.direct_read {
+            return self.read_direct(file_id, range).await;
+        }
         match self
             .rpc
             .lifecycle_read(context::current(), file_id, range)
@@ -406,6 +469,148 @@ impl HistoryClient {
             Err(BadfsError::NotFound) => Ok(None),
             Err(error) => Err(Box::new(error)),
         }
+    }
+
+    async fn read_direct(
+        &self,
+        file_id: u64,
+        range: LogicalRange,
+    ) -> AppResult<Option<LifecycleReadResult>> {
+        let trace = self
+            .direct_read_trace
+            .as_ref()
+            .ok_or_else(|| other_error("direct-read trace is not configured"))?;
+        let grant = match self
+            .rpc
+            .lifecycle_acquire_read(context::current(), file_id, range)
+            .await?
+        {
+            Ok(grant) => grant,
+            Err(BadfsError::NotFound) => {
+                trace.record(json!({
+                    "event": "acquire_absent",
+                    "process": self.process,
+                    "owner": self.owner,
+                    "file_id": file_id,
+                    "range_offset": range.start,
+                    "range_length": range.length,
+                    "path": "direct_read",
+                }))?;
+                return Ok(None);
+            }
+            Err(error) => return Err(Box::new(error)),
+        };
+        self.require_direct_read_grant(file_id, range, &grant)?;
+        trace.record(direct_read_event("acquire", self, &grant))?;
+
+        let validation = self
+            .rpc
+            .lifecycle_validate_read(context::current(), grant.lease)
+            .await??;
+        require(
+            validation.lease == grant.lease
+                && matches!(
+                    validation.status,
+                    LifecycleReadLeaseStatus::Active | LifecycleReadLeaseStatus::Retired
+                ),
+            "direct-read validation rejected a published generation",
+        )?;
+        let mut validation_event = direct_read_event("validate", self, &grant);
+        validation_event["lease_status"] = json!(validation.status);
+        trace.record(validation_event)?;
+
+        let metadata = std::fs::metadata(&self.pool_path)?;
+        let file_type = if metadata.file_type().is_char_device() {
+            "character-device"
+        } else if metadata.is_file() {
+            "regular-file"
+        } else {
+            "other"
+        };
+        let mapping = FabricRegionMapping::open_aligned(
+            &self.pool_path,
+            grant.mapping_offset,
+            grant.mapping_length,
+            FabricMapAccess::ReadOnly,
+            self.map_alignment,
+        )?;
+        let write_probe = mapping.write(grant.mapping_offset, &[0]);
+        require(
+            write_probe
+                .as_ref()
+                .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied),
+            "read-only mapping accepted a write probe",
+        )?;
+        let mut mmap_event = direct_read_event("mmap", self, &grant);
+        mmap_event["mapping_access"] = json!("read_only");
+        mmap_event["file_type"] = json!(file_type);
+        mmap_event["device_rdev"] = json!(metadata.rdev());
+        mmap_event["write_probe_rejected"] = json!(true);
+        mmap_event["write_probe_error"] = json!("permission_denied");
+        trace.record(mmap_event)?;
+
+        let data = mapping.read(grant.mapping_offset, grant.data_length as usize)?;
+        let observed_checksum = fabric_checksum(&data);
+        require(
+            data.len() == grant.data_length as usize && observed_checksum == grant.checksum,
+            "direct-read checksum mismatch",
+        )?;
+        let mut checksum_event = direct_read_event("checksum", self, &grant);
+        checksum_event["observed_checksum"] = json!(observed_checksum);
+        checksum_event["checksum_match"] = json!(true);
+        trace.record(checksum_event)?;
+
+        mapping.unmap()?;
+        trace.record(direct_read_event("unmap", self, &grant))?;
+        let release = self
+            .rpc
+            .lifecycle_release_read(context::current(), grant.lease, true)
+            .await??;
+        require(
+            release.lease == grant.lease
+                && release.first_release
+                && release.completed
+                && release.data_length == grant.data_length,
+            "direct-read release identity mismatch",
+        )?;
+        let mut release_event = direct_read_event("release", self, &grant);
+        release_event["first_release"] = json!(release.first_release);
+        release_event["completed"] = json!(release.completed);
+        trace.record(release_event)?;
+
+        Ok(Some(LifecycleReadResult {
+            file_id,
+            range,
+            extent_id: grant.lease.extent_id,
+            extent_generation: grant.lease.extent_generation,
+            layout_epoch: grant.lease.layout_epoch,
+            checksum: grant.checksum,
+            data,
+        }))
+    }
+
+    fn require_direct_read_grant(
+        &self,
+        file_id: u64,
+        range: LogicalRange,
+        grant: &LifecycleReadGrant,
+    ) -> AppResult<()> {
+        require(
+            grant.lease.read_lease_id != 0
+                && grant.lease.owner == self.owner
+                && grant.lease.file_id == file_id
+                && grant.lease.range == range
+                && grant.region_id == self.region_id
+                && grant.data_length == range.length
+                && grant.mapping_length >= u64::from(grant.data_length)
+                && grant.mapping_offset.is_multiple_of(self.map_alignment)
+                && grant.mapping_length.is_multiple_of(self.map_alignment)
+                && grant
+                    .mapping_offset
+                    .checked_add(grant.mapping_length)
+                    .is_some_and(|end| end <= self.region_size),
+            "direct-read grant identity or mapping geometry mismatch",
+        )
     }
 
     async fn rename(&self, file_id: u64, name: &str) -> AppResult<()> {
@@ -469,6 +674,29 @@ impl HistoryClient {
     }
 }
 
+fn direct_read_event(event: &str, client: &HistoryClient, grant: &LifecycleReadGrant) -> Value {
+    json!({
+        "event": event,
+        "path": "direct_read",
+        "purpose": "history_observation",
+        "process": client.process,
+        "owner": client.owner,
+        "read_lease_id": grant.lease.read_lease_id,
+        "server_epoch": grant.lease.server_epoch,
+        "file_id": grant.lease.file_id,
+        "range_offset": grant.lease.range.start,
+        "range_length": grant.lease.range.length,
+        "extent_id": grant.lease.extent_id,
+        "extent_generation": grant.lease.extent_generation,
+        "layout_epoch": grant.lease.layout_epoch,
+        "region_id": grant.region_id.to_string(),
+        "mapping_offset": grant.mapping_offset,
+        "mapping_length": grant.mapping_length,
+        "data_length": grant.data_length,
+        "checksum": grant.checksum,
+    })
+}
+
 #[derive(Serialize)]
 struct CaseSummary {
     name: String,
@@ -489,6 +717,11 @@ struct GeneratorSummary {
     direct_owners: Vec<u64>,
     direct_grants: usize,
     direct_stores: usize,
+    direct_read_mode: bool,
+    direct_read_observations: usize,
+    direct_read_releases: usize,
+    direct_read_trace: Option<&'static str>,
+    path_stats: FabricPathStats,
     final_audit: LifecycleAudit,
 }
 
@@ -986,13 +1219,19 @@ async fn lost_reply_case(
     )
 }
 
-fn inspect_trace(path: &Path, lost_op_id: u64) -> AppResult<(Vec<u64>, usize, usize)> {
+fn inspect_trace(
+    path: &Path,
+    lost_op_id: u64,
+    direct_read: bool,
+) -> AppResult<(Vec<u64>, usize, usize, usize, usize)> {
     let contents = std::fs::read_to_string(path)?;
     let mut direct_grant_owners = BTreeSet::new();
     let mut direct_store_owners = BTreeSet::new();
     let mut grant_owners = BTreeMap::<(u64, u64), u64>::new();
     let mut direct_grants = 0;
     let mut direct_stores = 0;
+    let mut direct_read_grants = 0;
+    let mut direct_read_releases = 0;
     let mut events = BTreeSet::new();
     let mut visibility_events = Vec::<(u64, String, u64)>::new();
     let mut overlap_conflict = false;
@@ -1028,6 +1267,12 @@ fn inspect_trace(path: &Path, lost_op_id: u64) -> AppResult<(Vec<u64>, usize, us
             )?;
             direct_store_owners.insert(owner);
         }
+        if event_name == "grant_direct_read" {
+            direct_read_grants += 1;
+        }
+        if event_name == "release_direct_read" {
+            direct_read_releases += 1;
+        }
         if event_name == "reserve_rejected" && event["error"].as_str() == Some("range_conflict") {
             overlap_conflict = true;
         }
@@ -1039,10 +1284,28 @@ fn inspect_trace(path: &Path, lost_op_id: u64) -> AppResult<(Vec<u64>, usize, us
             "cross-owner reuse is outside this history gate",
         )?;
     }
-    for required in ["read", "rename", "truncate", "unlink"] {
+    for required in ["rename", "truncate", "unlink"] {
         require(
             events.contains(required),
             format!("trace is missing {required}"),
+        )?;
+    }
+    if direct_read {
+        require(
+            !events.contains("read")
+                && events.contains("grant_direct_read")
+                && events.contains("release_direct_read"),
+            "direct-read history used Blob read or missed read-lease transitions",
+        )?;
+        require(
+            direct_read_grants > 0 && direct_read_grants == direct_read_releases,
+            "direct-read grant/release counts diverged",
+        )?;
+    } else {
+        require(events.contains("read"), "trace is missing Blob reads")?;
+        require(
+            direct_read_grants == 0 && direct_read_releases == 0,
+            "Blob history unexpectedly used direct-read leases",
         )?;
     }
     require(
@@ -1078,14 +1341,19 @@ fn inspect_trace(path: &Path, lost_op_id: u64) -> AppResult<(Vec<u64>, usize, us
         .find(|(_, event, op_id)| event == "publish" && *op_id == visibility_op_id)
         .map(|(sequence, _, _)| *sequence)
         .ok_or_else(|| other_error("visibility trace is missing candidate publication"))?;
+    let read_event = if direct_read {
+        "grant_direct_read"
+    } else {
+        "read"
+    };
     let old_read_before_publish = visibility_events.iter().any(|(sequence, event, op_id)| {
-        event == "read"
+        event == read_event
             && *op_id != visibility_op_id
             && visibility_commit < *sequence
             && *sequence < visibility_publish
     });
     let new_read_after_publish = visibility_events.iter().any(|(sequence, event, op_id)| {
-        event == "read" && *op_id == visibility_op_id && visibility_publish < *sequence
+        event == read_event && *op_id == visibility_op_id && visibility_publish < *sequence
     });
     require(
         old_read_before_publish && new_read_after_publish,
@@ -1095,6 +1363,8 @@ fn inspect_trace(path: &Path, lost_op_id: u64) -> AppResult<(Vec<u64>, usize, us
         direct_grant_owners.into_iter().collect(),
         direct_grants,
         direct_stores,
+        direct_read_grants,
+        direct_read_releases,
     ))
 }
 
@@ -1103,6 +1373,7 @@ fn server_config(
     pool_path: &Path,
     trace_path: &Path,
     region_id: FabricRegionId,
+    direct_read: bool,
 ) -> ServerConfig {
     ServerConfig {
         backend_kind: BackendKind::Memory,
@@ -1125,7 +1396,7 @@ fn server_config(
         trusted_direct_final: false,
         lifecycle_blob: true,
         lifecycle_direct_final: true,
-        lifecycle_direct_read: false,
+        lifecycle_direct_read: direct_read,
         lifecycle_device: Some(pool_path.display().to_string()),
         lifecycle_pool_size: POOL_SIZE,
         lifecycle_max_extents: MAX_EXTENTS,
@@ -1158,28 +1429,37 @@ async fn serve(listener: tokio::net::TcpListener, handler: BadfsServer) -> AppRe
 struct RunOptions {
     output: PathBuf,
     server_from_env: bool,
+    direct_read: bool,
 }
 
 fn parse_options() -> AppResult<RunOptions> {
     let mut args = std::env::args_os().skip(1);
     let flag = args.next().ok_or_else(|| {
-        other_error("usage: badfs-lifecycle-multiclient --output-dir PATH [--server-from-env]")
+        other_error(
+            "usage: badfs-lifecycle-multiclient --output-dir PATH [--server-from-env] [--direct-read]",
+        )
     })?;
     let path = args
         .next()
         .ok_or_else(|| other_error("missing --output-dir value"))?;
     require(flag == "--output-dir", "expected --output-dir")?;
-    let server_from_env = match args.next() {
-        Some(value) => {
-            require(value == "--server-from-env", "unexpected extra argument")?;
-            true
+    let mut server_from_env = false;
+    let mut direct_read = false;
+    for value in args {
+        if value == "--server-from-env" {
+            require(!server_from_env, "duplicate --server-from-env")?;
+            server_from_env = true;
+        } else if value == "--direct-read" {
+            require(!direct_read, "duplicate --direct-read")?;
+            direct_read = true;
+        } else {
+            return fail("unexpected extra argument");
         }
-        None => false,
-    };
-    require(args.next().is_none(), "unexpected extra arguments")?;
+    }
     Ok(RunOptions {
         output: PathBuf::from(path),
         server_from_env,
+        direct_read,
     })
 }
 
@@ -1272,6 +1552,12 @@ async fn main() -> AppResult<()> {
             config.lifecycle_device_required && config.lifecycle_direct_required,
             "server-from-env requires strict device and direct selection",
         )?;
+        if options.direct_read {
+            require(
+                config.lifecycle_direct_read && config.lifecycle_direct_read_required,
+                "server-from-env direct-read mode requires strict direct-read selection",
+            )?;
+        }
         require(
             config.cxl_persist_mode == CxlPersistMode::External,
             "server-from-env requires the external persistence provider",
@@ -1298,20 +1584,57 @@ async fn main() -> AppResult<()> {
         drop(pool_file);
         let region_id = FabricRegionId::derive_from_local_path(&pool_path)?;
         (
-            server_config(&server_root, &pool_path, &trace_path, region_id),
+            server_config(
+                &server_root,
+                &pool_path,
+                &trace_path,
+                region_id,
+                options.direct_read,
+            ),
             pool_path,
             region_id,
             POOL_SIZE,
             MAX_EXTENTS,
         )
     };
+    let map_alignment = u64::try_from(config.cxl_map_alignment)
+        .map_err(|_| other_error("mapping alignment does not fit u64"))?;
+    let direct_read_trace = if options.direct_read {
+        Some(Arc::new(DirectReadTrace::create(
+            &output.join("direct-read-trace.jsonl"),
+        )?))
+    } else {
+        None
+    };
     let handler = BadfsServer::new(&config);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let server_task = tokio::spawn(serve(listener, handler));
 
-    let a = HistoryClient::connect(address, 0, OWNER_A, region_id, pool_path.clone()).await?;
-    let b = HistoryClient::connect(address, 1, OWNER_B, region_id, pool_path.clone()).await?;
+    let a = HistoryClient::connect(
+        address,
+        0,
+        OWNER_A,
+        region_id,
+        pool_path.clone(),
+        pool_size,
+        map_alignment,
+        options.direct_read,
+        direct_read_trace.clone(),
+    )
+    .await?;
+    let b = HistoryClient::connect(
+        address,
+        1,
+        OWNER_B,
+        region_id,
+        pool_path.clone(),
+        pool_size,
+        map_alignment,
+        options.direct_read,
+        direct_read_trace,
+    )
+    .await?;
     let mut ids = OperationIds::new();
     let mut cases = Vec::new();
     disjoint_case(&output, &mut cases, &a, &b, &mut ids).await?;
@@ -1324,7 +1647,14 @@ async fn main() -> AppResult<()> {
     lost_reply_case(&output, &mut cases, &a, &b, &mut ids).await?;
 
     let final_audit = a.audit().await?;
-    let (direct_owners, direct_grants, direct_stores) = inspect_trace(&trace_path, lost_op_id)?;
+    let path_stats = a.rpc.fabric_stats(context::current()).await?;
+    let (
+        direct_owners,
+        direct_grants,
+        direct_stores,
+        direct_read_observations,
+        direct_read_releases,
+    ) = inspect_trace(&trace_path, lost_op_id, options.direct_read)?;
     require(
         cases.len() == 7,
         "history generator did not produce seven cases",
@@ -1332,12 +1662,28 @@ async fn main() -> AppResult<()> {
     require(
         final_audit.pending_operations == 0
             && final_audit.reusable_extents == 0
+            && final_audit.active_read_leases == 0
             && final_audit.backend_live_extents <= max_extents,
         "final lifecycle audit crossed the bounded no-reuse envelope",
     )?;
+    if options.direct_read {
+        require(
+            direct_read_observations > 0
+                && direct_read_observations == direct_read_releases
+                && path_stats.trusted_direct_read_ops == direct_read_releases as u64
+                && path_stats.trusted_direct_read_bytes > 0
+                && path_stats.blob_read_ops == 0
+                && path_stats.blob_read_bytes == 0,
+            "direct-read history path counters or release counts diverged",
+        )?;
+    }
     let owners = BTreeMap::from([(a.process, a.owner), (b.process, b.owner)]);
     let summary = GeneratorSummary {
-        schema_version: "badfs.lifecycle.multiclient-history.v1",
+        schema_version: if options.direct_read {
+            "badfs.lifecycle.multiclient-history.v2"
+        } else {
+            "badfs.lifecycle.multiclient-history.v1"
+        },
         verdict: "accepted",
         owners,
         region_id: region_id.to_string(),
@@ -1347,18 +1693,28 @@ async fn main() -> AppResult<()> {
         direct_owners,
         direct_grants,
         direct_stores,
+        direct_read_mode: options.direct_read,
+        direct_read_observations,
+        direct_read_releases,
+        direct_read_trace: options.direct_read.then_some("direct-read-trace.jsonl"),
+        path_stats,
         final_audit,
     };
     std::fs::write(
         output.join("generator-summary.json"),
         serde_json::to_vec_pretty(&summary)?,
     )?;
-    std::fs::write(
-        output.join("claim-boundary.txt"),
+    let claim_boundary = if options.direct_read {
+        "BOUNDED_ONE_SERVER_TWO_CLIENT_DIRECT_READ_CHECKER_INPUT\n\
+         Every payload read observation used a published-generation read lease and \
+         read-only local mapping. No physical CXL/PMEM persistence, hardware revoke, \
+         cross-owner extent reuse, cross-server transaction, IO500, or performance claim.\n"
+    } else {
         "BOUNDED_ONE_SERVER_TWO_CLIENT_SOFTWARE_DIRECT_CANDIDATES\n\
          No physical CXL/DAX persistence, hardware revoke, cross-owner extent reuse, \
-         default POSIX cutover, cross-server transaction, IO500, or performance claim.\n",
-    )?;
+         default POSIX cutover, cross-server transaction, IO500, or performance claim.\n"
+    };
+    std::fs::write(output.join("claim-boundary.txt"), claim_boundary)?;
     a.release().await;
     b.release().await;
     server_task.abort();
@@ -1369,6 +1725,8 @@ async fn main() -> AppResult<()> {
             "verdict": "accepted",
             "cases": 7,
             "direct_owners": [OWNER_A, OWNER_B],
+            "direct_read": options.direct_read,
+            "direct_read_observations": direct_read_observations,
             "output": output,
         }))?
     );

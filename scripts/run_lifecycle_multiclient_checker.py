@@ -226,6 +226,23 @@ def main() -> int:
         or summary.get("final_audit", {}).get("reusable_extents") != 0
     ):
         raise RuntimeError("generator summary did not satisfy the bounded route gate")
+    direct_read_mode = summary.get("direct_read_mode") is True
+    if direct_read_mode:
+        path_stats = summary.get("path_stats", {})
+        observations = summary.get("direct_read_observations", 0)
+        if (
+            summary.get("schema_version")
+            != "badfs.lifecycle.multiclient-history.v2"
+            or observations <= 0
+            or summary.get("direct_read_releases") != observations
+            or summary.get("final_audit", {}).get("active_read_leases") != 0
+            or path_stats.get("trusted_direct_read_ops") != observations
+            or path_stats.get("trusted_direct_read_bytes", 0) <= 0
+            or path_stats.get("blob_read_ops") != 0
+            or path_stats.get("blob_read_bytes") != 0
+            or not (production / "direct-read-trace.jsonl").is_file()
+        ):
+            raise RuntimeError("direct-read generator summary did not satisfy the strict path gate")
 
     checker_hashes = copy_checker_identity(checker, output)
     case_results: list[dict[str, object]] = []
@@ -276,6 +293,8 @@ def main() -> int:
         case_results.append(
             {
                 "name": name,
+                "positive_history_sha256": sha256(positive_history),
+                "negative_history_sha256": sha256(negative_history),
                 "positive_rc": positive.returncode,
                 "positive_valid": True,
                 "negative_rc": negative.returncode,
@@ -298,27 +317,43 @@ def main() -> int:
     (output / "commands.txt").write_text(
         "\n".join(commands) + "\n", encoding="utf-8"
     )
-    (output / "claim-boundary.txt").write_text(
-        "BOUNDED_ONE_SERVER_TWO_CLIENT_SOFTWARE_CHECKER_ONLY\n"
+    checker_boundary = (
+        "BOUNDED_ONE_SERVER_TWO_CLIENT_DIRECT_READ_CHECKER\n"
+        "Real Elle strict-serializable verdicts over seven histories whose payload read "
+        "observations came from published-generation read-only mappings. "
+        if direct_read_mode
+        else "BOUNDED_ONE_SERVER_TWO_CLIENT_SOFTWARE_CHECKER_ONLY\n"
         "Real Elle strict-serializable verdicts over seven production RPC histories. "
-        "No physical CXL/DAX persistence, hardware revoke, cross-owner extent reuse, "
+    )
+    (output / "claim-boundary.txt").write_text(
+        checker_boundary
+        + "No physical CXL/PMEM persistence, hardware revoke, cross-owner extent reuse, "
         "default POSIX cutover, cross-server transaction, IO500, or performance claim.\n",
         encoding="utf-8",
     )
     result = {
-        "schema_version": "badfs.lifecycle.multiclient-checker-result.v1",
+        "schema_version": (
+            "badfs.lifecycle.multiclient-checker-result.v2"
+            if direct_read_mode
+            else "badfs.lifecycle.multiclient-checker-result.v1"
+        ),
         "verdict": "accepted",
         "source_head": head,
         "source_identity": identity_kind,
         "source_identity_file_sha256": identity_file_sha256,
         "positive_passed": positive_passed,
         "negative_rejected": negative_rejected,
+        "direct_read_mode": direct_read_mode,
         "checker": "elle-rw-register-strict-serializable",
         "checker_hashes": checker_hashes,
         "cases": case_results,
         "generator_summary": "production/generator-summary.json",
         "production_trace": "production/trace.jsonl",
-        "claim_boundary": "bounded/one-server/two-client/software/direct-candidate",
+        "claim_boundary": (
+            "bounded/one-server/two-client/simulator/direct-read"
+            if direct_read_mode
+            else "bounded/one-server/two-client/software/direct-candidate"
+        ),
     }
     (output / "result.json").write_text(
         json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8"
