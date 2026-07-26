@@ -56,6 +56,10 @@ impl FabricCapabilities {
     /// Metadata WAL and lifecycle layout are coordinated by stable inode and
     /// reconciled after a crash before new namespace mutations are accepted.
     pub const LIFECYCLE_NAMESPACE_RECOVERY: Self = Self(1 << 7);
+    /// Server-authoritative read lease for one immutable published lifecycle
+    /// extent. The client resolves the selected region locally and maps only
+    /// the granted range read-only.
+    pub const LIFECYCLE_DIRECT_READ: Self = Self(1 << 8);
     const KNOWN: Self = Self(
         Self::RPC_BLOB.0
             | Self::SHARED_REGION.0
@@ -64,7 +68,8 @@ impl FabricCapabilities {
             | Self::BATCHED_IO.0
             | Self::LIFECYCLE_BLOB.0
             | Self::LIFECYCLE_DIRECT_FINAL.0
-            | Self::LIFECYCLE_NAMESPACE_RECOVERY.0,
+            | Self::LIFECYCLE_NAMESPACE_RECOVERY.0
+            | Self::LIFECYCLE_DIRECT_READ.0,
     );
 
     pub fn contains(self, other: Self) -> bool {
@@ -178,7 +183,8 @@ pub fn negotiate_fabric(
                 | FabricCapabilities::STAGED_IO
                 | FabricCapabilities::BATCHED_IO
                 | FabricCapabilities::LIFECYCLE_DIRECT_FINAL
-                | FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY);
+                | FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY
+                | FabricCapabilities::LIFECYCLE_DIRECT_READ);
     }
 
     let (client_partition, server_partition, staging_slot_size) = selected_region
@@ -201,7 +207,8 @@ pub fn negotiate_fabric(
                     | FabricCapabilities::SHARED_REGION
                     | FabricCapabilities::TRUSTED_DIRECT_FINAL
                     | FabricCapabilities::LIFECYCLE_DIRECT_FINAL
-                    | FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY);
+                    | FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY
+                    | FabricCapabilities::LIFECYCLE_DIRECT_READ);
             (None, None, 0)
         });
 
@@ -222,7 +229,8 @@ pub fn negotiate_fabric(
                     | FabricCapabilities::STAGED_IO
                     | FabricCapabilities::TRUSTED_DIRECT_FINAL
                     | FabricCapabilities::LIFECYCLE_DIRECT_FINAL
-                    | FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY);
+                    | FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY
+                    | FabricCapabilities::LIFECYCLE_DIRECT_READ);
         }
     }
 

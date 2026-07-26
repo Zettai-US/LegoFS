@@ -13,7 +13,8 @@ use badfs_common::fabric_mapping::{FabricStagingServer, FabricTransferError};
 use badfs_common::lifecycle::{
     LifecycleAudit, LifecycleDirectGrant, LifecycleFailpointSpec, LifecycleFileInfo,
     LifecycleLease, LifecycleNamespaceEntry, LifecycleOperationIdGrant, LifecycleOperationResult,
-    LifecycleOperationStatus, LifecycleReadResult, LifecycleReserveRequest, LifecycleStore,
+    LifecycleOperationStatus, LifecycleReadGrant, LifecycleReadLease, LifecycleReadRelease,
+    LifecycleReadResult, LifecycleReadValidation, LifecycleReserveRequest, LifecycleStore,
     LifecycleWritePrecondition, LogicalRange, LIFECYCLE_RECOVERY_OWNER,
 };
 use badfs_common::locks::{LockError, LockKind, LockManager, LockScope};
@@ -70,6 +71,7 @@ pub struct ServerConfig {
     pub trusted_direct_final: bool,
     pub lifecycle_blob: bool,
     pub lifecycle_direct_final: bool,
+    pub lifecycle_direct_read: bool,
     pub lifecycle_device: Option<String>,
     pub lifecycle_pool_size: u64,
     pub lifecycle_max_extents: usize,
@@ -78,6 +80,7 @@ pub struct ServerConfig {
     pub lifecycle_run_id: String,
     pub lifecycle_device_required: bool,
     pub lifecycle_direct_required: bool,
+    pub lifecycle_direct_read_required: bool,
     pub persistent_cxl_g3_required: bool,
     pub persistent_cxl_g3_contract: Option<PathBuf>,
     pub root_uid: u32,
@@ -190,8 +193,13 @@ impl ServerConfig {
         let lifecycle_direct_required = env_bool_strict("BADFS_LIFECYCLE_DIRECT_REQUIRED", false);
         let lifecycle_direct_final =
             env_bool("BADFS_LIFECYCLE_DIRECT_FINAL", false) || lifecycle_direct_required;
+        let lifecycle_direct_read_required =
+            env_bool_strict("BADFS_LIFECYCLE_DIRECT_READ_REQUIRED", false);
+        let lifecycle_direct_read =
+            env_bool("BADFS_LIFECYCLE_DIRECT_READ", false) || lifecycle_direct_read_required;
         let lifecycle_blob = env_bool("BADFS_LIFECYCLE_BLOB", false)
             || lifecycle_direct_final
+            || lifecycle_direct_read
             || lifecycle_device_required
             || lifecycle_device.is_some()
             || env_bool("BADFS_LIFECYCLE_DEFAULT_CUTOVER", false);
@@ -242,6 +250,7 @@ impl ServerConfig {
             trusted_direct_final,
             lifecycle_blob,
             lifecycle_direct_final,
+            lifecycle_direct_read,
             lifecycle_device,
             lifecycle_pool_size,
             lifecycle_max_extents,
@@ -250,6 +259,7 @@ impl ServerConfig {
             lifecycle_run_id,
             lifecycle_device_required,
             lifecycle_direct_required,
+            lifecycle_direct_read_required,
             persistent_cxl_g3_required,
             persistent_cxl_g3_contract,
             root_uid,
@@ -288,6 +298,7 @@ pub fn build_range_persist_provider(
 ) -> Result<Arc<dyn RangePersistProvider>, String> {
     let strict_trace = cfg.lifecycle_device_required
         || cfg.lifecycle_direct_required
+        || cfg.lifecycle_direct_read_required
         || cfg.cxl_persist_mode == CxlPersistMode::External;
     let trace = cfg
         .cxl_persist_trace_path
@@ -597,7 +608,8 @@ fn disable_staged_session(session: &mut FabricSession) {
             | FabricCapabilities::LIFECYCLE_BLOB
             | FabricCapabilities::SHARED_REGION
             | FabricCapabilities::TRUSTED_DIRECT_FINAL
-            | FabricCapabilities::LIFECYCLE_DIRECT_FINAL);
+            | FabricCapabilities::LIFECYCLE_DIRECT_FINAL
+            | FabricCapabilities::LIFECYCLE_DIRECT_READ);
     session.client_partition = None;
     session.server_partition = None;
     session.staging_slot_size = 0;
@@ -817,6 +829,7 @@ struct ConnectionRegistration {
     staged_session_id: Option<u64>,
     lifecycle_blob: bool,
     lifecycle_direct: bool,
+    lifecycle_direct_read: bool,
     selected_region: Option<FabricRegionId>,
     region_size: u64,
 }
@@ -845,6 +858,9 @@ impl ServerConnectionState {
             lifecycle_direct: session
                 .capabilities
                 .contains(FabricCapabilities::LIFECYCLE_DIRECT_FINAL),
+            lifecycle_direct_read: session
+                .capabilities
+                .contains(FabricCapabilities::LIFECYCLE_DIRECT_READ),
             selected_region: session.selected_region,
             region_size: session.region_size,
         };
@@ -858,6 +874,7 @@ impl ServerConnectionState {
                     && current.region_size == next.region_size
                 {
                     current.lifecycle_direct |= next.lifecycle_direct;
+                    current.lifecycle_direct_read |= next.lifecycle_direct_read;
                 }
             }
             Some(_) => {}
@@ -960,9 +977,11 @@ impl BadfsServerInner {
             data_dir.as_ref().map(|dir| {
                 let wants_device_backend = cfg.lifecycle_device.is_some()
                     || cfg.lifecycle_device_required
-                    || cfg.lifecycle_direct_final;
-                let strict_backend =
-                    cfg.lifecycle_device_required || cfg.lifecycle_direct_required;
+                    || cfg.lifecycle_direct_final
+                    || cfg.lifecycle_direct_read;
+                let strict_backend = cfg.lifecycle_device_required
+                    || cfg.lifecycle_direct_required
+                    || cfg.lifecycle_direct_read_required;
                 let lifecycle_backend: Arc<dyn BlockBackend> = if wants_device_backend {
                     let attempt = (|| -> Result<(CxlDaxBackend, String), String> {
                         if cfg.staged_io {
@@ -987,7 +1006,10 @@ impl BadfsServerInner {
                             }
                             None => dir.join("lifecycle-v3.pool").display().to_string(),
                         };
-                        if cfg.lifecycle_device_required {
+                        if cfg.lifecycle_device_required
+                            || cfg.lifecycle_direct_required
+                            || cfg.lifecycle_direct_read_required
+                        {
                             let metadata = std::fs::metadata(&path).map_err(|error| {
                                 format!("required lifecycle device {path} cannot be inspected: {error}")
                             })?;
@@ -1020,17 +1042,19 @@ impl BadfsServerInner {
                             } else {
                                 "other"
                             };
-                            if cfg.lifecycle_direct_final {
+                            if cfg.lifecycle_direct_final || cfg.lifecycle_direct_read {
                                 lifecycle_direct_region_id = derived_region_id_for_path(
                                     std::path::Path::new(&path),
                                     cfg.fabric_region_id,
-                                    "lifecycle direct-final",
+                                    "lifecycle direct data",
                                 );
                                 if lifecycle_direct_region_id.is_some() {
                                     lifecycle_direct_region_size = backend.device_size();
-                                } else if cfg.lifecycle_direct_required {
+                                } else if cfg.lifecycle_direct_required
+                                    || cfg.lifecycle_direct_read_required
+                                {
                                     panic!(
-                                        "BADFS_LIFECYCLE_DIRECT_REQUIRED could not establish region identity"
+                                        "required lifecycle direct mode could not establish region identity"
                                     );
                                 }
                             }
@@ -1055,6 +1079,8 @@ impl BadfsServerInner {
                                     "slot_size": geometry.slot_size,
                                     "persist_provider_kind": backend.persist_provider_kind(),
                                     "direct_capability": lifecycle_direct_region_id.is_some(),
+                                    "direct_write_capability": cfg.lifecycle_direct_final && lifecycle_direct_region_id.is_some(),
+                                    "direct_read_capability": cfg.lifecycle_direct_read && lifecycle_direct_region_id.is_some(),
                                 })
                             );
                             lifecycle_backend_bounded = true;
@@ -1125,7 +1151,10 @@ impl BadfsServerInner {
             None
         };
         if cfg.lifecycle_blob && lifecycle_store.is_none() {
-            if cfg.lifecycle_device_required || cfg.lifecycle_direct_required {
+            if cfg.lifecycle_device_required
+                || cfg.lifecycle_direct_required
+                || cfg.lifecycle_direct_read_required
+            {
                 panic!("required lifecycle backend needs BADFS_DATA_DIR");
             }
             warn!("badfs: lifecycle Blob disabled because BADFS_DATA_DIR is unset");
@@ -1134,6 +1163,11 @@ impl BadfsServerInner {
             && (lifecycle_direct_region_id.is_none() || lifecycle_direct_region_size == 0)
         {
             panic!("BADFS_LIFECYCLE_DIRECT_REQUIRED could not enable direct capability");
+        }
+        if cfg.lifecycle_direct_read_required
+            && (lifecycle_direct_region_id.is_none() || lifecycle_direct_region_size == 0)
+        {
+            panic!("BADFS_LIFECYCLE_DIRECT_READ_REQUIRED could not enable direct capability");
         }
 
         // Recover persisted state. Root bootstrap applies only when neither
@@ -1279,8 +1313,10 @@ impl BadfsServerInner {
                 lifecycle_direct_region_size = 0;
             }
         }
-        if cfg.lifecycle_direct_required && lifecycle_direct_region_size == 0 {
-            panic!("BADFS_LIFECYCLE_DIRECT_REQUIRED lost its negotiated region geometry");
+        if (cfg.lifecycle_direct_required || cfg.lifecycle_direct_read_required)
+            && lifecycle_direct_region_size == 0
+        {
+            panic!("required lifecycle direct mode lost its negotiated region geometry");
         }
 
         if cfg.trusted_direct_final
@@ -1342,8 +1378,11 @@ impl BadfsServerInner {
         if has_shared_region && trusted_local_path.is_some() {
             fabric_capabilities = fabric_capabilities | FabricCapabilities::TRUSTED_DIRECT_FINAL;
         }
-        if has_shared_region && lifecycle_direct_region_size > 0 {
+        if has_shared_region && lifecycle_direct_region_size > 0 && cfg.lifecycle_direct_final {
             fabric_capabilities = fabric_capabilities | FabricCapabilities::LIFECYCLE_DIRECT_FINAL;
+        }
+        if has_shared_region && lifecycle_direct_region_size > 0 && cfg.lifecycle_direct_read {
+            fabric_capabilities = fabric_capabilities | FabricCapabilities::LIFECYCLE_DIRECT_READ;
         }
         if staging_device.is_some() {
             fabric_capabilities = fabric_capabilities | FabricCapabilities::STAGED_IO;
@@ -2054,6 +2093,25 @@ impl BadfsServer {
                     && registration.region_size > 0
             })
             .ok_or(Error::Invalid)?;
+        Ok(registration)
+    }
+
+    fn require_lifecycle_direct_read(
+        &self,
+        claimed_owner: u64,
+    ) -> Result<ConnectionRegistration, Error> {
+        let registration = self
+            .connection
+            .as_ref()
+            .and_then(|connection| connection.registration())
+            .filter(|registration| {
+                registration.lifecycle_blob
+                    && registration.lifecycle_direct_read
+                    && registration.owner == claimed_owner
+                    && registration.selected_region.is_some()
+                    && registration.region_size > 0
+            })
+            .ok_or(Error::NotSupported)?;
         Ok(registration)
     }
 
@@ -3117,6 +3175,63 @@ impl BadfsService for BadfsServer {
         Ok(result)
     }
 
+    async fn lifecycle_acquire_read(
+        self,
+        _: Context,
+        file_id: u64,
+        range: LogicalRange,
+    ) -> RPCResult<LifecycleReadGrant> {
+        let owner = self.lifecycle_connection_owner()?;
+        let registration = self.require_lifecycle_direct_read(owner)?;
+        let region_id = registration.selected_region.ok_or(Error::Invalid)?;
+        let grant = self
+            .data
+            .lifecycle()?
+            .acquire_read(owner, file_id, range, region_id)?;
+        if grant.lease.owner != owner
+            || grant.lease.file_id != file_id
+            || grant.lease.range != range
+            || grant.region_id != region_id
+            || grant.mapping_length == 0
+            || grant.mapping_length < u64::from(grant.data_length)
+            || grant
+                .mapping_offset
+                .checked_add(grant.mapping_length)
+                .filter(|end| *end <= registration.region_size)
+                .is_none()
+        {
+            return Err(Error::Io);
+        }
+        Ok(grant)
+    }
+
+    async fn lifecycle_validate_read(
+        self,
+        _: Context,
+        lease: LifecycleReadLease,
+    ) -> RPCResult<LifecycleReadValidation> {
+        self.require_lifecycle_direct_read(lease.owner)?;
+        self.data.lifecycle()?.validate_read(lease)
+    }
+
+    async fn lifecycle_release_read(
+        self,
+        _: Context,
+        lease: LifecycleReadLease,
+        completed: bool,
+    ) -> RPCResult<LifecycleReadRelease> {
+        self.require_lifecycle_direct_read(lease.owner)?;
+        let release = self.data.lifecycle()?.release_read(lease, completed)?;
+        if release.first_release && release.completed {
+            self.data.fabric_counters.record_data(
+                FabricDataPath::TrustedDirect,
+                FabricIoDirection::Read,
+                release.data_length as usize,
+            );
+        }
+        Ok(release)
+    }
+
     async fn lifecycle_read(
         self,
         _: Context,
@@ -3347,6 +3462,7 @@ mod tests {
             trusted_direct_final: false,
             lifecycle_blob: false,
             lifecycle_direct_final: false,
+            lifecycle_direct_read: false,
             lifecycle_device: None,
             lifecycle_pool_size: 0,
             lifecycle_max_extents: 0,
@@ -3355,6 +3471,7 @@ mod tests {
             lifecycle_run_id: "test".to_owned(),
             lifecycle_device_required: false,
             lifecycle_direct_required: false,
+            lifecycle_direct_read_required: false,
             persistent_cxl_g3_required: false,
             persistent_cxl_g3_contract: None,
             root_uid: 0,
@@ -3401,7 +3518,8 @@ mod tests {
                 | FabricCapabilities::LIFECYCLE_BLOB
                 | FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY
                 | FabricCapabilities::SHARED_REGION
-                | FabricCapabilities::LIFECYCLE_DIRECT_FINAL,
+                | FabricCapabilities::LIFECYCLE_DIRECT_FINAL
+                | FabricCapabilities::LIFECYCLE_DIRECT_READ,
         }
     }
 
@@ -3427,6 +3545,7 @@ mod tests {
             trusted_direct_final: false,
             lifecycle_blob: false,
             lifecycle_direct_final: false,
+            lifecycle_direct_read: false,
             lifecycle_device: None,
             lifecycle_pool_size: 0,
             lifecycle_max_extents: 0,
@@ -3435,6 +3554,7 @@ mod tests {
             lifecycle_run_id: "test".to_owned(),
             lifecycle_device_required: false,
             lifecycle_direct_required: false,
+            lifecycle_direct_read_required: false,
             persistent_cxl_g3_required: false,
             persistent_cxl_g3_contract: None,
             root_uid: 0,
@@ -3694,6 +3814,7 @@ mod tests {
         let mut config = lifecycle_config(path);
         config.fabric_region_id = None;
         config.lifecycle_direct_final = true;
+        config.lifecycle_direct_read = true;
         config.lifecycle_device = Some(path.join("lifecycle-direct.pool").display().to_string());
         config.lifecycle_max_extents = 8;
         config.lifecycle_pool_size = CxlPoolGeometry::new(1, config.lifecycle_max_extents)
@@ -3744,6 +3865,26 @@ mod tests {
         let mut config = lifecycle_config(&path);
         config.lifecycle_device = Some(pool.display().to_string());
         config.lifecycle_device_required = true;
+        config.lifecycle_pool_size = 8 * 1024 * 1024;
+        config.lifecycle_max_extents = 2;
+
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| BadfsServer::new(&config)));
+        assert!(result.is_err());
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn required_lifecycle_direct_read_rejects_regular_file_before_serving() {
+        let path = test_file();
+        std::fs::create_dir_all(&path).unwrap();
+        let pool = path.join("not-a-device.pool");
+        std::fs::write(&pool, []).unwrap();
+        let mut config = lifecycle_config(&path);
+        config.lifecycle_device = Some(pool.display().to_string());
+        config.lifecycle_direct_read = true;
+        config.lifecycle_direct_read_required = true;
         config.lifecycle_pool_size = 8 * 1024 * 1024;
         config.lifecycle_max_extents = 2;
 
@@ -4032,6 +4173,160 @@ mod tests {
         ));
         drop(client);
         tokio::time::timeout(std::time::Duration::from_secs(2), mismatch_task)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(observer);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn lifecycle_direct_read_rpc_preserves_generation_and_counts_only_completed_release() {
+        use badfs_common::lifecycle::{LifecycleReadLeaseStatus, LifecycleWritePrecondition};
+
+        let path = test_file();
+        std::fs::create_dir_all(&path).unwrap();
+        let config = lifecycle_direct_config(&path);
+        let pool = PathBuf::from(config.lifecycle_device.clone().unwrap());
+        let server = BadfsServer::new(&config);
+        let observer = server.clone();
+        let region = FabricRegionId::derive_from_local_path(&pool).unwrap();
+        let range = LogicalRange::new(0, 4).unwrap();
+        let store = observer.data.lifecycle().unwrap();
+        store.ensure_file(1, "/direct-read-rpc").unwrap();
+        let first = store
+            .write_blob(
+                LifecycleReserveRequest {
+                    op_id: 301,
+                    owner: 11,
+                    file_id: 1,
+                    range,
+                    precondition: LifecycleWritePrecondition::LayoutEpoch(store.layout_epoch()),
+                    failpoint: None,
+                },
+                b"old!",
+            )
+            .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
+            tarpc::server::BaseChannel::with_defaults(transport)
+                .execute(server.for_connection().serve())
+                .await;
+        });
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
+        let client = BadfsServiceClient::new(tarpc::client::Config::default(), transport).spawn();
+        let session = client
+            .connect_fabric(Context::current(), lifecycle_direct_endpoint(77, region))
+            .await
+            .unwrap();
+        assert!(session
+            .capabilities
+            .contains(FabricCapabilities::LIFECYCLE_DIRECT_READ));
+
+        let old = client
+            .lifecycle_acquire_read(Context::current(), 1, range)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(old.lease.owner, 77);
+        assert_eq!(old.lease.extent_id, first.extent_id);
+        let validation = client
+            .lifecycle_validate_read(Context::current(), old.lease)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(validation.status, LifecycleReadLeaseStatus::Active);
+        let mapping = FabricRegionMapping::open(
+            &pool,
+            old.mapping_offset,
+            old.mapping_length,
+            FabricMapAccess::ReadOnly,
+        )
+        .unwrap();
+        assert_eq!(mapping.read(old.mapping_offset, 4).unwrap(), b"old!");
+        assert!(mapping.write(old.mapping_offset, b"bad!").is_err());
+
+        let second = store
+            .write_blob(
+                LifecycleReserveRequest {
+                    op_id: 302,
+                    owner: 22,
+                    file_id: 1,
+                    range,
+                    precondition: LifecycleWritePrecondition::LayoutEpoch(store.layout_epoch()),
+                    failpoint: None,
+                },
+                b"new!",
+            )
+            .unwrap();
+        assert_ne!(second.extent_id, first.extent_id);
+        assert_eq!(
+            client
+                .lifecycle_validate_read(Context::current(), old.lease)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            LifecycleReadLeaseStatus::Retired
+        );
+        assert_eq!(mapping.read(old.mapping_offset, 4).unwrap(), b"old!");
+        mapping.unmap().unwrap();
+
+        let released = client
+            .lifecycle_release_read(Context::current(), old.lease, true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(released.first_release);
+        assert!(released.completed);
+        assert!(
+            !client
+                .lifecycle_release_read(Context::current(), old.lease, true)
+                .await
+                .unwrap()
+                .unwrap()
+                .first_release
+        );
+
+        let current = client
+            .lifecycle_acquire_read(Context::current(), 1, range)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.lease.extent_id, second.extent_id);
+        client
+            .lifecycle_release_read(Context::current(), current.lease, false)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut forged = current.lease;
+        forged.owner = 78;
+        assert!(matches!(
+            client
+                .lifecycle_validate_read(Context::current(), forged)
+                .await
+                .unwrap(),
+            Err(Error::NotSupported)
+        ));
+        let stats = observer.data.fabric_stats();
+        assert_eq!(stats.trusted_direct_read_ops, 1);
+        assert_eq!(stats.trusted_direct_read_bytes, 4);
+        assert_eq!(stats.blob_read_ops, 0);
+        assert_eq!(store.audit().unwrap().active_read_leases, 0);
+        assert!(matches!(
+            store.fence(first.extent_id, None),
+            Err(Error::NotSupported)
+        ));
+
+        drop(client);
+        tokio::time::timeout(std::time::Duration::from_secs(2), server_task)
             .await
             .unwrap()
             .unwrap();
