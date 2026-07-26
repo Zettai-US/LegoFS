@@ -6,7 +6,7 @@ usage() {
     cat <<'EOF'
 Usage: check_env.sh [--help]
 
-Check the Lanxin LegoFS host, source tree, build artifacts, resources, and
+Check the RISC-V LegoFS host, source tree, build artifacts, resources, and
 service port without starting a server or changing data.
 EOF
 }
@@ -23,15 +23,16 @@ case "${1:-}" in
         ;;
 esac
 
-export PATH=/home/ubuntu/.cargo/bin:$PATH
-export RUSTUP_HOME=/home/ubuntu/.rustup
-export CARGO_HOME=/mnt/probe_nvme0n1p4/cxl/cargo-home
-export TMPDIR=/mnt/probe_nvme0n1p4/cxl/tmp
-export CARGO_TARGET_DIR=/mnt/probe_nvme0n1p4/cxl/build/legofs-riscv64
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+readonly SCRIPT_DIR
+readonly REPO=${LEGOFS_ROOT:-$(cd "$SCRIPT_DIR/.." && pwd)}
+readonly WORK_ROOT=${LEGOFS_WORK_ROOT:-$REPO/.worktmp/riscv64}
+export CARGO_HOME=${CARGO_HOME:-$WORK_ROOT/cargo-home}
+export TMPDIR=${TMPDIR:-$WORK_ROOT/tmp}
+export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$REPO/target/riscv64}
 
-readonly REPO=/mnt/probe_nvme0n1p4/cxl/ref-repo/LegoFS
-readonly DATA_ROOT=/mnt/probe_nvme0n1p4
-readonly RUN_ROOT=/mnt/probe_nvme0n1p4/cxl/.worktmp/legofs-basic-check
+readonly DATA_ROOT=${LEGOFS_DATA_ROOT:-$WORK_ROOT}
+readonly RUN_ROOT=${LEGOFS_RUN_ROOT:-$WORK_ROOT/legofs-basic-check}
 readonly SERVER_ADDR=127.0.0.1:3345
 readonly SERVER_BIN=$CARGO_TARGET_DIR/release/badfs-server
 readonly INTERCEPT_SO=$CARGO_TARGET_DIR/release/libbadfs_intercept.so
@@ -68,10 +69,14 @@ if readelf -d "$INTERCEPT_SO" | grep -q 'libsyscall_intercept.so.0'; then
         fail "syscall-intercept companion is not RISC-V: $SYSINT_SO"
 fi
 
-if pgrep -af 'badfs-server|io500|mpirun|orted|prted' >/dev/null; then
-    pgrep -af 'badfs-server|io500|mpirun|orted|prted' >&2 || true
-    fail "LegoFS or benchmark process is already running"
-fi
+for process_name in badfs-server io500 mpirun orted prted; do
+    if process_pids=$(pgrep -x "$process_name"); then
+        process_pids=${process_pids//$'\n'/,}
+        printf 'busy_process=%s pids=%s\n' \
+            "$process_name" "$process_pids" >&2
+        fail "LegoFS or benchmark process is already running"
+    fi
+done
 
 if command -v ss >/dev/null && ss -H -ltn 2>/dev/null | awk '{print $4}' | grep -Eq ':3345$'; then
     fail "service port is already in use: $SERVER_ADDR"

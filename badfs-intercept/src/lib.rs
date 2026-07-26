@@ -445,8 +445,10 @@ extern "C" fn intercept_hook(
     }
 }
 
-// Direct ecalls use the syscall hook, while glibc directory helpers also need
-// the libc symbol wrappers to keep synthetic BadFS descriptors inside BadFS.
+// Keep the libc symbol layer enabled when the RISC-V syscall backend is in use.
+// The syscall hook covers direct ecall sites, while glibc directory helpers mix
+// internal calls around synthetic BadFS descriptors that must stay inside the
+// explicit opendir/readdir/dirfd wrappers below.
 #[cfg(target_arch = "riscv64")]
 mod riscv64_preload {
     use super::{dispatch_syscall, DispatchResult};

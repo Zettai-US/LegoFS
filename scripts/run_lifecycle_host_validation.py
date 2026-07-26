@@ -273,9 +273,9 @@ def validate_host(
         )
     if claim == "cxl-numa-samehost":
         if snapshot["cxl_mem0_ram_size"] != "0x8000000000":
-            raise ValidationError("lanxin2 mem0 is not the expected 512 GiB volatile RAM")
+            raise ValidationError("host mem0 is not the expected 512 GiB volatile RAM")
         if snapshot["cxl_mem0_pmem_size"] != "0x0":
-            raise ValidationError("lanxin2 mem0 unexpectedly exposes persistent capacity")
+            raise ValidationError("host mem0 unexpectedly exposes persistent capacity")
         if snapshot["run_filesystem"]["filesystem"] != "tmpfs":
             raise ValidationError("CXL-NUMA run root is not backed by tmpfs")
         if cpu_node is None or memory_node is None:
