@@ -4,7 +4,8 @@ use badfs_common::fabric::{fabric_checksum, FabricRegionId};
 use badfs_common::fabric_mapping::{FabricMapAccess, FabricRegionMapping};
 use badfs_common::lifecycle::{
     LifecycleFailpoint, LifecycleFailpointSpec, LifecycleOperationResult, LifecycleOperationStatus,
-    LifecycleReserveRequest, LifecycleStore, LifecycleWritePrecondition, LogicalRange,
+    LifecycleReadLeaseStatus, LifecycleReserveRequest, LifecycleStore, LifecycleWritePrecondition,
+    LogicalRange,
 };
 use badfs_server::{build_range_persist_provider, ServerConfig};
 use serde_json::json;
@@ -358,11 +359,114 @@ fn recover(root: &Path, failpoint: LifecycleFailpoint, data_path: DataPath) -> R
     }
 }
 
+fn direct_read_cow(root: &Path) -> Result<(), Error> {
+    let store = open_store(root, false, DataPath::DirectFinal)?;
+    store.ensure_file(FILE_ID, "/file")?;
+    let first = write_direct(&store, root, request(&store, 1, 101, None), OLD)?;
+    if first.status != LifecycleOperationStatus::Success {
+        return Err(Error::Io);
+    }
+
+    let direct = direct_config(root)?;
+    let old = store.acquire_read(1001, FILE_ID, RANGE, direct.region_id)?;
+    let old_mapping = FabricRegionMapping::open_aligned(
+        &direct.device,
+        old.mapping_offset,
+        old.mapping_length,
+        FabricMapAccess::ReadOnly,
+        direct.map_alignment,
+    )
+    .map_err(|_| Error::Io)?;
+    let old_before = old_mapping
+        .read(old.mapping_offset, old.data_length as usize)
+        .map_err(|_| Error::Io)?;
+    let read_only_write_rejected = old_mapping.write(old.mapping_offset, b"bad!").is_err();
+
+    let second = write_direct(&store, root, request(&store, 2, 202, None), NEW)?;
+    if second.status != LifecycleOperationStatus::Success || second.extent_id == first.extent_id {
+        return Err(Error::Io);
+    }
+    let old_status = store.validate_read(old.lease)?.status;
+    let old_after = old_mapping
+        .read(old.mapping_offset, old.data_length as usize)
+        .map_err(|_| Error::Io)?;
+
+    let new = store.acquire_read(2002, FILE_ID, RANGE, direct.region_id)?;
+    let new_status = store.validate_read(new.lease)?.status;
+    let new_mapping = FabricRegionMapping::open_aligned(
+        &direct.device,
+        new.mapping_offset,
+        new.mapping_length,
+        FabricMapAccess::ReadOnly,
+        direct.map_alignment,
+    )
+    .map_err(|_| Error::Io)?;
+    let new_data = new_mapping
+        .read(new.mapping_offset, new.data_length as usize)
+        .map_err(|_| Error::Io)?;
+
+    old_mapping.unmap().map_err(|_| Error::Io)?;
+    let old_release = store.release_read(old.lease, true)?;
+    new_mapping.unmap().map_err(|_| Error::Io)?;
+    let new_release = store.release_read(new.lease, true)?;
+    let reuse_rejected = matches!(store.fence(first.extent_id, None), Err(Error::NotSupported));
+    let audit = store.audit()?;
+    let accepted = old_before == OLD
+        && old_after == OLD
+        && new_data == NEW
+        && read_only_write_rejected
+        && old_status == LifecycleReadLeaseStatus::Retired
+        && new_status == LifecycleReadLeaseStatus::Active
+        && old_release.first_release
+        && old_release.completed
+        && new_release.first_release
+        && new_release.completed
+        && reuse_rejected
+        && audit.active_read_leases == 0
+        && audit.direct_mapped_extents >= 2;
+    println!(
+        "{}",
+        serde_json::to_string(&json!({
+            "schema_version": "badfs.lifecycle.direct-read-cow.v1",
+            "accepted": accepted,
+            "region_id": direct.region_id,
+            "old_extent_id": first.extent_id,
+            "old_extent_generation": first.extent_generation,
+            "new_extent_id": second.extent_id,
+            "new_extent_generation": second.extent_generation,
+            "old_lease_id": old.lease.read_lease_id,
+            "new_lease_id": new.lease.read_lease_id,
+            "old_status_after_publish": old_status,
+            "new_status": new_status,
+            "old_data_before_publish": String::from_utf8_lossy(&old_before),
+            "old_data_after_publish": String::from_utf8_lossy(&old_after),
+            "new_data": String::from_utf8_lossy(&new_data),
+            "read_only_write_rejected": read_only_write_rejected,
+            "unmap_before_release": true,
+            "software_reuse_rejected": reuse_rejected,
+            "audit": audit,
+        }))
+        .map_err(|_| Error::Io)?
+    );
+    if accepted {
+        Ok(())
+    } else {
+        Err(Error::Io)
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 3 && args[1] == "direct-read-cow" {
+        if let Err(error) = direct_read_cow(Path::new(&args[2])) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.len() < 4 {
         eprintln!(
-            "usage: badfs-lifecycle-harness crash|recover|crash-direct|recover-direct ROOT FAILPOINT [SEED]"
+            "usage: badfs-lifecycle-harness direct-read-cow ROOT | crash|recover|crash-direct|recover-direct ROOT FAILPOINT [SEED]"
         );
         std::process::exit(2);
     }

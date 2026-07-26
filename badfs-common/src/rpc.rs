@@ -5,7 +5,8 @@ use crate::fabric::{
 };
 use crate::lifecycle::{
     LifecycleAudit, LifecycleDirectGrant, LifecycleFailpointSpec, LifecycleFileInfo,
-    LifecycleLease, LifecycleOperationIdGrant, LifecycleOperationResult, LifecycleReadResult,
+    LifecycleLease, LifecycleOperationIdGrant, LifecycleOperationResult, LifecycleReadGrant,
+    LifecycleReadLease, LifecycleReadRelease, LifecycleReadResult, LifecycleReadValidation,
     LifecycleReserveRequest, LogicalRange,
 };
 use crate::locks::{LockKind, LockScope};
@@ -240,4 +241,17 @@ pub trait BadfsService {
         kind: LockKind,
         scope: LockScope,
     ) -> RPCResult<Option<(LockKind, LockScope, u64)>>;
+
+    /* ----- Append-only lifecycle direct-read RPC extension ----- */
+    async fn lifecycle_acquire_read(
+        file_id: u64,
+        range: LogicalRange,
+    ) -> RPCResult<LifecycleReadGrant>;
+    async fn lifecycle_validate_read(
+        lease: LifecycleReadLease,
+    ) -> RPCResult<LifecycleReadValidation>;
+    async fn lifecycle_release_read(
+        lease: LifecycleReadLease,
+        completed: bool,
+    ) -> RPCResult<LifecycleReadRelease>;
 }

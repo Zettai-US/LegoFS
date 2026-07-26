@@ -1,8 +1,9 @@
 //! Crash-recoverable candidate-extent lifecycle.
 //!
-//! Blob payloads remain the baseline. The optional direct-final path exposes
-//! only an exact unpublished backend extent after the same reserve/prepare
-//! contract; no current published layout or whole-pool mapping is returned.
+//! Blob payloads remain the compatibility baseline. The optional direct-write
+//! path exposes only an exact unpublished backend extent after the same
+//! reserve/prepare contract. Direct reads expose only an immutable published
+//! generation under a read lease; no whole-pool mapping is returned.
 
 use crate::backend::{atomic_write, fsync_file, BlockBackend};
 use crate::data::data::BLOCK_SIZE;
@@ -21,6 +22,7 @@ const LIFECYCLE_MAGIC: [u8; 8] = *b"BDFSLFC1";
 const LIFECYCLE_VERSION_V1: u16 = 1;
 const LIFECYCLE_VERSION: u16 = 2;
 const MAX_OPERATION_ID_GRANT: u32 = 65_536;
+const MAX_READ_RELEASE_TOMBSTONES: usize = 65_536;
 pub const LIFECYCLE_RECOVERY_OWNER: u64 = u64::MAX;
 const PROCESS_EXIT_CODE: i32 = 73;
 
@@ -250,6 +252,57 @@ pub struct LifecycleDirectGrant {
     pub data_length: u32,
 }
 
+/// Identity of one server-authoritative read lease over an immutable
+/// published lifecycle generation.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
+pub struct LifecycleReadLease {
+    pub read_lease_id: u64,
+    pub owner: u64,
+    pub server_epoch: u64,
+    pub file_id: u64,
+    pub range: LogicalRange,
+    pub extent_id: u64,
+    pub extent_generation: u64,
+    pub layout_epoch: u64,
+}
+
+/// Wire-safe read-only mapping description. No device path crosses the wire;
+/// the client must independently resolve `region_id` to its local device.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
+pub struct LifecycleReadGrant {
+    pub lease: LifecycleReadLease,
+    pub region_id: FabricRegionId,
+    pub mapping_offset: u64,
+    pub mapping_length: u64,
+    pub data_length: u32,
+    pub checksum: u64,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum LifecycleReadLeaseStatus {
+    Active,
+    Retired,
+    Released,
+    Stale,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
+pub struct LifecycleReadValidation {
+    pub lease: LifecycleReadLease,
+    pub status: LifecycleReadLeaseStatus,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
+pub struct LifecycleReadRelease {
+    pub lease: LifecycleReadLease,
+    /// True only for the transition from active to released. Replays are
+    /// accepted but return false so path counters cannot double count bytes.
+    pub first_release: bool,
+    pub completed: bool,
+    pub data_length: u32,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
 pub struct LifecycleOperationResult {
     pub op_id: u64,
@@ -304,6 +357,8 @@ pub struct LifecycleAudit {
     pub quarantined_extents: usize,
     pub reusable_extents: usize,
     pub backend_live_extents: usize,
+    pub active_read_leases: usize,
+    pub direct_mapped_extents: usize,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
@@ -563,12 +618,20 @@ pub struct LifecycleStore {
     backend: Arc<dyn BlockBackend>,
     max_extents: Option<usize>,
     direct_grants: Mutex<BTreeSet<(u64, u64, u64, u64, u64)>>,
+    read_leases: Mutex<ReadLeaseRegistry>,
+    next_read_lease_id: std::sync::atomic::AtomicU64,
     destructive_files: Mutex<BTreeSet<u64>>,
     state_path: PathBuf,
     state: Mutex<LifecycleDurableState>,
     trace: LifecycleTrace,
     allow_process_exit: bool,
     healthy: AtomicBool,
+}
+
+#[derive(Default)]
+struct ReadLeaseRegistry {
+    active: BTreeMap<u64, LifecycleReadLease>,
+    released: BTreeMap<u64, (LifecycleReadLease, bool)>,
 }
 
 impl LifecycleStore {
@@ -729,6 +792,8 @@ impl LifecycleStore {
             backend,
             max_extents,
             direct_grants: Mutex::new(BTreeSet::new()),
+            read_leases: Mutex::new(ReadLeaseRegistry::default()),
+            next_read_lease_id: std::sync::atomic::AtomicU64::new(1),
             destructive_files: Mutex::new(BTreeSet::new()),
             state_path,
             state: Mutex::new(state),
@@ -969,6 +1034,7 @@ impl LifecycleStore {
 
     pub fn audit(&self) -> Result<LifecycleAudit, Error> {
         let state = self.lock_state()?;
+        let active_read_leases = self.read_leases.lock().map_err(|_| Error::Io)?.active.len();
         Ok(LifecycleAudit {
             server_epoch: state.server_epoch,
             layout_epoch: state.layout_epoch,
@@ -992,6 +1058,12 @@ impl LifecycleStore {
                 .count(),
             reusable_extents: state.reusable.len(),
             backend_live_extents: self.backend.live_window_ids().len(),
+            active_read_leases,
+            direct_mapped_extents: state
+                .extents
+                .values()
+                .filter(|extent| extent.direct_mapped)
+                .count(),
         })
     }
 }
@@ -2622,6 +2694,226 @@ impl LifecycleStore {
         )?;
         Ok(result)
     }
+
+    /// Grant a read-only mapping of the current immutable published
+    /// generation. The durable `direct_mapped` bit is set before the grant is
+    /// returned, so a server restart or lost release remains fail-closed for
+    /// physical reuse.
+    pub fn acquire_read(
+        &self,
+        owner: u64,
+        file_id: u64,
+        range: LogicalRange,
+        region_id: FabricRegionId,
+    ) -> Result<LifecycleReadGrant, Error> {
+        if owner == 0 {
+            return Err(Error::Invalid);
+        }
+        range.validate()?;
+        let mut state = self.lock_state()?;
+        if !state
+            .files
+            .get(&file_id)
+            .map(|file| file.exists)
+            .unwrap_or(false)
+        {
+            return Err(Error::NotFound);
+        }
+        let layout = state
+            .layouts
+            .get(&(file_id, range))
+            .cloned()
+            .ok_or(Error::NotFound)?;
+        let old = state
+            .extents
+            .get(&layout.extent_id)
+            .cloned()
+            .ok_or(Error::Io)?;
+        if old.state != ExtentLifecycleState::Published
+            || !old.committed
+            || !old.persisted
+            || !old.published
+            || old.generation != layout.generation
+        {
+            return Err(Error::Io);
+        }
+        let mapping = self
+            .backend
+            .direct_mapping(layout.extent_id, 0)
+            .ok_or(Error::NotSupported)?;
+        if mapping.length < u64::from(range.length)
+            || self.backend.map_alignment() == 0
+            || !mapping.offset.is_multiple_of(self.backend.map_alignment())
+            || !mapping.length.is_multiple_of(self.backend.map_alignment())
+            || mapping
+                .offset
+                .checked_add(mapping.length)
+                .filter(|end| *end <= self.backend.device_size())
+                .is_none()
+        {
+            return Err(Error::Io);
+        }
+        let read_lease_id = self
+            .next_read_lease_id
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                current.checked_add(1).filter(|next| *next != 0)
+            })
+            .map_err(|_| Error::NoSpace)?;
+        if read_lease_id == 0 {
+            return Err(Error::NoSpace);
+        }
+        let lease = LifecycleReadLease {
+            read_lease_id,
+            owner,
+            server_epoch: state.server_epoch,
+            file_id,
+            range,
+            extent_id: layout.extent_id,
+            extent_generation: layout.generation,
+            layout_epoch: layout.layout_epoch,
+        };
+        let mut new = old.clone();
+        new.direct_mapped = true;
+        state.extents.insert(layout.extent_id, new.clone());
+        self.persist_locked(&state)?;
+        self.read_leases
+            .lock()
+            .map_err(|_| Error::Io)?
+            .active
+            .insert(read_lease_id, lease);
+        drop(state);
+        self.emit_transition(
+            "grant_direct_read",
+            &old,
+            &new,
+            layout.extent_id,
+            "",
+            LifecycleOperationStatus::Success,
+            "read_only",
+            None,
+        )?;
+        Ok(LifecycleReadGrant {
+            lease,
+            region_id,
+            mapping_offset: mapping.offset,
+            mapping_length: mapping.length,
+            data_length: range.length,
+            checksum: old.checksum,
+        })
+    }
+
+    pub fn validate_read(
+        &self,
+        lease: LifecycleReadLease,
+    ) -> Result<LifecycleReadValidation, Error> {
+        if lease.read_lease_id == 0 || lease.owner == 0 {
+            return Err(Error::Invalid);
+        }
+        let state = self.lock_state()?;
+        let registry = self.read_leases.lock().map_err(|_| Error::Io)?;
+        let status = if lease.server_epoch != state.server_epoch {
+            LifecycleReadLeaseStatus::Stale
+        } else if registry.active.get(&lease.read_lease_id) == Some(&lease) {
+            match state.extents.get(&lease.extent_id) {
+                Some(extent)
+                    if extent.generation == lease.extent_generation
+                        && extent.file_id == lease.file_id
+                        && extent.range == lease.range
+                        && extent.direct_mapped =>
+                {
+                    match extent.state {
+                        ExtentLifecycleState::Published => LifecycleReadLeaseStatus::Active,
+                        ExtentLifecycleState::Retired | ExtentLifecycleState::Quarantined => {
+                            LifecycleReadLeaseStatus::Retired
+                        }
+                        _ => LifecycleReadLeaseStatus::Stale,
+                    }
+                }
+                _ => LifecycleReadLeaseStatus::Stale,
+            }
+        } else if registry
+            .released
+            .get(&lease.read_lease_id)
+            .map(|released| released.0)
+            == Some(lease)
+        {
+            LifecycleReadLeaseStatus::Released
+        } else {
+            LifecycleReadLeaseStatus::Stale
+        };
+        Ok(LifecycleReadValidation { lease, status })
+    }
+
+    /// Release is idempotent, but it intentionally does not clear the durable
+    /// direct-mapping bit. A cooperative unmap acknowledgement is not a
+    /// hardware revoke and therefore cannot authorize physical range reuse.
+    pub fn release_read(
+        &self,
+        lease: LifecycleReadLease,
+        completed: bool,
+    ) -> Result<LifecycleReadRelease, Error> {
+        if lease.read_lease_id == 0 || lease.owner == 0 {
+            return Err(Error::Invalid);
+        }
+        let state = self.lock_state()?;
+        if lease.server_epoch != state.server_epoch {
+            return Err(Error::Invalid);
+        }
+        let extent = state
+            .extents
+            .get(&lease.extent_id)
+            .cloned()
+            .ok_or(Error::Invalid)?;
+        if extent.generation != lease.extent_generation
+            || extent.file_id != lease.file_id
+            || extent.range != lease.range
+            || !extent.direct_mapped
+        {
+            return Err(Error::Invalid);
+        }
+        let mut registry = self.read_leases.lock().map_err(|_| Error::Io)?;
+        let first_release = match registry.active.get(&lease.read_lease_id) {
+            Some(active) if *active == lease => {
+                registry.active.remove(&lease.read_lease_id);
+                if registry.released.len() >= MAX_READ_RELEASE_TOMBSTONES {
+                    if let Some(oldest) = registry.released.keys().next().copied() {
+                        registry.released.remove(&oldest);
+                    }
+                }
+                registry
+                    .released
+                    .insert(lease.read_lease_id, (lease, completed));
+                true
+            }
+            Some(_) => return Err(Error::Invalid),
+            None if registry.released.get(&lease.read_lease_id) == Some(&(lease, completed)) => {
+                false
+            }
+            None => return Err(Error::Invalid),
+        };
+        drop(registry);
+        drop(state);
+        self.emit_transition(
+            if first_release {
+                "release_direct_read"
+            } else {
+                "replay_release_direct_read"
+            },
+            &extent,
+            &extent,
+            lease.extent_id,
+            "",
+            LifecycleOperationStatus::Success,
+            "unmap_ack_not_revoke",
+            None,
+        )?;
+        Ok(LifecycleReadRelease {
+            lease,
+            first_release,
+            completed,
+            data_length: lease.range.length,
+        })
+    }
 }
 
 impl LifecycleStore {
@@ -2742,6 +3034,22 @@ impl LifecycleStore {
             events.push((*extent_id, old, new, event, status, error));
         }
         self.persist_locked(&state)?;
+        let mut read_leases = self.read_leases.lock().map_err(|_| Error::Io)?;
+        let read_lease_ids: Vec<u64> = read_leases
+            .active
+            .iter()
+            .filter_map(|(id, lease)| (lease.owner == owner).then_some(*id))
+            .collect();
+        for read_lease_id in &read_lease_ids {
+            // Do not move these to `released`: disconnect leaves the physical
+            // mapping uncertain. The durable direct-mapped bit already keeps
+            // the extent out of reuse after this registry entry is forgotten.
+            read_leases.active.remove(read_lease_id);
+        }
+        read_leases
+            .released
+            .retain(|_, (lease, _)| lease.owner != owner);
+        drop(read_leases);
         self.forget_owner_direct_grants(owner)?;
         drop(state);
         for (extent_id, old, new, event, status, error) in events {
@@ -2756,7 +3064,7 @@ impl LifecycleStore {
                 None,
             )?;
         }
-        Ok(ids.len())
+        Ok(ids.len().saturating_add(read_lease_ids.len()))
     }
 
     fn begin_destructive_transition(&self, file_id: u64) -> Result<(), Error> {
@@ -3203,7 +3511,9 @@ impl LifecycleStore {
 impl LifecycleStore {
     /// Complete the server-copy no-mapping fence. This proves that all payload
     /// stores were server-side Blob copies and no client mapping exists; it is
-    /// not a hardware mapping-revocation primitive.
+    /// not a hardware mapping-revocation primitive. Any prior direct read or
+    /// write mapping remains fail-closed until a real fence implementation is
+    /// supplied.
     pub fn fence(
         &self,
         extent_id: u64,
@@ -3529,6 +3839,113 @@ mod tests {
             LifecycleOperationStatus::Success
         );
         assert_eq!(store.read(1, range).unwrap().data, b"new!");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn direct_read_lease_preserves_cow_generation_and_blocks_software_reuse() {
+        let fixture = Fixture::new("direct-read-cow");
+        let (store, pool) = fixture.open_direct("direct-read-cow");
+        let range = LogicalRange::new(0, 4).unwrap();
+        let region = FabricRegionId::from_u128(0xfeed);
+        store.ensure_file(1, "/file").unwrap();
+        let first = publish_value(&store, 1, 11, range, b"old!");
+
+        let old = store.acquire_read(101, 1, range, region).unwrap();
+        assert_eq!(old.lease.extent_id, first.extent_id);
+        assert_eq!(
+            store.validate_read(old.lease).unwrap().status,
+            LifecycleReadLeaseStatus::Active
+        );
+        let old_mapping = FabricRegionMapping::open(
+            &pool,
+            old.mapping_offset,
+            old.mapping_length,
+            FabricMapAccess::ReadOnly,
+        )
+        .unwrap();
+        assert_eq!(
+            old_mapping
+                .read(old.mapping_offset, old.data_length as usize)
+                .unwrap(),
+            b"old!"
+        );
+        let write_error = old_mapping.write(old.mapping_offset, b"bad!").unwrap_err();
+        assert_eq!(write_error.kind(), std::io::ErrorKind::PermissionDenied);
+
+        let second = publish_value(&store, 2, 22, range, b"new!");
+        assert_ne!(second.extent_id, first.extent_id);
+        assert_eq!(
+            store.validate_read(old.lease).unwrap().status,
+            LifecycleReadLeaseStatus::Retired
+        );
+        assert_eq!(
+            old_mapping
+                .read(old.mapping_offset, old.data_length as usize)
+                .unwrap(),
+            b"old!"
+        );
+
+        let new = store.acquire_read(202, 1, range, region).unwrap();
+        assert_eq!(new.lease.extent_id, second.extent_id);
+        let new_mapping = FabricRegionMapping::open(
+            &pool,
+            new.mapping_offset,
+            new.mapping_length,
+            FabricMapAccess::ReadOnly,
+        )
+        .unwrap();
+        assert_eq!(
+            new_mapping
+                .read(new.mapping_offset, new.data_length as usize)
+                .unwrap(),
+            b"new!"
+        );
+
+        old_mapping.unmap().unwrap();
+        let released = store.release_read(old.lease, true).unwrap();
+        assert!(released.first_release);
+        assert!(released.completed);
+        assert!(!store.release_read(old.lease, true).unwrap().first_release);
+        assert_eq!(
+            store.validate_read(old.lease).unwrap().status,
+            LifecycleReadLeaseStatus::Released
+        );
+        new_mapping.unmap().unwrap();
+        store.release_read(new.lease, true).unwrap();
+
+        assert!(matches!(
+            store.fence(first.extent_id, None),
+            Err(Error::NotSupported)
+        ));
+        let audit = store.audit().unwrap();
+        assert_eq!(audit.active_read_leases, 0);
+        assert_eq!(audit.direct_mapped_extents, 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn direct_read_restart_invalidates_lease_without_clearing_reuse_guard() {
+        let fixture = Fixture::new("direct-read-restart");
+        let range = LogicalRange::new(0, 4).unwrap();
+        let region = FabricRegionId::from_u128(0xbeef);
+        let (store, _pool) = fixture.open_direct("direct-read-before-restart");
+        store.ensure_file(1, "/file").unwrap();
+        let first = publish_value(&store, 1, 11, range, b"old!");
+        let lease = store.acquire_read(101, 1, range, region).unwrap().lease;
+        drop(store);
+
+        let (recovered, _pool) = fixture.open_direct("direct-read-after-restart");
+        assert_eq!(
+            recovered.validate_read(lease).unwrap().status,
+            LifecycleReadLeaseStatus::Stale
+        );
+        publish_value(&recovered, 2, 22, range, b"new!");
+        assert!(matches!(
+            recovered.fence(first.extent_id, None),
+            Err(Error::NotSupported)
+        ));
+        assert_eq!(recovered.audit().unwrap().direct_mapped_extents, 1);
     }
 
     #[cfg(target_os = "linux")]
