@@ -5,3 +5,6 @@
 target/
 .io500-runs/
 io500.*.btr
+.worktmp/
+__pycache__/
+*.py[cod]

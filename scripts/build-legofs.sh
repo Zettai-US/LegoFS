@@ -4,24 +4,32 @@ set -euo pipefail
 
 usage() {
     cat <<'EOF'
-Usage: build-legofs.sh [--help]
+Usage: build-legofs.sh [--help|--print-intercept-backend]
 
-Build the Lanxin LegoFS server, preload library, and benchmark binaries.
+Build the RISC-V LegoFS server, preload library, and benchmark binaries.
 
 Environment:
   JOBS                           Cargo parallel jobs (default: nproc)
-  BADFS_RISCV_INTERCEPT_BACKEND  libc or syscall (default: libc)
-  SYSINT_JOBS                    syscall-intercept build jobs (default: 2)
+  BADFS_RISCV_INTERCEPT_BACKEND  libc or syscall
+                                 (default: syscall on riscv64, libc otherwise)
+  SYSINT_ROOT                    persistent pinned syscall source
+  SYSINT_CAPSTONE_MIRROR         persistent pinned Capstone Git mirror
+  SYSINT_JOBS                    syscall-intercept build jobs (default: JOBS)
   SYSINT_BUILD_ROOT              syscall-intercept source and build root
   SYSINT_BUILD_DIR               syscall-intercept library directory
+  LDFLAGS                        linker flags (default on riscv64: -fuse-ld=bfd)
 EOF
 }
 
+print_intercept_backend=0
 case "${1:-}" in
     "") ;;
     -h|--help)
         usage
         exit 0
+        ;;
+    --print-intercept-backend)
+        print_intercept_backend=1
         ;;
     *)
         usage >&2
@@ -29,16 +37,13 @@ case "${1:-}" in
         ;;
 esac
 
-export PATH=/home/ubuntu/.cargo/bin:$PATH
-export RUSTUP_HOME=/home/ubuntu/.rustup
-export CARGO_HOME=/mnt/probe_nvme0n1p4/cxl/cargo-home
-export TMPDIR=/mnt/probe_nvme0n1p4/cxl/tmp
-export CARGO_TARGET_DIR=/mnt/probe_nvme0n1p4/cxl/build/legofs-riscv64
-
-readonly REPO=/mnt/probe_nvme0n1p4/cxl/ref-repo/LegoFS
-INTERCEPT_BACKEND=${BADFS_RISCV_INTERCEPT_BACKEND:-libc}
-readonly SYSINT_BUILD_ROOT=${SYSINT_BUILD_ROOT:-/mnt/probe_nvme0n1p4/cxl/build/syscall-intercept-riscv}
-readonly SYSINT_BUILD_DIR=${SYSINT_BUILD_DIR:-$SYSINT_BUILD_ROOT/build}
+readonly BUILD_ARCH=$(uname -m)
+case "$BUILD_ARCH" in
+    riscv64) DEFAULT_INTERCEPT_BACKEND=syscall ;;
+    *) DEFAULT_INTERCEPT_BACKEND=libc ;;
+esac
+readonly DEFAULT_INTERCEPT_BACKEND
+INTERCEPT_BACKEND=${BADFS_RISCV_INTERCEPT_BACKEND:-$DEFAULT_INTERCEPT_BACKEND}
 
 case "$INTERCEPT_BACKEND" in
     libc|syscall) ;;
@@ -47,6 +52,29 @@ case "$INTERCEPT_BACKEND" in
         exit 64
         ;;
 esac
+export BADFS_RISCV_INTERCEPT_BACKEND=$INTERCEPT_BACKEND
+
+if (( print_intercept_backend )); then
+    printf 'build_arch=%s\n' "$BUILD_ARCH"
+    printf 'BADFS_RISCV_INTERCEPT_BACKEND=%s\n' "$INTERCEPT_BACKEND"
+    exit 0
+fi
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+readonly SCRIPT_DIR
+readonly REPO=${LEGOFS_ROOT:-$(cd "$SCRIPT_DIR/.." && pwd)}
+readonly WORK_ROOT=${LEGOFS_WORK_ROOT:-$REPO/.worktmp/riscv64}
+export CARGO_HOME=${CARGO_HOME:-$WORK_ROOT/cargo-home}
+export TMPDIR=${TMPDIR:-$WORK_ROOT/tmp}
+export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$REPO/target/riscv64}
+
+readonly SYSINT_ROOT=${SYSINT_ROOT:-$REPO/../syscall_intercept-riscv}
+readonly SYSINT_CAPSTONE_MIRROR=${SYSINT_CAPSTONE_MIRROR:-$WORK_ROOT/dependencies/capstone-5.0.6.git}
+readonly SYSINT_BUILD_ROOT=${SYSINT_BUILD_ROOT:-$WORK_ROOT/syscall-intercept-riscv}
+readonly SYSINT_BUILD_DIR=${SYSINT_BUILD_DIR:-$SYSINT_BUILD_ROOT/build}
+LDFLAGS=${LDFLAGS:--fuse-ld=bfd}
+export LDFLAGS
+
 JOBS=${JOBS:-$(nproc)}
 if [[ ! "$JOBS" =~ ^[1-9][0-9]*$ ]]; then
     printf 'invalid JOBS value: %s\n' "$JOBS" >&2
@@ -63,15 +91,20 @@ done
 
 printf 'repo=%s\n' "$REPO"
 printf 'target=%s\n' "$CARGO_TARGET_DIR"
+printf 'build_arch=%s\n' "$BUILD_ARCH"
 printf 'jobs=%s\n' "$JOBS"
 printf 'intercept_backend=%s\n' "$INTERCEPT_BACKEND"
+printf 'ldflags=%s\n' "$LDFLAGS"
 
 cd "$REPO"
 feature_args=()
 if [[ "$INTERCEPT_BACKEND" == syscall ]]; then
+    env \
+    SYSINT_ROOT="$SYSINT_ROOT" \
+    SYSINT_CAPSTONE_MIRROR="$SYSINT_CAPSTONE_MIRROR" \
     SYSINT_BUILD_ROOT="$SYSINT_BUILD_ROOT" \
     SYSINT_BUILD_DIR="$SYSINT_BUILD_DIR" \
-    SYSINT_JOBS=${SYSINT_JOBS:-2} \
+    SYSINT_JOBS=${SYSINT_JOBS:-$JOBS} \
         "$REPO/scripts/build-syscall-intercept-riscv.sh"
     export LIBSYSCALL_INTERCEPT_LIB_DIR=$SYSINT_BUILD_DIR
     feature_args+=(--features badfs-intercept/syscall-intercept-backend)

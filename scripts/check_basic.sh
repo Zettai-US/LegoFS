@@ -23,14 +23,15 @@ case "${1:-}" in
         ;;
 esac
 
-export PATH=/home/ubuntu/.cargo/bin:$PATH
-export RUSTUP_HOME=/home/ubuntu/.rustup
-export CARGO_HOME=/mnt/probe_nvme0n1p4/cxl/cargo-home
-export TMPDIR=/mnt/probe_nvme0n1p4/cxl/tmp
-export CARGO_TARGET_DIR=/mnt/probe_nvme0n1p4/cxl/build/legofs-riscv64
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+readonly SCRIPT_DIR
+readonly REPO=${LEGOFS_ROOT:-$(cd "$SCRIPT_DIR/.." && pwd)}
+readonly WORK_ROOT=${LEGOFS_WORK_ROOT:-$REPO/.worktmp/riscv64}
+export CARGO_HOME=${CARGO_HOME:-$WORK_ROOT/cargo-home}
+export TMPDIR=${TMPDIR:-$WORK_ROOT/tmp}
+export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$REPO/target/riscv64}
 
-readonly REPO=/mnt/probe_nvme0n1p4/cxl/ref-repo/LegoFS
-readonly RUN_ROOT=/mnt/probe_nvme0n1p4/cxl/.worktmp/legofs-basic-check
+readonly RUN_ROOT=${LEGOFS_RUN_ROOT:-$WORK_ROOT/legofs-basic-check}
 readonly LOCK_DIR=${RUN_ROOT}.lock
 readonly SERVER_ADDR=127.0.0.1:3345
 readonly SERVER_BIN=$CARGO_TARGET_DIR/release/badfs-server
@@ -104,9 +105,14 @@ if readelf -d "$INTERCEPT_SO" | grep -q 'libsyscall_intercept.so.0'; then
     CLIENT_LOADER_ENV+=("LD_LIBRARY_PATH=$RELEASE_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}")
 fi
 
-if pgrep -af 'badfs-server|io500|mpirun|orted|prted' >/dev/null; then
-    fail "LegoFS or benchmark process is already running"
-fi
+for process_name in badfs-server io500 mpirun orted prted; do
+    if process_pids=$(pgrep -x "$process_name"); then
+        process_pids=${process_pids//$'\n'/,}
+        printf 'busy_process=%s pids=%s\n' \
+            "$process_name" "$process_pids" >&2
+        fail "LegoFS or benchmark process is already running"
+    fi
+done
 if command -v ss >/dev/null && ss -H -ltn 2>/dev/null | awk '{print $4}' | grep -Eq ':3345$'; then
     fail "service port is already in use: $SERVER_ADDR"
 fi
@@ -119,10 +125,14 @@ mkdir -p "$RUN_ROOT" "$BASE_PATH" "$DATA_DIR"
 
 cat >"$CLIENT_SRC" <<'EOF'
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -275,9 +285,96 @@ static int run_small_files(const char *base_path, int remove_only) {
     return 0;
 }
 
+static int run_directory(const char *base_path) {
+    char directory_path[4096];
+    char file_path[4096];
+    char resolved[PATH_MAX];
+    int length = snprintf(directory_path, sizeof(directory_path),
+                          "%s/directory-check", base_path);
+    if (length < 0 || (size_t)length >= sizeof(directory_path)) {
+        fprintf(stderr, "directory path is too long\n");
+        return 2;
+    }
+    length = snprintf(file_path, sizeof(file_path), "%s/payload.bin", directory_path);
+    if (length < 0 || (size_t)length >= sizeof(file_path)) {
+        fprintf(stderr, "directory file path is too long\n");
+        return 3;
+    }
+
+    if (mkdir(directory_path, 0755) != 0) {
+        perror("mkdir directory check");
+        return 4;
+    }
+    int fd = open(file_path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    if (fd < 0) {
+        perror("open directory payload");
+        return 5;
+    }
+    if (write(fd, "directory-check\n", 16) != 16 || close(fd) != 0) {
+        perror("write/close directory payload");
+        return 6;
+    }
+
+    errno = 0;
+    if (realpath(directory_path, resolved) == NULL) {
+        perror("realpath directory check");
+        return 7;
+    }
+    if (strcmp(resolved, directory_path) != 0) {
+        fprintf(stderr, "realpath mismatch: expected %s got %s\n",
+                directory_path, resolved);
+        return 8;
+    }
+
+    DIR *directory = opendir(directory_path);
+    if (directory == NULL) {
+        perror("opendir directory check");
+        return 9;
+    }
+    int directory_fd = dirfd(directory);
+    if (directory_fd < 0) {
+        perror("dirfd directory check");
+        closedir(directory);
+        return 10;
+    }
+    int found = 0;
+    struct dirent *entry;
+    while ((entry = readdir(directory)) != NULL) {
+        if (strcmp(entry->d_name, "payload.bin") == 0) {
+            struct stat statbuf = {0};
+            if (fstatat(directory_fd, entry->d_name, &statbuf, 0) != 0) {
+                perror("fstatat directory payload");
+                closedir(directory);
+                return 11;
+            }
+            if (statbuf.st_size != 16) {
+                fprintf(stderr, "directory payload size mismatch: %lld\n",
+                        (long long)statbuf.st_size);
+                closedir(directory);
+                return 12;
+            }
+            found = 1;
+        }
+    }
+    if (closedir(directory) != 0) {
+        perror("closedir directory check");
+        return 13;
+    }
+    if (!found) {
+        fprintf(stderr, "readdir did not return payload.bin\n");
+        return 14;
+    }
+    if (unlink(file_path) != 0 || rmdir(directory_path) != 0) {
+        perror("directory check cleanup");
+        return 15;
+    }
+    printf("directory_check=PASS realpath=%s entry=payload.bin size=16\n", resolved);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 3) {
-        fprintf(stderr, "usage: %s fsync|fdatasync|statfs|smallfiles|smallfiles-delete PATH\n", argv[0]);
+        fprintf(stderr, "usage: %s fsync|fdatasync|statfs|directory|smallfiles|smallfiles-delete PATH\n", argv[0]);
         return 64;
     }
     if (strcmp(argv[1], "statfs") == 0) {
@@ -289,8 +386,11 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "smallfiles-delete") == 0) {
         return run_small_files(argv[2], 1);
     }
+    if (strcmp(argv[1], "directory") == 0) {
+        return run_directory(argv[2]);
+    }
     if (strcmp(argv[1], "fsync") != 0 && strcmp(argv[1], "fdatasync") != 0) {
-        fprintf(stderr, "usage: %s fsync|fdatasync|statfs|smallfiles|smallfiles-delete PATH\n", argv[0]);
+        fprintf(stderr, "usage: %s fsync|fdatasync|statfs|directory|smallfiles|smallfiles-delete PATH\n", argv[0]);
         return 64;
     }
     return run_sync(argv[1], argv[2]);
@@ -332,7 +432,7 @@ run_client() {
     local path=$BASE_PATH/$mode.bin
     if [[ "$mode" == statfs ]]; then
         path=$BASE_PATH
-    elif [[ "$mode" == smallfiles || "$mode" == smallfiles-delete ]]; then
+    elif [[ "$mode" == directory || "$mode" == smallfiles || "$mode" == smallfiles-delete ]]; then
         path=$BASE_PATH
     fi
     sudo env \
@@ -351,6 +451,7 @@ printf 'pool_bytes=%s\n' "$POOL_SIZE"
 run_client fsync || fail "fsync client failed"
 run_client fdatasync || fail "fdatasync client failed"
 run_client statfs || fail "statfs/statvfs validation failed"
+run_client directory || fail "realpath/directory traversal validation failed"
 
 read_pool_counter() {
     local offset=$1
