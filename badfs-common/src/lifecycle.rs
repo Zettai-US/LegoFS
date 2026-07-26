@@ -548,8 +548,9 @@ impl LifecycleTrace {
         event.run_id = self.run_id.clone();
         event.host = self.host.clone();
         inner.next_seq = inner.next_seq.saturating_add(1);
-        serde_json::to_writer(&mut inner.file, &event).map_err(|_| Error::Io)?;
-        inner.file.write_all(b"\n").map_err(|_| Error::Io)?;
+        let mut encoded = serde_json::to_vec(&event).map_err(|_| Error::Io)?;
+        encoded.push(b'\n');
+        inner.file.write_all(&encoded).map_err(|_| Error::Io)?;
         inner.file.flush().map_err(|_| Error::Io)?;
         fsync_file(&inner.file).map_err(|_| Error::Io)
     }
