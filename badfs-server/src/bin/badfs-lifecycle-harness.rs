@@ -6,8 +6,9 @@ use badfs_common::lifecycle::{
     LifecycleFailpoint, LifecycleFailpointSpec, LifecycleOperationResult, LifecycleOperationStatus,
     LifecycleReserveRequest, LifecycleStore, LifecycleWritePrecondition, LogicalRange,
 };
+use badfs_server::{build_range_persist_provider, ServerConfig};
 use serde_json::json;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const FILE_ID: u64 = 1;
@@ -24,8 +25,57 @@ const OLD: &[u8] = b"old!";
 const NEW: &[u8] = b"new!";
 const DIRECT_MAX_EXTENTS: usize = 4;
 
-fn direct_region() -> FabricRegionId {
-    FabricRegionId::from_u128(0x4c49_4645)
+struct DirectConfig {
+    device: PathBuf,
+    region_id: FabricRegionId,
+    map_alignment: u64,
+    pool_size: u64,
+    max_extents: usize,
+    external: Option<ServerConfig>,
+}
+
+fn direct_config(root: &Path) -> Result<DirectConfig, Error> {
+    let configured_device = std::env::var("BADFS_LIFECYCLE_DEVICE")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+    if let Some(device) = configured_device {
+        let config = ServerConfig::from_env();
+        if !config.lifecycle_device_required
+            || !config.lifecycle_direct_required
+            || config.lifecycle_pool_size == 0
+            || config.lifecycle_max_extents == 0
+        {
+            return Err(Error::Invalid);
+        }
+        let device = PathBuf::from(device);
+        let region_id = FabricRegionId::derive_from_local_path(&device).map_err(|_| Error::Io)?;
+        if config
+            .fabric_region_id
+            .is_some_and(|expected| expected != region_id)
+        {
+            return Err(Error::Invalid);
+        }
+        return Ok(DirectConfig {
+            device,
+            region_id,
+            map_alignment: config.cxl_map_alignment as u64,
+            pool_size: config.lifecycle_pool_size,
+            max_extents: config.lifecycle_max_extents,
+            external: Some(config),
+        });
+    }
+    let device = root.join("direct-final.pool");
+    let geometry = CxlPoolGeometry::new(1, DIRECT_MAX_EXTENTS).map_err(|_| Error::Io)?;
+    let region_id = FabricRegionId::derive_from_local_path(&device)
+        .unwrap_or_else(|_| FabricRegionId::from_u128(0x4c49_4645));
+    Ok(DirectConfig {
+        device,
+        region_id,
+        map_alignment: 4096,
+        pool_size: geometry.required_bytes as u64,
+        max_extents: DIRECT_MAX_EXTENTS,
+        external: None,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -83,24 +133,31 @@ fn open_store(
             )
         }
         DataPath::DirectFinal => {
-            let pool = root.join("direct-final.pool");
-            let geometry = CxlPoolGeometry::new(1, DIRECT_MAX_EXTENTS).map_err(|_| Error::Io)?;
-            let backend = Arc::new(
-                CxlDaxBackend::open(
-                    &pool.to_string_lossy(),
-                    geometry.required_bytes as u64,
+            let direct = direct_config(root)?;
+            let backend = match direct.external.as_ref() {
+                Some(config) => CxlDaxBackend::open_aligned(
+                    &direct.device.to_string_lossy(),
+                    direct.pool_size,
                     1,
-                    DIRECT_MAX_EXTENTS,
-                )
-                .map_err(|_| Error::Io)?,
-            );
+                    direct.max_extents,
+                    direct.map_alignment as usize,
+                    build_range_persist_provider(config).map_err(|_| Error::Io)?,
+                ),
+                None => CxlDaxBackend::open(
+                    &direct.device.to_string_lossy(),
+                    direct.pool_size,
+                    1,
+                    direct.max_extents,
+                ),
+            }
+            .map_err(|_| Error::Io)?;
             LifecycleStore::open_bounded(
-                backend,
+                Arc::new(backend),
                 root.join("state.bin"),
                 root.join("trace.jsonl"),
                 run_id(root),
                 allow_process_exit,
-                DIRECT_MAX_EXTENTS,
+                direct.max_extents,
             )
         }
     }
@@ -152,12 +209,14 @@ fn write_direct(
     if result.status.is_terminal() {
         return Ok(result);
     }
-    let grant = store.direct_grant(lease, direct_region())?;
-    let mapping = FabricRegionMapping::open(
-        root.join("direct-final.pool"),
+    let direct = direct_config(root)?;
+    let grant = store.direct_grant(lease, direct.region_id)?;
+    let mapping = FabricRegionMapping::open_aligned(
+        &direct.device,
         grant.mapping_offset,
         grant.mapping_length,
         FabricMapAccess::ReadWrite,
+        direct.map_alignment,
     )
     .map_err(|_| Error::Io)?;
     mapping
