@@ -6,7 +6,10 @@ use tokio_serde::formats::Bincode;
 
 use badfs_common::rpc::BadfsService;
 
-pub use rpc::{snapshot_loop, stats_loop, BackendKind, BadfsServer, ServerConfig};
+pub use rpc::{
+    build_range_persist_provider, snapshot_loop, stats_loop, BackendKind, BadfsServer,
+    CxlPersistMode, ServerConfig,
+};
 
 pub async fn start_server(server_address: &str) {
     badfs_common::telemetry::init("badfs-server");

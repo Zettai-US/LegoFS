@@ -13,6 +13,7 @@ pub mod locks;
 pub mod metadata;
 pub mod openset;
 pub mod persistence;
+pub mod range_persist;
 pub mod rpc;
 pub mod telemetry;
 pub mod txnlog;

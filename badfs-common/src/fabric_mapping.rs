@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::convert::TryFrom;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
@@ -40,25 +40,82 @@ impl FabricRegionMapping {
         length: u64,
         access: FabricMapAccess,
     ) -> io::Result<Self> {
-        if length == 0 || base_offset.checked_add(length).is_none() {
-            return Err(invalid_input("invalid fabric mapping range"));
-        }
-
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        if page_size <= 0 || !base_offset.is_multiple_of(page_size as u64) {
-            return Err(invalid_input("fabric mapping offset is not page-aligned"));
+        if page_size <= 0 {
+            return Err(invalid_input("unable to determine system page size"));
         }
-        let len = usize::try_from(length)
-            .map_err(|_| invalid_input("fabric mapping length does not fit usize"))?;
-        let mmap_offset = libc::off_t::try_from(base_offset)
-            .map_err(|_| invalid_input("fabric mapping offset does not fit off_t"))?;
-
         let mut options = OpenOptions::new();
         options.read(true);
         if access == FabricMapAccess::ReadWrite {
             options.write(true);
         }
         let file = options.open(path)?;
+        Self::open_file_with_alignment(&file, base_offset, length, access, page_size as u64, false)
+    }
+
+    pub fn open_aligned(
+        path: impl AsRef<Path>,
+        base_offset: u64,
+        length: u64,
+        access: FabricMapAccess,
+        required_alignment: u64,
+    ) -> io::Result<Self> {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        if access == FabricMapAccess::ReadWrite {
+            options.write(true);
+        }
+        let file = options.open(path)?;
+        Self::open_file_aligned(&file, base_offset, length, access, required_alignment)
+    }
+
+    pub fn open_file_aligned(
+        file: &File,
+        base_offset: u64,
+        length: u64,
+        access: FabricMapAccess,
+        required_alignment: u64,
+    ) -> io::Result<Self> {
+        Self::open_file_with_alignment(file, base_offset, length, access, required_alignment, true)
+    }
+
+    fn open_file_with_alignment(
+        file: &File,
+        base_offset: u64,
+        length: u64,
+        access: FabricMapAccess,
+        required_alignment: u64,
+        require_length_alignment: bool,
+    ) -> io::Result<Self> {
+        if length == 0 || base_offset.checked_add(length).is_none() {
+            return Err(invalid_input("invalid fabric mapping range"));
+        }
+
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page_size <= 0 {
+            return Err(invalid_input("unable to determine system page size"));
+        }
+        let page_size = page_size as u64;
+        if required_alignment == 0
+            || !required_alignment.is_power_of_two()
+            || !required_alignment.is_multiple_of(page_size)
+        {
+            return Err(invalid_input(
+                "fabric mapping alignment is not a power-of-two page multiple",
+            ));
+        }
+        if !base_offset.is_multiple_of(required_alignment)
+            || (require_length_alignment && !length.is_multiple_of(required_alignment))
+        {
+            return Err(invalid_input(
+                "fabric mapping offset or length does not satisfy the required alignment",
+            ));
+        }
+        let len = usize::try_from(length)
+            .map_err(|_| invalid_input("fabric mapping length does not fit usize"))?;
+        let mmap_offset = libc::off_t::try_from(base_offset)
+            .map_err(|_| invalid_input("fabric mapping offset does not fit off_t"))?;
+
         let metadata = file.metadata()?;
         if metadata.is_file() && base_offset + length > metadata.len() {
             return Err(invalid_input("fabric mapping exceeds the backing file"));
@@ -88,6 +145,10 @@ impl FabricRegionMapping {
             len,
             access,
         })
+    }
+
+    pub fn unmap(mut self) -> io::Result<()> {
+        self.unmap_inner()
     }
 
     pub fn read(&self, absolute_offset: u64, length: usize) -> io::Result<Vec<u8>> {
@@ -128,13 +189,24 @@ impl FabricRegionMapping {
         }
         Ok(local_offset)
     }
+
+    fn unmap_inner(&mut self) -> io::Result<()> {
+        if self.ptr.is_null() || self.len == 0 {
+            return Ok(());
+        }
+        let rc = unsafe { libc::munmap(self.ptr as *mut libc::c_void, self.len) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.ptr = std::ptr::null_mut();
+        self.len = 0;
+        Ok(())
+    }
 }
 
 impl Drop for FabricRegionMapping {
     fn drop(&mut self) {
-        unsafe {
-            libc::munmap(self.ptr as *mut libc::c_void, self.len);
-        }
+        let _ = self.unmap_inner();
     }
 }
 
@@ -625,6 +697,48 @@ mod tests {
                 .kind(),
             std::io::ErrorKind::InvalidInput
         );
+
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn aligned_mapping_requires_both_offset_and_length_to_match_device_alignment() {
+        let path = test_file();
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let alignment = 2 * 1024 * 1024u64;
+        file.set_len(3 * alignment).unwrap();
+
+        let mapping = FabricRegionMapping::open_aligned(
+            &path,
+            alignment,
+            alignment,
+            FabricMapAccess::ReadWrite,
+            alignment,
+        )
+        .unwrap();
+        mapping.write(alignment, b"aligned").unwrap();
+        mapping.unmap().unwrap();
+        assert!(FabricRegionMapping::open_aligned(
+            &path,
+            4096,
+            alignment,
+            FabricMapAccess::ReadWrite,
+            alignment,
+        )
+        .is_err());
+        assert!(FabricRegionMapping::open_aligned(
+            &path,
+            alignment,
+            4096,
+            FabricMapAccess::ReadWrite,
+            alignment,
+        )
+        .is_err());
 
         std::fs::remove_file(path).unwrap();
     }

@@ -1808,6 +1808,9 @@ impl LifecycleStore {
             .direct_mapping(lease.extent_id, 0)
             .ok_or(Error::NotSupported)?;
         if mapping.length < u64::from(lease.range.length)
+            || self.backend.map_alignment() == 0
+            || !mapping.offset.is_multiple_of(self.backend.map_alignment())
+            || !mapping.length.is_multiple_of(self.backend.map_alignment())
             || mapping
                 .offset
                 .checked_add(mapping.length)
@@ -2154,8 +2157,36 @@ impl LifecycleStore {
             let _ = self.execute_fault(spec, lease.op_id, lease.file_id, lease.range);
             return Ok(result);
         }
-        self.backend
-            .persist_range(lease.extent_id, 0, 0, lease.range.length as usize)?;
+        if self
+            .backend
+            .persist_range(lease.extent_id, 0, 0, lease.range.length as usize)
+            .is_err()
+        {
+            let mut new = old.clone();
+            new.state = ExtentLifecycleState::Quarantined;
+            new.live_lease = false;
+            new.published = false;
+            new.fenced = false;
+            state.extents.insert(lease.extent_id, new.clone());
+            let result = state.operations.get_mut(&lease.op_id).ok_or(Error::Io)?;
+            result.status = LifecycleOperationStatus::Eio;
+            result.error = "backend_persist_eio".to_owned();
+            let result = result.clone();
+            self.persist_locked(&state)?;
+            self.forget_direct_grant(lease)?;
+            drop(state);
+            self.emit_transition(
+                "persist_failure",
+                &old,
+                &new,
+                lease.extent_id,
+                "range_provider",
+                LifecycleOperationStatus::Eio,
+                "backend_persist_eio",
+                failpoint.as_ref(),
+            )?;
+            return Ok(result);
+        }
         let mut new = old.clone();
         new.persisted = true;
         state.extents.insert(lease.extent_id, new.clone());
@@ -3279,9 +3310,47 @@ mod tests {
     use crate::backend::{CxlDaxBackend, CxlPoolGeometry, MmapFileBackend};
     #[cfg(target_os = "linux")]
     use crate::fabric_mapping::{FabricMapAccess, FabricRegionMapping};
+    use crate::range_persist::{
+        MappedPersistRegion, RangePersistError, RangePersistProvider, RangePersistPurpose,
+        RangePersistReceipt, RangePersistRequest,
+    };
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+    struct FailPayloadPersistProvider;
+
+    impl RangePersistProvider for FailPayloadPersistProvider {
+        fn kind(&self) -> &'static str {
+            "fail-payload"
+        }
+
+        fn persist(
+            &self,
+            request: &RangePersistRequest,
+            _mapping: MappedPersistRegion,
+        ) -> Result<RangePersistReceipt, RangePersistError> {
+            if request.purpose == RangePersistPurpose::Payload {
+                return Err(RangePersistError {
+                    class: "injected-provider-failure",
+                    raw_errno: Some(libc::EIO),
+                    message: "payload persistence failed".to_owned(),
+                });
+            }
+            Ok(RangePersistReceipt {
+                request_id: request.request_id,
+                device_identity: request.device_identity,
+                requested_offset: request.offset,
+                requested_length: request.length,
+                effective_offset: request.offset,
+                effective_length: request.length,
+                purpose: request.purpose,
+                mechanism: "test-provider".to_owned(),
+                raw_errno: 0,
+                provider_evidence: serde_json::json!({}),
+            })
+        }
+    }
 
     struct Fixture {
         root: PathBuf,
@@ -3706,6 +3775,60 @@ mod tests {
         assert_eq!(result.error, "persist_eio");
         assert_eq!(store.read(1, range).unwrap().data, b"old!");
         assert_eq!(store.audit().unwrap().quarantined_extents, 1);
+    }
+
+    #[test]
+    fn real_range_provider_failure_is_eio_quarantined_and_never_published() {
+        let fixture = Fixture::new("provider-persist-eio");
+        let pool = fixture.root.join("aligned.pool");
+        let alignment = 2 * 1024 * 1024;
+        let geometry = CxlPoolGeometry::new_aligned(1, 4, alignment).unwrap();
+        let backend = Arc::new(
+            CxlDaxBackend::open_aligned(
+                pool.to_str().unwrap(),
+                geometry.required_bytes as u64,
+                1,
+                4,
+                alignment,
+                Arc::new(FailPayloadPersistProvider),
+            )
+            .unwrap(),
+        );
+        let store = LifecycleStore::open_bounded(
+            backend.clone(),
+            fixture.root.join("provider-state.bin"),
+            fixture.root.join("provider-trace.jsonl"),
+            "provider-persist-eio",
+            false,
+            4,
+        )
+        .unwrap();
+        let range = LogicalRange::new(0, 4).unwrap();
+        store.ensure_file(1, "/file").unwrap();
+        let reserved = store.reserve(request(&store, 1, 11, range)).unwrap();
+        let lease = reserved.lease().unwrap();
+        store.prepare(lease, None).unwrap();
+        store.store_blob(lease, 0, b"data", None).unwrap();
+
+        let result = store.persist(lease, None).unwrap();
+        assert_eq!(result.status, LifecycleOperationStatus::Eio);
+        assert_eq!(result.error, "backend_persist_eio");
+        assert!(matches!(store.read(1, range), Err(Error::NotFound)));
+        assert_eq!(store.audit().unwrap().quarantined_extents, 1);
+        assert_eq!(store.audit().unwrap().reusable_extents, 0);
+        assert!(matches!(
+            store.reclaim(lease.extent_id),
+            Err(Error::Invalid)
+        ));
+        assert!(
+            !backend.is_failed(),
+            "payload failure quarantines one candidate"
+        );
+
+        let next = store
+            .reserve(request(&store, 2, 22, LogicalRange::new(4096, 4).unwrap()))
+            .unwrap();
+        assert_ne!(next.extent_id, lease.extent_id);
     }
 
     #[test]

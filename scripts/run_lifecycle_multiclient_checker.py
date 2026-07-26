@@ -89,7 +89,33 @@ def copy_checker_identity(checker: Path, output: Path) -> dict[str, str]:
     return hashes
 
 
-def source_identity(repo: Path, supplied_head: str | None) -> tuple[str, str, str]:
+def source_identity(
+    repo: Path,
+    supplied_head: str | None,
+    supplied_identity_file: Path | None,
+) -> tuple[str, str, str, str | None]:
+    if supplied_head is not None and supplied_identity_file is not None:
+        raise RuntimeError("--source-head and --source-identity-file are mutually exclusive")
+    if supplied_identity_file is not None:
+        path = supplied_identity_file.resolve()
+        if not path.is_file():
+            raise RuntimeError(f"missing supplied source identity: {path}")
+        raw = path.read_bytes()
+        try:
+            identity = json.loads(raw)
+        except json.JSONDecodeError as error:
+            raise RuntimeError(f"malformed supplied source identity: {error}") from error
+        if not isinstance(identity, dict):
+            raise RuntimeError("supplied source identity must be a JSON object")
+        head = identity.get("baseline_commit", identity.get("commit"))
+        if not isinstance(head, str) or re.fullmatch(r"[0-9a-f]{40}", head) is None:
+            raise RuntimeError("supplied source identity has no full lowercase commit")
+        return (
+            head,
+            "provided_identity_file",
+            json.dumps(identity, indent=2, sort_keys=True) + "\n",
+            hashlib.sha256(raw).hexdigest(),
+        )
     if supplied_head is not None:
         if re.fullmatch(r"[0-9a-f]{40}", supplied_head) is None:
             raise RuntimeError("--source-head must be a full lowercase 40-hex commit")
@@ -97,6 +123,7 @@ def source_identity(repo: Path, supplied_head: str | None) -> tuple[str, str, st
             supplied_head,
             "provided_export_commit",
             "EXPORTED_COMMIT_TREE (identity supplied by runner invocation)\n",
+            None,
         )
     head = run(["git", "rev-parse", "HEAD"], cwd=repo)
     status = run(["git", "status", "--short"], cwd=repo)
@@ -106,13 +133,20 @@ def source_identity(repo: Path, supplied_head: str | None) -> tuple[str, str, st
         head.stdout.decode().strip(),
         "git_worktree",
         status.stdout.decode(),
+        None,
     )
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--binary", type=Path, required=True)
+    source_group = parser.add_mutually_exclusive_group(required=True)
+    source_group.add_argument("--binary", type=Path)
+    source_group.add_argument(
+        "--production-dir",
+        type=Path,
+        help="import an already generated production history directory",
+    )
     parser.add_argument("--checker-dir", type=Path, required=True)
     parser.add_argument(
         "--clojure", default=os.environ.get("CLOJURE", "clojure")
@@ -124,29 +158,58 @@ def main() -> int:
         "--source-head",
         help="40-hex commit identity for an exported source tree without .git",
     )
+    parser.add_argument(
+        "--source-identity-file",
+        type=Path,
+        help="JSON identity for an exported or patched source tree",
+    )
     args = parser.parse_args()
 
     output = args.output_dir.resolve()
     if output.exists() and any(output.iterdir()):
         raise RuntimeError(f"output directory is not empty: {output}")
     output.mkdir(parents=True, exist_ok=True)
-    binary = args.binary.resolve()
     checker = args.checker_dir.resolve()
     repo = args.repo.resolve()
-    if not binary.is_file():
-        raise RuntimeError(f"missing multi-client generator binary: {binary}")
 
     commands: list[str] = []
     production = output / "production"
-    generator_command = [str(binary), "--output-dir", str(production)]
-    commands.append(shlex.join(generator_command))
-    generated = run(generator_command)
-    write_process_result(output, "generator", generated)
-    if generated.returncode != 0:
-        raise RuntimeError(
-            f"multi-client generator failed rc={generated.returncode}:\n"
-            f"stdout={generated.stdout.decode(errors='replace')}\n"
-            f"stderr={generated.stderr.decode(errors='replace')}"
+    if args.binary is not None:
+        binary = args.binary.resolve()
+        if not binary.is_file():
+            raise RuntimeError(f"missing multi-client generator binary: {binary}")
+        generator_command = [str(binary), "--output-dir", str(production)]
+        commands.append(shlex.join(generator_command))
+        generated = run(generator_command)
+        write_process_result(output, "generator", generated)
+        if generated.returncode != 0:
+            raise RuntimeError(
+                f"multi-client generator failed rc={generated.returncode}:\n"
+                f"stdout={generated.stdout.decode(errors='replace')}\n"
+                f"stderr={generated.stderr.decode(errors='replace')}"
+            )
+    else:
+        source = args.production_dir.resolve()
+        if not source.is_dir():
+            raise RuntimeError(f"missing production history directory: {source}")
+        shutil.copytree(source, production)
+        commands.append(f"import-production {shlex.quote(str(source))}")
+        (output / "generator-import.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "source": str(source),
+                    "source_files": sorted(
+                        str(path.relative_to(source))
+                        for path in source.rglob("*")
+                        if path.is_file()
+                    ),
+                },
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n",
+            encoding="utf-8",
         )
 
     summary_path = production / "generator-summary.json"
@@ -224,7 +287,9 @@ def main() -> int:
     if positive_passed != 7 or negative_rejected != 7:
         raise RuntimeError("real checker matrix was incomplete")
 
-    head, identity_kind, worktree_status = source_identity(repo, args.source_head)
+    head, identity_kind, worktree_status, identity_file_sha256 = source_identity(
+        repo, args.source_head, args.source_identity_file
+    )
     (output / "source.txt").write_text(
         f"repo={repo}\nhead={head}\nidentity={identity_kind}\n"
         f"worktree_status_begin\n{worktree_status}worktree_status_end\n",
@@ -245,6 +310,7 @@ def main() -> int:
         "verdict": "accepted",
         "source_head": head,
         "source_identity": identity_kind,
+        "source_identity_file_sha256": identity_file_sha256,
         "positive_passed": positive_passed,
         "negative_rejected": negative_rejected,
         "checker": "elle-rw-register-strict-serializable",
