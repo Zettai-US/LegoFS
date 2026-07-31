@@ -533,6 +533,8 @@ pub struct LifecycleTraceEvent {
     pub schema_version: String,
     pub run_id: String,
     pub seq: u64,
+    /// Legacy field name retained for trace compatibility. This is the same
+    /// process-local append sequence as `seq`, not a wall-clock timestamp.
     pub monotonic_ns: u64,
     pub actor: String,
     pub host: String,
@@ -544,6 +546,22 @@ pub struct LifecycleTraceEvent {
     pub extent_id: u64,
     pub extent_generation: u64,
     pub owner: u64,
+    /// POSIX client owner that requested a direct read; zero for other events.
+    #[serde(default)]
+    pub request_owner: u64,
+    /// Exact server-issued direct-read lease; zero for other events.
+    #[serde(default)]
+    pub read_lease_id: u64,
+    /// Candidate operation IDs observed together while holding the durable
+    /// lifecycle-state mutex. Populated only when the event needs a sound
+    /// concurrency witness; empty in older traces and unrelated events.
+    #[serde(default)]
+    pub active_candidate_op_ids: Vec<u64>,
+    /// Direct-read lease IDs observed together while holding the read-lease
+    /// registry mutex. Populated only when the event needs a sound
+    /// concurrency witness; empty in older traces and unrelated events.
+    #[serde(default)]
+    pub active_read_lease_ids: Vec<u64>,
     pub lease_id: String,
     pub lease_epoch: u64,
     pub state_from: String,
@@ -561,6 +579,18 @@ pub struct LifecycleTraceEvent {
     pub published: bool,
     pub fenced: bool,
     pub event: String,
+}
+
+#[derive(Clone, Copy, Default)]
+struct LifecycleTraceReadIdentity {
+    request_owner: u64,
+    read_lease_id: u64,
+}
+
+#[derive(Clone, Default)]
+struct LifecycleTraceConcurrencySnapshot {
+    active_candidate_op_ids: Vec<u64>,
+    active_read_lease_ids: Vec<u64>,
 }
 
 struct TraceInner {
@@ -1204,6 +1234,87 @@ impl LifecycleStore {
         error: &str,
         failpoint: Option<&LifecycleFailpointSpec>,
     ) -> Result<(), Error> {
+        self.emit_transition_with_read_identity(
+            event,
+            old,
+            new,
+            extent_id,
+            fault_point,
+            result,
+            error,
+            failpoint,
+            LifecycleTraceReadIdentity::default(),
+            LifecycleTraceConcurrencySnapshot::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_transition_with_concurrency_snapshot(
+        &self,
+        event: &str,
+        old: &ExtentRecord,
+        new: &ExtentRecord,
+        extent_id: u64,
+        fault_point: &str,
+        result: LifecycleOperationStatus,
+        error: &str,
+        failpoint: Option<&LifecycleFailpointSpec>,
+        concurrency: LifecycleTraceConcurrencySnapshot,
+    ) -> Result<(), Error> {
+        self.emit_transition_with_read_identity(
+            event,
+            old,
+            new,
+            extent_id,
+            fault_point,
+            result,
+            error,
+            failpoint,
+            LifecycleTraceReadIdentity::default(),
+            concurrency,
+        )
+    }
+
+    fn emit_read_transition(
+        &self,
+        event: &str,
+        old: &ExtentRecord,
+        new: &ExtentRecord,
+        lease: LifecycleReadLease,
+        error: &str,
+        concurrency: LifecycleTraceConcurrencySnapshot,
+    ) -> Result<(), Error> {
+        self.emit_transition_with_read_identity(
+            event,
+            old,
+            new,
+            lease.extent_id,
+            "",
+            LifecycleOperationStatus::Success,
+            error,
+            None,
+            LifecycleTraceReadIdentity {
+                request_owner: lease.owner,
+                read_lease_id: lease.read_lease_id,
+            },
+            concurrency,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_transition_with_read_identity(
+        &self,
+        event: &str,
+        old: &ExtentRecord,
+        new: &ExtentRecord,
+        extent_id: u64,
+        fault_point: &str,
+        result: LifecycleOperationStatus,
+        error: &str,
+        failpoint: Option<&LifecycleFailpointSpec>,
+        read_identity: LifecycleTraceReadIdentity,
+        concurrency: LifecycleTraceConcurrencySnapshot,
+    ) -> Result<(), Error> {
         let layout_epoch = self.layout_epoch();
         self.trace.emit(LifecycleTraceEvent {
             schema_version: "badfs.lifecycle.v1".to_owned(),
@@ -1224,6 +1335,10 @@ impl LifecycleStore {
             extent_id,
             extent_generation: new.generation,
             owner: new.owner,
+            request_owner: read_identity.request_owner,
+            read_lease_id: read_identity.read_lease_id,
+            active_candidate_op_ids: concurrency.active_candidate_op_ids,
+            active_read_lease_ids: concurrency.active_read_lease_ids,
             lease_id: if extent_id == 0 {
                 String::new()
             } else {
@@ -1264,12 +1379,42 @@ impl LifecycleStore {
         error: &str,
         failpoint: Option<&LifecycleFailpointSpec>,
     ) -> Result<(), Error> {
+        self.emit_anchor_with_owner(
+            0,
+            op_id,
+            file_id,
+            range,
+            event,
+            fault_point,
+            result,
+            error,
+            failpoint,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_anchor_with_owner(
+        &self,
+        owner: u64,
+        op_id: u64,
+        file_id: u64,
+        range: LogicalRange,
+        event: &str,
+        fault_point: &str,
+        result: LifecycleOperationStatus,
+        error: &str,
+        failpoint: Option<&LifecycleFailpointSpec>,
+    ) -> Result<(), Error> {
         self.trace.emit(LifecycleTraceEvent {
             schema_version: "badfs.lifecycle.v1".to_owned(),
             run_id: String::new(),
             seq: 0,
             monotonic_ns: 0,
-            actor: "server".to_owned(),
+            actor: if owner == 0 {
+                "server".to_owned()
+            } else {
+                format!("client-{owner}")
+            },
             host: String::new(),
             pid: std::process::id(),
             op_id,
@@ -1278,7 +1423,11 @@ impl LifecycleStore {
             layout_epoch: self.layout_epoch(),
             extent_id: 0,
             extent_generation: 0,
-            owner: 0,
+            owner,
+            request_owner: 0,
+            read_lease_id: 0,
+            active_candidate_op_ids: Vec::new(),
+            active_read_lease_ids: Vec::new(),
             lease_id: String::new(),
             lease_epoch: self.server_epoch(),
             state_from: "Free".to_owned(),
@@ -1542,7 +1691,8 @@ impl LifecycleStore {
             state.operations.insert(request.op_id, result.clone());
             self.persist_locked(&state)?;
             drop(state);
-            self.emit_anchor(
+            self.emit_anchor_with_owner(
+                request.owner,
                 request.op_id,
                 request.file_id,
                 request.range,
@@ -1570,7 +1720,8 @@ impl LifecycleStore {
             state.operations.insert(request.op_id, result.clone());
             self.persist_locked(&state)?;
             drop(state);
-            self.emit_anchor(
+            self.emit_anchor_with_owner(
+                request.owner,
                 request.op_id,
                 request.file_id,
                 request.range,
@@ -1605,7 +1756,8 @@ impl LifecycleStore {
             state.operations.insert(request.op_id, result.clone());
             self.persist_locked(&state)?;
             drop(state);
-            self.emit_anchor(
+            self.emit_anchor_with_owner(
+                request.owner,
                 request.op_id,
                 request.file_id,
                 request.range,
@@ -1638,7 +1790,8 @@ impl LifecycleStore {
             state.operations.insert(request.op_id, result.clone());
             self.persist_locked(&state)?;
             drop(state);
-            self.emit_anchor(
+            self.emit_anchor_with_owner(
+                request.owner,
                 request.op_id,
                 request.file_id,
                 request.range,
@@ -1735,8 +1888,15 @@ impl LifecycleStore {
             LifecycleFailpoint::AfterReserve,
             request.failpoint.as_ref(),
         )?;
+        let mut active_candidate_op_ids: Vec<u64> = state
+            .extents
+            .values()
+            .filter(|extent| extent.state.is_candidate() && extent.op_id != 0)
+            .map(|extent| extent.op_id)
+            .collect();
+        active_candidate_op_ids.sort_unstable();
         drop(state);
-        self.emit_transition(
+        self.emit_transition_with_concurrency_snapshot(
             "reserve",
             &old_extent,
             &new_extent,
@@ -1745,6 +1905,10 @@ impl LifecycleStore {
             LifecycleOperationStatus::Pending,
             "",
             request.failpoint.as_ref(),
+            LifecycleTraceConcurrencySnapshot {
+                active_candidate_op_ids,
+                active_read_lease_ids: Vec::new(),
+            },
         )?;
         if let Some(spec) = after_reserve_fault {
             self.execute_fault(spec, request.op_id, request.file_id, request.range)?;
@@ -2776,21 +2940,21 @@ impl LifecycleStore {
         new.direct_mapped = true;
         state.extents.insert(layout.extent_id, new.clone());
         self.persist_locked(&state)?;
-        self.read_leases
-            .lock()
-            .map_err(|_| Error::Io)?
-            .active
-            .insert(read_lease_id, lease);
+        let mut registry = self.read_leases.lock().map_err(|_| Error::Io)?;
+        registry.active.insert(read_lease_id, lease);
+        let active_read_lease_ids = registry.active.keys().copied().collect();
+        drop(registry);
         drop(state);
-        self.emit_transition(
+        self.emit_read_transition(
             "grant_direct_read",
             &old,
             &new,
-            layout.extent_id,
-            "",
-            LifecycleOperationStatus::Success,
+            lease,
             "read_only",
-            None,
+            LifecycleTraceConcurrencySnapshot {
+                active_candidate_op_ids: Vec::new(),
+                active_read_lease_ids,
+            },
         )?;
         Ok(LifecycleReadGrant {
             lease,
@@ -2893,7 +3057,7 @@ impl LifecycleStore {
         };
         drop(registry);
         drop(state);
-        self.emit_transition(
+        self.emit_read_transition(
             if first_release {
                 "release_direct_read"
             } else {
@@ -2901,11 +3065,9 @@ impl LifecycleStore {
             },
             &extent,
             &extent,
-            lease.extent_id,
-            "",
-            LifecycleOperationStatus::Success,
+            lease,
             "unmap_ack_not_revoke",
-            None,
+            LifecycleTraceConcurrencySnapshot::default(),
         )?;
         Ok(LifecycleReadRelease {
             lease,
@@ -3755,6 +3917,219 @@ mod tests {
         store
             .write_blob(request(store, op_id, owner, range), value)
             .unwrap()
+    }
+
+    fn read_lifecycle_trace(path: &Path) -> Vec<LifecycleTraceEvent> {
+        BufReader::new(File::open(path).unwrap())
+            .lines()
+            .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn lifecycle_trace_reader_identity_defaults_preserve_old_sequence() {
+        let fixture = Fixture::new("trace-reader-identity-compat");
+        let trace_path = fixture.root.join("trace.jsonl");
+        let store = fixture.open("trace-reader-identity-compat");
+        let range = LogicalRange::new(0, 4).unwrap();
+        store.ensure_file(1, "/file").unwrap();
+        publish_value(&store, 1, 7, range, b"data");
+        drop(store);
+
+        let first_line = std::fs::read_to_string(&trace_path)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .to_owned();
+        let mut old_json: serde_json::Value = serde_json::from_str(&first_line).unwrap();
+        let object = old_json.as_object_mut().unwrap();
+        object.remove("request_owner");
+        object.remove("read_lease_id");
+        object.remove("active_candidate_op_ids");
+        object.remove("active_read_lease_ids");
+        object.insert("seq".to_owned(), 41.into());
+        object.insert("monotonic_ns".to_owned(), 41.into());
+        assert!(old_json.get("request_owner").is_none());
+        assert!(old_json.get("read_lease_id").is_none());
+        let old_event: LifecycleTraceEvent = serde_json::from_value(old_json.clone()).unwrap();
+        assert_eq!(old_event.request_owner, 0);
+        assert_eq!(old_event.read_lease_id, 0);
+        assert!(old_event.active_candidate_op_ids.is_empty());
+        assert!(old_event.active_read_lease_ids.is_empty());
+        std::fs::write(
+            &trace_path,
+            format!("{}\n", serde_json::to_string(&old_json).unwrap()),
+        )
+        .unwrap();
+
+        let trace = LifecycleTrace::open(&trace_path, "new-run".to_owned()).unwrap();
+        trace.emit(old_event).unwrap();
+        drop(trace);
+
+        let events = read_lifecycle_trace(&trace_path);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].seq, 41);
+        assert_eq!(events[1].seq, 42);
+        assert_eq!(events[1].monotonic_ns, 42);
+        assert_eq!(events[1].request_owner, 0);
+        assert_eq!(events[1].read_lease_id, 0);
+        assert!(events[1].active_candidate_op_ids.is_empty());
+        assert!(events[1].active_read_lease_ids.is_empty());
+    }
+
+    #[test]
+    fn lifecycle_trace_records_candidate_overlap_from_locked_state() {
+        let fixture = Fixture::new("trace-candidate-overlap");
+        let trace_path = fixture.root.join("trace.jsonl");
+        let store = fixture.open("trace-candidate-overlap");
+        let first_range = LogicalRange::new(0, 4).unwrap();
+        let second_range = LogicalRange::new(4, 4).unwrap();
+        store.ensure_file(1, "/file").unwrap();
+
+        store
+            .reserve(request(&store, 101, 11, first_range))
+            .unwrap();
+        store
+            .reserve(request(&store, 202, 22, second_range))
+            .unwrap();
+        assert_eq!(
+            store
+                .write_blob(request(&store, 101, 11, first_range), b"aaaa")
+                .unwrap()
+                .status,
+            LifecycleOperationStatus::Success
+        );
+        let third_range = LogicalRange::new(8, 4).unwrap();
+        store
+            .reserve(request(&store, 303, 33, third_range))
+            .unwrap();
+        drop(store);
+
+        let events = read_lifecycle_trace(&trace_path);
+        let first = events
+            .iter()
+            .find(|event| event.event == "reserve" && event.op_id == 101)
+            .unwrap();
+        let second = events
+            .iter()
+            .find(|event| event.event == "reserve" && event.op_id == 202)
+            .unwrap();
+        let third = events
+            .iter()
+            .find(|event| event.event == "reserve" && event.op_id == 303)
+            .unwrap();
+        assert_eq!(first.active_candidate_op_ids, vec![101]);
+        assert_eq!(second.active_candidate_op_ids, vec![101, 202]);
+        assert_eq!(third.active_candidate_op_ids, vec![202, 303]);
+        assert!(events
+            .iter()
+            .all(|event| event.active_read_lease_ids.is_empty()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn direct_read_trace_reader_identity_distinguishes_overlapping_readers() {
+        let fixture = Fixture::new("trace-reader-identity");
+        let (store, _pool) = fixture.open_direct("trace-reader-identity");
+        let trace_path = fixture.root.join("direct-trace.jsonl");
+        let range = LogicalRange::new(0, 4).unwrap();
+        let region = FabricRegionId::from_u128(0xface);
+        store.ensure_file(1, "/file").unwrap();
+        publish_value(&store, 1, 11, range, b"data");
+
+        let first = store.acquire_read(101, 1, range, region).unwrap().lease;
+        let second = store.acquire_read(202, 1, range, region).unwrap().lease;
+        assert_ne!(first.read_lease_id, second.read_lease_id);
+        assert!(store.release_read(first, true).unwrap().first_release);
+        assert!(!store.release_read(first, true).unwrap().first_release);
+        assert!(store.release_read(second, true).unwrap().first_release);
+        let third = store.acquire_read(303, 1, range, region).unwrap().lease;
+        assert!(store.release_read(third, true).unwrap().first_release);
+        drop(store);
+
+        let events = read_lifecycle_trace(&trace_path);
+        let grants: Vec<&LifecycleTraceEvent> = events
+            .iter()
+            .filter(|event| event.event == "grant_direct_read")
+            .collect();
+        let releases: Vec<&LifecycleTraceEvent> = events
+            .iter()
+            .filter(|event| event.event == "release_direct_read")
+            .collect();
+        let replays: Vec<&LifecycleTraceEvent> = events
+            .iter()
+            .filter(|event| event.event == "replay_release_direct_read")
+            .collect();
+        assert_eq!(grants.len(), 3);
+        assert_eq!(releases.len(), 3);
+        assert_eq!(replays.len(), 1);
+
+        for lease in IntoIterator::into_iter([first, second, third]) {
+            let grant = grants
+                .iter()
+                .copied()
+                .find(|event| event.read_lease_id == lease.read_lease_id)
+                .unwrap();
+            assert_eq!(grant.request_owner, lease.owner);
+            assert_eq!(grant.owner, 0);
+            let release = releases
+                .iter()
+                .copied()
+                .find(|event| event.read_lease_id == lease.read_lease_id)
+                .unwrap();
+            assert_eq!(release.request_owner, lease.owner);
+            assert_eq!(release.read_lease_id, grant.read_lease_id);
+            assert!(grant.seq < release.seq);
+        }
+
+        let first_grant = grants
+            .iter()
+            .copied()
+            .find(|event| event.read_lease_id == first.read_lease_id)
+            .unwrap();
+        let second_grant = grants
+            .iter()
+            .copied()
+            .find(|event| event.read_lease_id == second.read_lease_id)
+            .unwrap();
+        let first_release = releases
+            .iter()
+            .copied()
+            .find(|event| event.read_lease_id == first.read_lease_id)
+            .unwrap();
+        let third_grant = grants
+            .iter()
+            .copied()
+            .find(|event| event.read_lease_id == third.read_lease_id)
+            .unwrap();
+        assert_eq!(first_grant.active_read_lease_ids, vec![first.read_lease_id]);
+        assert_eq!(
+            second_grant.active_read_lease_ids,
+            vec![first.read_lease_id, second.read_lease_id]
+        );
+        assert_eq!(third_grant.active_read_lease_ids, vec![third.read_lease_id]);
+        assert!(releases
+            .iter()
+            .all(|event| event.active_read_lease_ids.is_empty()));
+        assert!(first_grant.seq < second_grant.seq);
+        assert!(second_grant.seq < first_release.seq);
+        assert_eq!(replays[0].request_owner, first.owner);
+        assert_eq!(replays[0].read_lease_id, first.read_lease_id);
+        assert!(events.iter().all(|event| event.monotonic_ns == event.seq));
+        assert!(events
+            .iter()
+            .filter(|event| {
+                !matches!(
+                    event.event.as_str(),
+                    "grant_direct_read" | "release_direct_read" | "replay_release_direct_read"
+                )
+            })
+            .all(|event| event.request_owner == 0 && event.read_lease_id == 0));
+        assert!(events
+            .iter()
+            .filter(|event| event.event != "reserve")
+            .all(|event| event.active_candidate_op_ids.is_empty()));
     }
 
     #[cfg(target_os = "linux")]

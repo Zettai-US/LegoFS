@@ -2,9 +2,9 @@ mod rpc;
 
 use badfs_common::cred::Cred;
 use badfs_common::fabric::{
-    fabric_batch_limit, fabric_checksum, CxlBufferRef, FabricBlockHandle, FabricCapabilities,
-    FabricDataPath, FabricEndpoint, FabricIoDirection, FabricKind, FabricPartition,
-    FabricPathCounters, FabricPathStats, FabricRegionId, FabricSession, FABRIC_PROTOCOL_VERSION,
+    fabric_batch_limit, fabric_checksum, CxlBufferRef, FabricCapabilities, FabricDataPath,
+    FabricEndpoint, FabricIoDirection, FabricKind, FabricPartition, FabricPathCounters,
+    FabricPathStats, FabricRegionId, FabricSession, FABRIC_PROTOCOL_VERSION,
 };
 use badfs_common::fabric_mapping::{FabricMapAccess, FabricRegionMapping};
 use badfs_common::lifecycle::{
@@ -37,7 +37,6 @@ use std::ffi::CStr;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
-use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -139,89 +138,6 @@ impl DirectMapTrace {
             Err(_) => Err(Error::Io),
         }
     }
-}
-
-/// Optional client-side mapping of a fabric device. When the server is backed
-/// by a real CXL/DAX device, the client maps the same device once and serves
-/// fabric block I/O locally instead of round-tripping through RPC.
-struct FabricMapping {
-    ptr: *mut u8,
-    len: usize,
-}
-
-unsafe impl Send for FabricMapping {}
-unsafe impl Sync for FabricMapping {}
-
-impl FabricMapping {
-    fn try_open(path: &str, len: u64) -> Option<Self> {
-        let len = usize::try_from(len).ok()?;
-        if len == 0 {
-            return None;
-        }
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .ok()?;
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                file.as_raw_fd(),
-                0,
-            )
-        };
-        if ptr == libc::MAP_FAILED {
-            return None;
-        }
-        // Mapping outlives the File handle.
-        drop(file);
-        Some(Self {
-            ptr: ptr as *mut u8,
-            len,
-        })
-    }
-
-    unsafe fn read(&self, offset: u64, length: usize) -> Option<Vec<u8>> {
-        let off = usize::try_from(offset).ok()?;
-        if off.checked_add(length)? > self.len {
-            return None;
-        }
-        let mut out = vec![0u8; length];
-        std::ptr::copy_nonoverlapping(self.ptr.add(off), out.as_mut_ptr(), length);
-        Some(out)
-    }
-
-    unsafe fn write(&self, offset: u64, data: &[u8]) -> Option<()> {
-        let off = usize::try_from(offset).ok()?;
-        if off.checked_add(data.len())? > self.len {
-            return None;
-        }
-        std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.add(off), data.len());
-        Some(())
-    }
-}
-
-fn trusted_mapping_spec<'a>(
-    session: &FabricSession,
-    local_region: Option<FabricRegionId>,
-    local_device: Option<&'a str>,
-    enabled: bool,
-) -> Option<(&'a str, u64)> {
-    if !enabled
-        || session.protocol_version != FABRIC_PROTOCOL_VERSION
-        || !session
-            .capabilities
-            .contains(FabricCapabilities::TRUSTED_DIRECT_FINAL)
-        || session.selected_region != local_region
-        || session.trusted_local_path.is_none()
-        || session.region_size == 0
-    {
-        return None;
-    }
-    Some((local_device?, session.region_size))
 }
 
 fn staged_mapping_spec<'a>(
@@ -360,14 +276,6 @@ impl FabricStagingMappings {
     }
 }
 
-impl Drop for FabricMapping {
-    fn drop(&mut self) {
-        unsafe {
-            libc::munmap(self.ptr as *mut libc::c_void, self.len);
-        }
-    }
-}
-
 pub struct BadfsConfig {
     pub server_address: Vec<String>,
     pub base_path: String,
@@ -377,7 +285,6 @@ pub struct BadfsConfig {
     pub fabric_device: Option<String>,
     pub staged_io: bool,
     pub batched_io: bool,
-    pub trusted_direct_final: bool,
     pub lifecycle_direct_final: bool,
     pub lifecycle_direct_required: bool,
     pub lifecycle_direct_read: bool,
@@ -436,6 +343,7 @@ fn validate_posix_data_path_sessions(
 
 impl BadfsConfig {
     fn new() -> Result<Self> {
+        reject_retired_trusted_direct_final_from_env()?;
         let server_address = std::env::var("BADFS_SERVERS")
             .ok()
             .map(|servers| {
@@ -465,8 +373,6 @@ impl BadfsConfig {
         let fabric_mmap_enabled = !env_bool("BADFS_DISABLE_FABRIC_MMAP", false);
         let staged_io = env_bool("BADFS_FABRIC_STAGED_IO", false) && fabric_mmap_enabled;
         let batched_io = staged_io && env_bool("BADFS_FABRIC_BATCHED_IO", false);
-        let trusted_direct_final =
-            env_bool("BADFS_TRUSTED_DIRECT_FINAL", false) && fabric_mmap_enabled;
         let lifecycle_direct_required = env_bool_checked("BADFS_LIFECYCLE_DIRECT_REQUIRED", false)?;
         if lifecycle_direct_required && !fabric_mmap_enabled {
             return Err(Error::NotSupported);
@@ -521,7 +427,6 @@ impl BadfsConfig {
             fabric_device,
             staged_io,
             batched_io,
-            trusted_direct_final,
             lifecycle_direct_final,
             lifecycle_direct_required,
             lifecycle_direct_read,
@@ -538,7 +443,7 @@ impl BadfsConfig {
             self.lifecycle_device.as_ref().and_then(|path| {
                 derived_region_id_for_path(path, self.fabric_region_id, "lifecycle direct-final")
             })
-        } else if self.trusted_direct_final || self.staged_io {
+        } else if self.staged_io {
             self.fabric_device.as_ref().and_then(|path| {
                 derived_region_id_for_path(path, self.fabric_region_id, "fabric mapping")
             })
@@ -555,9 +460,6 @@ impl BadfsConfig {
             | FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY;
         if has_local_region {
             capabilities = capabilities | FabricCapabilities::SHARED_REGION;
-            if self.trusted_direct_final && self.fabric_device.is_some() {
-                capabilities = capabilities | FabricCapabilities::TRUSTED_DIRECT_FINAL;
-            }
             if self.lifecycle_direct_final && self.lifecycle_device.is_some() {
                 capabilities = capabilities | FabricCapabilities::LIFECYCLE_DIRECT_FINAL;
             }
@@ -633,8 +535,47 @@ fn env_bool_checked(name: &str, default: bool) -> Result<bool> {
             "0" | "false" | "no" | "off" => Ok(false),
             _ => Err(Error::Invalid),
         },
-        Err(_) => Ok(default),
+        Err(std::env::VarError::NotPresent) => Ok(default),
+        Err(std::env::VarError::NotUnicode(_)) => Err(Error::Invalid),
     }
+}
+
+/// Report whether preload initialization is operating under a strict lifecycle
+/// direct contract. Invalid required-mode values are errors: silently treating
+/// them as optional could route a claimed direct run to the host filesystem.
+pub fn strict_lifecycle_direct_requested_from_env() -> Result<bool> {
+    Ok(env_bool_checked("BADFS_LIFECYCLE_DIRECT_REQUIRED", false)?
+        || env_bool_checked("BADFS_LIFECYCLE_DIRECT_READ_REQUIRED", false)?)
+}
+
+const RETIRED_TRUSTED_DIRECT_FINAL_TOKEN: &str = "BADFS_TRUSTED_DIRECT_FINAL_RETIRED";
+
+fn parse_retired_trusted_direct_final(value: Option<&str>) -> Result<()> {
+    match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        None | Some("0" | "false" | "no" | "off") => Ok(()),
+        Some("1" | "true" | "yes" | "on") => Err(Error::NotSupported),
+        Some(_) => Err(Error::Invalid),
+    }
+}
+
+/// Reject the retired whole-pool direct configuration before any network I/O.
+/// Preload users call the same guard before deciding whether client-init errors
+/// may safely fall back to the kernel.
+pub fn reject_retired_trusted_direct_final_from_env() -> Result<()> {
+    let parsed = match std::env::var("BADFS_TRUSTED_DIRECT_FINAL") {
+        Ok(value) => parse_retired_trusted_direct_final(Some(&value)),
+        Err(std::env::VarError::NotPresent) => parse_retired_trusted_direct_final(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(Error::Invalid),
+    };
+    if let Err(error) = parsed {
+        let message = format!(
+            "{RETIRED_TRUSTED_DIRECT_FINAL_TOKEN}: BADFS_TRUSTED_DIRECT_FINAL is retired; use BADFS_LIFECYCLE_DIRECT_REQUIRED and BADFS_LIFECYCLE_DIRECT_READ_REQUIRED"
+        );
+        eprintln!("{message}");
+        log::error!("{message}");
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn env_region_id(name: &str) -> Option<FabricRegionId> {
@@ -783,7 +724,6 @@ pub struct BadfsClient {
     clients: Vec<BadfsServiceClient>,
     #[allow(dead_code)]
     fabric_sessions: Vec<FabricSession>,
-    fabric_mappings: Vec<Option<Arc<FabricMapping>>>,
     fabric_staging_mappings: Vec<Option<Arc<FabricStagingMappings>>>,
     lifecycle_direct_devices: Vec<Option<String>>,
     lifecycle_direct_required: bool,
@@ -899,19 +839,6 @@ impl BadfsClient {
             return Err(Error::NotSupported);
         }
 
-        let fabric_mappings: Vec<Option<Arc<FabricMapping>>> = fabric_sessions
-            .iter()
-            .map(|session| {
-                trusted_mapping_spec(
-                    session,
-                    local_region,
-                    config.fabric_device.as_deref(),
-                    config.trusted_direct_final,
-                )
-                .and_then(|(path, size)| FabricMapping::try_open(path, size))
-                .map(Arc::new)
-            })
-            .collect();
         let fabric_staging_mappings: Vec<Option<Arc<FabricStagingMappings>>> = fabric_sessions
             .iter()
             .map(|session| {
@@ -1007,7 +934,6 @@ impl BadfsClient {
         Ok(BadfsClient {
             clients: result,
             fabric_sessions,
-            fabric_mappings,
             fabric_staging_mappings,
             lifecycle_direct_devices,
             lifecycle_direct_required: config.lifecycle_direct_required,
@@ -1669,17 +1595,6 @@ impl BadfsClient {
                 .map(|client| client.release_owner(self.context(), owner)),
         )
         .await;
-    }
-
-    fn fabric_mapping_for(
-        &self,
-        client_id: usize,
-        handle: &FabricBlockHandle,
-    ) -> Option<Arc<FabricMapping>> {
-        if handle.kind != FabricKind::Cxl {
-            return None;
-        }
-        self.fabric_mappings.get(client_id).and_then(|m| m.clone())
     }
 
     fn new_context() -> tarpc::context::Context {
@@ -3670,33 +3585,18 @@ impl BadfsClient {
                 break;
             }
             let block_offset = piece.server_offset % BLOCK_SIZE;
-            let data: Vec<u8> =
-                if let Some(mapping) = self.fabric_mapping_for(piece.client_id, &handle) {
-                    let abs_off = handle.device_offset + block_offset as u64;
-                    let data = unsafe { mapping.read(abs_off, read_length).unwrap_or_default() };
-                    if !data.is_empty() {
-                        self.fabric_counters.record_data(
-                            FabricDataPath::TrustedDirect,
-                            FabricIoDirection::Read,
-                            data.len(),
-                        );
-                    }
-                    data
-                } else {
-                    let data: Vec<u8> = self.clients[piece.client_id]
-                        .read_fabric_block(self.context(), handle, block_offset, read_length)
-                        .await
-                        .map_err(|_| Error::Io)?
-                        .into();
-                    if !data.is_empty() {
-                        self.fabric_counters.record_data(
-                            FabricDataPath::RpcBlob,
-                            FabricIoDirection::Read,
-                            data.len(),
-                        );
-                    }
-                    data
-                };
+            let data: Vec<u8> = self.clients[piece.client_id]
+                .read_fabric_block(self.context(), handle, block_offset, read_length)
+                .await
+                .map_err(|_| Error::Io)?
+                .into();
+            if !data.is_empty() {
+                self.fabric_counters.record_data(
+                    FabricDataPath::RpcBlob,
+                    FabricIoDirection::Read,
+                    data.len(),
+                );
+            }
             let copy_len = data.len().min(read_length);
             if copy_len == 0 {
                 break;
@@ -3771,31 +3671,19 @@ impl BadfsClient {
                 return Err(Error::Io);
             };
             let block_offset = piece.server_offset % BLOCK_SIZE;
-            if let Some(mapping) = self.fabric_mapping_for(piece.client_id, &handle) {
-                let abs_off = handle.device_offset + block_offset as u64;
-                unsafe {
-                    mapping.write(abs_off, slice).ok_or(Error::Io)?;
-                }
-                self.fabric_counters.record_data(
-                    FabricDataPath::TrustedDirect,
-                    FabricIoDirection::Write,
-                    slice.len(),
-                );
-            } else {
-                let data = Blob::new(slice.to_vec());
-                let written = self.clients[piece.client_id]
-                    .write_fabric_block(self.context(), handle, block_offset, data)
-                    .await
-                    .map_err(|_| Error::Io)?;
-                if written != slice.len() {
-                    return Err(Error::Io);
-                }
-                self.fabric_counters.record_data(
-                    FabricDataPath::RpcBlob,
-                    FabricIoDirection::Write,
-                    written,
-                );
+            let data = Blob::new(slice.to_vec());
+            let written = self.clients[piece.client_id]
+                .write_fabric_block(self.context(), handle, block_offset, data)
+                .await
+                .map_err(|_| Error::Io)?;
+            if written != slice.len() {
+                return Err(Error::Io);
             }
+            self.fabric_counters.record_data(
+                FabricDataPath::RpcBlob,
+                FabricIoDirection::Write,
+                written,
+            );
         }
         Ok(buf.len() as _)
     }
@@ -4456,7 +4344,6 @@ mod test {
             fabric_slot_size: 4096,
             staged_io: false,
             batched_io: false,
-            trusted_direct_final: false,
             lifecycle_blob: false,
             lifecycle_direct_final: false,
             lifecycle_direct_read: false,
@@ -4487,8 +4374,9 @@ mod test {
             let (stream, _) = listener.accept().await.unwrap();
             let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
             tarpc::server::BaseChannel::with_defaults(transport)
-                .execute(server.serve())
+                .execute(server.clone().serve())
                 .await;
+            server.finish_connection().await.unwrap();
         });
         let stream = tokio::net::TcpStream::connect(address).await.unwrap();
         let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
@@ -4496,7 +4384,6 @@ mod test {
         let client = BadfsClient {
             clients: vec![rpc],
             fabric_sessions: Vec::new(),
-            fabric_mappings: vec![None],
             fabric_staging_mappings: vec![None],
             lifecycle_direct_devices: vec![None],
             lifecycle_direct_required: false,
@@ -4573,7 +4460,6 @@ mod test {
             fabric_slot_size: 4096,
             staged_io: false,
             batched_io: false,
-            trusted_direct_final: false,
             lifecycle_blob: true,
             lifecycle_direct_final: true,
             lifecycle_direct_read: true,
@@ -4603,8 +4489,9 @@ mod test {
             let (stream, _) = listener.accept().await.unwrap();
             let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
             tarpc::server::BaseChannel::with_defaults(transport)
-                .execute(server.serve())
+                .execute(server.clone().serve())
                 .await;
+            server.finish_connection().await.unwrap();
         });
         let stream = tokio::net::TcpStream::connect(address).await.unwrap();
         let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
@@ -4637,7 +4524,6 @@ mod test {
         let client = BadfsClient {
             clients: vec![rpc],
             fabric_sessions: vec![session],
-            fabric_mappings: vec![None],
             fabric_staging_mappings: vec![None],
             lifecycle_direct_devices: vec![Some(pool.display().to_string())],
             lifecycle_direct_required: false,
@@ -4701,7 +4587,6 @@ mod test {
             fabric_slot_size: 4096,
             staged_io: false,
             batched_io: false,
-            trusted_direct_final: false,
             lifecycle_blob: true,
             lifecycle_direct_final: false,
             lifecycle_direct_read: false,
@@ -4734,8 +4619,9 @@ mod test {
                 let connection = server.for_connection_for_test();
                 connection_tasks.push(tokio::spawn(async move {
                     tarpc::server::BaseChannel::with_defaults(transport)
-                        .execute(connection.serve())
+                        .execute(connection.clone().serve())
                         .await;
+                    connection.finish_connection().await.unwrap();
                 }));
             }
             for task in connection_tasks {
@@ -4772,7 +4658,6 @@ mod test {
             BadfsClient {
                 clients: vec![rpc],
                 fabric_sessions: vec![session],
-                fabric_mappings: vec![None],
                 fabric_staging_mappings: vec![None],
                 lifecycle_direct_devices: vec![None],
                 lifecycle_direct_required: false,
@@ -5262,6 +5147,26 @@ mod test {
             Err(Error::Invalid)
         ));
         assert!(matches!(PosixDataPath::parse(""), Err(Error::Invalid)));
+    }
+
+    #[test]
+    fn retired_trusted_direct_parser_is_fail_closed_without_environment_mutation() {
+        assert!(parse_retired_trusted_direct_final(None).is_ok());
+        for value in ["0", "false", "NO", " Off "] {
+            assert!(parse_retired_trusted_direct_final(Some(value)).is_ok());
+        }
+        for value in ["1", "true", "YES", " On "] {
+            assert!(matches!(
+                parse_retired_trusted_direct_final(Some(value)),
+                Err(Error::NotSupported)
+            ));
+        }
+        for value in ["", "enabled", "2"] {
+            assert!(matches!(
+                parse_retired_trusted_direct_final(Some(value)),
+                Err(Error::Invalid)
+            ));
+        }
     }
 
     #[test]
@@ -6037,6 +5942,60 @@ mod test {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    async fn ordinary_legacy_blob_dispatch_never_counts_as_direct() {
+        let (client, server_task, data_dir) = syscall_contract_client(None).await;
+        let fd = client
+            .open_at("/legacy-blob", libc::O_CREAT | libc::O_RDWR, 0o644)
+            .await
+            .unwrap();
+        let payload = b"blob";
+        assert_eq!(
+            client
+                .write_by_fd(fd, payload.as_ptr(), payload.len())
+                .await
+                .unwrap(),
+            payload.len() as c_long
+        );
+        let mut observed = [0u8; 4];
+        assert_eq!(
+            client
+                .pread_by_fd(fd, observed.as_mut_ptr(), observed.len(), 0)
+                .await
+                .unwrap(),
+            observed.len() as c_long
+        );
+        assert_eq!(&observed, payload);
+
+        let client_stats = client.fabric_path_stats();
+        assert_eq!(client_stats.blob_write_ops, 1);
+        assert_eq!(client_stats.blob_write_bytes, payload.len() as u64);
+        assert_eq!(client_stats.blob_read_ops, 1);
+        assert_eq!(client_stats.blob_read_bytes, payload.len() as u64);
+        assert_eq!(client_stats.trusted_direct_write_ops, 0);
+        assert_eq!(client_stats.trusted_direct_write_bytes, 0);
+        assert_eq!(client_stats.trusted_direct_read_ops, 0);
+        assert_eq!(client_stats.trusted_direct_read_bytes, 0);
+
+        let server_stats = client.fabric_server_stats().await.unwrap();
+        assert_eq!(server_stats.len(), 1);
+        assert_eq!(server_stats[0].blob_write_ops, 1);
+        assert_eq!(server_stats[0].blob_read_ops, 1);
+        assert_eq!(server_stats[0].trusted_direct_write_ops, 0);
+        assert_eq!(server_stats[0].trusted_direct_write_bytes, 0);
+        assert_eq!(server_stats[0].trusted_direct_read_ops, 0);
+        assert_eq!(server_stats[0].trusted_direct_read_bytes, 0);
+
+        assert_eq!(client.close(fd).await.unwrap(), 0);
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+        std::fs::remove_dir_all(data_dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
     async fn link_symlink_and_renameat2_syscalls_propagate_rpc_contracts() {
         use std::ffi::CString;
 
@@ -6318,57 +6277,6 @@ mod test {
                     length: 8,
                 },
             ]
-        );
-    }
-
-    #[test]
-    fn trusted_mapping_uses_only_the_client_local_device() {
-        let region = badfs_common::fabric::FabricRegionId::from_u128(7);
-        let session = FabricSession {
-            session_id: 1,
-            client_owner: 2,
-            server_owner: 3,
-            protocol_version: badfs_common::fabric::FABRIC_PROTOCOL_VERSION,
-            server_epoch: 4,
-            kind: FabricKind::Cxl,
-            selected_region: Some(region),
-            capabilities: badfs_common::fabric::FabricCapabilities::RPC_BLOB
-                | badfs_common::fabric::FabricCapabilities::SHARED_REGION
-                | badfs_common::fabric::FabricCapabilities::TRUSTED_DIRECT_FINAL,
-            region_size: 4096,
-            trusted_local_path: Some("/server/path-must-not-be-opened".to_owned()),
-            lease_epoch: 5,
-            client_partition: None,
-            server_partition: None,
-            staging_slot_size: 0,
-        };
-
-        assert_eq!(
-            trusted_mapping_spec(
-                &session,
-                Some(region),
-                Some("/client/resolved-device"),
-                true,
-            ),
-            Some(("/client/resolved-device", 4096))
-        );
-        assert_eq!(
-            trusted_mapping_spec(
-                &session,
-                Some(badfs_common::fabric::FabricRegionId::from_u128(8)),
-                Some("/client/resolved-device"),
-                true,
-            ),
-            None
-        );
-        assert_eq!(
-            trusted_mapping_spec(
-                &session,
-                Some(region),
-                Some("/client/resolved-device"),
-                false,
-            ),
-            None
         );
     }
 

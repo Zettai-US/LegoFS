@@ -2,8 +2,8 @@
 
 BadFS is an experimental distributed file system implemented in Rust. It
 intercepts selected Linux file-system syscalls in a client process, forwards
-metadata operations over RPC, and moves file data through a one-sided data
-path.
+metadata and lifecycle operations over RPC, and moves file data through either
+server-authoritative lifecycle mappings or explicit RPC/staging fallbacks.
 
 The original implementation used RDMA verbs for the data path. The current tree
 uses a fabric-neutral CXL-oriented block handle API instead, so the core client,
@@ -27,10 +27,13 @@ Current tree:
 - Metadata mutations are written to a CRC-32-framed append-only WAL with
   periodic snapshots; the server replays the WAL on startup so persisted state
   survives a crash.
-- The client asks servers for `FabricBlockHandle`s and performs reads/writes
-  through fabric RPC calls. When the server is backed by CXL/DAX and exports a
-  device path through `FabricSession`, the client can `mmap` the same device
-  locally and bypass RPC for the data plane.
+- Legacy block I/O uses `FabricBlockHandle`s with fabric RPC or an explicitly
+  negotiated staging region. The old compatible mode that mapped an entire
+  final pool is retired and cannot be enabled.
+- Lifecycle direct write maps only a server-authorized unpublished candidate;
+  lifecycle direct read maps only a published generation and uses a read-only
+  mapping. Each endpoint resolves its own local device path; no server pathname
+  is sent as storage identity.
 - The code builds on the host without vendored RDMA or Corundum dependencies.
 
 ## Workspace Layout
@@ -52,9 +55,10 @@ BadFS has two planes:
 - Control plane: client and servers communicate with `tarpc` over TCP. This
   path handles metadata, directory entries, file size updates, and allocation
   requests.
-- Data plane: the client reads and writes file data through fabric-neutral block
-  handles. The checked-in backend exposes those handles over RPC; the hardware
-  CXL backend should map the same handles to CXL memory windows.
+- Data plane: legacy payload uses fabric-neutral block handles over Blob RPC or
+  staging. The formal direct path uses lifecycle grants for one exact range and
+  generation; direct access bypasses payload copying, not server allocation,
+  persistence, publication, or lease authority.
 
 File data is divided into `BLOCK_SIZE` chunks. The default block size is
 `1 * 1024 * 1024` bytes. Blocks are distributed across servers with
@@ -70,8 +74,11 @@ Important types:
 
 - `FabricEndpoint`: identifies the requested fabric kind.
 - `FabricSession`: returned by the server when a client connects to the fabric.
-- `FabricBlockHandle`: describes a CXL-style window id, block index, and block
-  length.
+- `FabricBlockHandle`: describes a legacy block for Blob/staging-compatible
+  RPCs. Its historical device-offset field is not permission to map a final
+  pool.
+- `LifecycleDirectGrant` and `LifecycleReadGrant`: describe exact lifecycle
+  write and read mappings, including range, generation and region identity.
 
 Current RPCs:
 
@@ -81,9 +88,10 @@ Current RPCs:
 - `read_fabric_block`
 - `write_fabric_block`
 
-To attach a real CXL backend, keep `read_file_block` and `write_file_block` as
-the allocation/discovery step, then replace the implementations of
-`read_fabric_block` and `write_fabric_block` with direct mapped-window access.
+The direct lifecycle route keeps allocation and publication on the server. A
+client may map only the exact range returned by a lifecycle grant, using its
+own local device configuration. `read_fabric_block` and `write_fabric_block`
+remain the explicit legacy Blob path rather than an implicit direct fallback.
 
 ## Build Requirements
 
@@ -94,9 +102,9 @@ You need:
 - `libsyscall_intercept` for the x86 `badfs-intercept` backend.
 - Linux userspace.
 
-The core crates check without RDMA hardware or CXL hardware. Real CXL hardware
-support still needs a backend that maps `FabricBlockHandle` values to fabric
-memory windows.
+The core crates check without RDMA hardware or CXL hardware. Physical CXL use
+still requires both endpoints to identify the same region and a backend/provider
+whose visibility and persistence contracts match the selected lifecycle mode.
 
 ## RISC-V Notes
 
@@ -269,13 +277,36 @@ The server picks its data backend from `BADFS_BACKEND`:
 
 - `memory` (default): the original in-memory model. Not durable.
 - `mmap`: each window is a sparse memory-mapped file under
-  `BADFS_DATA_DIR/blocks/`. `close(2)` triggers `msync`; metadata WAL +
-  snapshot recovery happens on startup.
+  `BADFS_DATA_DIR/blocks/`. `BADFS_FSYNC_ON_CLOSE=1` makes `close(2)` request
+  the legacy fsync path, but that path does not yet propagate backend flush
+  failures and is not a complete durability contract. Metadata WAL + snapshot
+  recovery happens on startup.
 - `cxl`: opens a CXL/DAX device (`BADFS_CXL_DEVICE`, e.g. `/dev/dax0.0` or any
-  pre-allocated file) and partitions it into fixed-size windows. The window
-  directory is stored in the pool header so windows survive restarts.
-  `connect_fabric` returns the device path; clients that can map it gain a
-  one-sided data plane.
+  pre-allocated file) and manages a persistent pool. In the legacy data domain
+  this remains a server-owned backend reached by Blob RPC or staging; it is not
+  exported as a whole-pool client mapping.
+
+Lifecycle direct uses its own server-authoritative pool and client-local device
+configuration. The current lifecycle POSIX route requires exactly one server.
+A strict write/read setup uses, as applicable:
+
+```bash
+BADFS_POSIX_DATA_PATH=lifecycle
+BADFS_LIFECYCLE_DEVICE=/dev/dax0.0
+BADFS_LIFECYCLE_DIRECT_REQUIRED=1
+BADFS_LIFECYCLE_DIRECT_READ_REQUIRED=1
+```
+
+When either `REQUIRED` setting is enabled, preload client initialization is
+fail-closed: a missing server, device, or negotiated capability terminates the
+process with `BADFS_STRICT_LIFECYCLE_DIRECT_INIT_FAILED` instead of disabling
+interception and running the workload against the host filesystem. The same
+contract applies when an application-created thread calls
+`badfs_enable_intercept_for_current_thread`.
+
+`BADFS_TRUSTED_DIRECT_FINAL` is retired. Only unset or an explicit false value
+is accepted; true, invalid text, and non-UTF-8 values fail at startup instead
+of silently falling back to another payload route or the host filesystem.
 
 ```bash
 BADFS_BACKEND=cxl
@@ -308,18 +339,12 @@ BADFS_TXN_LOG=/var/lib/badfs-client/txn.log
 
 ## Benchmark
 
-Local single-server runs over loopback (64 MiB, 3 iterations, 1 MiB block):
-
-| Backend | Write (MiB/s) | Read (MiB/s) |
-|---------|---------------|--------------|
-| memory  | ~455          | ~670         |
-| mmap    | ~456          | ~545         |
-| cxl     | ~1700         | ~1580        |
-
-The cxl backend is faster because the client `mmap`s the same pool the server
-exports through `FabricSession.device_path` and bypasses RPC on the data
-plane. Numbers vary with hardware; the table above is from a development
-machine running `BADFS_BENCH_FILE_SIZE=$((64*1024*1024))`.
+Benchmark output must be interpreted together with the selected data-path
+counters. A completed workload or a `cxl` backend name does not prove that
+lifecycle direct was used. For strict direct measurements, require the matching
+direct read/write counters to be non-zero and Blob/staging/legacy payload
+counters to be zero. File-backed and simulator results are not physical-CXL
+performance evidence.
 
 ## Known Limitations
 
@@ -344,6 +369,7 @@ Useful places to start:
 - `badfs-client/src/lib.rs`: client syscall handling and read/write scheduling.
 - `badfs-server/src/rpc.rs`: server RPC implementation.
 
-For the hardware CXL port, start at `badfs-common/src/fabric.rs` and
-`badfs-server/src/rpc.rs`. The client scheduler already consumes
-`FabricBlockHandle`s.
+For a physical CXL port, start at the lifecycle grant, local region identity,
+exact-range mapping and range-persistence contracts in `badfs-common` and
+`badfs-server`. Do not reintroduce whole-pool mapping through
+`FabricBlockHandle`.

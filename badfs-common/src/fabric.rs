@@ -45,13 +45,14 @@ impl FabricCapabilities {
     pub const RPC_BLOB: Self = Self(1 << 0);
     pub const SHARED_REGION: Self = Self(1 << 1);
     pub const STAGED_IO: Self = Self(1 << 2);
+    /// Retired wire bit. Its numeric position remains reserved so old peers
+    /// cannot accidentally reinterpret it as a future capability.
     pub const TRUSTED_DIRECT_FINAL: Self = Self(1 << 3);
     pub const BATCHED_IO: Self = Self(1 << 4);
     /// Server-owned COW lifecycle with Blob payloads and no client mapping.
     pub const LIFECYCLE_BLOB: Self = Self(1 << 5);
     /// Server-authoritative unpublished COW candidate mapped as one exact
-    /// region subrange. Unlike legacy trusted-direct, the wire never carries
-    /// a server-local device path.
+    /// region subrange. The wire never carries a server-local device path.
     pub const LIFECYCLE_DIRECT_FINAL: Self = Self(1 << 6);
     /// Metadata WAL and lifecycle layout are coordinated by stable inode and
     /// reconciled after a crash before new namespace mutations are accepted.
@@ -64,7 +65,6 @@ impl FabricCapabilities {
         Self::RPC_BLOB.0
             | Self::SHARED_REGION.0
             | Self::STAGED_IO.0
-            | Self::TRUSTED_DIRECT_FINAL.0
             | Self::BATCHED_IO.0
             | Self::LIFECYCLE_BLOB.0
             | Self::LIFECYCLE_DIRECT_FINAL.0
@@ -100,7 +100,6 @@ pub struct FabricServerOffer {
     pub endpoint: FabricEndpoint,
     pub server_epoch: u64,
     pub region_size: u64,
-    pub trusted_local_path: Option<String>,
     pub client_partition: Option<FabricPartitionRange>,
     pub server_partition: Option<FabricPartitionRange>,
     pub staging_slot_size: u64,
@@ -108,9 +107,9 @@ pub struct FabricServerOffer {
 
 /// Result of versioned capability and shared-region negotiation.
 ///
-/// `trusted_local_path` is present only when both endpoints explicitly enable
-/// trusted direct-final access and resolve the same stable region ID. Normal
-/// cross-host operation never opens a server-provided path.
+/// `trusted_local_path` retains its original wire position for protocol-v1
+/// decoding compatibility. New sessions always set it to `None`; endpoints
+/// resolve lifecycle mappings from the negotiated region identity locally.
 #[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
 pub struct FabricSession {
     pub session_id: u64,
@@ -168,24 +167,6 @@ pub fn negotiate_fabric(
     if selected_region.is_none() {
         capabilities = rpc_fallback | lifecycle_namespace;
     }
-    let trusted_local_path = if selected_region.is_some()
-        && capabilities.contains(FabricCapabilities::TRUSTED_DIRECT_FINAL)
-    {
-        server.trusted_local_path.clone()
-    } else {
-        None
-    };
-    if trusted_local_path.is_none() {
-        capabilities = capabilities
-            & (FabricCapabilities::RPC_BLOB
-                | FabricCapabilities::LIFECYCLE_BLOB
-                | FabricCapabilities::SHARED_REGION
-                | FabricCapabilities::STAGED_IO
-                | FabricCapabilities::BATCHED_IO
-                | FabricCapabilities::LIFECYCLE_DIRECT_FINAL
-                | FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY
-                | FabricCapabilities::LIFECYCLE_DIRECT_READ);
-    }
 
     let (client_partition, server_partition, staging_slot_size) = selected_region
         .filter(|_| capabilities.contains(FabricCapabilities::STAGED_IO))
@@ -205,7 +186,6 @@ pub fn negotiate_fabric(
                 & (FabricCapabilities::RPC_BLOB
                     | FabricCapabilities::LIFECYCLE_BLOB
                     | FabricCapabilities::SHARED_REGION
-                    | FabricCapabilities::TRUSTED_DIRECT_FINAL
                     | FabricCapabilities::LIFECYCLE_DIRECT_FINAL
                     | FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY
                     | FabricCapabilities::LIFECYCLE_DIRECT_READ);
@@ -227,7 +207,6 @@ pub fn negotiate_fabric(
                     | FabricCapabilities::LIFECYCLE_BLOB
                     | FabricCapabilities::SHARED_REGION
                     | FabricCapabilities::STAGED_IO
-                    | FabricCapabilities::TRUSTED_DIRECT_FINAL
                     | FabricCapabilities::LIFECYCLE_DIRECT_FINAL
                     | FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY
                     | FabricCapabilities::LIFECYCLE_DIRECT_READ);
@@ -252,7 +231,7 @@ pub fn negotiate_fabric(
         } else {
             0
         },
-        trusted_local_path,
+        trusted_local_path: None,
         lease_epoch: fabric_lease_epoch(server.server_epoch, session_id),
         client_partition,
         server_partition,
@@ -346,9 +325,9 @@ fn ranges_overlap(first: FabricPartitionRange, second: FabricPartitionRange) -> 
 
 /// One server-side block within a window.
 ///
-/// `device_offset` is the byte offset within the fabric pool when the
-/// server is backed by a memory device; clients that mapped the same
-/// device can read/write at this offset directly.
+/// `device_offset` retains the backend byte location in the protocol-v1 wire
+/// shape. It is not a client mapping grant; direct access requires a lifecycle
+/// grant for an exact range and generation.
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
 pub struct FabricBlockHandle {
     pub kind: FabricKind,
@@ -1586,6 +1565,24 @@ mod lease_tests {
 mod negotiation_tests {
     use super::*;
 
+    #[derive(Serialize)]
+    struct LegacyFabricSessionV1 {
+        session_id: u64,
+        client_owner: u64,
+        server_owner: u64,
+        protocol_version: u16,
+        server_epoch: u64,
+        kind: FabricKind,
+        selected_region: Option<FabricRegionId>,
+        capabilities: FabricCapabilities,
+        region_size: u64,
+        trusted_local_path: Option<String>,
+        lease_epoch: u64,
+        client_partition: Option<FabricPartition>,
+        server_partition: Option<FabricPartition>,
+        staging_slot_size: u64,
+    }
+
     const CLIENT_OWNER: u64 = 17;
     const SERVER_OWNER: u64 = 29;
 
@@ -1607,20 +1604,57 @@ mod negotiation_tests {
         }
     }
 
-    fn offer(
-        regions: Vec<FabricRegionId>,
-        capabilities: FabricCapabilities,
-        trusted_local_path: Option<&str>,
-    ) -> FabricServerOffer {
+    fn offer(regions: Vec<FabricRegionId>, capabilities: FabricCapabilities) -> FabricServerOffer {
         FabricServerOffer {
             endpoint: endpoint(SERVER_OWNER, regions, capabilities),
             server_epoch: 9,
             region_size: 128 * 1024 * 1024,
-            trusted_local_path: trusted_local_path.map(str::to_owned),
             client_partition: None,
             server_partition: None,
             staging_slot_size: 0,
         }
+    }
+
+    #[test]
+    fn protocol_v1_session_tombstone_decodes_the_legacy_wire_position() {
+        let encoded = bincode::serialize(&LegacyFabricSessionV1 {
+            session_id: 1,
+            client_owner: CLIENT_OWNER,
+            server_owner: SERVER_OWNER,
+            protocol_version: FABRIC_PROTOCOL_VERSION,
+            server_epoch: 9,
+            kind: FabricKind::Cxl,
+            selected_region: Some(region(1)),
+            capabilities: FabricCapabilities::RPC_BLOB | FabricCapabilities::TRUSTED_DIRECT_FINAL,
+            region_size: 4096,
+            trusted_local_path: Some("/legacy/server-only/path".to_owned()),
+            lease_epoch: 10,
+            client_partition: Some(FabricPartition {
+                region_id: region(1),
+                owner: CLIENT_OWNER,
+                offset: 0,
+                length: 2048,
+            }),
+            server_partition: Some(FabricPartition {
+                region_id: region(1),
+                owner: SERVER_OWNER,
+                offset: 2048,
+                length: 2048,
+            }),
+            staging_slot_size: 0,
+        })
+        .unwrap();
+
+        let decoded: FabricSession = bincode::deserialize(&encoded).unwrap();
+        assert_eq!(
+            decoded.trusted_local_path.as_deref(),
+            Some("/legacy/server-only/path")
+        );
+        assert!(decoded
+            .capabilities
+            .contains(FabricCapabilities::TRUSTED_DIRECT_FINAL));
+        assert_eq!(decoded.client_partition.unwrap().owner, CLIENT_OWNER);
+        assert_eq!(decoded.server_partition.unwrap().owner, SERVER_OWNER);
     }
 
     #[test]
@@ -1639,7 +1673,6 @@ mod negotiation_tests {
             FabricCapabilities::RPC_BLOB
                 | FabricCapabilities::SHARED_REGION
                 | FabricCapabilities::TRUSTED_DIRECT_FINAL,
-            Some("/server/final-pool"),
         );
 
         let session = negotiate_fabric(&client, &server, 51);
@@ -1669,7 +1702,6 @@ mod negotiation_tests {
         let server = offer(
             vec![shared],
             FabricCapabilities::RPC_BLOB | FabricCapabilities::SHARED_REGION,
-            None,
         );
 
         let session = negotiate_fabric(&client, &server, 1);
@@ -1686,7 +1718,7 @@ mod negotiation_tests {
             | FabricCapabilities::LIFECYCLE_BLOB
             | FabricCapabilities::SHARED_REGION
             | FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY;
-        let server = offer(vec![region(4)], capabilities, None);
+        let server = offer(vec![region(4)], capabilities);
         let client = endpoint(CLIENT_OWNER, vec![region(5)], capabilities);
 
         let without_shared_region = negotiate_fabric(&client, &server, 2);
@@ -1729,7 +1761,6 @@ mod negotiation_tests {
             FabricCapabilities::RPC_BLOB
                 | FabricCapabilities::SHARED_REGION
                 | FabricCapabilities::TRUSTED_DIRECT_FINAL,
-            Some("/server/final-pool"),
         );
 
         let session = negotiate_fabric(&client, &server, 2);
@@ -1740,35 +1771,51 @@ mod negotiation_tests {
     }
 
     #[test]
-    fn trusted_local_path_requires_bilateral_opt_in() {
+    fn retired_trusted_direct_bit_is_stripped_without_disturbing_live_routes() {
         let shared = region(6);
-        let all = FabricCapabilities::RPC_BLOB
+        let live = FabricCapabilities::RPC_BLOB
+            | FabricCapabilities::LIFECYCLE_BLOB
             | FabricCapabilities::SHARED_REGION
-            | FabricCapabilities::TRUSTED_DIRECT_FINAL;
-        let server = offer(vec![shared], all, Some("/server/final-pool"));
+            | FabricCapabilities::STAGED_IO
+            | FabricCapabilities::BATCHED_IO
+            | FabricCapabilities::LIFECYCLE_DIRECT_FINAL
+            | FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY
+            | FabricCapabilities::LIFECYCLE_DIRECT_READ;
+        let forged = live | FabricCapabilities::TRUSTED_DIRECT_FINAL;
+        let mut server = offer(vec![shared], forged);
+        server.region_size = 8 * 1024 * 1024;
+        server.server_partition = Some(FabricPartitionRange {
+            offset: 0,
+            length: 4 * 1024 * 1024,
+        });
+        server.client_partition = Some(FabricPartitionRange {
+            offset: 4 * 1024 * 1024,
+            length: 4 * 1024 * 1024,
+        });
+        server.staging_slot_size = 1024 * 1024;
 
-        let trusted = negotiate_fabric(&endpoint(CLIENT_OWNER, vec![shared], all), &server, 3);
-        assert!(trusted
+        let session = negotiate_fabric(&endpoint(CLIENT_OWNER, vec![shared], forged), &server, 3);
+
+        assert_eq!(session.capabilities, live);
+        assert!(!session
             .capabilities
             .contains(FabricCapabilities::TRUSTED_DIRECT_FINAL));
-        assert_eq!(
-            trusted.trusted_local_path.as_deref(),
-            Some("/server/final-pool")
-        );
-
-        let untrusted = negotiate_fabric(
-            &endpoint(
-                CLIENT_OWNER,
-                vec![shared],
-                FabricCapabilities::RPC_BLOB | FabricCapabilities::SHARED_REGION,
-            ),
-            &server,
-            4,
-        );
-        assert!(!untrusted
+        assert_eq!(session.trusted_local_path, None);
+        assert_eq!(session.selected_region, Some(shared));
+        assert!(session.capabilities.contains(FabricCapabilities::RPC_BLOB));
+        assert!(session
             .capabilities
-            .contains(FabricCapabilities::TRUSTED_DIRECT_FINAL));
-        assert_eq!(untrusted.trusted_local_path, None);
+            .contains(FabricCapabilities::LIFECYCLE_BLOB));
+        assert!(session.capabilities.contains(FabricCapabilities::STAGED_IO));
+        assert!(session
+            .capabilities
+            .contains(FabricCapabilities::BATCHED_IO));
+        assert!(session
+            .capabilities
+            .contains(FabricCapabilities::LIFECYCLE_DIRECT_FINAL));
+        assert!(session
+            .capabilities
+            .contains(FabricCapabilities::LIFECYCLE_DIRECT_READ));
     }
 
     #[test]
@@ -1778,7 +1825,7 @@ mod negotiation_tests {
             | FabricCapabilities::LIFECYCLE_BLOB
             | FabricCapabilities::SHARED_REGION
             | FabricCapabilities::LIFECYCLE_DIRECT_FINAL;
-        let server = offer(vec![shared], lifecycle, None);
+        let server = offer(vec![shared], lifecycle);
 
         let session = negotiate_fabric(
             &endpoint(CLIENT_OWNER, vec![shared], lifecycle),
@@ -1826,7 +1873,7 @@ mod negotiation_tests {
             | FabricCapabilities::SHARED_REGION
             | FabricCapabilities::STAGED_IO;
         let client = endpoint(CLIENT_OWNER, vec![shared], staged);
-        let mut server = offer(vec![shared], staged, None);
+        let mut server = offer(vec![shared], staged);
         server.region_size = 8 * 1024 * 1024;
         server.server_partition = Some(FabricPartitionRange {
             offset: 0,
@@ -1870,7 +1917,7 @@ mod negotiation_tests {
             | FabricCapabilities::SHARED_REGION
             | FabricCapabilities::STAGED_IO;
         let client = endpoint(CLIENT_OWNER, vec![shared], staged);
-        let mut server = offer(vec![shared], staged, None);
+        let mut server = offer(vec![shared], staged);
         server.region_size = 8 * 1024 * 1024;
         server.server_partition = Some(FabricPartitionRange {
             offset: 0,
@@ -1900,7 +1947,7 @@ mod negotiation_tests {
             | FabricCapabilities::SHARED_REGION
             | FabricCapabilities::STAGED_IO
             | FabricCapabilities::BATCHED_IO;
-        let mut server = offer(vec![shared], batched, None);
+        let mut server = offer(vec![shared], batched);
         server.region_size = 8 * 1024 * 1024;
         server.server_partition = Some(FabricPartitionRange {
             offset: 0,

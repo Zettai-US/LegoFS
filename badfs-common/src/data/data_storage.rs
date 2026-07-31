@@ -172,10 +172,10 @@ impl DataStorage for DashMapDataStorage {
         let chunk_blocks = self.chunk_blocks();
         let start_block_id = offset / BLOCK_SIZE;
         let stop_block_id = block_count_for(write_end).saturating_sub(1);
-        // Stamp the per-block used length so a client that writes via the
-        // one-sided fast path can still be read back by anyone who only goes
-        // through the server. The expected used length is computed from the
-        // (offset, length) span the client asked for.
+        // Stamp the per-block used length during allocation so the later Blob
+        // or staged payload write and every server-mediated reader agree on
+        // the visible byte range. The expected used length is computed from
+        // the (offset, length) span the client asked for.
         let mut handles = Vec::new();
         for block_index in start_block_id..=stop_block_id {
             let chunk_index = block_index / chunk_blocks;
