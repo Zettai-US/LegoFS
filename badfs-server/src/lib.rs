@@ -7,8 +7,8 @@ use tokio_serde::formats::Bincode;
 use badfs_common::rpc::BadfsService;
 
 pub use rpc::{
-    build_range_persist_provider, snapshot_loop, stats_loop, BackendKind, BadfsServer,
-    CxlPersistMode, ServerConfig,
+    build_range_persist_provider, reject_retired_trusted_direct_final_from_env, snapshot_loop,
+    stats_loop, BackendKind, BadfsServer, CxlPersistMode, ServerConfig,
 };
 
 pub async fn start_server(server_address: &str) {
@@ -26,7 +26,12 @@ pub async fn start_server(server_address: &str) {
         let (stream, _) = listener.accept().await.unwrap();
         let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
         let server = server::BaseChannel::with_defaults(transport);
-
-        tokio::spawn(server.execute(rpc_handler.for_connection().serve()));
+        let connection = rpc_handler.for_connection();
+        tokio::spawn(async move {
+            server.execute(connection.clone().serve()).await;
+            if let Err(error) = connection.finish_connection().await {
+                log::error!("connection cleanup failed: {}", error);
+            }
+        });
     }
 }

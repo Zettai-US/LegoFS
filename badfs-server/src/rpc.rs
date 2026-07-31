@@ -48,6 +48,121 @@ use serde::{Deserialize, Serialize};
 
 static SESSION_ID: AtomicU64 = AtomicU64::new(1);
 static SERVER_EPOCH_NONCE: AtomicU64 = AtomicU64::new(1);
+const STORAGE_EXECUTOR_QUEUE_DEPTH: usize = 64;
+
+type StorageJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// Runs synchronous lifecycle storage work away from the Tokio network
+/// executor. One worker preserves the store's current global serialization;
+/// the bounded queue applies async backpressure without occupying Tokio core
+/// threads while an earlier checksum or persistence request is blocked.
+#[derive(Clone)]
+struct StorageExecutor {
+    sender: tokio::sync::mpsc::Sender<StorageJob>,
+    #[cfg(test)]
+    probe: Arc<StorageExecutorProbe>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct StorageExecutorProbe {
+    submitted: AtomicUsize,
+    started: AtomicUsize,
+    changed: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+impl StorageExecutorProbe {
+    fn counts(&self) -> (usize, usize) {
+        (
+            self.submitted.load(Ordering::SeqCst),
+            self.started.load(Ordering::SeqCst),
+        )
+    }
+
+    async fn wait_for_counts(&self, submitted: usize, started: usize) -> bool {
+        loop {
+            let changed = self.changed.notified();
+            let counts = self.counts();
+            if counts == (submitted, started) {
+                return true;
+            }
+            if counts.0 > submitted || counts.1 > started {
+                return false;
+            }
+            changed.await;
+        }
+    }
+}
+
+impl StorageExecutor {
+    fn new() -> Self {
+        let (sender, mut receiver) =
+            tokio::sync::mpsc::channel::<StorageJob>(STORAGE_EXECUTOR_QUEUE_DEPTH);
+        #[cfg(test)]
+        let probe = Arc::new(StorageExecutorProbe::default());
+        #[cfg(test)]
+        let worker_probe = probe.clone();
+        std::thread::Builder::new()
+            .name("badfs-storage".to_owned())
+            .spawn(move || {
+                while let Some(job) = receiver.blocking_recv() {
+                    #[cfg(test)]
+                    {
+                        worker_probe.started.fetch_add(1, Ordering::SeqCst);
+                        worker_probe.changed.notify_waiters();
+                    }
+                    job();
+                }
+            })
+            .expect("start lifecycle executor");
+        Self {
+            sender,
+            #[cfg(test)]
+            probe,
+        }
+    }
+
+    async fn run<T, F>(&self, operation: F) -> Result<T, Error>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let (complete, result) = tokio::sync::oneshot::channel();
+        self.submit(Box::new(move || {
+            let _ = complete.send(operation());
+        }))
+        .await?;
+        result.await.map_err(|_| Error::Io)
+    }
+
+    async fn submit(&self, job: StorageJob) -> Result<(), Error> {
+        let permit = self.sender.reserve().await.map_err(|_| Error::Io)?;
+        #[cfg(test)]
+        {
+            self.probe.submitted.fetch_add(1, Ordering::SeqCst);
+            self.probe.changed.notify_waiters();
+        }
+        permit.send(job);
+        Ok(())
+    }
+
+    fn schedule<F>(&self, operation: F) -> Result<(), F>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return Err(operation);
+        };
+        let executor = self.clone();
+        runtime.spawn(async move {
+            if executor.submit(Box::new(operation)).await.is_err() {
+                log::error!("storage executor stopped before detached cleanup was queued");
+            }
+        });
+        Ok(())
+    }
+}
 
 /// Configuration sourced from environment variables at server start time.
 pub struct ServerConfig {
@@ -68,7 +183,6 @@ pub struct ServerConfig {
     pub fabric_slot_size: u64,
     pub staged_io: bool,
     pub batched_io: bool,
-    pub trusted_direct_final: bool,
     pub lifecycle_blob: bool,
     pub lifecycle_direct_final: bool,
     pub lifecycle_direct_read: bool,
@@ -106,6 +220,7 @@ pub enum BackendKind {
 
 impl ServerConfig {
     pub fn from_env() -> Self {
+        reject_retired_trusted_direct_final_from_env().unwrap_or_else(|error| panic!("{error}"));
         let backend_kind = match std::env::var("BADFS_BACKEND")
             .unwrap_or_else(|_| "memory".into())
             .to_lowercase()
@@ -184,7 +299,6 @@ impl ServerConfig {
             .unwrap_or(BLOCK_SIZE as u64);
         let staged_io = env_bool("BADFS_FABRIC_STAGED_IO", false);
         let batched_io = staged_io && env_bool("BADFS_FABRIC_BATCHED_IO", false);
-        let trusted_direct_final = env_bool("BADFS_TRUSTED_DIRECT_FINAL", false);
         let lifecycle_device = std::env::var("BADFS_LIFECYCLE_DEVICE")
             .ok()
             .map(|path| path.trim().to_owned())
@@ -247,7 +361,6 @@ impl ServerConfig {
             fabric_slot_size,
             staged_io,
             batched_io,
-            trusted_direct_final,
             lifecycle_blob,
             lifecycle_direct_final,
             lifecycle_direct_read,
@@ -269,6 +382,28 @@ impl ServerConfig {
             wal_enabled,
         }
     }
+}
+
+const RETIRED_TRUSTED_DIRECT_MESSAGE: &str =
+    "BADFS_TRUSTED_DIRECT_FINAL_RETIRED: BADFS_TRUSTED_DIRECT_FINAL is retired; use BADFS_LIFECYCLE_DIRECT_REQUIRED and BADFS_LIFECYCLE_DIRECT_READ_REQUIRED";
+
+fn validate_retired_trusted_direct_final(value: Option<&str>) -> Result<(), &'static str> {
+    match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        None | Some("0" | "false" | "no" | "off") => Ok(()),
+        Some(_) => Err(RETIRED_TRUSTED_DIRECT_MESSAGE),
+    }
+}
+
+/// Reject the retired whole-pool direct configuration before server-side I/O.
+pub fn reject_retired_trusted_direct_final_from_env() -> Result<(), &'static str> {
+    let value = match std::env::var("BADFS_TRUSTED_DIRECT_FINAL") {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(RETIRED_TRUSTED_DIRECT_MESSAGE);
+        }
+    };
+    validate_retired_trusted_direct_final(value.as_deref())
 }
 
 fn env_bool(name: &str, default: bool) -> bool {
@@ -415,7 +550,7 @@ fn persistent_cxl_g3_candidate_paths(cfg: &ServerConfig) -> Vec<String> {
             paths.push(path.clone());
         }
     }
-    if matches!(cfg.backend_kind, BackendKind::Cxl) || cfg.trusted_direct_final {
+    if matches!(cfg.backend_kind, BackendKind::Cxl) {
         if let Some(path) = &cfg.cxl_device {
             paths.push(path.clone());
         }
@@ -607,12 +742,39 @@ fn disable_staged_session(session: &mut FabricSession) {
         & (FabricCapabilities::RPC_BLOB
             | FabricCapabilities::LIFECYCLE_BLOB
             | FabricCapabilities::SHARED_REGION
-            | FabricCapabilities::TRUSTED_DIRECT_FINAL
             | FabricCapabilities::LIFECYCLE_DIRECT_FINAL
             | FabricCapabilities::LIFECYCLE_DIRECT_READ);
     session.client_partition = None;
     session.server_partition = None;
     session.staging_slot_size = 0;
+}
+
+fn fabric_session_evidence(session: &FabricSession) -> serde_json::Value {
+    serde_json::json!({
+        "schema_version": "badfs.fabric-session.v1",
+        "session_id": session.session_id,
+        "client_owner": session.client_owner,
+        "protocol_version": session.protocol_version,
+        "selected_region": session.selected_region.map(|region| region.to_string()),
+        "trusted_local_path_present": session.trusted_local_path.is_some(),
+        "capabilities": {
+            "rpc_blob": session.capabilities.contains(FabricCapabilities::RPC_BLOB),
+            "shared_region": session.capabilities.contains(FabricCapabilities::SHARED_REGION),
+            "staged_io": session.capabilities.contains(FabricCapabilities::STAGED_IO),
+            "retired_trusted_direct_final": session
+                .capabilities
+                .contains(FabricCapabilities::TRUSTED_DIRECT_FINAL),
+            "lifecycle_blob": session
+                .capabilities
+                .contains(FabricCapabilities::LIFECYCLE_BLOB),
+            "lifecycle_direct_write": session
+                .capabilities
+                .contains(FabricCapabilities::LIFECYCLE_DIRECT_FINAL),
+            "lifecycle_direct_read": session
+                .capabilities
+                .contains(FabricCapabilities::LIFECYCLE_DIRECT_READ),
+        },
+    })
 }
 
 fn map_fabric_transfer_error(error: FabricTransferError) -> Error {
@@ -800,6 +962,7 @@ struct BadfsServerInner {
     metadata_storage: DashMapMetadataStorage<RWLockMetadataWrapper>,
     data_storage: DashMapDataStorage,
     lifecycle_store: Option<Arc<LifecycleStore>>,
+    storage_executor: Option<StorageExecutor>,
     data_domain: DataDomainOwner,
     backend: Arc<dyn BlockBackend>,
     op_counter: AtomicUsize,
@@ -892,28 +1055,42 @@ impl ServerConnectionState {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+
+    fn take_registration(&self) -> Option<ConnectionRegistration> {
+        self.registration
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
 }
 
 impl Drop for ServerConnectionState {
     fn drop(&mut self) {
-        let registration = *self
-            .registration
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let registration = self.take_registration();
         if let (Some(server), Some(registration)) = (self.server.upgrade(), registration) {
-            server.release_connection(registration);
+            let cleanup_server = server.clone();
+            let cleanup = move || cleanup_server.release_connection(registration);
+            match &server.storage_executor {
+                Some(executor) => {
+                    if let Err(cleanup) = executor.schedule(cleanup) {
+                        cleanup();
+                    }
+                }
+                None => cleanup(),
+            }
         }
     }
 }
 
 impl BadfsServerInner {
     pub fn new(cfg: &ServerConfig) -> Self {
-        Self::new_with_faults(cfg, None)
+        Self::new_with_faults(cfg, None, None)
     }
 
     fn new_with_faults(
         cfg: &ServerConfig,
         persistence_faults: Option<Arc<PersistenceFaults>>,
+        lifecycle_persist_provider_override: Option<Arc<dyn RangePersistProvider>>,
     ) -> Self {
         validate_persistent_cxl_g3_contract(cfg)
             .expect("persistent CXL G3 contract validation failed");
@@ -1019,7 +1196,10 @@ impl BadfsServerInner {
                                 ));
                             }
                         }
-                        let provider = build_range_persist_provider(cfg)?;
+                        let provider = match &lifecycle_persist_provider_override {
+                            Some(provider) => provider.clone(),
+                            None => build_range_persist_provider(cfg)?,
+                        };
                         CxlDaxBackend::open_aligned(
                             &path,
                             cfg.lifecycle_pool_size,
@@ -1264,8 +1444,6 @@ impl BadfsServerInner {
 
         let server_epoch = next_server_epoch();
         let mut region_size = cfg.fabric_region_size;
-        let mut trusted_local_path = None;
-        let backend_size = backend.device_size();
         let staging_device = if cfg.staged_io
             && region_size > 0
             && cfg.fabric_device.is_some()
@@ -1319,50 +1497,7 @@ impl BadfsServerInner {
             panic!("required lifecycle direct mode lost its negotiated region geometry");
         }
 
-        if cfg.trusted_direct_final
-            && lifecycle_direct_region_size == 0
-            && staging_device.is_none()
-            && backend_size > 0
-        {
-            if region_size == 0 || region_size == backend_size {
-                if let Some(path) = backend.device_path() {
-                    if derived_region_id_for_path(
-                        std::path::Path::new(path),
-                        cfg.fabric_region_id,
-                        "trusted direct-final",
-                    )
-                    .is_some()
-                    {
-                        region_size = backend_size;
-                        trusted_local_path = Some(path.to_owned());
-                    }
-                }
-            } else {
-                warn!(
-                    "badfs: trusted direct-final disabled because configured fabric size {} differs from backend size {}",
-                    region_size, backend_size
-                );
-            }
-        } else if cfg.trusted_direct_final && staging_device.is_some() {
-            warn!(
-                "badfs: trusted direct-final disabled because the selected region is used for staging"
-            );
-        } else if cfg.trusted_direct_final && lifecycle_direct_region_size > 0 {
-            warn!(
-                "badfs: legacy trusted direct-final disabled because the selected region belongs to the lifecycle pool"
-            );
-        }
-        let shared_region_id = lifecycle_direct_region_id
-            .or(staging_region_id)
-            .or_else(|| {
-                trusted_local_path.as_ref().and_then(|path| {
-                    derived_region_id_for_path(
-                        std::path::Path::new(path),
-                        cfg.fabric_region_id,
-                        "trusted direct-final",
-                    )
-                })
-            });
+        let shared_region_id = lifecycle_direct_region_id.or(staging_region_id);
         let has_shared_region = shared_region_id.is_some() && region_size > 0;
         let mut fabric_capabilities = FabricCapabilities::RPC_BLOB;
         if lifecycle_store.is_some() {
@@ -1374,9 +1509,6 @@ impl BadfsServerInner {
         }
         if has_shared_region {
             fabric_capabilities = fabric_capabilities | FabricCapabilities::SHARED_REGION;
-        }
-        if has_shared_region && trusted_local_path.is_some() {
-            fabric_capabilities = fabric_capabilities | FabricCapabilities::TRUSTED_DIRECT_FINAL;
         }
         if has_shared_region && lifecycle_direct_region_size > 0 && cfg.lifecycle_direct_final {
             fabric_capabilities = fabric_capabilities | FabricCapabilities::LIFECYCLE_DIRECT_FINAL;
@@ -1407,7 +1539,6 @@ impl BadfsServerInner {
             },
             server_epoch,
             region_size: if has_shared_region { region_size } else { 0 },
-            trusted_local_path,
             client_partition,
             server_partition,
             staging_slot_size: if staging_device.is_some() {
@@ -1416,11 +1547,13 @@ impl BadfsServerInner {
                 0
             },
         };
+        let storage_executor = lifecycle_store.as_ref().map(|_| StorageExecutor::new());
 
         Self {
             metadata_storage,
             data_storage,
             lifecycle_store,
+            storage_executor,
             data_domain,
             backend,
             op_counter: AtomicUsize::new(0),
@@ -2014,7 +2147,18 @@ impl BadfsServer {
         faults: Arc<PersistenceFaults>,
     ) -> Self {
         BadfsServer {
-            data: Arc::new(BadfsServerInner::new_with_faults(cfg, Some(faults))),
+            data: Arc::new(BadfsServerInner::new_with_faults(cfg, Some(faults), None)),
+            connection: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn new_with_range_persist_provider_for_test(
+        cfg: &ServerConfig,
+        provider: Arc<dyn RangePersistProvider>,
+    ) -> Self {
+        BadfsServer {
+            data: Arc::new(BadfsServerInner::new_with_faults(cfg, None, Some(provider))),
             connection: None,
         }
     }
@@ -2036,9 +2180,29 @@ impl BadfsServer {
         self.for_connection()
     }
 
+    /// Completes connection-owned cleanup after the transport has stopped.
+    /// The listener keeps one guard outside `serve()` so cleanup is ordered on
+    /// the same storage executor as every accepted lifecycle operation.
+    #[doc(hidden)]
+    pub async fn finish_connection(&self) -> RPCResult<()> {
+        let registration = self
+            .connection
+            .as_ref()
+            .and_then(|connection| connection.take_registration());
+        let Some(registration) = registration else {
+            return Ok(());
+        };
+        self.run_storage_blocking(move |data| {
+            data.release_connection(registration);
+            Ok(())
+        })
+        .await
+    }
+
     fn connect_fabric_for_connection(&self, endpoint: FabricEndpoint) -> FabricSession {
         let request_bytes = logical_metadata_bytes(&endpoint);
         let session = self.data.connect_fabric(endpoint);
+        info!("BADFS_FABRIC_SESSION={}", fabric_session_evidence(&session));
         self.data
             .fabric_counters
             .record_control(request_bytes.saturating_add(logical_metadata_bytes(&session)));
@@ -2115,6 +2279,31 @@ impl BadfsServer {
         Ok(registration)
     }
 
+    async fn run_storage_blocking<T, F>(&self, operation: F) -> RPCResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<BadfsServerInner>) -> RPCResult<T> + Send + 'static,
+    {
+        let data = self.data.clone();
+        match &self.data.storage_executor {
+            Some(executor) => executor.run(move || operation(data)).await?,
+            None => operation(data),
+        }
+    }
+
+    async fn run_lifecycle_blocking<T, F>(&self, operation: F) -> RPCResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<LifecycleStore>) -> RPCResult<T> + Send + 'static,
+    {
+        self.data.lifecycle()?;
+        self.run_storage_blocking(move |data| {
+            let lifecycle = data.lifecycle()?.clone();
+            operation(lifecycle)
+        })
+        .await
+    }
+
     pub fn log_stats(&self) {
         let stats = self.data.data_storage.stats();
         let fabric = self.data.fabric_stats();
@@ -2175,31 +2364,33 @@ impl BadfsService for BadfsServer {
         mut metadata: Metadata,
     ) -> RPCResult<()> {
         trace!("create_metadata {}", path);
-        // Inherit ownership and credentials from the caller unless caller is root.
-        if !cred.is_root() {
-            metadata.uid = cred.uid;
-            metadata.gid = cred.gid;
-        }
-        self.data.parent_writable(&path, &cred)?;
-        if self.data.metadata_storage.read(&path).is_some() {
-            return Err(Error::Exists);
-        }
-        {
-            let _namespace_layout = self
-                .data
-                .namespace_layout
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.data.repair_all_layout_tails_locked()?;
-            let record = self.data.metadata_storage.create_logged(&path, metadata)?;
-            if let Some(record) = record {
-                self.data.apply_layout_record_locked(&record)?;
-            } else {
-                self.data.apply_unlogged_create_locked(&path)?;
+        self.run_storage_blocking(move |data| {
+            // Inherit ownership and credentials from the caller unless caller is root.
+            if !cred.is_root() {
+                metadata.uid = cred.uid;
+                metadata.gid = cred.gid;
             }
-        }
-        self.data.bump_and_maybe_snapshot();
-        Ok(())
+            data.parent_writable(&path, &cred)?;
+            if data.metadata_storage.read(&path).is_some() {
+                return Err(Error::Exists);
+            }
+            {
+                let _namespace_layout = data
+                    .namespace_layout
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                data.repair_all_layout_tails_locked()?;
+                let record = data.metadata_storage.create_logged(&path, metadata)?;
+                if let Some(record) = record {
+                    data.apply_layout_record_locked(&record)?;
+                } else {
+                    data.apply_unlogged_create_locked(&path)?;
+                }
+            }
+            data.bump_and_maybe_snapshot();
+            Ok(())
+        })
+        .await
     }
 
     async fn read_metadata(self, _: Context, path: String) -> Option<Metadata> {
@@ -2223,39 +2414,39 @@ impl BadfsService for BadfsServer {
         new_file_size: usize,
     ) -> RPCResult<()> {
         trace!("update_file_metadata_size {} {}", path, new_file_size);
-        self.data.check(&path, &cred, libc::W_OK as u32)?;
-        let mut changed = false;
-        {
-            let _namespace_layout = self
-                .data
-                .namespace_layout
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.data.repair_all_layout_tails_locked()?;
-            let current_size = self
-                .data
-                .metadata_storage
-                .read(&path)
-                .ok_or(Error::NotFound)?
-                .size;
-            // Write-path size publication is monotonic. A delayed writer must
-            // not shrink an EOF already extended by another client; explicit
-            // truncate uses its own destructive RPC and lifecycle ordering.
-            if new_file_size > current_size {
-                if let Some(record) = self
-                    .data
+        self.run_storage_blocking(move |data| {
+            data.check(&path, &cred, libc::W_OK as u32)?;
+            let mut changed = false;
+            {
+                let _namespace_layout = data
+                    .namespace_layout
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                data.repair_all_layout_tails_locked()?;
+                let current_size = data
                     .metadata_storage
-                    .update_size_logged(&path, new_file_size)?
-                {
-                    self.data.apply_layout_record_locked(&record)?;
+                    .read(&path)
+                    .ok_or(Error::NotFound)?
+                    .size;
+                // Write-path size publication is monotonic. A delayed writer must
+                // not shrink an EOF already extended by another client; explicit
+                // truncate uses its own destructive RPC and lifecycle ordering.
+                if new_file_size > current_size {
+                    if let Some(record) = data
+                        .metadata_storage
+                        .update_size_logged(&path, new_file_size)?
+                    {
+                        data.apply_layout_record_locked(&record)?;
+                    }
+                    changed = true;
                 }
-                changed = true;
             }
-        }
-        if changed {
-            self.data.bump_and_maybe_snapshot();
-        }
-        Ok(())
+            if changed {
+                data.bump_and_maybe_snapshot();
+            }
+            Ok(())
+        })
+        .await
     }
 
     async fn update_file_metadata_size_by_inode(
@@ -2270,82 +2461,81 @@ impl BadfsService for BadfsServer {
             file_id,
             new_file_size
         );
-        let Some((_, metadata)) = self.data.metadata_storage.read_by_inode(file_id) else {
-            return Err(Error::NotFound);
-        };
-        if !cred.check_access(metadata.mode, metadata.uid, metadata.gid, libc::W_OK as u32) {
-            return Err(Error::PermissionDenied);
-        }
-        let mut changed = false;
-        {
-            let _namespace_layout = self
-                .data
-                .namespace_layout
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.data.repair_all_layout_tails_locked()?;
-            if new_file_size > metadata.size {
-                if let Some(record) = self
-                    .data
-                    .metadata_storage
-                    .update_size_by_inode_logged(file_id, new_file_size)?
-                {
-                    self.data.apply_layout_record_locked(&record)?;
-                }
-                changed = true;
+        self.run_storage_blocking(move |data| {
+            let Some((_, metadata)) = data.metadata_storage.read_by_inode(file_id) else {
+                return Err(Error::NotFound);
+            };
+            if !cred.check_access(metadata.mode, metadata.uid, metadata.gid, libc::W_OK as u32) {
+                return Err(Error::PermissionDenied);
             }
-        }
-        if changed {
-            self.data.bump_and_maybe_snapshot();
-        }
-        Ok(())
+            let mut changed = false;
+            {
+                let _namespace_layout = data
+                    .namespace_layout
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                data.repair_all_layout_tails_locked()?;
+                if new_file_size > metadata.size {
+                    if let Some(record) = data
+                        .metadata_storage
+                        .update_size_by_inode_logged(file_id, new_file_size)?
+                    {
+                        data.apply_layout_record_locked(&record)?;
+                    }
+                    changed = true;
+                }
+            }
+            if changed {
+                data.bump_and_maybe_snapshot();
+            }
+            Ok(())
+        })
+        .await
     }
 
     async fn remove_metadata(self, _: Context, cred: Cred, path: String) -> RPCResult<()> {
         trace!("remove_metadata {}", path);
-        let meta = self
-            .data
-            .metadata_storage
-            .read(&path)
-            .ok_or(Error::NotFound)?;
-        self.data.parent_writable(&path, &cred)?;
-        {
-            let _namespace_layout = self
-                .data
-                .namespace_layout
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.data.repair_all_layout_tails_locked()?;
-            if meta.is_dir() {
-                let entries = self.data.metadata_storage.read_dirents(&path);
-                if !entries.is_empty() {
-                    return Err(Error::NotEmpty);
-                }
-                let record = self.data.metadata_storage.remove_logged(&path)?;
-                if let Some(record) = record {
-                    self.data.apply_layout_record_locked(&record)?;
-                } else {
-                    self.data.data_storage.remove(&path)?;
-                }
-            } else {
-                // The author design explicitly leaves open-but-unlinked
-                // refcount survival out of scope for this prototype. Use eager
-                // deletion and do not advertise stronger semantics from the
-                // best-effort OpenSet tracker.
-                let record = self.data.metadata_storage.remove_logged(&path)?;
-                if let Some(record) = record {
-                    self.data.apply_layout_record_locked(&record)?;
-                } else if self.data.data_domain != DataDomainOwner::Legacy {
-                    if self.data.opens.unlink_file(&path, meta.ino) {
-                        self.data.lifecycle()?.unlink_file(meta.ino)?;
+        self.run_storage_blocking(move |data| {
+            let meta = data.metadata_storage.read(&path).ok_or(Error::NotFound)?;
+            data.parent_writable(&path, &cred)?;
+            {
+                let _namespace_layout = data
+                    .namespace_layout
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                data.repair_all_layout_tails_locked()?;
+                if meta.is_dir() {
+                    let entries = data.metadata_storage.read_dirents(&path);
+                    if !entries.is_empty() {
+                        return Err(Error::NotEmpty);
+                    }
+                    let record = data.metadata_storage.remove_logged(&path)?;
+                    if let Some(record) = record {
+                        data.apply_layout_record_locked(&record)?;
+                    } else {
+                        data.data_storage.remove(&path)?;
                     }
                 } else {
-                    self.data.data_storage.remove(&path)?;
+                    // The author design explicitly leaves open-but-unlinked
+                    // refcount survival out of scope for this prototype. Use eager
+                    // deletion and do not advertise stronger semantics from the
+                    // best-effort OpenSet tracker.
+                    let record = data.metadata_storage.remove_logged(&path)?;
+                    if let Some(record) = record {
+                        data.apply_layout_record_locked(&record)?;
+                    } else if data.data_domain != DataDomainOwner::Legacy {
+                        if data.opens.unlink_file(&path, meta.ino) {
+                            data.lifecycle()?.unlink_file(meta.ino)?;
+                        }
+                    } else {
+                        data.data_storage.remove(&path)?;
+                    }
                 }
             }
-        }
-        self.data.bump_and_maybe_snapshot();
-        Ok(())
+            data.bump_and_maybe_snapshot();
+            Ok(())
+        })
+        .await
     }
 
     async fn rename(
@@ -2357,27 +2547,26 @@ impl BadfsService for BadfsServer {
         flags: u32,
     ) -> RPCResult<()> {
         trace!("rename {} -> {} flags={}", from, to, flags);
-        self.data.parent_writable(&from, &cred)?;
-        self.data.parent_writable(&to, &cred)?;
-        {
-            let _namespace_layout = self
-                .data
-                .namespace_layout
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.data.repair_all_layout_tails_locked()?;
-            let record = self
-                .data
-                .metadata_storage
-                .rename_logged(&from, &to, flags)?;
-            if let Some(record) = record {
-                self.data.apply_layout_record_locked(&record)?;
-            } else {
-                self.data.data_storage.rename_path(&from, &to, flags)?;
+        self.run_storage_blocking(move |data| {
+            data.parent_writable(&from, &cred)?;
+            data.parent_writable(&to, &cred)?;
+            {
+                let _namespace_layout = data
+                    .namespace_layout
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                data.repair_all_layout_tails_locked()?;
+                let record = data.metadata_storage.rename_logged(&from, &to, flags)?;
+                if let Some(record) = record {
+                    data.apply_layout_record_locked(&record)?;
+                } else {
+                    data.data_storage.rename_path(&from, &to, flags)?;
+                }
             }
-        }
-        self.data.bump_and_maybe_snapshot();
-        Ok(())
+            data.bump_and_maybe_snapshot();
+            Ok(())
+        })
+        .await
     }
 
     async fn link(
@@ -2387,51 +2576,51 @@ impl BadfsService for BadfsServer {
         existing: String,
         new_path: String,
     ) -> RPCResult<()> {
-        self.data.parent_writable(&new_path, &cred)?;
-        {
-            let _namespace_layout = self
-                .data
-                .namespace_layout
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.data.repair_all_layout_tails_locked()?;
-            let record = self
-                .data
-                .metadata_storage
-                .link_logged(&existing, &new_path)?;
-            if let Some(record) = record {
-                self.data.apply_layout_record_locked(&record)?;
-            } else {
-                self.data.data_storage.link_path(&existing, &new_path)?;
+        self.run_storage_blocking(move |data| {
+            data.parent_writable(&new_path, &cred)?;
+            {
+                let _namespace_layout = data
+                    .namespace_layout
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                data.repair_all_layout_tails_locked()?;
+                let record = data.metadata_storage.link_logged(&existing, &new_path)?;
+                if let Some(record) = record {
+                    data.apply_layout_record_locked(&record)?;
+                } else {
+                    data.data_storage.link_path(&existing, &new_path)?;
+                }
             }
-        }
-        self.data.bump_and_maybe_snapshot();
-        Ok(())
+            data.bump_and_maybe_snapshot();
+            Ok(())
+        })
+        .await
     }
 
     async fn symlink(self, _: Context, cred: Cred, target: String, path: String) -> RPCResult<()> {
-        self.data.parent_writable(&path, &cred)?;
-        let now = SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_secs() as i64)
-            .unwrap_or(0);
-        {
-            let _namespace_layout = self
-                .data
-                .namespace_layout
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.data.repair_all_layout_tails_locked()?;
-            if let Some(record) = self
-                .data
-                .metadata_storage
-                .symlink_logged(&target, &path, cred.uid, cred.gid, now)?
+        self.run_storage_blocking(move |data| {
+            data.parent_writable(&path, &cred)?;
+            let now = SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_secs() as i64)
+                .unwrap_or(0);
             {
-                self.data.apply_layout_record_locked(&record)?;
+                let _namespace_layout = data
+                    .namespace_layout
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                data.repair_all_layout_tails_locked()?;
+                if let Some(record) = data
+                    .metadata_storage
+                    .symlink_logged(&target, &path, cred.uid, cred.gid, now)?
+                {
+                    data.apply_layout_record_locked(&record)?;
+                }
             }
-        }
-        self.data.bump_and_maybe_snapshot();
-        Ok(())
+            data.bump_and_maybe_snapshot();
+            Ok(())
+        })
+        .await
     }
 
     async fn readlink(self, _: Context, path: String) -> RPCResult<String> {
@@ -2440,27 +2629,25 @@ impl BadfsService for BadfsServer {
 
     async fn chmod(self, _: Context, cred: Cred, path: String, mode: u32) -> RPCResult<()> {
         trace!("chmod {} {:o}", path, mode);
-        let meta = self
-            .data
-            .metadata_storage
-            .read(&path)
-            .ok_or(Error::NotFound)?;
-        if !cred.is_root() && cred.uid != meta.uid {
-            return Err(Error::PermissionDenied);
-        }
-        {
-            let _namespace_layout = self
-                .data
-                .namespace_layout
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.data.repair_all_layout_tails_locked()?;
-            if let Some(record) = self.data.metadata_storage.chmod_logged(&path, mode)? {
-                self.data.apply_layout_record_locked(&record)?;
+        self.run_storage_blocking(move |data| {
+            let meta = data.metadata_storage.read(&path).ok_or(Error::NotFound)?;
+            if !cred.is_root() && cred.uid != meta.uid {
+                return Err(Error::PermissionDenied);
             }
-        }
-        self.data.bump_and_maybe_snapshot();
-        Ok(())
+            {
+                let _namespace_layout = data
+                    .namespace_layout
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                data.repair_all_layout_tails_locked()?;
+                if let Some(record) = data.metadata_storage.chmod_logged(&path, mode)? {
+                    data.apply_layout_record_locked(&record)?;
+                }
+            }
+            data.bump_and_maybe_snapshot();
+            Ok(())
+        })
+        .await
     }
 
     async fn chown(
@@ -2472,34 +2659,32 @@ impl BadfsService for BadfsServer {
         gid: u32,
     ) -> RPCResult<()> {
         trace!("chown {} {}:{}", path, uid as i32, gid as i32);
-        let meta = self
-            .data
-            .metadata_storage
-            .read(&path)
-            .ok_or(Error::NotFound)?;
-        // Only root may change ownership in general; the file owner may
-        // change the group to one of their own groups.
-        if !cred.is_root() {
-            if uid != u32::MAX && uid != meta.uid {
-                return Err(Error::PermissionDenied);
+        self.run_storage_blocking(move |data| {
+            let meta = data.metadata_storage.read(&path).ok_or(Error::NotFound)?;
+            // Only root may change ownership in general; the file owner may
+            // change the group to one of their own groups.
+            if !cred.is_root() {
+                if uid != u32::MAX && uid != meta.uid {
+                    return Err(Error::PermissionDenied);
+                }
+                if gid != u32::MAX && !cred.in_group(gid) {
+                    return Err(Error::PermissionDenied);
+                }
             }
-            if gid != u32::MAX && !cred.in_group(gid) {
-                return Err(Error::PermissionDenied);
+            {
+                let _namespace_layout = data
+                    .namespace_layout
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                data.repair_all_layout_tails_locked()?;
+                if let Some(record) = data.metadata_storage.chown_logged(&path, uid, gid)? {
+                    data.apply_layout_record_locked(&record)?;
+                }
             }
-        }
-        {
-            let _namespace_layout = self
-                .data
-                .namespace_layout
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.data.repair_all_layout_tails_locked()?;
-            if let Some(record) = self.data.metadata_storage.chown_logged(&path, uid, gid)? {
-                self.data.apply_layout_record_locked(&record)?;
-            }
-        }
-        self.data.bump_and_maybe_snapshot();
-        Ok(())
+            data.bump_and_maybe_snapshot();
+            Ok(())
+        })
+        .await
     }
 
     async fn utimens(
@@ -2510,34 +2695,28 @@ impl BadfsService for BadfsServer {
         atime: i64,
         mtime: i64,
     ) -> RPCResult<()> {
-        let meta = self
-            .data
-            .metadata_storage
-            .read(&path)
-            .ok_or(Error::NotFound)?;
-        if !cred.is_root() && cred.uid != meta.uid {
-            // Allow with write access otherwise.
-            if !cred.check_access(meta.mode, meta.uid, meta.gid, libc::W_OK as u32) {
-                return Err(Error::PermissionDenied);
+        self.run_storage_blocking(move |data| {
+            let meta = data.metadata_storage.read(&path).ok_or(Error::NotFound)?;
+            if !cred.is_root() && cred.uid != meta.uid {
+                // Allow with write access otherwise.
+                if !cred.check_access(meta.mode, meta.uid, meta.gid, libc::W_OK as u32) {
+                    return Err(Error::PermissionDenied);
+                }
             }
-        }
-        {
-            let _namespace_layout = self
-                .data
-                .namespace_layout
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.data.repair_all_layout_tails_locked()?;
-            if let Some(record) = self
-                .data
-                .metadata_storage
-                .touch_logged(&path, atime, mtime)?
             {
-                self.data.apply_layout_record_locked(&record)?;
+                let _namespace_layout = data
+                    .namespace_layout
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                data.repair_all_layout_tails_locked()?;
+                if let Some(record) = data.metadata_storage.touch_logged(&path, atime, mtime)? {
+                    data.apply_layout_record_locked(&record)?;
+                }
             }
-        }
-        self.data.bump_and_maybe_snapshot();
-        Ok(())
+            data.bump_and_maybe_snapshot();
+            Ok(())
+        })
+        .await
     }
 
     async fn truncate(
@@ -2548,31 +2727,33 @@ impl BadfsService for BadfsServer {
         new_size: usize,
     ) -> RPCResult<()> {
         trace!("truncate {} {}", path, new_size);
-        self.data.check(&path, &cred, libc::W_OK as u32)?;
-        {
-            let _namespace_layout = self
-                .data
-                .namespace_layout
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.data.repair_all_layout_tails_locked()?;
-            let record = self
-                .data
-                .metadata_storage
-                .truncate_logged(&path, new_size)?;
-            if let Some(record) = record {
-                self.data.apply_layout_record_locked(&record)?;
-            } else {
-                self.data.data_storage.truncate(&path, new_size)?;
+        self.run_storage_blocking(move |data| {
+            data.check(&path, &cred, libc::W_OK as u32)?;
+            {
+                let _namespace_layout = data
+                    .namespace_layout
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                data.repair_all_layout_tails_locked()?;
+                let record = data.metadata_storage.truncate_logged(&path, new_size)?;
+                if let Some(record) = record {
+                    data.apply_layout_record_locked(&record)?;
+                } else {
+                    data.data_storage.truncate(&path, new_size)?;
+                }
             }
-        }
-        self.data.bump_and_maybe_snapshot();
-        Ok(())
+            data.bump_and_maybe_snapshot();
+            Ok(())
+        })
+        .await
     }
 
     async fn fsync(self, _: Context, _cred: Cred, path: String) -> RPCResult<()> {
-        self.data.data_storage.flush(&path);
-        Ok(())
+        self.run_storage_blocking(move |data| {
+            data.data_storage.flush(&path);
+            Ok(())
+        })
+        .await
     }
 
     async fn access_check(self, _: Context, cred: Cred, path: String, want: u32) -> RPCResult<()> {
@@ -3015,12 +3196,14 @@ impl BadfsService for BadfsServer {
 
     async fn lifecycle_ensure_file(self, _: Context, file_id: u64, name: String) -> RPCResult<()> {
         self.lifecycle_connection_owner()?;
-        self.data.lifecycle()?.ensure_file(file_id, name)
+        self.run_lifecycle_blocking(move |lifecycle| lifecycle.ensure_file(file_id, name))
+            .await
     }
 
     async fn lifecycle_file_info(self, _: Context, file_id: u64) -> RPCResult<LifecycleFileInfo> {
         self.lifecycle_connection_owner()?;
-        self.data.lifecycle()?.file_info(file_id)
+        self.run_lifecycle_blocking(move |lifecycle| lifecycle.file_info(file_id))
+            .await
     }
 
     async fn lifecycle_grant_operation_ids(
@@ -3029,7 +3212,8 @@ impl BadfsService for BadfsServer {
         count: u32,
     ) -> RPCResult<LifecycleOperationIdGrant> {
         let owner = self.lifecycle_connection_owner()?;
-        self.data.lifecycle()?.grant_operation_ids(owner, count)
+        self.run_lifecycle_blocking(move |lifecycle| lifecycle.grant_operation_ids(owner, count))
+            .await
     }
 
     async fn lifecycle_range_generation(
@@ -3039,7 +3223,8 @@ impl BadfsService for BadfsServer {
         range: LogicalRange,
     ) -> RPCResult<u64> {
         self.lifecycle_connection_owner()?;
-        self.data.lifecycle()?.range_generation(file_id, range)
+        self.run_lifecycle_blocking(move |lifecycle| lifecycle.range_generation(file_id, range))
+            .await
     }
 
     async fn lifecycle_reserve(
@@ -3048,7 +3233,8 @@ impl BadfsService for BadfsServer {
         request: LifecycleReserveRequest,
     ) -> RPCResult<LifecycleOperationResult> {
         self.require_lifecycle_owner(request.owner)?;
-        self.data.lifecycle()?.reserve(request)
+        self.run_lifecycle_blocking(move |lifecycle| lifecycle.reserve(request))
+            .await
     }
 
     async fn lifecycle_prepare(
@@ -3058,7 +3244,8 @@ impl BadfsService for BadfsServer {
         failpoint: Option<LifecycleFailpointSpec>,
     ) -> RPCResult<LifecycleOperationResult> {
         self.require_lifecycle_owner(lease.owner)?;
-        self.data.lifecycle()?.prepare(lease, failpoint)
+        self.run_lifecycle_blocking(move |lifecycle| lifecycle.prepare(lease, failpoint))
+            .await
     }
 
     async fn lifecycle_store_blob(
@@ -3072,9 +3259,10 @@ impl BadfsService for BadfsServer {
         self.require_lifecycle_owner(lease.owner)?;
         let bytes = data.data.len();
         let result = self
-            .data
-            .lifecycle()?
-            .store_blob(lease, dirty_offset, &data.data, failpoint);
+            .run_lifecycle_blocking(move |lifecycle| {
+                lifecycle.store_blob(lease, dirty_offset, &data.data, failpoint)
+            })
+            .await;
         if matches!(&result, Ok(operation) if !operation.status.is_terminal()) {
             self.data.fabric_counters.record_data(
                 FabricDataPath::RpcBlob,
@@ -3092,7 +3280,9 @@ impl BadfsService for BadfsServer {
     ) -> RPCResult<LifecycleDirectGrant> {
         let registration = self.require_lifecycle_direct(lease.owner)?;
         let region_id = registration.selected_region.ok_or(Error::Invalid)?;
-        let grant = self.data.lifecycle()?.direct_grant(lease, region_id)?;
+        let grant = self
+            .run_lifecycle_blocking(move |lifecycle| lifecycle.direct_grant(lease, region_id))
+            .await?;
         if grant.lease != lease
             || grant.region_id != region_id
             || grant.mapping_length == 0
@@ -3118,13 +3308,11 @@ impl BadfsService for BadfsServer {
         failpoint: Option<LifecycleFailpointSpec>,
     ) -> RPCResult<LifecycleOperationResult> {
         self.require_lifecycle_direct(lease.owner)?;
-        let result = self.data.lifecycle()?.store_direct(
-            lease,
-            dirty_offset,
-            dirty_length,
-            checksum,
-            failpoint,
-        );
+        let result = self
+            .run_lifecycle_blocking(move |lifecycle| {
+                lifecycle.store_direct(lease, dirty_offset, dirty_length, checksum, failpoint)
+            })
+            .await;
         if matches!(&result, Ok(operation) if !operation.status.is_terminal()) {
             self.data.fabric_counters.record_data(
                 FabricDataPath::TrustedDirect,
@@ -3142,7 +3330,8 @@ impl BadfsService for BadfsServer {
         failpoint: Option<LifecycleFailpointSpec>,
     ) -> RPCResult<LifecycleOperationResult> {
         self.require_lifecycle_owner(lease.owner)?;
-        self.data.lifecycle()?.persist(lease, failpoint)
+        self.run_lifecycle_blocking(move |lifecycle| lifecycle.persist(lease, failpoint))
+            .await
     }
 
     async fn lifecycle_commit(
@@ -3153,7 +3342,8 @@ impl BadfsService for BadfsServer {
         failpoint: Option<LifecycleFailpointSpec>,
     ) -> RPCResult<LifecycleOperationResult> {
         self.require_lifecycle_owner(lease.owner)?;
-        self.data.lifecycle()?.commit(lease, checksum, failpoint)
+        self.run_lifecycle_blocking(move |lifecycle| lifecycle.commit(lease, checksum, failpoint))
+            .await
     }
 
     async fn lifecycle_publish(
@@ -3163,12 +3353,15 @@ impl BadfsService for BadfsServer {
         failpoint: Option<LifecycleFailpointSpec>,
     ) -> RPCResult<LifecycleOperationResult> {
         self.require_lifecycle_owner(lease.owner)?;
-        self.data.lifecycle()?.publish(lease, failpoint)
+        self.run_lifecycle_blocking(move |lifecycle| lifecycle.publish(lease, failpoint))
+            .await
     }
 
     async fn lifecycle_status(self, _: Context, op_id: u64) -> RPCResult<LifecycleOperationResult> {
         let owner = self.lifecycle_connection_owner()?;
-        let result = self.data.lifecycle()?.status(op_id)?;
+        let result = self
+            .run_lifecycle_blocking(move |lifecycle| lifecycle.status(op_id))
+            .await?;
         if result.owner != owner {
             return Err(Error::Invalid);
         }
@@ -3185,9 +3378,10 @@ impl BadfsService for BadfsServer {
         let registration = self.require_lifecycle_direct_read(owner)?;
         let region_id = registration.selected_region.ok_or(Error::Invalid)?;
         let grant = self
-            .data
-            .lifecycle()?
-            .acquire_read(owner, file_id, range, region_id)?;
+            .run_lifecycle_blocking(move |lifecycle| {
+                lifecycle.acquire_read(owner, file_id, range, region_id)
+            })
+            .await?;
         if grant.lease.owner != owner
             || grant.lease.file_id != file_id
             || grant.lease.range != range
@@ -3211,7 +3405,8 @@ impl BadfsService for BadfsServer {
         lease: LifecycleReadLease,
     ) -> RPCResult<LifecycleReadValidation> {
         self.require_lifecycle_direct_read(lease.owner)?;
-        self.data.lifecycle()?.validate_read(lease)
+        self.run_lifecycle_blocking(move |lifecycle| lifecycle.validate_read(lease))
+            .await
     }
 
     async fn lifecycle_release_read(
@@ -3221,7 +3416,9 @@ impl BadfsService for BadfsServer {
         completed: bool,
     ) -> RPCResult<LifecycleReadRelease> {
         self.require_lifecycle_direct_read(lease.owner)?;
-        let release = self.data.lifecycle()?.release_read(lease, completed)?;
+        let release = self
+            .run_lifecycle_blocking(move |lifecycle| lifecycle.release_read(lease, completed))
+            .await?;
         if release.first_release && release.completed {
             self.data.fabric_counters.record_data(
                 FabricDataPath::TrustedDirect,
@@ -3239,7 +3436,9 @@ impl BadfsService for BadfsServer {
         range: LogicalRange,
     ) -> RPCResult<LifecycleReadResult> {
         self.lifecycle_connection_owner()?;
-        let result = self.data.lifecycle()?.read(file_id, range);
+        let result = self
+            .run_lifecycle_blocking(move |lifecycle| lifecycle.read(file_id, range))
+            .await;
         if let Ok(read) = &result {
             self.data.fabric_counters.record_data(
                 FabricDataPath::RpcBlob,
@@ -3252,7 +3451,8 @@ impl BadfsService for BadfsServer {
 
     async fn lifecycle_rename(self, _: Context, file_id: u64, new_name: String) -> RPCResult<()> {
         self.lifecycle_connection_owner()?;
-        self.data.lifecycle()?.rename_file(file_id, new_name)
+        self.run_lifecycle_blocking(move |lifecycle| lifecycle.rename_file(file_id, new_name))
+            .await
     }
 
     async fn lifecycle_truncate(
@@ -3262,12 +3462,14 @@ impl BadfsService for BadfsServer {
         range: LogicalRange,
     ) -> RPCResult<()> {
         self.lifecycle_connection_owner()?;
-        self.data.lifecycle()?.truncate_range(file_id, range)
+        self.run_lifecycle_blocking(move |lifecycle| lifecycle.truncate_range(file_id, range))
+            .await
     }
 
     async fn lifecycle_unlink(self, _: Context, file_id: u64) -> RPCResult<()> {
         self.lifecycle_connection_owner()?;
-        self.data.lifecycle()?.unlink_file(file_id)
+        self.run_lifecycle_blocking(move |lifecycle| lifecycle.unlink_file(file_id))
+            .await
     }
 
     async fn lifecycle_fence(
@@ -3277,17 +3479,20 @@ impl BadfsService for BadfsServer {
         failpoint: Option<LifecycleFailpointSpec>,
     ) -> RPCResult<()> {
         self.lifecycle_connection_owner()?;
-        self.data.lifecycle()?.fence(extent_id, failpoint)
+        self.run_lifecycle_blocking(move |lifecycle| lifecycle.fence(extent_id, failpoint))
+            .await
     }
 
     async fn lifecycle_reclaim(self, _: Context, extent_id: u64) -> RPCResult<()> {
         self.lifecycle_connection_owner()?;
-        self.data.lifecycle()?.reclaim(extent_id)
+        self.run_lifecycle_blocking(move |lifecycle| lifecycle.reclaim(extent_id))
+            .await
     }
 
     async fn lifecycle_audit(self, _: Context) -> RPCResult<LifecycleAudit> {
         self.lifecycle_connection_owner()?;
-        self.data.lifecycle()?.audit()
+        self.run_lifecycle_blocking(move |lifecycle| lifecycle.audit())
+            .await
     }
 
     async fn read_dirents(self, _: Context, father_path: String) -> Blob {
@@ -3321,11 +3526,14 @@ impl BadfsService for BadfsServer {
         fd: i64,
         path: String,
     ) -> RPCResult<()> {
-        if let Some(release) = self.data.opens.close(&path, owner, fd) {
-            // Last opener of an unlinked file: actually free the data.
-            self.data.release_open_storage(release)?;
-        }
-        Ok(())
+        self.run_storage_blocking(move |data| {
+            if let Some(release) = data.opens.close(&path, owner, fd) {
+                // Last opener of an unlinked file: actually free the data.
+                data.release_open_storage(release)?;
+            }
+            Ok(())
+        })
+        .await
     }
 
     async fn release_owner(self, _: Context, owner: u64) -> RPCResult<()> {
@@ -3340,8 +3548,11 @@ impl BadfsService for BadfsServer {
         {
             return Err(Error::Invalid);
         }
-        self.data.release_owner_state(owner);
-        Ok(())
+        self.run_storage_blocking(move |data| {
+            data.release_owner_state(owner);
+            Ok(())
+        })
+        .await
     }
 
     /* ----- advisory locks ----- */
@@ -3385,11 +3596,20 @@ pub async fn snapshot_loop(server: BadfsServer) {
         return;
     }
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(interval));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     tick.tick().await;
     loop {
         tick.tick().await;
         let started = SystemTime::now();
-        server.data.do_snapshot();
+        if let Err(error) = server
+            .run_storage_blocking(move |data| {
+                data.do_snapshot();
+                Ok(())
+            })
+            .await
+        {
+            log::error!("snapshot failed: {}", error);
+        }
         let elapsed = started.elapsed().unwrap_or_default();
         log::debug!("snapshot took {:?}", elapsed);
     }
@@ -3406,6 +3626,7 @@ pub async fn stats_loop(server: BadfsServer) {
         return;
     }
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(interval));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     tick.tick().await;
     loop {
         tick.tick().await;
@@ -3421,11 +3642,119 @@ mod tests {
     use badfs_common::fabric::{fabric_checksum, CxlBufferRef};
     use badfs_common::fabric_mapping::{FabricMapAccess, FabricRegionMapping};
     use badfs_common::lifecycle::LifecycleOperationStatus;
+    #[cfg(target_os = "linux")]
+    use badfs_common::range_persist::{
+        MappedPersistRegion, RangePersistDeviceIdentity, RangePersistError, RangePersistPurpose,
+        RangePersistReceipt, RangePersistRequest,
+    };
     use std::convert::TryInto;
     use std::fs::OpenOptions;
     use std::path::Path;
+    #[cfg(target_os = "linux")]
+    use std::sync::Condvar;
     use tarpc::server::Channel;
     use tokio_serde::formats::Bincode;
+
+    #[cfg(target_os = "linux")]
+    #[derive(Default)]
+    struct BlockingPersistGate {
+        armed: bool,
+        entered: bool,
+        released: bool,
+    }
+
+    #[cfg(target_os = "linux")]
+    #[derive(Clone, Default)]
+    struct BlockingPayloadPersistProvider {
+        gate: Arc<(Mutex<BlockingPersistGate>, Condvar)>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl BlockingPayloadPersistProvider {
+        fn arm(&self) {
+            let (gate, _) = &*self.gate;
+            let mut state = gate.lock().unwrap();
+            state.armed = true;
+            state.entered = false;
+            state.released = false;
+        }
+
+        fn wait_until_entered(&self, timeout: Duration) -> bool {
+            let (gate, changed) = &*self.gate;
+            let state = gate.lock().unwrap();
+            let (state, _) = changed
+                .wait_timeout_while(state, timeout, |state| !state.entered)
+                .unwrap();
+            state.entered
+        }
+
+        fn release(&self) {
+            let (gate, changed) = &*self.gate;
+            let mut state = gate.lock().unwrap();
+            state.released = true;
+            changed.notify_all();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl RangePersistProvider for BlockingPayloadPersistProvider {
+        fn kind(&self) -> &'static str {
+            "blocking-test-provider"
+        }
+
+        fn persist(
+            &self,
+            request: &RangePersistRequest,
+            _mapping: MappedPersistRegion,
+        ) -> Result<RangePersistReceipt, RangePersistError> {
+            if request.purpose == RangePersistPurpose::Payload {
+                let (gate, changed) = &*self.gate;
+                let mut state = gate.lock().unwrap();
+                if state.armed {
+                    state.entered = true;
+                    changed.notify_all();
+                    while !state.released {
+                        state = changed.wait(state).unwrap();
+                    }
+                }
+            }
+            Ok(RangePersistReceipt {
+                request_id: request.request_id,
+                device_identity: RangePersistDeviceIdentity {
+                    major: request.device_identity.major,
+                    minor: request.device_identity.minor,
+                },
+                requested_offset: request.offset,
+                requested_length: request.length,
+                effective_offset: request.offset,
+                effective_length: request.length,
+                purpose: request.purpose,
+                mechanism: "blocking-test-provider".to_owned(),
+                raw_errno: 0,
+                provider_evidence: serde_json::json!({"test_gate": true}),
+            })
+        }
+    }
+
+    #[test]
+    fn retired_trusted_direct_parser_accepts_only_unset_or_explicit_false() {
+        for value in [None, Some("0"), Some("false"), Some("no"), Some("off")] {
+            assert_eq!(validate_retired_trusted_direct_final(value), Ok(()));
+        }
+        for value in [Some("FALSE"), Some("No"), Some("OFF"), Some(" false ")] {
+            assert_eq!(validate_retired_trusted_direct_final(value), Ok(()));
+        }
+    }
+
+    #[test]
+    fn retired_trusted_direct_parser_rejects_enabled_and_invalid_values() {
+        for value in ["1", "true", "yes", "on", "TRUE", "enabled", ""] {
+            let error = validate_retired_trusted_direct_final(Some(value)).unwrap_err();
+            assert!(error.contains("BADFS_TRUSTED_DIRECT_FINAL_RETIRED"));
+            assert!(error.contains("BADFS_LIFECYCLE_DIRECT_REQUIRED"));
+            assert!(error.contains("BADFS_LIFECYCLE_DIRECT_READ_REQUIRED"));
+        }
+    }
 
     fn test_file() -> PathBuf {
         let nonce = SystemTime::now()
@@ -3459,7 +3788,6 @@ mod tests {
             fabric_slot_size: 4096,
             staged_io: true,
             batched_io: true,
-            trusted_direct_final: false,
             lifecycle_blob: false,
             lifecycle_direct_final: false,
             lifecycle_direct_read: false,
@@ -3507,6 +3835,80 @@ mod tests {
         }
     }
 
+    async fn serve_test_connection(stream: tokio::net::TcpStream, connection: BadfsServer) {
+        let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
+        tarpc::server::BaseChannel::with_defaults(transport)
+            .execute(connection.clone().serve())
+            .await;
+        connection.finish_connection().await.unwrap();
+    }
+
+    async fn connect_test_rpc(address: std::net::SocketAddr) -> BadfsServiceClient {
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
+        BadfsServiceClient::new(tarpc::client::Config::default(), transport).spawn()
+    }
+
+    async fn prepare_test_candidate(
+        client: &BadfsServiceClient,
+        owner: u64,
+        file_id: u64,
+        name: &str,
+        payload: Option<&[u8]>,
+    ) -> LifecycleLease {
+        client
+            .lifecycle_ensure_file(Context::current(), file_id, name.to_owned())
+            .await
+            .unwrap()
+            .unwrap();
+        let range = LogicalRange::new(0, 4).unwrap();
+        let operation_ids = client
+            .lifecycle_grant_operation_ids(Context::current(), 1)
+            .await
+            .unwrap()
+            .unwrap();
+        let generation = client
+            .lifecycle_range_generation(Context::current(), file_id, range)
+            .await
+            .unwrap()
+            .unwrap();
+        let reserved = client
+            .lifecycle_reserve(
+                Context::current(),
+                LifecycleReserveRequest {
+                    op_id: operation_ids.first,
+                    owner,
+                    file_id,
+                    range,
+                    precondition: LifecycleWritePrecondition::RangeGeneration(generation),
+                    failpoint: None,
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let lease = reserved.lease().unwrap();
+        client
+            .lifecycle_prepare(Context::current(), lease, None)
+            .await
+            .unwrap()
+            .unwrap();
+        if let Some(payload) = payload {
+            client
+                .lifecycle_store_blob(
+                    Context::current(),
+                    lease,
+                    0,
+                    Blob::new(payload.to_vec()),
+                    None,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        lease
+    }
+
     #[cfg(target_os = "linux")]
     fn lifecycle_direct_endpoint(owner: u64, region: FabricRegionId) -> FabricEndpoint {
         FabricEndpoint {
@@ -3542,7 +3944,6 @@ mod tests {
             fabric_slot_size: 4096,
             staged_io: false,
             batched_io: false,
-            trusted_direct_final: false,
             lifecycle_blob: false,
             lifecycle_direct_final: false,
             lifecycle_direct_read: false,
@@ -3825,6 +4226,853 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn blocking_lifecycle_rpc_does_not_starve_tarpc_responses() {
+        let path = test_file();
+        std::fs::create_dir_all(&path).unwrap();
+        let pool = path.join("blocking-lifecycle.pool");
+        let mut config = lifecycle_config(&path);
+        config.lifecycle_device = Some(pool.display().to_string());
+        config.lifecycle_max_extents = 4;
+        config.cxl_map_alignment = 4096;
+        config.lifecycle_pool_size =
+            CxlPoolGeometry::new_aligned(1, config.lifecycle_max_extents, 4096)
+                .unwrap()
+                .required_bytes as u64;
+
+        let provider = BlockingPayloadPersistProvider::default();
+        let server = BadfsServer::new_with_range_persist_provider_for_test(
+            &config,
+            Arc::new(provider.clone()),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_thread = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .max_blocking_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let mut connections = Vec::new();
+                for _ in 0..2 {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let connection = server.for_connection();
+                    connections.push(tokio::spawn(serve_test_connection(stream, connection)));
+                }
+                for connection in connections {
+                    connection.await.unwrap();
+                }
+            });
+        });
+
+        let client_runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (entered, persist_pending, stats_before_release, persist_completed) = client_runtime
+            .block_on(async {
+                let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+                let transport =
+                    tarpc::serde_transport::Transport::from((stream, Bincode::default()));
+                let persist_client =
+                    BadfsServiceClient::new(tarpc::client::Config::default(), transport).spawn();
+                let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+                let transport =
+                    tarpc::serde_transport::Transport::from((stream, Bincode::default()));
+                let stats_client =
+                    BadfsServiceClient::new(tarpc::client::Config::default(), transport).spawn();
+
+                let owner = 501;
+                let session = persist_client
+                    .connect_fabric(Context::current(), lifecycle_endpoint(owner))
+                    .await
+                    .unwrap();
+                assert_eq!(session.client_owner, owner);
+                let range = LogicalRange::new(0, 4).unwrap();
+                persist_client
+                    .lifecycle_ensure_file(Context::current(), 1, "/blocking-persist".to_owned())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let operation_ids = persist_client
+                    .lifecycle_grant_operation_ids(Context::current(), 1)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let generation = persist_client
+                    .lifecycle_range_generation(Context::current(), 1, range)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let reserved = persist_client
+                    .lifecycle_reserve(
+                        Context::current(),
+                        LifecycleReserveRequest {
+                            op_id: operation_ids.first,
+                            owner,
+                            file_id: 1,
+                            range,
+                            precondition: LifecycleWritePrecondition::RangeGeneration(generation),
+                            failpoint: None,
+                        },
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let lease = reserved.lease().unwrap();
+                persist_client
+                    .lifecycle_prepare(Context::current(), lease, None)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                persist_client
+                    .lifecycle_store_blob(
+                        Context::current(),
+                        lease,
+                        0,
+                        Blob::new(b"gate".to_vec()),
+                        None,
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+
+                provider.arm();
+                let persist = tokio::spawn(async move {
+                    persist_client
+                        .lifecycle_persist(Context::current(), lease, None)
+                        .await
+                });
+                let wait_provider = provider.clone();
+                let entered = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    tokio::task::spawn_blocking(move || {
+                        wait_provider.wait_until_entered(Duration::from_secs(2))
+                    }),
+                )
+                .await
+                .ok()
+                .and_then(|result| result.ok())
+                .unwrap_or(false);
+                let persist_pending = !persist.is_finished();
+                let stats_before_release = matches!(
+                    tokio::time::timeout(
+                        Duration::from_secs(1),
+                        stats_client.fabric_stats(Context::current()),
+                    )
+                    .await,
+                    Ok(Ok(_))
+                );
+
+                // Release before evaluating assertions so a red regression cannot
+                // leave either runtime or its mapped pool stuck in teardown.
+                provider.release();
+                let persist_completed = matches!(
+                    tokio::time::timeout(Duration::from_secs(5), persist).await,
+                    Ok(Ok(Ok(Ok(_))))
+                );
+                drop(stats_client);
+                (
+                    entered,
+                    persist_pending,
+                    stats_before_release,
+                    persist_completed,
+                )
+            });
+        drop(client_runtime);
+        server_thread.join().unwrap();
+        drop(provider);
+        std::fs::remove_dir_all(path).unwrap();
+
+        assert!(
+            entered,
+            "payload persistence never reached the blocking provider"
+        );
+        assert!(
+            persist_pending,
+            "persistence completed before the gate was released"
+        );
+        assert!(
+            stats_before_release,
+            "a blocked lifecycle request starved an independent tarpc response"
+        );
+        assert!(
+            persist_completed,
+            "persistence did not complete after releasing the gate"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn queued_lifecycle_rpc_does_not_starve_tarpc_responses() {
+        let path = test_file();
+        std::fs::create_dir_all(&path).unwrap();
+        let pool = path.join("queued-lifecycle.pool");
+        let mut config = lifecycle_config(&path);
+        config.lifecycle_device = Some(pool.display().to_string());
+        config.lifecycle_max_extents = 4;
+        config.cxl_map_alignment = 4096;
+        config.lifecycle_pool_size =
+            CxlPoolGeometry::new_aligned(1, config.lifecycle_max_extents, 4096)
+                .unwrap()
+                .required_bytes as u64;
+
+        let provider = BlockingPayloadPersistProvider::default();
+        let server = BadfsServer::new_with_range_persist_provider_for_test(
+            &config,
+            Arc::new(provider.clone()),
+        );
+        let probe = server.data.storage_executor.as_ref().unwrap().probe.clone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_thread = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .max_blocking_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let mut connections = Vec::new();
+                for _ in 0..3 {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let connection = server.for_connection();
+                    connections.push(tokio::spawn(serve_test_connection(stream, connection)));
+                }
+                for connection in connections {
+                    connection.await.unwrap();
+                }
+            });
+        });
+
+        let client_runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (
+            provider_entered,
+            queue_witness,
+            queued_pending,
+            stats_before_release,
+            persist_completed,
+            queued_completed,
+        ) = client_runtime.block_on(async {
+            let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
+            let persist_client =
+                BadfsServiceClient::new(tarpc::client::Config::default(), transport).spawn();
+            let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
+            let queued_client =
+                BadfsServiceClient::new(tarpc::client::Config::default(), transport).spawn();
+            let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
+            let stats_client =
+                BadfsServiceClient::new(tarpc::client::Config::default(), transport).spawn();
+
+            let owner = 601;
+            persist_client
+                .connect_fabric(Context::current(), lifecycle_endpoint(owner))
+                .await
+                .unwrap();
+            queued_client
+                .connect_fabric(Context::current(), lifecycle_endpoint(602))
+                .await
+                .unwrap();
+            let range = LogicalRange::new(0, 4).unwrap();
+            persist_client
+                .lifecycle_ensure_file(Context::current(), 1, "/queued-behind-persist".to_owned())
+                .await
+                .unwrap()
+                .unwrap();
+            let operation_ids = persist_client
+                .lifecycle_grant_operation_ids(Context::current(), 1)
+                .await
+                .unwrap()
+                .unwrap();
+            let generation = persist_client
+                .lifecycle_range_generation(Context::current(), 1, range)
+                .await
+                .unwrap()
+                .unwrap();
+            let reserved = persist_client
+                .lifecycle_reserve(
+                    Context::current(),
+                    LifecycleReserveRequest {
+                        op_id: operation_ids.first,
+                        owner,
+                        file_id: 1,
+                        range,
+                        precondition: LifecycleWritePrecondition::RangeGeneration(generation),
+                        failpoint: None,
+                    },
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let lease = reserved.lease().unwrap();
+            persist_client
+                .lifecycle_prepare(Context::current(), lease, None)
+                .await
+                .unwrap()
+                .unwrap();
+            persist_client
+                .lifecycle_store_blob(
+                    Context::current(),
+                    lease,
+                    0,
+                    Blob::new(b"gate".to_vec()),
+                    None,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let (baseline_submitted, baseline_started) = probe.counts();
+            assert_eq!(baseline_submitted, baseline_started);
+
+            provider.arm();
+            let persist = tokio::spawn(async move {
+                persist_client
+                    .lifecycle_persist(Context::current(), lease, None)
+                    .await
+            });
+            let wait_provider = provider.clone();
+            let provider_entered = tokio::time::timeout(
+                Duration::from_secs(2),
+                tokio::task::spawn_blocking(move || {
+                    wait_provider.wait_until_entered(Duration::from_secs(2))
+                }),
+            )
+            .await
+            .ok()
+            .and_then(|result| result.ok())
+            .unwrap_or(false);
+
+            let queued = tokio::spawn(async move {
+                queued_client
+                    .lifecycle_file_info(Context::current(), 1)
+                    .await
+            });
+            let queue_witness = matches!(
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    probe.wait_for_counts(baseline_submitted + 2, baseline_started + 1),
+                )
+                .await,
+                Ok(true)
+            );
+            let queued_pending = !queued.is_finished();
+            let stats_before_release = matches!(
+                tokio::time::timeout(
+                    Duration::from_secs(1),
+                    stats_client.fabric_stats(Context::current()),
+                )
+                .await,
+                Ok(Ok(_))
+            );
+
+            provider.release();
+            let persist_completed = matches!(
+                tokio::time::timeout(Duration::from_secs(5), persist).await,
+                Ok(Ok(Ok(Ok(_))))
+            );
+            let queued_completed = matches!(
+                tokio::time::timeout(Duration::from_secs(5), queued).await,
+                Ok(Ok(Ok(Ok(_))))
+            );
+            drop(stats_client);
+            (
+                provider_entered,
+                queue_witness,
+                queued_pending,
+                stats_before_release,
+                persist_completed,
+                queued_completed,
+            )
+        });
+        drop(client_runtime);
+        server_thread.join().unwrap();
+        drop(provider);
+        std::fs::remove_dir_all(path).unwrap();
+
+        assert!(
+            provider_entered,
+            "payload persistence never reached the gate"
+        );
+        assert!(
+            queue_witness,
+            "the second lifecycle request was not proven queued behind persistence"
+        );
+        assert!(
+            queued_pending,
+            "the second lifecycle request completed while persistence was blocked"
+        );
+        assert!(
+            stats_before_release,
+            "queued lifecycle work starved an independent tarpc response"
+        );
+        assert!(
+            persist_completed,
+            "persistence did not complete after gate release"
+        );
+        assert!(
+            queued_completed,
+            "the queued lifecycle request did not complete after gate release"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn blocked_persist_queues_posix_rename_without_starving_rpc() {
+        let path = test_file();
+        std::fs::create_dir_all(&path).unwrap();
+        let pool = path.join("queued-rename.pool");
+        let mut config = lifecycle_config(&path);
+        config.lifecycle_device = Some(pool.display().to_string());
+        config.lifecycle_max_extents = 4;
+        config.cxl_map_alignment = 4096;
+        config.lifecycle_pool_size =
+            CxlPoolGeometry::new_aligned(1, config.lifecycle_max_extents, 4096)
+                .unwrap()
+                .required_bytes as u64;
+
+        let provider = BlockingPayloadPersistProvider::default();
+        let server = BadfsServer::new_with_range_persist_provider_for_test(
+            &config,
+            Arc::new(provider.clone()),
+        );
+        let observer = server.clone();
+        let probe = server.data.storage_executor.as_ref().unwrap().probe.clone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_thread = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .max_blocking_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let mut connections = Vec::new();
+                for _ in 0..3 {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    connections.push(tokio::spawn(serve_test_connection(
+                        stream,
+                        server.for_connection(),
+                    )));
+                }
+                for connection in connections {
+                    connection.await.unwrap();
+                }
+            });
+        });
+
+        let client_runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (
+            file_id,
+            provider_entered,
+            queue_witness,
+            rename_pending,
+            stats_before_release,
+            source_before_release,
+            destination_before_release,
+            persist_completed,
+            rename_completed,
+            source_after_release,
+            destination_after_release,
+        ) = client_runtime.block_on(async {
+            let persist_client = connect_test_rpc(address).await;
+            let rename_client = connect_test_rpc(address).await;
+            let observer_client = connect_test_rpc(address).await;
+            let owner = 701;
+            persist_client
+                .connect_fabric(Context::current(), lifecycle_endpoint(owner))
+                .await
+                .unwrap();
+            rename_client
+                .create_metadata(
+                    Context::current(),
+                    Cred::root(),
+                    "/queue-src".to_owned(),
+                    Metadata::new_file(0o644, 0, 0, 0),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let file_id = rename_client
+                .read_metadata(Context::current(), "/queue-src".to_owned())
+                .await
+                .unwrap()
+                .unwrap()
+                .ino;
+            let lease = prepare_test_candidate(
+                &persist_client,
+                owner,
+                1001,
+                "/persist-blocker",
+                Some(b"gate"),
+            )
+            .await;
+            let (baseline_submitted, baseline_started) = probe.counts();
+            assert_eq!(baseline_submitted, baseline_started);
+
+            provider.arm();
+            let persist = tokio::spawn(async move {
+                persist_client
+                    .lifecycle_persist(Context::current(), lease, None)
+                    .await
+            });
+            let wait_provider = provider.clone();
+            let provider_entered = tokio::time::timeout(
+                Duration::from_secs(2),
+                tokio::task::spawn_blocking(move || {
+                    wait_provider.wait_until_entered(Duration::from_secs(2))
+                }),
+            )
+            .await
+            .ok()
+            .and_then(|result| result.ok())
+            .unwrap_or(false);
+
+            let rename = tokio::spawn(async move {
+                rename_client
+                    .rename(
+                        Context::current(),
+                        Cred::root(),
+                        "/queue-src".to_owned(),
+                        "/queue-dst".to_owned(),
+                        0,
+                    )
+                    .await
+            });
+            let queue_witness = matches!(
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    probe.wait_for_counts(baseline_submitted + 2, baseline_started + 1),
+                )
+                .await,
+                Ok(true)
+            );
+            let rename_pending = !rename.is_finished();
+            let source_before_release = observer_client
+                .read_metadata(Context::current(), "/queue-src".to_owned())
+                .await
+                .unwrap();
+            let destination_before_release = observer_client
+                .read_metadata(Context::current(), "/queue-dst".to_owned())
+                .await
+                .unwrap();
+            let stats_before_release = matches!(
+                tokio::time::timeout(
+                    Duration::from_secs(1),
+                    observer_client.fabric_stats(Context::current()),
+                )
+                .await,
+                Ok(Ok(_))
+            );
+
+            provider.release();
+            let persist_completed = matches!(
+                tokio::time::timeout(Duration::from_secs(5), persist).await,
+                Ok(Ok(Ok(Ok(_))))
+            );
+            let rename_completed = matches!(
+                tokio::time::timeout(Duration::from_secs(5), rename).await,
+                Ok(Ok(Ok(Ok(()))))
+            );
+            let source_after_release = observer_client
+                .read_metadata(Context::current(), "/queue-src".to_owned())
+                .await
+                .unwrap();
+            let destination_after_release = observer_client
+                .read_metadata(Context::current(), "/queue-dst".to_owned())
+                .await
+                .unwrap();
+            drop(observer_client);
+            (
+                file_id,
+                provider_entered,
+                queue_witness,
+                rename_pending,
+                stats_before_release,
+                source_before_release,
+                destination_before_release,
+                persist_completed,
+                rename_completed,
+                source_after_release,
+                destination_after_release,
+            )
+        });
+        drop(client_runtime);
+        server_thread.join().unwrap();
+        drop(provider);
+
+        assert!(
+            provider_entered,
+            "payload persistence never reached the gate"
+        );
+        assert!(queue_witness, "POSIX rename was not proven queued");
+        assert!(
+            rename_pending,
+            "POSIX rename ran before persistence completed"
+        );
+        assert!(stats_before_release, "queued POSIX work starved tarpc");
+        assert_eq!(
+            source_before_release.map(|metadata| metadata.ino),
+            Some(file_id)
+        );
+        assert!(destination_before_release.is_none());
+        assert!(
+            persist_completed,
+            "persistence did not finish after release"
+        );
+        assert!(rename_completed, "queued POSIX rename did not finish");
+        assert!(source_after_release.is_none());
+        assert_eq!(
+            destination_after_release.map(|metadata| metadata.ino),
+            Some(file_id)
+        );
+        let file = observer
+            .data
+            .lifecycle()
+            .unwrap()
+            .file_info(file_id)
+            .unwrap();
+        assert!(file.exists);
+        assert_eq!(file.name, "/queue-dst");
+        drop(observer);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn blocked_persist_queues_disconnect_cleanup_without_starving_rpc() {
+        let path = test_file();
+        std::fs::create_dir_all(&path).unwrap();
+        let pool = path.join("queued-disconnect.pool");
+        let mut config = lifecycle_config(&path);
+        config.lifecycle_device = Some(pool.display().to_string());
+        config.lifecycle_max_extents = 4;
+        config.cxl_map_alignment = 4096;
+        config.lifecycle_pool_size =
+            CxlPoolGeometry::new_aligned(1, config.lifecycle_max_extents, 4096)
+                .unwrap()
+                .required_bytes as u64;
+
+        let provider = BlockingPayloadPersistProvider::default();
+        let server = BadfsServer::new_with_range_persist_provider_for_test(
+            &config,
+            Arc::new(provider.clone()),
+        );
+        let probe = server.data.storage_executor.as_ref().unwrap().probe.clone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_thread = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .max_blocking_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let mut connections = Vec::new();
+                for _ in 0..3 {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    connections.push(tokio::spawn(serve_test_connection(
+                        stream,
+                        server.for_connection(),
+                    )));
+                }
+                for connection in connections {
+                    connection.await.unwrap();
+                }
+            });
+        });
+
+        let client_runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (
+            disconnected_lease,
+            provider_entered,
+            cleanup_queue_witness,
+            stats_before_release,
+            status_queue_witness,
+            status_pending,
+            persist_completed,
+            disconnected_status,
+        ) = client_runtime.block_on(async {
+            let persist_client = connect_test_rpc(address).await;
+            let disconnected_client = connect_test_rpc(address).await;
+            let observer_client = connect_test_rpc(address).await;
+            let persist_owner = 801;
+            let disconnected_owner = 802;
+            persist_client
+                .connect_fabric(Context::current(), lifecycle_endpoint(persist_owner))
+                .await
+                .unwrap();
+            disconnected_client
+                .connect_fabric(Context::current(), lifecycle_endpoint(disconnected_owner))
+                .await
+                .unwrap();
+            let persist_lease = prepare_test_candidate(
+                &persist_client,
+                persist_owner,
+                2001,
+                "/disconnect-blocker",
+                Some(b"gate"),
+            )
+            .await;
+            let disconnected_lease = prepare_test_candidate(
+                &disconnected_client,
+                disconnected_owner,
+                2002,
+                "/disconnect-candidate",
+                None,
+            )
+            .await;
+            let initial = disconnected_client
+                .lifecycle_status(Context::current(), disconnected_lease.op_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(initial.status, LifecycleOperationStatus::Pending);
+            let (baseline_submitted, baseline_started) = probe.counts();
+            assert_eq!(baseline_submitted, baseline_started);
+
+            provider.arm();
+            let persist = tokio::spawn(async move {
+                persist_client
+                    .lifecycle_persist(Context::current(), persist_lease, None)
+                    .await
+            });
+            let wait_provider = provider.clone();
+            let provider_entered = tokio::time::timeout(
+                Duration::from_secs(2),
+                tokio::task::spawn_blocking(move || {
+                    wait_provider.wait_until_entered(Duration::from_secs(2))
+                }),
+            )
+            .await
+            .ok()
+            .and_then(|result| result.ok())
+            .unwrap_or(false);
+
+            drop(disconnected_client);
+            let cleanup_queue_witness = matches!(
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    probe.wait_for_counts(baseline_submitted + 2, baseline_started + 1),
+                )
+                .await,
+                Ok(true)
+            );
+            let stats_before_release = matches!(
+                tokio::time::timeout(
+                    Duration::from_secs(1),
+                    observer_client.fabric_stats(Context::current()),
+                )
+                .await,
+                Ok(Ok(_))
+            );
+            observer_client
+                .connect_fabric(Context::current(), lifecycle_endpoint(disconnected_owner))
+                .await
+                .unwrap();
+            let status = tokio::spawn(async move {
+                observer_client
+                    .lifecycle_status(Context::current(), disconnected_lease.op_id)
+                    .await
+            });
+            let status_queue_witness = matches!(
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    probe.wait_for_counts(baseline_submitted + 3, baseline_started + 1),
+                )
+                .await,
+                Ok(true)
+            );
+            let status_pending = !status.is_finished();
+
+            provider.release();
+            let persist_completed = matches!(
+                tokio::time::timeout(Duration::from_secs(5), persist).await,
+                Ok(Ok(Ok(Ok(_))))
+            );
+            let disconnected_status = tokio::time::timeout(Duration::from_secs(5), status)
+                .await
+                .ok()
+                .and_then(|result| result.ok())
+                .and_then(|result| result.ok())
+                .and_then(|result| result.ok());
+            (
+                disconnected_lease,
+                provider_entered,
+                cleanup_queue_witness,
+                stats_before_release,
+                status_queue_witness,
+                status_pending,
+                persist_completed,
+                disconnected_status,
+            )
+        });
+        drop(client_runtime);
+        server_thread.join().unwrap();
+        drop(provider);
+        std::fs::remove_dir_all(path).unwrap();
+
+        assert!(
+            provider_entered,
+            "payload persistence never reached the gate"
+        );
+        assert!(
+            cleanup_queue_witness,
+            "disconnect cleanup was not proven queued behind persistence"
+        );
+        assert!(stats_before_release, "disconnect cleanup starved tarpc");
+        assert!(
+            status_queue_witness,
+            "post-disconnect status was not queued behind cleanup"
+        );
+        assert!(status_pending, "status bypassed the queued owner cleanup");
+        assert!(
+            persist_completed,
+            "persistence did not finish after release"
+        );
+        let status = disconnected_status.expect("post-cleanup status did not complete");
+        assert_eq!(status.op_id, disconnected_lease.op_id);
+        assert_eq!(status.extent_id, disconnected_lease.extent_id);
+        assert_eq!(
+            status.extent_generation,
+            disconnected_lease.extent_generation
+        );
+        assert_eq!(status.status, LifecycleOperationStatus::Eio);
+        assert_eq!(status.error, "owner_died");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn explicit_lifecycle_device_selects_aligned_backend_without_direct_capability() {
         let path = test_file();
         std::fs::create_dir_all(&path).unwrap();
@@ -3973,10 +5221,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let server_task = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
-            tarpc::server::BaseChannel::with_defaults(transport)
-                .execute(server.for_connection().serve())
-                .await;
+            serve_test_connection(stream, server.for_connection()).await;
         });
         let stream = tokio::net::TcpStream::connect(address).await.unwrap();
         let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
@@ -4097,10 +5342,7 @@ mod tests {
         let recovery_server = observer.clone();
         let recovery_task = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
-            tarpc::server::BaseChannel::with_defaults(transport)
-                .execute(recovery_server.for_connection().serve())
-                .await;
+            serve_test_connection(stream, recovery_server.for_connection()).await;
         });
         let stream = tokio::net::TcpStream::connect(address).await.unwrap();
         let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
@@ -4146,10 +5388,7 @@ mod tests {
         let mismatch_server = observer.clone();
         let mismatch_task = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
-            tarpc::server::BaseChannel::with_defaults(transport)
-                .execute(mismatch_server.for_connection().serve())
-                .await;
+            serve_test_connection(stream, mismatch_server.for_connection()).await;
         });
         let stream = tokio::net::TcpStream::connect(address).await.unwrap();
         let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
@@ -4213,10 +5452,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let server_task = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
-            tarpc::server::BaseChannel::with_defaults(transport)
-                .execute(server.for_connection().serve())
-                .await;
+            serve_test_connection(stream, server.for_connection()).await;
         });
         let stream = tokio::net::TcpStream::connect(address).await.unwrap();
         let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
@@ -4344,10 +5580,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let server_task = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
-            tarpc::server::BaseChannel::with_defaults(transport)
-                .execute(server.for_connection().serve())
-                .await;
+            serve_test_connection(stream, server.for_connection()).await;
         });
         let stream = tokio::net::TcpStream::connect(address).await.unwrap();
         let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
@@ -4456,10 +5689,7 @@ mod tests {
         let recovery_server = observer.clone();
         let recovery_task = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
-            tarpc::server::BaseChannel::with_defaults(transport)
-                .execute(recovery_server.for_connection().serve())
-                .await;
+            serve_test_connection(stream, recovery_server.for_connection()).await;
         });
         let stream = tokio::net::TcpStream::connect(address).await.unwrap();
         let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
@@ -5250,8 +6480,22 @@ mod tests {
         let region_id = staged_region_id(&path);
         let server = BadfsServer::new(&staged_config(&path));
 
-        let session = server.data.connect_fabric(staged_endpoint(101, region_id));
+        let mut endpoint = staged_endpoint(101, region_id);
+        endpoint.capabilities = endpoint.capabilities | FabricCapabilities::TRUSTED_DIRECT_FINAL;
+        let session = server.data.connect_fabric(endpoint);
+        assert!(!session
+            .capabilities
+            .contains(FabricCapabilities::TRUSTED_DIRECT_FINAL));
+        assert!(session.trusted_local_path.is_none());
         assert!(session.capabilities.contains(FabricCapabilities::STAGED_IO));
+        let evidence = fabric_session_evidence(&session);
+        assert_eq!(evidence["schema_version"], "badfs.fabric-session.v1");
+        assert_eq!(
+            evidence["capabilities"]["retired_trusted_direct_final"],
+            false
+        );
+        assert_eq!(evidence["trusted_local_path_present"], false);
+        assert_eq!(evidence["capabilities"]["staged_io"], true);
         let client_partition = session.client_partition.unwrap();
         let server_partition = session.server_partition.unwrap();
         let client_write = FabricRegionMapping::open(
@@ -5439,6 +6683,10 @@ mod tests {
         );
         assert_eq!(stats.staged_write_ops, 0);
         assert_eq!(stats.staged_read_ops, 0);
+        assert_eq!(stats.trusted_direct_write_ops, 0);
+        assert_eq!(stats.trusted_direct_write_bytes, 0);
+        assert_eq!(stats.trusted_direct_read_ops, 0);
+        assert_eq!(stats.trusted_direct_read_bytes, 0);
 
         std::fs::remove_file(path).unwrap();
     }
@@ -5460,10 +6708,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let server_task = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
-            tarpc::server::BaseChannel::with_defaults(transport)
-                .execute(server.for_connection().serve())
-                .await;
+            serve_test_connection(stream, server.for_connection()).await;
         });
 
         let stream = tokio::net::TcpStream::connect(address).await.unwrap();

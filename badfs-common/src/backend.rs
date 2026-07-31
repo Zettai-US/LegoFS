@@ -2,8 +2,8 @@
 //!
 //! Three implementations live behind one trait so the server picks at startup
 //! between an in-memory model (the original behaviour), a memory-mapped file
-//! pool (durable), or a real CXL/DAX memory device (one-sided when the client
-//! maps the same device).
+//! pool (durable), or a real CXL/DAX memory device whose exact ranges can be
+//! exposed through the server-authoritative lifecycle protocol.
 
 use std::cell::UnsafeCell;
 use std::collections::HashMap;
@@ -221,11 +221,11 @@ fn align_up_checked(value: usize, alignment: usize) -> std::io::Result<usize> {
         })
 }
 
-/// Snapshot of a window's location in a fabric pool. Recorded so a client that
-/// has mapped the same fabric device can talk to it directly.
+/// Byte-storage interface for a server-owned pool. Lifecycle coordination is
+/// responsible for deciding whether an exact backend range may be mapped.
 pub trait BlockBackend: Send + Sync {
-    /// Optional direct-final device path. It is advertised only after explicit
-    /// trusted-local negotiation and is never a cross-host region identity.
+    /// Backend-local path used to open storage and inspect its geometry. It is
+    /// neither a fabric identity nor a pathname that may be sent to a client.
     fn device_path(&self) -> Option<&str> {
         None
     }
@@ -268,8 +268,8 @@ pub trait BlockBackend: Send + Sync {
     /// Used byte length of a single block.
     fn block_len(&self, window_id: u64, block_index: usize) -> usize;
     /// Reserve the range described by `write_offset` and `write_length`.
-    /// Clients that bypass `write()` (for example, one-sided CXL writes) call
-    /// this before receiving a mapped handle.
+    /// Lifecycle direct writes use this to prepare a server-owned candidate
+    /// before granting the client a bounded mapping.
     fn set_block_used(&self, window_id: u64, block_index: usize, used: usize);
     fn reserve_block(
         &self,
@@ -948,8 +948,9 @@ impl BlockBackend for MmapFileBackend {
 /// One contiguous CXL pool with a persistent 4 KiB extent directory.
 ///
 /// The client/server logical block remains 1 MiB. Each live logical block is
-/// backed by one contiguous physical extent rounded to 4 KiB, so the fabric
-/// handle remains a single `(device_offset, length)` pair.
+/// backed by one contiguous physical extent rounded to 4 KiB. Protocol-v1
+/// handles retain a single `(device_offset, length)` backend location, but that
+/// location is not a lifecycle direct-access grant.
 pub struct CxlDaxBackend {
     device_path: String,
     device_identity: RangePersistDeviceIdentity,

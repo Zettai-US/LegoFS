@@ -358,7 +358,7 @@ class FabricMicrobenchContractTest(unittest.TestCase):
             self.assertEqual(environment["BADFS_BACKEND"], "memory")
             self.assertEqual(environment["BADFS_FABRIC_REGION_SIZE"], str(8 * MIB))
             self.assertEqual(environment["BADFS_FABRIC_SLOT_SIZE"], str(MIB))
-            self.assertEqual(environment["BADFS_TRUSTED_DIRECT_FINAL"], "0")
+            self.assertNotIn("BADFS_TRUSTED_DIRECT_FINAL", environment)
 
     def test_validation_rejects_wrong_path_bytes_and_checksum_drift(self) -> None:
         runner = load_runner()

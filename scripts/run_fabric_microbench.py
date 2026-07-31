@@ -166,7 +166,6 @@ def mode_environment(mode: str, device: Path, address: str) -> dict[str, str]:
         "BADFS_FABRIC_SLOT_SIZE": str(STAGING_SLOT_BYTES),
         "BADFS_FABRIC_STAGED_IO": "1" if staged else "0",
         "BADFS_FABRIC_BATCHED_IO": "1" if batched else "0",
-        "BADFS_TRUSTED_DIRECT_FINAL": "0",
         "BADFS_DISABLE_FABRIC_MMAP": "0",
         "BADFS_BENCH_FILE_SIZE": str(FILE_SIZE_BYTES),
         "BADFS_BENCH_BLOCK_SIZE": str(APPLICATION_CALL_BYTES),

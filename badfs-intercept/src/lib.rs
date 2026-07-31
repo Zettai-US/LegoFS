@@ -12,11 +12,16 @@ use once_cell::sync::{Lazy, OnceCell};
 
 use libc::c_long;
 
-use badfs_client::{BadfsClient, PosixPathStats};
+use badfs_client::{
+    reject_retired_trusted_direct_final_from_env, strict_lifecycle_direct_requested_from_env,
+    BadfsClient, PosixPathStats,
+};
 use badfs_common::error::Error;
 
 static LOGGER_INITED: OnceCell<()> = OnceCell::new();
+static STRICT_LIFECYCLE_DIRECT: OnceCell<bool> = OnceCell::new();
 static TASK_COUNT: AtomicUsize = AtomicUsize::new(0);
+const STRICT_LIFECYCLE_INIT_TOKEN: &str = "BADFS_STRICT_LIFECYCLE_DIRECT_INIT_FAILED";
 
 struct ThreadClient(Option<BadfsClient>);
 
@@ -49,8 +54,51 @@ thread_local! {
     static INTERCEPTED: Cell<bool> = Cell::new(false);
 }
 
+fn fail_closed_strict_lifecycle_init(error: &Error) -> ! {
+    let message = format!(
+        "{STRICT_LIFECYCLE_INIT_TOKEN}: strict lifecycle direct client initialization failed ({error:?}); refusing host-kernel fallback\n"
+    );
+    let mut remaining = message.as_bytes();
+    while !remaining.is_empty() {
+        let written = unsafe {
+            libc::write(
+                libc::STDERR_FILENO,
+                remaining.as_ptr().cast(),
+                remaining.len(),
+            )
+        };
+        if written <= 0 {
+            break;
+        }
+        remaining = &remaining[written as usize..];
+    }
+    unsafe { libc::_exit(78) }
+}
+
+fn configured_strict_lifecycle_direct() -> bool {
+    match strict_lifecycle_direct_requested_from_env() {
+        Ok(strict) => strict,
+        Err(error) => fail_closed_strict_lifecycle_init(&error),
+    }
+}
+
+fn strict_lifecycle_direct_contract() -> bool {
+    STRICT_LIFECYCLE_DIRECT.get().copied().unwrap_or(false) || configured_strict_lifecycle_direct()
+}
+
 #[ctor]
 fn init() {
+    // General client-init failures keep the historical safe behavior below:
+    // disable interception and forward to the kernel. An explicitly retired
+    // data-path request is different: forwarding could make an old benchmark
+    // run against the host filesystem and be mistaken for direct I/O. Reject
+    // it before telemetry, TLS, connections, or hook installation.
+    if reject_retired_trusted_direct_final_from_env().is_err() {
+        unsafe { libc::_exit(78) };
+    }
+    let strict_lifecycle_direct = configured_strict_lifecycle_direct();
+    let _ = STRICT_LIFECYCLE_DIRECT.set(strict_lifecycle_direct);
+
     LOGGER_INITED.get_or_init(|| {
         badfs_common::telemetry::init("badfs-intercept");
         info!(
@@ -74,6 +122,9 @@ fn init() {
                             std::thread::current().id()
                         );
                         Some(client)
+                    }
+                    Err(e) if strict_lifecycle_direct => {
+                        fail_closed_strict_lifecycle_init(&e);
                     }
                     Err(e) => {
                         log::warn!(
@@ -169,8 +220,203 @@ fn write_posix_path_summary_record(
 
 #[cfg(test)]
 mod tests {
-    use super::{write_posix_path_summary_record, PosixPathStats};
+    use super::{
+        badfs_enable_intercept_for_current_thread, write_posix_path_summary_record, PosixPathStats,
+    };
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    use std::process::Command;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    const RETIRED_TOKEN: &str = "BADFS_TRUSTED_DIRECT_FINAL_RETIRED";
+    const STRICT_INIT_TOKEN: &str = "BADFS_STRICT_LIFECYCLE_DIRECT_INIT_FAILED";
+
+    #[test]
+    fn retired_config_child_body_must_not_run() {
+        let Some(marker) = std::env::var_os("BADFS_RETIRED_CONFIG_CHILD_MARKER") else {
+            return;
+        };
+        std::fs::write(marker, b"child test body ran\n").unwrap();
+        panic!("retired configuration reached the preloaded program body");
+    }
+
+    #[test]
+    fn retired_config_exits_before_the_preloaded_program_body() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        for (index, value) in IntoIterator::into_iter([
+            OsString::from("1"),
+            OsString::from("enabled"),
+            OsString::from_vec(vec![0xff]),
+        ])
+        .enumerate()
+        {
+            let marker = std::env::temp_dir().join(format!(
+                "badfs-retired-config-child-{}-{nonce}-{index}",
+                std::process::id()
+            ));
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::retired_config_child_body_must_not_run"])
+                .env("BADFS_RETIRED_CONFIG_CHILD_MARKER", &marker)
+                .env("BADFS_TRUSTED_DIRECT_FINAL", value)
+                .output()
+                .unwrap();
+
+            assert_eq!(output.status.code(), Some(78));
+            assert!(!marker.exists());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains(RETIRED_TOKEN), "stderr={}", stderr);
+        }
+    }
+
+    #[test]
+    fn strict_lifecycle_init_failure_child_body_must_not_run() {
+        let Some(marker) = std::env::var_os("BADFS_STRICT_INIT_CHILD_MARKER") else {
+            return;
+        };
+        std::fs::write(marker, b"child test body ran\n").unwrap();
+        panic!("strict lifecycle initialization failure reached the preloaded program body");
+    }
+
+    #[test]
+    fn strict_lifecycle_init_failure_exits_instead_of_using_the_host_kernel() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        for (index, (name, value)) in IntoIterator::into_iter([
+            ("BADFS_LIFECYCLE_DIRECT_REQUIRED", OsString::from("1")),
+            ("BADFS_LIFECYCLE_DIRECT_READ_REQUIRED", OsString::from("1")),
+            ("BADFS_LIFECYCLE_DIRECT_REQUIRED", OsString::from("invalid")),
+            (
+                "BADFS_LIFECYCLE_DIRECT_READ_REQUIRED",
+                OsString::from_vec(vec![0xff]),
+            ),
+        ])
+        .enumerate()
+        {
+            let marker = std::env::temp_dir().join(format!(
+                "badfs-strict-init-child-{}-{nonce}-{index}",
+                std::process::id()
+            ));
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "tests::strict_lifecycle_init_failure_child_body_must_not_run",
+                ])
+                .env("BADFS_STRICT_INIT_CHILD_MARKER", &marker)
+                .env("BADFS_POSIX_DATA_PATH", "lifecycle")
+                .env_remove("BADFS_TRUSTED_DIRECT_FINAL")
+                .env_remove("BADFS_LIFECYCLE_DEVICE")
+                .env_remove("BADFS_LIFECYCLE_DIRECT_REQUIRED")
+                .env_remove("BADFS_LIFECYCLE_DIRECT_READ_REQUIRED")
+                .env(name, value);
+            let output = command.output().unwrap();
+
+            assert_eq!(output.status.code(), Some(78));
+            assert!(!marker.exists());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains(STRICT_INIT_TOKEN), "stderr={}", stderr);
+            assert!(stderr.contains("refusing host-kernel fallback"));
+        }
+    }
+
+    #[test]
+    fn ordinary_init_failure_child_body_runs_with_kernel_fallback() {
+        let Some(marker) = std::env::var_os("BADFS_OPTIONAL_INIT_CHILD_MARKER") else {
+            return;
+        };
+        std::fs::write(marker, b"optional fallback reached child body\n").unwrap();
+    }
+
+    #[test]
+    fn ordinary_init_failure_preserves_kernel_fallback() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let marker = std::env::temp_dir().join(format!(
+            "badfs-optional-init-child-{}-{nonce}",
+            std::process::id()
+        ));
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::ordinary_init_failure_child_body_runs_with_kernel_fallback",
+            ])
+            .env("BADFS_OPTIONAL_INIT_CHILD_MARKER", &marker)
+            .env("BADFS_POSIX_DATA_PATH", "invalid")
+            .env_remove("BADFS_TRUSTED_DIRECT_FINAL")
+            .env_remove("BADFS_LIFECYCLE_DIRECT_REQUIRED")
+            .env_remove("BADFS_LIFECYCLE_DIRECT_READ_REQUIRED")
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "stdout={}\nstderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read(&marker).unwrap(),
+            b"optional fallback reached child body\n"
+        );
+        std::fs::remove_file(marker).unwrap();
+    }
+
+    #[test]
+    fn strict_per_thread_init_failure_child_must_not_return() {
+        let Some(marker) = std::env::var_os("BADFS_STRICT_THREAD_CHILD_MARKER") else {
+            return;
+        };
+        std::env::set_var("BADFS_POSIX_DATA_PATH", "lifecycle");
+        std::env::set_var("BADFS_LIFECYCLE_DIRECT_REQUIRED", "1");
+        std::env::remove_var("BADFS_LIFECYCLE_DIRECT_READ_REQUIRED");
+        std::env::remove_var("BADFS_LIFECYCLE_DEVICE");
+        let result = badfs_enable_intercept_for_current_thread();
+        std::fs::write(
+            marker,
+            format!("strict per-thread init returned {result}\n"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn strict_per_thread_init_failure_exits_instead_of_leaving_kernel_forwarding() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let marker = std::env::temp_dir().join(format!(
+            "badfs-strict-thread-child-{}-{nonce}",
+            std::process::id()
+        ));
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::strict_per_thread_init_failure_child_must_not_return",
+            ])
+            .env("BADFS_STRICT_THREAD_CHILD_MARKER", &marker)
+            // Let the process constructor take its ordinary optional-fallback
+            // route; the child body then opts this thread into strict mode.
+            .env("BADFS_POSIX_DATA_PATH", "invalid")
+            .env_remove("BADFS_TRUSTED_DIRECT_FINAL")
+            .env_remove("BADFS_LIFECYCLE_DIRECT_REQUIRED")
+            .env_remove("BADFS_LIFECYCLE_DIRECT_READ_REQUIRED")
+            .env_remove("BADFS_LIFECYCLE_DEVICE")
+            .output()
+            .unwrap();
+
+        assert_eq!(output.status.code(), Some(78));
+        assert!(!marker.exists());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(STRICT_INIT_TOKEN), "stderr={}", stderr);
+        assert!(stderr.contains("refusing host-kernel fallback"));
+    }
 
     #[test]
     fn posix_path_summary_is_durable_and_cannot_overwrite_an_identity() {
@@ -213,12 +459,12 @@ pub extern "C" fn badfs_enable_intercept_for_current_thread() -> libc::c_int {
     TOKIO_RUNTIME.with(|_| {});
     let has_client = THREAD_CLIENT.with(|client| client.borrow().0.is_some());
     if !has_client {
-        let connected = TOKIO_RUNTIME
-            .try_with(|tokio| tokio.block_on(BadfsClient::new()))
-            .ok()
-            .and_then(Result::ok);
-        let Some(client) = connected else {
-            return 0;
+        let strict_lifecycle_direct = strict_lifecycle_direct_contract();
+        let client = match TOKIO_RUNTIME.try_with(|tokio| tokio.block_on(BadfsClient::new())) {
+            Ok(Ok(client)) => client,
+            Ok(Err(error)) if strict_lifecycle_direct => fail_closed_strict_lifecycle_init(&error),
+            Err(_) if strict_lifecycle_direct => fail_closed_strict_lifecycle_init(&Error::Io),
+            Ok(Err(_)) | Err(_) => return 0,
         };
         THREAD_CLIENT.with(|slot| slot.borrow_mut().0 = Some(client));
     }

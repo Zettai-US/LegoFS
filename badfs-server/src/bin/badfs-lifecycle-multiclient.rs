@@ -11,19 +11,25 @@ use badfs_common::lifecycle::{
     LifecycleWritePrecondition, LogicalRange,
 };
 use badfs_common::rpc::{BadfsService, BadfsServiceClient};
-use badfs_server::{BackendKind, BadfsServer, CxlPersistMode, ServerConfig};
+use badfs_server::{
+    reject_retired_trusted_direct_final_from_env, BackendKind, BadfsServer, CxlPersistMode,
+    ServerConfig,
+};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
+use std::future::{poll_fn, Future};
 use std::io::{self, Write as IoWrite};
 use std::net::SocketAddr;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use tarpc::context;
 use tarpc::server::{self, Channel};
 use tokio_serde::formats::Bincode;
@@ -216,6 +222,41 @@ struct DirectReadTrace {
     next_sequence: AtomicU64,
 }
 
+struct ConcurrencyTrace {
+    file: Mutex<File>,
+    next_sequence: AtomicU64,
+}
+
+impl ConcurrencyTrace {
+    fn create(path: &Path) -> AppResult<Self> {
+        let file = OpenOptions::new()
+            .create_new(true)
+            .append(true)
+            .open(path)?;
+        Ok(Self {
+            file: Mutex::new(file),
+            next_sequence: AtomicU64::new(1),
+        })
+    }
+
+    fn record(&self, mut event: Value) -> AppResult<u64> {
+        let sequence = self.next_sequence.fetch_add(1, AtomicOrdering::Relaxed);
+        let object = event
+            .as_object_mut()
+            .ok_or_else(|| other_error("concurrency trace event is not an object"))?;
+        object.insert("seq".to_owned(), json!(sequence));
+        let mut encoded = serde_json::to_vec(&event)?;
+        encoded.push(b'\n');
+        let mut file = self
+            .file
+            .lock()
+            .map_err(|_| other_error("concurrency trace lock poisoned"))?;
+        file.write_all(&encoded)?;
+        file.flush()?;
+        Ok(sequence)
+    }
+}
+
 impl DirectReadTrace {
     fn create(path: &Path) -> AppResult<Self> {
         let file = OpenOptions::new()
@@ -373,6 +414,18 @@ impl HistoryClient {
         let lease = reserved
             .lease()
             .ok_or_else(|| other_error("reserve did not return a lease"))?;
+        self.prepare_reserved_direct(lease, data).await
+    }
+
+    async fn prepare_reserved_direct(
+        &self,
+        lease: LifecycleLease,
+        data: &[u8],
+    ) -> AppResult<Candidate> {
+        require(
+            lease.owner == self.owner && data.len() == lease.range.length as usize,
+            "reserved direct lease identity mismatch",
+        )?;
         let prepared = self
             .rpc
             .lifecycle_prepare(context::current(), lease, None)
@@ -385,7 +438,7 @@ impl HistoryClient {
         require(
             grant.lease == lease
                 && grant.region_id == self.region_id
-                && grant.data_length == range.length,
+                && grant.data_length == lease.range.length,
             "direct grant identity mismatch",
         )?;
         let mapping = FabricRegionMapping::open(
@@ -400,7 +453,14 @@ impl HistoryClient {
         drop(mapping);
         let stored = self
             .rpc
-            .lifecycle_store_direct(context::current(), lease, 0, range.length, checksum, None)
+            .lifecycle_store_direct(
+                context::current(),
+                lease,
+                0,
+                lease.range.length,
+                checksum,
+                None,
+            )
             .await??;
         require_status(&stored, LifecycleOperationStatus::Pending, "direct store")?;
         Ok(Candidate { lease, checksum })
@@ -705,6 +765,36 @@ struct CaseSummary {
     negative_mutation: String,
 }
 
+#[derive(Clone, Copy, Serialize)]
+struct ConcurrencyParticipant {
+    process: u64,
+    owner: u64,
+    op_id: u64,
+}
+
+#[derive(Clone, Serialize)]
+struct ConcurrencyOutcome {
+    process: u64,
+    owner: u64,
+    op_id: u64,
+    status: &'static str,
+    error: String,
+}
+
+#[derive(Serialize)]
+struct ConcurrencyWitness {
+    case: &'static str,
+    scope: &'static str,
+    rpc: &'static str,
+    participants: [ConcurrencyParticipant; 2],
+    both_operations_fresh: bool,
+    both_pending_before_completion: bool,
+    outcomes: [ConcurrencyOutcome; 2],
+    winner_process: Option<u64>,
+    loser_process: Option<u64>,
+    loser_error: Option<&'static str>,
+}
+
 #[derive(Serialize)]
 struct GeneratorSummary {
     schema_version: &'static str,
@@ -721,6 +811,9 @@ struct GeneratorSummary {
     direct_read_observations: usize,
     direct_read_releases: usize,
     direct_read_trace: Option<&'static str>,
+    concurrency_schema_version: &'static str,
+    concurrency_trace: &'static str,
+    concurrency_witnesses: Vec<ConcurrencyWitness>,
     path_stats: FabricPathStats,
     final_audit: LifecycleAudit,
 }
@@ -739,6 +832,113 @@ impl OperationIds {
         self.next += 1;
         value
     }
+}
+
+fn participant(client: &HistoryClient, op_id: u64) -> ConcurrencyParticipant {
+    ConcurrencyParticipant {
+        process: client.process,
+        owner: client.owner,
+        op_id,
+    }
+}
+
+fn status_name(status: LifecycleOperationStatus) -> &'static str {
+    match status {
+        LifecycleOperationStatus::Unknown => "unknown",
+        LifecycleOperationStatus::Pending => "pending",
+        LifecycleOperationStatus::Success => "success",
+        LifecycleOperationStatus::Conflict => "conflict",
+        LifecycleOperationStatus::Eio => "eio",
+        LifecycleOperationStatus::Stale => "stale",
+        LifecycleOperationStatus::NotFound => "not_found",
+        LifecycleOperationStatus::Retry => "retry",
+    }
+}
+
+fn outcome(
+    participant: ConcurrencyParticipant,
+    status: LifecycleOperationStatus,
+    error: impl Into<String>,
+) -> ConcurrencyOutcome {
+    ConcurrencyOutcome {
+        process: participant.process,
+        owner: participant.owner,
+        op_id: participant.op_id,
+        status: status_name(status),
+        error: error.into(),
+    }
+}
+
+async fn poll_once_pending<F: Future>(mut future: Pin<&mut F>) -> bool {
+    poll_fn(move |context| Poll::Ready(future.as_mut().poll(context).is_pending())).await
+}
+
+// The generator runs on a current-thread runtime. Each initial poll below
+// returns to this task without yielding to the transport/server tasks, so both
+// client futures must be pending before either completion can be observed.
+// This witnesses Tokio request concurrency; the lifecycle state mutex still
+// provides the intended server-side linearization.
+async fn join_pending_pair<First, Second>(
+    trace: &ConcurrencyTrace,
+    case: &'static str,
+    phase: &'static str,
+    participants: [ConcurrencyParticipant; 2],
+    first: First,
+    second: Second,
+) -> AppResult<(First::Output, Second::Output)>
+where
+    First: Future,
+    Second: Future,
+{
+    trace.record(json!({
+        "event": "pair_started",
+        "case": case,
+        "phase": phase,
+        "scope": "tokio_client_rpc_future",
+        "participants": participants,
+    }))?;
+    let mut first = Box::pin(first);
+    let mut second = Box::pin(second);
+    require(
+        poll_once_pending(first.as_mut()).await,
+        format!("{case}/{phase} first RPC future completed before its concurrency peer entered"),
+    )?;
+    trace.record(json!({
+        "event": "rpc_pending",
+        "case": case,
+        "phase": phase,
+        "process": participants[0].process,
+        "owner": participants[0].owner,
+        "op_id": participants[0].op_id,
+    }))?;
+    require(
+        poll_once_pending(second.as_mut()).await,
+        format!("{case}/{phase} second RPC future completed before both were pending"),
+    )?;
+    trace.record(json!({
+        "event": "rpc_pending",
+        "case": case,
+        "phase": phase,
+        "process": participants[1].process,
+        "owner": participants[1].owner,
+        "op_id": participants[1].op_id,
+    }))?;
+    Ok(tokio::join!(first.as_mut(), second.as_mut()))
+}
+
+fn record_pair_completion(
+    trace: &ConcurrencyTrace,
+    case: &'static str,
+    phase: &'static str,
+    outcomes: &[ConcurrencyOutcome; 2],
+) -> AppResult<()> {
+    trace.record(json!({
+        "event": "pair_completed",
+        "case": case,
+        "phase": phase,
+        "outcomes": outcomes,
+    }))?;
+    Ok(())
 }
 
 async fn record_write(
@@ -794,6 +994,8 @@ fn save_case(
 async fn disjoint_case(
     output: &Path,
     summaries: &mut Vec<CaseSummary>,
+    concurrency: &ConcurrencyTrace,
+    concurrency_witnesses: &mut Vec<ConcurrencyWitness>,
     a: &HistoryClient,
     b: &HistoryClient,
     ids: &mut OperationIds,
@@ -809,18 +1011,77 @@ async fn disjoint_case(
     let epoch = a.audit().await?.layout_epoch;
     let first_mops = vec![Mop::write("disjoint-r0", Atom::text("d111"))];
     let second_mops = vec![Mop::write("disjoint-r1", Atom::text("e222"))];
+    let first_op_id = ids.take();
+    let second_op_id = ids.take();
+    let participants = [participant(a, first_op_id), participant(b, second_op_id)];
     history.invoke(a.process, first_mops.clone());
-    let first_candidate = a
-        .begin_direct(ids.take(), file_id, first, epoch, b"d111")
-        .await?;
     history.invoke(b.process, second_mops.clone());
-    let second_candidate = b
-        .begin_direct(ids.take(), file_id, second, epoch, b"e222")
-        .await?;
-    b.finish_direct(second_candidate).await?;
+    let (first_candidate, second_candidate) = join_pending_pair(
+        concurrency,
+        "disjoint-direct",
+        "begin_direct",
+        participants,
+        a.begin_direct(first_op_id, file_id, first, epoch, b"d111"),
+        b.begin_direct(second_op_id, file_id, second, epoch, b"e222"),
+    )
+    .await?;
+    let first_candidate = first_candidate?;
+    let second_candidate = second_candidate?;
+    let begin_outcomes = [
+        outcome(participants[0], LifecycleOperationStatus::Pending, ""),
+        outcome(participants[1], LifecycleOperationStatus::Pending, ""),
+    ];
+    record_pair_completion(
+        concurrency,
+        "disjoint-direct",
+        "begin_direct",
+        &begin_outcomes,
+    )?;
+    let (first_result, second_result) = join_pending_pair(
+        concurrency,
+        "disjoint-direct",
+        "finish_direct",
+        participants,
+        a.finish_direct(first_candidate),
+        b.finish_direct(second_candidate),
+    )
+    .await?;
+    let first_result = first_result?;
+    let second_result = second_result?;
+    require_status(
+        &first_result,
+        LifecycleOperationStatus::Success,
+        "first concurrent disjoint write",
+    )?;
+    require_status(
+        &second_result,
+        LifecycleOperationStatus::Success,
+        "second concurrent disjoint write",
+    )?;
+    let final_outcomes = [
+        outcome(participants[0], first_result.status, &first_result.error),
+        outcome(participants[1], second_result.status, &second_result.error),
+    ];
+    record_pair_completion(
+        concurrency,
+        "disjoint-direct",
+        "finish_direct",
+        &final_outcomes,
+    )?;
     history.ok(b.process, second_mops);
-    a.finish_direct(first_candidate).await?;
     history.ok(a.process, first_mops);
+    concurrency_witnesses.push(ConcurrencyWitness {
+        case: "disjoint-direct",
+        scope: "tokio_client_rpc_future",
+        rpc: "lifecycle_direct_write",
+        participants,
+        both_operations_fresh: true,
+        both_pending_before_completion: true,
+        outcomes: final_outcomes,
+        winner_process: None,
+        loser_process: None,
+        loser_error: None,
+    });
 
     history.invoke(
         b.process,
@@ -856,6 +1117,8 @@ async fn disjoint_case(
 async fn overlap_case(
     output: &Path,
     summaries: &mut Vec<CaseSummary>,
+    concurrency: &ConcurrencyTrace,
+    concurrency_witnesses: &mut Vec<ConcurrencyWitness>,
     a: &HistoryClient,
     b: &HistoryClient,
     ids: &mut OperationIds,
@@ -867,28 +1130,97 @@ async fn overlap_case(
     record_write(&mut history, a, ids, file_id, range, "overlap-r0", "o000").await?;
 
     let epoch = a.audit().await?.layout_epoch;
-    let winner_mops = vec![Mop::write("overlap-r0", Atom::text("o111"))];
-    let rejected_mops = vec![Mop::write("overlap-r0", Atom::text("o222"))];
-    history.invoke(a.process, winner_mops.clone());
-    let winner = a
-        .begin_direct(ids.take(), file_id, range, epoch, b"o111")
-        .await?;
-    history.invoke(b.process, rejected_mops.clone());
-    let rejected = b.reserve(ids.take(), file_id, range, epoch).await?;
-    require_status(
-        &rejected,
-        LifecycleOperationStatus::Conflict,
-        "overlapping reserve",
+    let a_mops = vec![Mop::write("overlap-r0", Atom::text("o111"))];
+    let b_mops = vec![Mop::write("overlap-r0", Atom::text("o222"))];
+    let a_op_id = ids.take();
+    let b_op_id = ids.take();
+    let participants = [participant(a, a_op_id), participant(b, b_op_id)];
+    history.invoke(a.process, a_mops.clone());
+    history.invoke(b.process, b_mops.clone());
+    // Both operation IDs are fresh and the range has no candidate before this
+    // pair starts. The state mutex may linearize the two reserve handlers in
+    // either order; exactly one must create the candidate and the other must
+    // observe a range conflict.
+    let (a_reserved, b_reserved) = join_pending_pair(
+        concurrency,
+        "overlap-conflict",
+        "reserve",
+        participants,
+        a.reserve(a_op_id, file_id, range, epoch),
+        b.reserve(b_op_id, file_id, range, epoch),
+    )
+    .await?;
+    let a_reserved = a_reserved?;
+    let b_reserved = b_reserved?;
+    let reserve_outcomes = [
+        outcome(participants[0], a_reserved.status, &a_reserved.error),
+        outcome(participants[1], b_reserved.status, &b_reserved.error),
+    ];
+    let (winner, winner_reserved, winner_mops, winner_value, loser, loser_mops, loser_value) =
+        match (a_reserved.status, b_reserved.status) {
+            (LifecycleOperationStatus::Pending, LifecycleOperationStatus::Conflict) => {
+                require(
+                    b_reserved.error == "range_conflict",
+                    "concurrent overlapping loser did not report range_conflict",
+                )?;
+                (a, a_reserved, a_mops, b"o111", b, b_mops, "o222")
+            }
+            (LifecycleOperationStatus::Conflict, LifecycleOperationStatus::Pending) => {
+                require(
+                    a_reserved.error == "range_conflict",
+                    "concurrent overlapping loser did not report range_conflict",
+                )?;
+                (b, b_reserved, b_mops, b"o222", a, a_mops, "o111")
+            }
+            _ => {
+                return Err(other_error(
+                    "fresh overlapping reserves did not produce one pending winner and one conflict loser",
+                ))
+            }
+        };
+    record_pair_completion(
+        concurrency,
+        "overlap-conflict",
+        "reserve",
+        &reserve_outcomes,
     )?;
-    history.fail(b.process, rejected_mops);
-    a.finish_direct(winner).await?;
-    history.ok(a.process, winner_mops);
-    let observed = b.read(file_id, range).await?;
-    require_data(observed, b"o111")?;
-    record_read(&mut history, b.process, "overlap-r0", Atom::text("o111"));
+    history.fail(loser.process, loser_mops);
+    let winner_lease = winner_reserved
+        .lease()
+        .ok_or_else(|| other_error("fresh overlapping winner did not return a lease"))?;
+    let winner_candidate = winner
+        .prepare_reserved_direct(winner_lease, winner_value)
+        .await?;
+    let winner_completion = winner.finish_direct(winner_candidate).await?;
+    require_status(
+        &winner_completion,
+        LifecycleOperationStatus::Success,
+        "concurrent overlapping winner",
+    )?;
+    history.ok(winner.process, winner_mops);
+    let observed = loser.read(file_id, range).await?;
+    require_data(observed, winner_value)?;
+    record_read(
+        &mut history,
+        loser.process,
+        "overlap-r0",
+        Atom::text(std::str::from_utf8(winner_value)?),
+    );
+    concurrency_witnesses.push(ConcurrencyWitness {
+        case: "overlap-conflict",
+        scope: "tokio_client_rpc_future",
+        rpc: "lifecycle_reserve",
+        participants,
+        both_operations_fresh: true,
+        both_pending_before_completion: true,
+        outcomes: reserve_outcomes,
+        winner_process: Some(winner.process),
+        loser_process: Some(loser.process),
+        loser_error: Some("range_conflict"),
+    });
 
     let mut negative = history.clone();
-    negative.replace_last_ok_read("overlap-r0", Atom::text("o222"))?;
+    negative.replace_last_ok_read("overlap-r0", Atom::text(loser_value))?;
     save_case(
         output,
         summaries,
@@ -1393,7 +1725,6 @@ fn server_config(
         fabric_slot_size: 4096,
         staged_io: false,
         batched_io: false,
-        trusted_direct_final: false,
         lifecycle_blob: true,
         lifecycle_direct_final: true,
         lifecycle_direct_read: direct_read,
@@ -1422,7 +1753,12 @@ async fn serve(listener: tokio::net::TcpListener, handler: BadfsServer) -> AppRe
         let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
         let channel = server::BaseChannel::with_defaults(transport);
         let connection = handler.for_connection_for_test();
-        tokio::spawn(channel.execute(connection.serve()));
+        tokio::spawn(async move {
+            channel.execute(connection.clone().serve()).await;
+            if let Err(error) = connection.finish_connection().await {
+                log::error!("connection cleanup failed: {}", error);
+            }
+        });
     }
 }
 
@@ -1517,8 +1853,9 @@ fn other_error(message: impl Into<String>) -> Box<dyn Error + Send + Sync> {
     Box::new(io::Error::new(io::ErrorKind::Other, message.into()))
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> AppResult<()> {
+    reject_retired_trusted_direct_final_from_env().map_err(other_error)?;
     let options = parse_options()?;
     let output = options.output;
     prepare_output(&output)?;
@@ -1606,6 +1943,7 @@ async fn main() -> AppResult<()> {
     } else {
         None
     };
+    let concurrency_trace = ConcurrencyTrace::create(&output.join("concurrency-trace.jsonl"))?;
     let handler = BadfsServer::new(&config);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
@@ -1637,8 +1975,27 @@ async fn main() -> AppResult<()> {
     .await?;
     let mut ids = OperationIds::new();
     let mut cases = Vec::new();
-    disjoint_case(&output, &mut cases, &a, &b, &mut ids).await?;
-    overlap_case(&output, &mut cases, &a, &b, &mut ids).await?;
+    let mut concurrency_witnesses = Vec::new();
+    disjoint_case(
+        &output,
+        &mut cases,
+        &concurrency_trace,
+        &mut concurrency_witnesses,
+        &a,
+        &b,
+        &mut ids,
+    )
+    .await?;
+    overlap_case(
+        &output,
+        &mut cases,
+        &concurrency_trace,
+        &mut concurrency_witnesses,
+        &a,
+        &b,
+        &mut ids,
+    )
+    .await?;
     visibility_case(&output, &mut cases, &a, &b, &mut ids).await?;
     rename_case(&output, &mut cases, &a, &b, &mut ids).await?;
     truncate_case(&output, &mut cases, &a, &b, &mut ids).await?;
@@ -1658,6 +2015,15 @@ async fn main() -> AppResult<()> {
     require(
         cases.len() == 7,
         "history generator did not produce seven cases",
+    )?;
+    require(
+        concurrency_witnesses.len() == 2
+            && concurrency_witnesses[0].case == "disjoint-direct"
+            && concurrency_witnesses[1].case == "overlap-conflict"
+            && concurrency_witnesses
+                .iter()
+                .all(|witness| witness.both_pending_before_completion),
+        "history generator did not produce the two required concurrency witnesses",
     )?;
     require(
         final_audit.pending_operations == 0
@@ -1697,6 +2063,9 @@ async fn main() -> AppResult<()> {
         direct_read_observations,
         direct_read_releases,
         direct_read_trace: options.direct_read.then_some("direct-read-trace.jsonl"),
+        concurrency_schema_version: "badfs.lifecycle.concurrency.v1",
+        concurrency_trace: "concurrency-trace.jsonl",
+        concurrency_witnesses,
         path_stats,
         final_audit,
     };
