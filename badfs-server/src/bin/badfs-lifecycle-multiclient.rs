@@ -30,6 +30,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
+use std::time::{Duration, SystemTime};
 use tarpc::context;
 use tarpc::server::{self, Channel};
 use tokio_serde::formats::Bincode;
@@ -41,6 +42,13 @@ const OWNER_B: u64 = 20_002;
 const VISIBILITY_FILE_ID: u64 = 103;
 const POOL_SIZE: u64 = 32 * 1024 * 1024;
 const MAX_EXTENTS: usize = 24;
+const RPC_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+
+fn rpc_context() -> context::Context {
+    let mut context = context::current();
+    context.deadline = SystemTime::now() + RPC_TIMEOUT;
+    context
+}
 
 #[derive(Clone)]
 enum Atom {
@@ -328,7 +336,7 @@ impl HistoryClient {
             supported_region_ids: vec![region_id],
             capabilities,
         };
-        let session = rpc.connect_fabric(context::current(), endpoint).await?;
+        let session = rpc.connect_fabric(rpc_context(), endpoint).await?;
         require(
             session.client_owner == owner
                 && session.selected_region == Some(region_id)
@@ -356,7 +364,7 @@ impl HistoryClient {
 
     async fn ensure_file(&self, file_id: u64, name: &str) -> AppResult<()> {
         self.rpc
-            .lifecycle_ensure_file(context::current(), file_id, name.to_owned())
+            .lifecycle_ensure_file(rpc_context(), file_id, name.to_owned())
             .await??;
         Ok(())
     }
@@ -364,12 +372,12 @@ impl HistoryClient {
     async fn file_info(&self, file_id: u64) -> AppResult<LifecycleFileInfo> {
         Ok(self
             .rpc
-            .lifecycle_file_info(context::current(), file_id)
+            .lifecycle_file_info(rpc_context(), file_id)
             .await??)
     }
 
     async fn audit(&self) -> AppResult<LifecycleAudit> {
-        Ok(self.rpc.lifecycle_audit(context::current()).await??)
+        Ok(self.rpc.lifecycle_audit(rpc_context()).await??)
     }
 
     async fn reserve(
@@ -382,7 +390,7 @@ impl HistoryClient {
         Ok(self
             .rpc
             .lifecycle_reserve(
-                context::current(),
+                rpc_context(),
                 LifecycleReserveRequest {
                     op_id,
                     owner: self.owner,
@@ -428,12 +436,12 @@ impl HistoryClient {
         )?;
         let prepared = self
             .rpc
-            .lifecycle_prepare(context::current(), lease, None)
+            .lifecycle_prepare(rpc_context(), lease, None)
             .await??;
         require_status(&prepared, LifecycleOperationStatus::Pending, "prepare")?;
         let grant = self
             .rpc
-            .lifecycle_direct_grant(context::current(), lease)
+            .lifecycle_direct_grant(rpc_context(), lease)
             .await??;
         require(
             grant.lease == lease
@@ -453,14 +461,7 @@ impl HistoryClient {
         drop(mapping);
         let stored = self
             .rpc
-            .lifecycle_store_direct(
-                context::current(),
-                lease,
-                0,
-                lease.range.length,
-                checksum,
-                None,
-            )
+            .lifecycle_store_direct(rpc_context(), lease, 0, lease.range.length, checksum, None)
             .await??;
         require_status(&stored, LifecycleOperationStatus::Pending, "direct store")?;
         Ok(Candidate { lease, checksum })
@@ -469,17 +470,12 @@ impl HistoryClient {
     async fn persist_commit(&self, candidate: Candidate) -> AppResult<()> {
         let persisted = self
             .rpc
-            .lifecycle_persist(context::current(), candidate.lease, None)
+            .lifecycle_persist(rpc_context(), candidate.lease, None)
             .await??;
         require_status(&persisted, LifecycleOperationStatus::Pending, "persist")?;
         let committed = self
             .rpc
-            .lifecycle_commit(
-                context::current(),
-                candidate.lease,
-                candidate.checksum,
-                None,
-            )
+            .lifecycle_commit(rpc_context(), candidate.lease, candidate.checksum, None)
             .await??;
         require_status(&committed, LifecycleOperationStatus::Pending, "commit")
     }
@@ -487,7 +483,7 @@ impl HistoryClient {
     async fn publish(&self, candidate: Candidate) -> AppResult<LifecycleOperationResult> {
         let published = self
             .rpc
-            .lifecycle_publish(context::current(), candidate.lease, None)
+            .lifecycle_publish(rpc_context(), candidate.lease, None)
             .await??;
         require_status(&published, LifecycleOperationStatus::Success, "publish")?;
         Ok(published)
@@ -522,7 +518,7 @@ impl HistoryClient {
         }
         match self
             .rpc
-            .lifecycle_read(context::current(), file_id, range)
+            .lifecycle_read(rpc_context(), file_id, range)
             .await?
         {
             Ok(result) => Ok(Some(result)),
@@ -542,7 +538,7 @@ impl HistoryClient {
             .ok_or_else(|| other_error("direct-read trace is not configured"))?;
         let grant = match self
             .rpc
-            .lifecycle_acquire_read(context::current(), file_id, range)
+            .lifecycle_acquire_read(rpc_context(), file_id, range)
             .await?
         {
             Ok(grant) => grant,
@@ -565,7 +561,7 @@ impl HistoryClient {
 
         let validation = self
             .rpc
-            .lifecycle_validate_read(context::current(), grant.lease)
+            .lifecycle_validate_read(rpc_context(), grant.lease)
             .await??;
         require(
             validation.lease == grant.lease
@@ -624,7 +620,7 @@ impl HistoryClient {
         trace.record(direct_read_event("unmap", self, &grant))?;
         let release = self
             .rpc
-            .lifecycle_release_read(context::current(), grant.lease, true)
+            .lifecycle_release_read(rpc_context(), grant.lease, true)
             .await??;
         require(
             release.lease == grant.lease
@@ -675,29 +671,27 @@ impl HistoryClient {
 
     async fn rename(&self, file_id: u64, name: &str) -> AppResult<()> {
         self.rpc
-            .lifecycle_rename(context::current(), file_id, name.to_owned())
+            .lifecycle_rename(rpc_context(), file_id, name.to_owned())
             .await??;
         Ok(())
     }
 
     async fn truncate(&self, file_id: u64, range: LogicalRange) -> AppResult<()> {
         self.rpc
-            .lifecycle_truncate(context::current(), file_id, range)
+            .lifecycle_truncate(rpc_context(), file_id, range)
             .await??;
         Ok(())
     }
 
     async fn unlink(&self, file_id: u64) -> AppResult<()> {
-        self.rpc
-            .lifecycle_unlink(context::current(), file_id)
-            .await??;
+        self.rpc.lifecycle_unlink(rpc_context(), file_id).await??;
         Ok(())
     }
 
     async fn persist_terminal(&self, candidate: Candidate) -> AppResult<LifecycleOperationResult> {
         Ok(self
             .rpc
-            .lifecycle_persist(context::current(), candidate.lease, None)
+            .lifecycle_persist(rpc_context(), candidate.lease, None)
             .await??)
     }
 
@@ -706,7 +700,7 @@ impl HistoryClient {
         let response = self
             .rpc
             .lifecycle_publish(
-                context::current(),
+                rpc_context(),
                 candidate.lease,
                 Some(LifecycleFailpointSpec::eio(
                     LifecycleFailpoint::AfterPublishBeforeReply,
@@ -720,7 +714,7 @@ impl HistoryClient {
         )?;
         let status = self
             .rpc
-            .lifecycle_status(context::current(), candidate.lease.op_id)
+            .lifecycle_status(rpc_context(), candidate.lease.op_id)
             .await??;
         require_status(
             &status,
@@ -730,7 +724,7 @@ impl HistoryClient {
     }
 
     async fn release(&self) {
-        let _ = self.rpc.release_owner(context::current(), self.owner).await;
+        let _ = self.rpc.release_owner(rpc_context(), self.owner).await;
     }
 }
 
@@ -2004,7 +1998,7 @@ async fn main() -> AppResult<()> {
     lost_reply_case(&output, &mut cases, &a, &b, &mut ids).await?;
 
     let final_audit = a.audit().await?;
-    let path_stats = a.rpc.fabric_stats(context::current()).await?;
+    let path_stats = a.rpc.fabric_stats(rpc_context()).await?;
     let (
         direct_owners,
         direct_grants,
@@ -2100,4 +2094,18 @@ async fn main() -> AppResult<()> {
         }))?
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rpc_context_uses_the_bounded_history_deadline() {
+        let earliest = SystemTime::now() + RPC_TIMEOUT;
+        let deadline = rpc_context().deadline;
+        let latest = SystemTime::now() + RPC_TIMEOUT;
+        assert!(deadline >= earliest);
+        assert!(deadline <= latest);
+    }
 }
