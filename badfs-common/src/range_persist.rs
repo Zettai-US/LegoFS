@@ -22,7 +22,11 @@ pub const RANGE_PERSIST_RECEIPT_SCHEMA: &str = "badfs.range-persist.v1";
 pub const RANGE_PERSIST_TRACE_SCHEMA: &str = "badfs.range-persist-trace.v1";
 pub const DEFAULT_EXTERNAL_TIMEOUT_MS: u64 = 5_000;
 pub const MIN_EXTERNAL_TIMEOUT_MS: u64 = 100;
-pub const MAX_EXTERNAL_TIMEOUT_MS: u64 = 60_000;
+// Keep the production default short, while allowing a bounded budget for
+// serialized device simulators where a valid mailbox command may wait behind
+// large concurrent mappings. The provider still kills and reaps the helper at
+// this configured deadline.
+pub const MAX_EXTERNAL_TIMEOUT_MS: u64 = 600_000;
 pub const MAX_HELPER_OUTPUT_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
@@ -850,6 +854,30 @@ mod tests {
             .unwrap();
         assert_eq!(receipt.requested_offset, 4096);
         assert_eq!(receipt.effective_length, 4096);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn external_provider_accepts_bounded_simulator_timeout() {
+        let root = scratch("simulator-timeout-bound");
+        let helper = helper(&root, "exit 0");
+        ExternalCommandRangePersistProvider::new(
+            &helper,
+            Duration::from_millis(MAX_EXTERNAL_TIMEOUT_MS),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            ExternalCommandRangePersistProvider::new(
+                helper,
+                Duration::from_millis(MAX_EXTERNAL_TIMEOUT_MS + 1),
+                None,
+            )
+            .err()
+            .unwrap()
+            .class,
+            "invalid-timeout"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

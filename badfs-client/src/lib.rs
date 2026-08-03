@@ -1481,10 +1481,19 @@ impl BadfsClient {
                                     .checked_add(u64::from(dirty_offset))
                                     .ok_or(Error::Invalid)?;
                                 mapping.write(write_offset, data).map_err(|_| Error::Io)?;
-                                let full = mapping
-                                    .read(grant.mapping_offset, grant.data_length as usize)
-                                    .map_err(|_| Error::Io)?;
-                                let checksum = fabric_checksum(&full);
+                                let checksum =
+                                    if dirty_offset == 0 && dirty_length == grant.data_length {
+                                        // A complete overwrite already gives the client every
+                                        // byte in the candidate. Avoid rereading the same range
+                                        // through the device; the server still independently
+                                        // verifies the final extent after the mapping is dropped.
+                                        fabric_checksum(data)
+                                    } else {
+                                        let full = mapping
+                                            .read(grant.mapping_offset, grant.data_length as usize)
+                                            .map_err(|_| Error::Io)?;
+                                        fabric_checksum(&full)
+                                    };
                                 // Drop is the trusted software fence required by
                                 // the direct-final contract. No writable mapping
                                 // is held across the seal RPC.
