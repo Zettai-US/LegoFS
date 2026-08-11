@@ -31,7 +31,8 @@ EXTENT_DESCRIPTOR_BYTES = 32
 POOL_SUPERBLOCK_BYTES = 4096
 LIFECYCLE_MAX_EXTENTS = 2048
 POOL_DATA_BYTES = LIFECYCLE_MAX_EXTENTS * MIB
-POOL_DESCRIPTOR_COUNT = POOL_DATA_BYTES // EXTENT_PAGE_BYTES
+POOL_LAYOUT_VERSION = 3
+POOL_DESCRIPTOR_COUNT = LIFECYCLE_MAX_EXTENTS
 POOL_HEADER_BYTES = (
     (
         POOL_SUPERBLOCK_BYTES
@@ -369,12 +370,17 @@ def validate_host(args: argparse.Namespace, snapshot: dict[str, Any]) -> None:
         return
     if snapshot["run_filesystem"]["filesystem"] != "tmpfs":
         raise RunnerError("CXL-NUMA run root must be on tmpfs")
-    if snapshot["cxl_mem0_ram_size"] != "0x8000000000":
-        raise RunnerError("mem0 is not the expected 512 GiB volatile CXL RAM")
-    if snapshot["cxl_mem0_pmem_size"] != "0x0":
+    try:
+        cxl_ram_bytes = int(str(snapshot["cxl_mem0_ram_size"]), 0)
+        cxl_pmem_bytes = int(str(snapshot["cxl_mem0_pmem_size"]), 0)
+    except (TypeError, ValueError) as error:
+        raise RunnerError("mem0 CXL capacity is unavailable or malformed") from error
+    if cxl_ram_bytes <= 0:
+        raise RunnerError("mem0 exposes no volatile CXL RAM")
+    if cxl_pmem_bytes != 0:
         raise RunnerError("mem0 unexpectedly exposes persistent capacity")
-    if args.memory_node != 4 or args.wrong_node != 0:
-        raise RunnerError("CXL-NUMA claim requires memory node 4 and node 0 control")
+    if args.memory_node == args.wrong_node:
+        raise RunnerError("CXL memory and control nodes must differ")
     online_text = snapshot.get("online_nodes")
     if online_text is None:
         raise RunnerError("NUMA node inventory is unavailable")
@@ -391,7 +397,9 @@ def validate_host(args: argparse.Namespace, snapshot: dict[str, Any]) -> None:
         raise RunnerError("requested CPU node has no CPU in the allowed set")
     cxl_cpus = read_optional(Path(f"/sys/devices/system/node/node{args.memory_node}/cpulist"))
     if cxl_cpus not in (None, ""):
-        raise RunnerError("CXL memory node 4 unexpectedly contains CPUs")
+        raise RunnerError(
+            f"CXL memory node {args.memory_node} unexpectedly contains CPUs"
+        )
 
 
 def config_parser(path: Path) -> configparser.ConfigParser:
@@ -612,7 +620,6 @@ def server_environment(
     data_dir: Path,
     pool: Path,
     trace: Path,
-    region_id: str,
 ) -> dict[str, str]:
     environment = clean_subprocess_env()
     environment.update(
@@ -623,7 +630,6 @@ def server_environment(
             "BADFS_DISABLE_WAL": "0",
             "BADFS_SNAPSHOT_EVERY": "1000000000",
             "BADFS_SERVER_ADDR": f"127.0.0.1:{args.server_port}",
-            "BADFS_FABRIC_REGION_ID": region_id,
             "BADFS_FABRIC_STAGED_IO": "0",
             "BADFS_LIFECYCLE_BLOB": "1",
             "BADFS_LIFECYCLE_DIRECT_FINAL": "1",
@@ -648,7 +654,6 @@ def client_environment(
     *,
     base_path: Path,
     pool: Path,
-    region_id: str,
     posix_trace_dir: Path | None,
 ) -> dict[str, str]:
     environment = clean_subprocess_env()
@@ -660,7 +665,6 @@ def client_environment(
             "BADFS_FSYNC_ON_CLOSE": "1",
             "BADFS_TRACK_OPEN_SET": "0",
             "BADFS_POSIX_DATA_PATH": "lifecycle",
-            "BADFS_FABRIC_REGION_ID": region_id,
             "BADFS_FABRIC_STAGED_IO": "0",
             "BADFS_DISABLE_FABRIC_MMAP": "0",
             "BADFS_LIFECYCLE_DIRECT_FINAL": "1",
@@ -863,7 +867,7 @@ def decode_pool_header(prefix: bytes, file_size: int) -> dict[str, int]:
     live_extents = struct.unpack_from("<Q", prefix, 64)[0]
     expected = {
         "magic": 0xBADF5C01,
-        "version": 2,
+        "version": POOL_LAYOUT_VERSION,
         "page_size": EXTENT_PAGE_BYTES,
         "descriptor_size": EXTENT_DESCRIPTOR_BYTES,
         "descriptor_count": POOL_DESCRIPTOR_COUNT,
@@ -1358,7 +1362,6 @@ def write_sha256s(bundle: Path) -> None:
 
 def run_workload(args: argparse.Namespace, paths: RuntimePaths, preflight_record: dict[str, Any]) -> dict[str, Any]:
     token = uuid.uuid4().hex
-    region_id = hashlib.sha256(args.run_id.encode("utf-8")).hexdigest()[:32]
     paths.bundle.mkdir(parents=True)
     paths.run_root.mkdir(mode=0o700)
     marker_record = {
@@ -1398,14 +1401,12 @@ def run_workload(args: argparse.Namespace, paths: RuntimePaths, preflight_record
         data_dir=server_dir,
         pool=pool,
         trace=trace,
-        region_id=region_id,
     )
     client_env = client_environment(
         args,
         paths,
         base_path=base_path,
         pool=pool,
-        region_id=region_id,
         posix_trace_dir=posix_dir,
     )
     write_json(
@@ -1413,7 +1414,7 @@ def run_workload(args: argparse.Namespace, paths: RuntimePaths, preflight_record
         {
             "server": {key: server_env[key] for key in sorted(server_env) if key.startswith("BADFS_")},
             "client": {key: client_env[key] for key in sorted(client_env) if key.startswith("BADFS_")},
-            "region_id": region_id,
+            "region_id": "derived-from-local-pool-identity",
         },
     )
 
