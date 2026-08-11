@@ -1,5 +1,6 @@
 use badfs_client::BadfsClient;
 use std::env;
+use std::ffi::CString;
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -112,6 +113,24 @@ async fn main() {
         client.shutdown().await;
         return;
     }
+
+    let path = CString::new(config.path.as_str()).expect("benchmark path contains NUL");
+    let fd = client
+        .syscall(
+            libc::SYS_openat as libc::c_long,
+            libc::AT_FDCWD as libc::c_long,
+            path.as_ptr() as libc::c_long,
+            (libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC) as libc::c_long,
+            0o644,
+            0,
+            0,
+        )
+        .await
+        .expect("failed to create benchmark file");
+    client
+        .syscall(libc::SYS_close as libc::c_long, fd, 0, 0, 0, 0, 0)
+        .await
+        .expect("failed to close benchmark file");
 
     let mut write_buf = vec![0_u8; config.block_size];
     let mut read_buf = vec![0_u8; config.block_size];
