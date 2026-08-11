@@ -114,7 +114,13 @@ async fn main() {
         return;
     }
 
-    let path = CString::new(config.path.as_str()).expect("benchmark path contains NUL");
+    let base_path = env::var("BADFS_BASE_PATH").unwrap_or_else(|_| "/storage/io500-test".into());
+    let routed_path = format!(
+        "{}/{}",
+        base_path.trim_end_matches('/'),
+        config.path.trim_start_matches('/')
+    );
+    let path = CString::new(routed_path).expect("benchmark path contains NUL");
     let fd = client
         .syscall(
             libc::SYS_openat as libc::c_long,
