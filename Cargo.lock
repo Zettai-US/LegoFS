@@ -127,6 +127,7 @@ name = "badfs-bench"
 version = "0.1.0"
 dependencies = [
  "badfs-client",
+ "libc",
  "serde_json",
  "tokio",
 ]
