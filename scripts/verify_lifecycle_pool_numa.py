@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify resident NUMA pages in an actual lifecycle v2 pool."""
+"""Verify resident NUMA pages in an actual lifecycle CXL pool."""
 
 from __future__ import annotations
 
@@ -16,9 +16,10 @@ from typing import Any, Iterable
 
 
 CXL_MAGIC = 0xBADF5C01
-CXL_VERSION = 2
+CXL_VERSION = 3
+SUPPORTED_CXL_VERSIONS = (2, 3)
 SUPERBLOCK_BYTES = 4096
-GEOMETRY_BYTES = 64
+GEOMETRY_BYTES = 104
 
 
 class PlacementError(RuntimeError):
@@ -49,7 +50,7 @@ def evaluate_statuses(statuses: Iterable[int], expected_node: int) -> dict[str, 
 
 def parse_pool_geometry(prefix: bytes, file_size: int) -> dict[str, int]:
     if len(prefix) < GEOMETRY_BYTES:
-        raise PlacementError("lifecycle pool is too short for a v2 geometry header")
+        raise PlacementError("lifecycle pool is too short for its geometry header")
     magic, version = struct.unpack_from("<II", prefix, 0)
     page_size, descriptor_size = struct.unpack_from("<II", prefix, 16)
     descriptor_count = struct.unpack_from("<Q", prefix, 24)[0]
@@ -57,7 +58,7 @@ def parse_pool_geometry(prefix: bytes, file_size: int) -> dict[str, int]:
     data_bytes = struct.unpack_from("<Q", prefix, 40)[0]
     if magic != CXL_MAGIC:
         raise PlacementError(f"unexpected lifecycle pool magic 0x{magic:08x}")
-    if version != CXL_VERSION:
+    if version not in SUPPORTED_CXL_VERSIONS:
         raise PlacementError(f"unexpected lifecycle pool version {version}")
     if page_size != 4096:
         raise PlacementError(f"unexpected lifecycle extent page size {page_size}")
@@ -67,8 +68,32 @@ def parse_pool_geometry(prefix: bytes, file_size: int) -> dict[str, int]:
         raise PlacementError(f"invalid lifecycle pool header size {header_bytes}")
     if data_bytes == 0 or data_bytes % page_size:
         raise PlacementError(f"invalid lifecycle pool data size {data_bytes}")
-    if descriptor_count != data_bytes // page_size:
-        raise PlacementError("descriptor count does not match lifecycle data pages")
+    map_alignment = page_size
+    logical_block_size = 1024 * 1024
+    slot_size = page_size
+    logical_data_bytes = data_bytes
+    if version == 2:
+        if descriptor_count != data_bytes // page_size:
+            raise PlacementError("descriptor count does not match lifecycle data pages")
+    else:
+        map_alignment = struct.unpack_from("<Q", prefix, 72)[0]
+        logical_block_size = struct.unpack_from("<Q", prefix, 80)[0]
+        slot_size = struct.unpack_from("<Q", prefix, 88)[0]
+        logical_data_bytes = struct.unpack_from("<Q", prefix, 96)[0]
+        if (
+            map_alignment < page_size
+            or map_alignment & (map_alignment - 1)
+            or map_alignment % page_size
+        ):
+            raise PlacementError(f"invalid lifecycle map alignment {map_alignment}")
+        if header_bytes % map_alignment:
+            raise PlacementError("lifecycle header is not mapping-aligned")
+        if slot_size < logical_block_size or slot_size % map_alignment:
+            raise PlacementError("invalid aligned lifecycle slot size")
+        if descriptor_count * slot_size != data_bytes:
+            raise PlacementError("descriptor count does not match lifecycle slots")
+        if descriptor_count * logical_block_size != logical_data_bytes:
+            raise PlacementError("descriptor count does not match logical capacity")
     required_bytes = header_bytes + data_bytes
     if required_bytes > file_size:
         raise PlacementError(
@@ -82,6 +107,10 @@ def parse_pool_geometry(prefix: bytes, file_size: int) -> dict[str, int]:
         "descriptor_count": descriptor_count,
         "header_bytes": header_bytes,
         "data_bytes": data_bytes,
+        "map_alignment": map_alignment,
+        "logical_block_size": logical_block_size,
+        "slot_size": slot_size,
+        "logical_data_bytes": logical_data_bytes,
         "required_bytes": required_bytes,
         "file_size": file_size,
     }
