@@ -51,6 +51,7 @@ const DIRECT_TRACE_SCHEMA: &str = "badfs.direct-map-trace.v1";
 struct DirectMapTrace {
     path: PathBuf,
     strict: bool,
+    stdout: bool,
     sequence: AtomicU64,
     start: Instant,
     writer: Mutex<()>,
@@ -76,6 +77,7 @@ impl DirectMapTrace {
         Ok(Self {
             path,
             strict,
+            stdout: std::env::var("BADFS_CXL_DIRECT_TRACE_STDOUT").as_deref() == Ok("1"),
             sequence: AtomicU64::new(1),
             start: Instant::now(),
             writer: Mutex::new(()),
@@ -102,7 +104,7 @@ impl DirectMapTrace {
         raw_errno: Option<i32>,
     ) -> Result<()> {
         let _guard = self.writer.lock().map_err(|_| Error::Io)?;
-        let mut encoded = serde_json::to_vec(&serde_json::json!({
+        let encoded = serde_json::to_vec(&serde_json::json!({
             "schema_version": DIRECT_TRACE_SCHEMA,
             "seq": self.sequence.fetch_add(1, Ordering::Relaxed),
             "monotonic_ns": self.start.elapsed().as_nanos().min(u64::MAX as u128) as u64,
@@ -124,13 +126,25 @@ impl DirectMapTrace {
             "raw_errno": raw_errno,
         }))
         .map_err(|_| Error::Io)?;
-        encoded.push(b'\n');
         let result = OpenOptions::new()
             .append(true)
             .open(&self.path)
-            .and_then(|mut file| file.write_all(&encoded));
+            .and_then(|mut file| {
+                file.write_all(&encoded)?;
+                file.write_all(b"\n")?;
+                file.flush()
+            });
         match result {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                if self.stdout {
+                    let line =
+                        prefixed_encoded_trace_line("BADFS_DIRECT_MAP_TRACE_JSON", &encoded)?;
+                    let mut stdout = std::io::stdout().lock();
+                    writeln!(stdout, "{line}").map_err(|_| Error::Io)?;
+                    stdout.flush().map_err(|_| Error::Io)?;
+                }
+                Ok(())
+            }
             Err(_) if !self.strict => {
                 log::warn!("badfs: direct mapping trace write failed");
                 Ok(())
@@ -138,6 +152,17 @@ impl DirectMapTrace {
             Err(_) => Err(Error::Io),
         }
     }
+}
+
+fn prefixed_encoded_trace_line(prefix: &str, encoded: &[u8]) -> Result<String> {
+    let json = std::str::from_utf8(encoded).map_err(|_| Error::Io)?;
+    Ok(format!("{prefix} {json}"))
+}
+
+#[cfg(test)]
+fn prefixed_trace_line<T: Serialize>(prefix: &str, value: &T) -> Result<String> {
+    let encoded = serde_json::to_vec(value).map_err(|_| Error::Io)?;
+    prefixed_encoded_trace_line(prefix, &encoded)
 }
 
 fn staged_mapping_spec<'a>(
@@ -2824,7 +2849,7 @@ impl BadfsClient {
         path_ptr: *const c_char,
         flags: c_int,
         _mask: u32,
-        buf: *mut libc::statx,
+        buf: *mut badfs_common::metadata::metadata::LinuxStatx,
     ) -> Result<c_long> {
         if buf.is_null() {
             return Err(Error::Invalid);
@@ -6498,6 +6523,14 @@ mod test {
             ambiguous_staged_action(StagedRpcPhase::ReleaseRead),
             AmbiguousStagedAction::AbortThenReturnRead
         );
+    }
+
+    #[test]
+    fn direct_trace_console_line_is_parseable() {
+        let json = serde_json::json!({"op_id": 9, "offset": 4096, "length": 4096});
+        let line = prefixed_trace_line("BADFS_DIRECT_MAP_TRACE_JSON", &json).unwrap();
+        assert!(line.starts_with("BADFS_DIRECT_MAP_TRACE_JSON "));
+        serde_json::from_str::<serde_json::Value>(line.split_once(' ').unwrap().1).unwrap();
     }
 
     #[test]

@@ -1027,7 +1027,10 @@ impl CxlDaxBackend {
             window_size_blocks,
             max_windows,
             geometry,
-            Arc::new(MsyncRangePersistProvider::new(None)),
+            Arc::new(MsyncRangePersistProvider::new(
+                None,
+                CXL_EXTENT_PAGE_SIZE as u64,
+            )),
         )
     }
 
@@ -1142,7 +1145,14 @@ impl CxlDaxBackend {
             )
         };
         if ptr == libc::MAP_FAILED {
-            return Err(std::io::Error::last_os_error());
+            let error = std::io::Error::last_os_error();
+            return Err(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "map CXL pool {device_path}: length={len} alignment={}: {error}",
+                    geometry.map_alignment
+                ),
+            ));
         }
         let device_identity = RangePersistDeviceIdentity {
             major: libc::major(metadata.rdev()) as u32,
@@ -2914,6 +2924,24 @@ mod tests {
         assert_eq!(geometry.required_bytes, 33 * alignment);
         assert!(CxlPoolGeometry::new_aligned(1, 1, alignment - 4096).is_err());
         assert!(CxlPoolGeometry::new_aligned(1, 1, 8193).is_err());
+    }
+
+    #[test]
+    fn cxl_v3_mapping_error_identifies_device_and_geometry() {
+        let error = CxlDaxBackend::open_aligned(
+            "/dev/null",
+            8 * 1024 * 1024,
+            1,
+            1,
+            2 * 1024 * 1024,
+            Arc::new(RecordingPersistProvider::successful()),
+        )
+        .err()
+        .expect("/dev/null must not be accepted as a CXL pool");
+        let message = error.to_string();
+        assert!(message.contains("map CXL pool /dev/null"), "{}", message);
+        assert!(message.contains("length=8388608"), "{}", message);
+        assert!(message.contains("alignment=2097152"), "{}", message);
     }
 
     #[test]

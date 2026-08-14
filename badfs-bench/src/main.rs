@@ -114,29 +114,26 @@ async fn main() {
         return;
     }
 
-    let base_path = env::var("BADFS_BASE_PATH").unwrap_or_else(|_| "/storage/io500-test".into());
-    let routed_path = format!(
-        "{}/{}",
-        base_path.trim_end_matches('/'),
-        config.path.trim_start_matches('/')
-    );
-    let path = CString::new(routed_path).expect("benchmark path contains NUL");
+    let base_path =
+        env::var("BADFS_BASE_PATH").unwrap_or_else(|_| "/storage/io500-test".to_owned());
+    let create_path = intercept_path(&base_path, &config.path);
+    let path = CString::new(create_path).expect("benchmark path contains NUL");
     let fd = client
         .syscall(
             libc::SYS_openat as libc::c_long,
             libc::AT_FDCWD as libc::c_long,
             path.as_ptr() as libc::c_long,
-            (libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC) as libc::c_long,
+            (libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC) as libc::c_long,
             0o644,
             0,
             0,
         )
         .await
-        .expect("failed to create benchmark file");
+        .expect("failed to create or truncate BadFS benchmark file");
     client
         .syscall(libc::SYS_close as libc::c_long, fd, 0, 0, 0, 0, 0)
         .await
-        .expect("failed to close benchmark file");
+        .expect("badfs benchmark create close failed");
 
     let mut write_buf = vec![0_u8; config.block_size];
     let mut read_buf = vec![0_u8; config.block_size];
@@ -212,6 +209,14 @@ fn parse_env(name: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
+fn intercept_path(base_path: &str, server_path: &str) -> String {
+    format!(
+        "{}/{}",
+        base_path.trim_end_matches('/'),
+        server_path.trim_start_matches('/')
+    )
+}
+
 fn mib_per_sec(bytes: usize, secs: f64) -> f64 {
     if secs == 0.0 {
         return 0.0;
@@ -221,7 +226,7 @@ fn mib_per_sec(bytes: usize, secs: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::BenchMode;
+    use super::{intercept_path, BenchMode};
 
     #[test]
     fn benchmark_mode_uses_semantic_values_and_rejects_unknown_input() {
@@ -229,5 +234,11 @@ mod tests {
         assert_eq!(BenchMode::parse(Some("workload")), Ok(BenchMode::Workload));
         assert_eq!(BenchMode::parse(Some("inspect")), Ok(BenchMode::Inspect));
         assert!(BenchMode::parse(Some("other")).is_err());
+    }
+
+    #[test]
+    fn benchmark_create_uses_intercept_path_while_direct_io_uses_server_path() {
+        assert_eq!(intercept_path("/badfs", "/bench.dat"), "/badfs/bench.dat");
+        assert_eq!(intercept_path("/badfs/", "/bench.dat"), "/badfs/bench.dat");
     }
 }

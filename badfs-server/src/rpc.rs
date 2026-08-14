@@ -442,7 +442,10 @@ pub fn build_range_persist_provider(
         .transpose()
         .map_err(|error| format!("range persistence trace initialization failed: {error}"))?;
     match cfg.cxl_persist_mode {
-        CxlPersistMode::Msync => Ok(Arc::new(MsyncRangePersistProvider::new(trace))),
+        CxlPersistMode::Msync => Ok(Arc::new(MsyncRangePersistProvider::new(
+            trace,
+            cfg.cxl_map_alignment as u64,
+        ))),
         CxlPersistMode::External => {
             let helper = cfg.cxl_persist_helper.as_ref().ok_or_else(|| {
                 "BADFS_CXL_PERSIST_MODE=external requires BADFS_CXL_PERSIST_HELPER".to_owned()
@@ -1420,10 +1423,21 @@ impl BadfsServerInner {
             })
             .collect();
 
+        info!(
+            "BADFS_SERVER_INIT_STAGE={} entries={} metadata_lsn={}",
+            "namespace_snapshot",
+            entries.len(),
+            metadata_storage.last_applied_lsn()
+        );
+
         let data_domain = if let Some(lifecycle) = &lifecycle_store {
             lifecycle
                 .reconcile_namespace(&entries, metadata_storage.last_applied_lsn())
                 .expect("reconcile lifecycle namespace with recovered metadata");
+            info!(
+                "BADFS_SERVER_INIT_STAGE={}",
+                "lifecycle_namespace_reconciled"
+            );
             match data_dir.as_ref() {
                 Some(dir) => prepare_lifecycle_data_domain(
                     dir,
@@ -1441,6 +1455,10 @@ impl BadfsServerInner {
                 None => DataDomainOwner::Legacy,
             }
         };
+        info!(
+            "BADFS_SERVER_INIT_STAGE={} owner={:?}",
+            "data_domain_prepared", data_domain
+        );
 
         let server_epoch = next_server_epoch();
         let mut region_size = cfg.fabric_region_size;
@@ -1548,6 +1566,8 @@ impl BadfsServerInner {
             },
         };
         let storage_executor = lifecycle_store.as_ref().map(|_| StorageExecutor::new());
+
+        info!("BADFS_SERVER_INIT_STAGE={}", "server_inner_ready");
 
         Self {
             metadata_storage,
