@@ -326,12 +326,42 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 pub struct MsyncRangePersistProvider {
     trace: Option<Arc<RangePersistTrace>>,
+    minimum_alignment: u64,
 }
 
 impl MsyncRangePersistProvider {
-    pub fn new(trace: Option<Arc<RangePersistTrace>>) -> Self {
-        Self { trace }
+    pub fn new(trace: Option<Arc<RangePersistTrace>>, minimum_alignment: u64) -> Self {
+        Self {
+            trace,
+            minimum_alignment,
+        }
     }
+}
+
+fn effective_msync_range(
+    request: &RangePersistRequest,
+    alignment: u64,
+) -> Result<(u64, u64), RangePersistError> {
+    if alignment == 0
+        || !alignment.is_power_of_two()
+        || !request.region_length.is_multiple_of(alignment)
+    {
+        return Err(RangePersistError::new(
+            "msync-alignment",
+            "mapping length and persistence alignment are incompatible",
+        ));
+    }
+    let requested_end = request
+        .offset
+        .checked_add(request.length)
+        .ok_or_else(|| RangePersistError::new("range-overflow", "persistence range overflows"))?;
+    let effective_offset = request.offset / alignment * alignment;
+    let effective_end = requested_end
+        .checked_add(alignment - 1)
+        .map(|end| end / alignment * alignment)
+        .unwrap_or(request.region_length)
+        .min(request.region_length);
+    Ok((effective_offset, effective_end - effective_offset))
 }
 
 impl RangePersistProvider for MsyncRangePersistProvider {
@@ -363,14 +393,26 @@ impl RangePersistProvider for MsyncRangePersistProvider {
             return Err(error);
         }
         let page = page as u64;
-        let requested_end = request.offset + request.length;
-        let effective_offset = request.offset / page * page;
-        let effective_end = requested_end
-            .checked_add(page - 1)
-            .map(|end| end / page * page)
-            .unwrap_or(request.region_length)
-            .min(request.region_length);
-        let effective_length = effective_end - effective_offset;
+        if self.minimum_alignment < page || !self.minimum_alignment.is_multiple_of(page) {
+            let error = RangePersistError::new(
+                "msync-alignment",
+                "persistence alignment must be a positive system-page multiple",
+            );
+            trace_failure(
+                self.trace.as_deref(),
+                self.kind(),
+                request,
+                "validate",
+                &error,
+                None,
+                None,
+                false,
+                &[],
+            )?;
+            return Err(error);
+        }
+        let (effective_offset, effective_length) =
+            effective_msync_range(request, self.minimum_alignment)?;
         let rc = unsafe {
             libc::msync(
                 mapping.base.add(effective_offset as usize) as *mut libc::c_void,
@@ -1061,7 +1103,7 @@ mod tests {
             )
         };
         assert_ne!(ptr, libc::MAP_FAILED);
-        let provider = MsyncRangePersistProvider::new(None);
+        let provider = MsyncRangePersistProvider::new(None, 4096);
         let receipt = provider
             .persist(
                 &request(&device),
@@ -1076,6 +1118,21 @@ mod tests {
             libc::munmap(ptr, 16384);
         }
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn msync_provider_expands_effective_range_to_device_alignment() {
+        let mut request = request(Path::new("/dev/dax-test"));
+        request.region_length = 4 * 1024 * 1024;
+        let (offset, length) = effective_msync_range(&request, 2 * 1024 * 1024).unwrap();
+        assert_eq!(offset, 0);
+        assert_eq!(length, 2 * 1024 * 1024);
+
+        request.offset = 2 * 1024 * 1024 - 4096;
+        request.length = 8192;
+        let (offset, length) = effective_msync_range(&request, 2 * 1024 * 1024).unwrap();
+        assert_eq!(offset, 0);
+        assert_eq!(length, 4 * 1024 * 1024);
     }
 
     #[test]
@@ -1104,7 +1161,7 @@ mod tests {
         let trace = Arc::new(RangePersistTrace::new(&trace_path, true).unwrap());
         std::fs::remove_file(&trace_path).unwrap();
         std::fs::create_dir(&trace_path).unwrap();
-        let provider = MsyncRangePersistProvider::new(Some(trace));
+        let provider = MsyncRangePersistProvider::new(Some(trace), 4096);
         assert_eq!(
             provider
                 .persist(
