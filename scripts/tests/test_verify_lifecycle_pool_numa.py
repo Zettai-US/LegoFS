@@ -12,21 +12,26 @@ SPEC.loader.exec_module(MODULE)
 
 
 def geometry_prefix() -> bytes:
-    prefix = bytearray(64)
+    prefix = bytearray(MODULE.GEOMETRY_BYTES)
     struct.pack_into("<II", prefix, 0, MODULE.CXL_MAGIC, MODULE.CXL_VERSION)
     struct.pack_into("<II", prefix, 16, 4096, 32)
-    struct.pack_into("<Q", prefix, 24, 6144)
-    struct.pack_into("<Q", prefix, 32, 200704)
+    struct.pack_into("<Q", prefix, 24, 24)
+    struct.pack_into("<Q", prefix, 32, 8192)
     struct.pack_into("<Q", prefix, 40, 25165824)
+    struct.pack_into("<Q", prefix, 72, 4096)
+    struct.pack_into("<Q", prefix, 80, 1048576)
+    struct.pack_into("<Q", prefix, 88, 1048576)
+    struct.pack_into("<Q", prefix, 96, 25165824)
     return bytes(prefix)
 
 
 class LifecyclePoolNumaTests(unittest.TestCase):
     def test_geometry_header_is_validated(self):
         geometry = MODULE.parse_pool_geometry(geometry_prefix(), 32 * 1024 * 1024)
-        self.assertEqual(geometry["header_bytes"], 200704)
+        self.assertEqual(geometry["header_bytes"], 8192)
         self.assertEqual(geometry["data_bytes"], 25165824)
-        self.assertEqual(geometry["descriptor_count"], 6144)
+        self.assertEqual(geometry["descriptor_count"], 24)
+        self.assertEqual(geometry["slot_size"], 1048576)
 
     def test_geometry_rejects_wrong_magic(self):
         prefix = bytearray(geometry_prefix())

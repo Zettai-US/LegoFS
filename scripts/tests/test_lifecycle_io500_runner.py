@@ -154,32 +154,32 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
             with self.assertRaises(MODULE.RunnerError):
                 MODULE.require_embedded_version(strings, binary)
 
-    def test_cxl_host_gate_requires_node_four_and_node_zero_control(self):
+    def test_cxl_host_gate_accepts_a_cpu_less_volatile_cxl_node(self):
         args = MODULE.argparse.Namespace(
-            claim="cxl-numa-samehost", cpu_node=0, memory_node=4, wrong_node=0
+            claim="cxl-numa-samehost", cpu_node=0, memory_node=1, wrong_node=0
         )
         snapshot = {
             "architecture": "x86_64",
             "run_disk": {"free": MODULE.POOL_BYTES + 512 * MODULE.MIB},
             "allowed_root_disk": {"free": 512 * MODULE.MIB},
             "run_filesystem": {"filesystem": "tmpfs"},
-            "cxl_mem0_ram_size": "0x8000000000",
+            "cxl_mem0_ram_size": "0x2000000000",
             "cxl_mem0_pmem_size": "0x0",
-            "online_nodes": "0-4",
-            "allowed_memories": [0, 1, 2, 3, 4],
+            "online_nodes": "0-1",
+            "allowed_memories": [0, 1],
             "allowed_cpus": [0, 1, 2, 3],
         }
 
         def node_inventory(path):
             if "node0" in str(path):
                 return "0-3"
-            if "node4" in str(path):
+            if "node1" in str(path):
                 return ""
             return None
 
         with mock.patch.object(MODULE, "read_optional", side_effect=node_inventory):
             MODULE.validate_host(args, snapshot)
-            args.memory_node = 3
+            args.memory_node = 0
             with self.assertRaises(MODULE.RunnerError):
                 MODULE.validate_host(args, snapshot)
 
@@ -328,7 +328,7 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
 
     def test_pool_header_requires_exact_geometry(self):
         header = bytearray(72)
-        struct.pack_into("<II", header, 0, 0xBADF5C01, 2)
+        struct.pack_into("<II", header, 0, 0xBADF5C01, MODULE.POOL_LAYOUT_VERSION)
         struct.pack_into("<II", header, 16, MODULE.EXTENT_PAGE_BYTES, MODULE.EXTENT_DESCRIPTOR_BYTES)
         struct.pack_into("<Q", header, 24, MODULE.POOL_DESCRIPTOR_COUNT)
         struct.pack_into("<Q", header, 32, MODULE.POOL_HEADER_BYTES)
@@ -374,7 +374,6 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
                 data_dir=Path("/runtime/server"),
                 pool=Path("/runtime/lifecycle.pool"),
                 trace=Path("/runtime/trace.jsonl"),
-                region_id="0123456789abcdef0123456789abcdef",
             )
         self.assertEqual(environment["BADFS_ROOT_UID"], "1234")
         self.assertEqual(environment["BADFS_ROOT_GID"], "5678")

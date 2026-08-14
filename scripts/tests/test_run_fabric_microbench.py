@@ -5,7 +5,6 @@ import io
 import json
 import os
 from pathlib import Path
-import re
 import socket
 import subprocess
 import sys
@@ -39,7 +38,7 @@ def load_runner():
 
 def stats_line(prefix: str, mode: str, *, server: bool) -> str:
     staged = mode != "blob"
-    control_ops = {"scalar-staged": 66, "batched-staged": 18, "blob": 66}[mode]
+    control_ops = {"scalar-staged": 65, "batched-staged": 17, "blob": 65}[mode]
     values = {
         "control_ops": control_ops if server else 0,
         "control_metadata_bytes": 4096 if server else 0,
@@ -339,7 +338,6 @@ class FabricMicrobenchContractTest(unittest.TestCase):
         self.assertEqual(runner.ITERATIONS, 1)
         self.assertEqual(runner.WORKERS, 1)
         self.assertEqual(runner.MODE_TIMEOUT_SECONDS, 10)
-        self.assertRegex(runner.FABRIC_REGION_ID, re.compile(r"^[0-9a-f]{32}$"))
 
     def test_mode_environment_selects_exactly_one_payload_path(self) -> None:
         runner = load_runner()
@@ -356,6 +354,7 @@ class FabricMicrobenchContractTest(unittest.TestCase):
         self.assertEqual(blob["BADFS_FABRIC_BATCHED_IO"], "0")
         for environment in (scalar, batched, blob):
             self.assertEqual(environment["BADFS_BACKEND"], "memory")
+            self.assertNotIn("BADFS_FABRIC_REGION_ID", environment)
             self.assertEqual(environment["BADFS_FABRIC_REGION_SIZE"], str(8 * MIB))
             self.assertEqual(environment["BADFS_FABRIC_SLOT_SIZE"], str(MIB))
             self.assertNotIn("BADFS_TRUSTED_DIRECT_FINAL", environment)
@@ -377,14 +376,14 @@ class FabricMicrobenchContractTest(unittest.TestCase):
 
         comparison = runner.validate_results(results)
         self.assertTrue(comparison["checksums_equal"])
-        self.assertEqual(comparison["scalar_control_ops"], 66)
-        self.assertEqual(comparison["batched_control_ops"], 18)
-        self.assertEqual(comparison["blob_control_ops"], 66)
+        self.assertEqual(comparison["scalar_control_ops"], 65)
+        self.assertEqual(comparison["batched_control_ops"], 17)
+        self.assertEqual(comparison["blob_control_ops"], 65)
 
-        results["batched-staged"]["server_stats"]["control_ops"] = 17
-        with self.assertRaisesRegex(runner.RunnerError, "control_ops=17, expected 18"):
+        results["batched-staged"]["server_stats"]["control_ops"] = 16
+        with self.assertRaisesRegex(runner.RunnerError, "control_ops=16, expected 17"):
             runner.validate_results(results)
-        results["batched-staged"]["server_stats"]["control_ops"] = 18
+        results["batched-staged"]["server_stats"]["control_ops"] = 17
 
         results["batched-staged"]["client_stats"]["blob_write_bytes"] = 1
         with self.assertRaisesRegex(runner.RunnerError, "wrong payload path"):
@@ -469,7 +468,7 @@ class FabricMicrobenchContractTest(unittest.TestCase):
                     output.write(mode + "\n")
                 mib = 1024 * 1024
                 staged = mode != "blob"
-                control = {"scalar-staged": 66, "batched-staged": 18, "blob": 66}[mode]
+                control = {"scalar-staged": 65, "batched-staged": 17, "blob": 65}[mode]
                 common = {
                     "trusted_direct_read_ops": 0,
                     "trusted_direct_read_bytes": 0,
