@@ -2849,7 +2849,7 @@ impl BadfsClient {
         path_ptr: *const c_char,
         flags: c_int,
         _mask: u32,
-        buf: *mut libc::statx,
+        buf: *mut badfs_common::metadata::metadata::LinuxStatx,
     ) -> Result<c_long> {
         if buf.is_null() {
             return Err(Error::Invalid);

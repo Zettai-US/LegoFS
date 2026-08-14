@@ -1586,7 +1586,7 @@ mod riscv64_preload {
         pathname: *const c_char,
         flags: c_int,
         mask: c_uint,
-        statxbuf: *mut libc::statx,
+        statxbuf: *mut badfs_common::metadata::metadata::LinuxStatx,
     ) -> c_int {
         dispatch_or_raw(
             libc::SYS_statx,

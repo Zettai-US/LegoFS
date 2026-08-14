@@ -6,6 +6,52 @@ use crate::file::FileType;
 /// intercepts. Time fields are seconds since Unix epoch.
 use serde::{Deserialize, Serialize};
 pub const CHUNK_SIZE: usize = 0x80000;
+pub const STATX_BASIC_STATS: u32 = 0x0000_07ff;
+
+/// Linux's stable 256-byte statx ABI. Some libc targets, including RV64
+/// musl, intentionally do not expose `libc::statx`, so the wire-facing
+/// syscall shim owns this layout instead of depending on a libc typedef.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LinuxStatxTimestamp {
+    pub tv_sec: i64,
+    pub tv_nsec: u32,
+    pub reserved: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LinuxStatx {
+    pub stx_mask: u32,
+    pub stx_blksize: u32,
+    pub stx_attributes: u64,
+    pub stx_nlink: u32,
+    pub stx_uid: u32,
+    pub stx_gid: u32,
+    pub stx_mode: u16,
+    pub spare0: u16,
+    pub stx_ino: u64,
+    pub stx_size: u64,
+    pub stx_blocks: u64,
+    pub stx_attributes_mask: u64,
+    pub stx_atime: LinuxStatxTimestamp,
+    pub stx_btime: LinuxStatxTimestamp,
+    pub stx_ctime: LinuxStatxTimestamp,
+    pub stx_mtime: LinuxStatxTimestamp,
+    pub stx_rdev_major: u32,
+    pub stx_rdev_minor: u32,
+    pub stx_dev_major: u32,
+    pub stx_dev_minor: u32,
+    pub stx_mnt_id: u64,
+    pub stx_dio_mem_align: u32,
+    pub stx_dio_offset_align: u32,
+    pub stx_subvol: u64,
+    pub stx_atomic_write_unit_min: u32,
+    pub stx_atomic_write_unit_max: u32,
+    pub stx_atomic_write_segments_max: u32,
+    pub stx_dio_read_offset_align: u32,
+    pub spare3: [u64; 9],
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Metadata {
@@ -106,9 +152,9 @@ impl Metadata {
     }
 
     #[cfg(target_os = "linux")]
-    pub fn set_statx(&self, statx: &mut libc::statx) {
+    pub fn set_statx(&self, statx: &mut LinuxStatx) {
         *statx = unsafe { std::mem::zeroed() };
-        statx.stx_mask = libc::STATX_BASIC_STATS;
+        statx.stx_mask = STATX_BASIC_STATS;
         statx.stx_blksize = CHUNK_SIZE as _;
         statx.stx_nlink = self.nlink as _;
         statx.stx_uid = self.uid as _;
@@ -120,5 +166,16 @@ impl Metadata {
         statx.stx_atime.tv_sec = self.atime as _;
         statx.stx_mtime.tv_sec = self.mtime as _;
         statx.stx_ctime.tv_sec = self.ctime as _;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linux_statx_layout_is_the_kernel_abi_size() {
+        assert_eq!(std::mem::size_of::<LinuxStatxTimestamp>(), 16);
+        assert_eq!(std::mem::size_of::<LinuxStatx>(), 256);
     }
 }
