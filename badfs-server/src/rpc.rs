@@ -1423,10 +1423,21 @@ impl BadfsServerInner {
             })
             .collect();
 
+        info!(
+            "BADFS_SERVER_INIT_STAGE={} entries={} metadata_lsn={}",
+            "namespace_snapshot",
+            entries.len(),
+            metadata_storage.last_applied_lsn()
+        );
+
         let data_domain = if let Some(lifecycle) = &lifecycle_store {
             lifecycle
                 .reconcile_namespace(&entries, metadata_storage.last_applied_lsn())
                 .expect("reconcile lifecycle namespace with recovered metadata");
+            info!(
+                "BADFS_SERVER_INIT_STAGE={}",
+                "lifecycle_namespace_reconciled"
+            );
             match data_dir.as_ref() {
                 Some(dir) => prepare_lifecycle_data_domain(
                     dir,
@@ -1444,6 +1455,10 @@ impl BadfsServerInner {
                 None => DataDomainOwner::Legacy,
             }
         };
+        info!(
+            "BADFS_SERVER_INIT_STAGE={} owner={:?}",
+            "data_domain_prepared", data_domain
+        );
 
         let server_epoch = next_server_epoch();
         let mut region_size = cfg.fabric_region_size;
@@ -1551,6 +1566,8 @@ impl BadfsServerInner {
             },
         };
         let storage_executor = lifecycle_store.as_ref().map(|_| StorageExecutor::new());
+
+        info!("BADFS_SERVER_INIT_STAGE={}", "server_inner_ready");
 
         Self {
             metadata_storage,
