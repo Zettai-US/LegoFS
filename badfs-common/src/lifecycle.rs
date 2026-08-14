@@ -5,7 +5,7 @@
 //! reserve/prepare contract. Direct reads expose only an immutable published
 //! generation under a read lease; no whole-pool mapping is returned.
 
-use crate::backend::{atomic_write, fsync_file, BlockBackend};
+use crate::backend::{atomic_write, fsync_file, BackendDirectMapping, BlockBackend};
 use crate::data::data::BLOCK_SIZE;
 use crate::error::Error;
 use crate::fabric::{fabric_checksum, FabricRegionId};
@@ -578,6 +578,12 @@ pub struct LifecycleTraceEvent {
     pub committed: bool,
     pub published: bool,
     pub fenced: bool,
+    /// Exact backend byte range associated with a direct operation.
+    #[serde(default)]
+    pub mapping_offset: u64,
+    /// Length of the exact backend byte range associated with a direct operation.
+    #[serde(default)]
+    pub mapping_length: u64,
     pub event: String,
 }
 
@@ -593,6 +599,12 @@ struct LifecycleTraceConcurrencySnapshot {
     active_read_lease_ids: Vec<u64>,
 }
 
+#[derive(Clone, Copy, Default)]
+struct LifecycleTracePhysicalRange {
+    mapping_offset: u64,
+    mapping_length: u64,
+}
+
 struct TraceInner {
     file: File,
     next_seq: u64,
@@ -601,11 +613,17 @@ struct TraceInner {
 struct LifecycleTrace {
     run_id: String,
     host: String,
+    stdout: bool,
     inner: Mutex<TraceInner>,
 }
 
 impl LifecycleTrace {
     fn open(path: &Path, run_id: String) -> std::io::Result<Self> {
+        let stdout = std::env::var("BADFS_LIFECYCLE_TRACE_STDOUT").as_deref() == Ok("1");
+        Self::open_with_stdout(path, run_id, stdout)
+    }
+
+    fn open_with_stdout(path: &Path, run_id: String, stdout: bool) -> std::io::Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -622,6 +640,7 @@ impl LifecycleTrace {
         Ok(Self {
             run_id,
             host: std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".to_owned()),
+            stdout,
             inner: Mutex::new(TraceInner { file, next_seq }),
         })
     }
@@ -633,11 +652,18 @@ impl LifecycleTrace {
         event.run_id = self.run_id.clone();
         event.host = self.host.clone();
         inner.next_seq = inner.next_seq.saturating_add(1);
-        let mut encoded = serde_json::to_vec(&event).map_err(|_| Error::Io)?;
-        encoded.push(b'\n');
+        let encoded = serde_json::to_vec(&event).map_err(|_| Error::Io)?;
         inner.file.write_all(&encoded).map_err(|_| Error::Io)?;
+        inner.file.write_all(b"\n").map_err(|_| Error::Io)?;
         inner.file.flush().map_err(|_| Error::Io)?;
-        fsync_file(&inner.file).map_err(|_| Error::Io)
+        fsync_file(&inner.file).map_err(|_| Error::Io)?;
+        if self.stdout {
+            let encoded = std::str::from_utf8(&encoded).map_err(|_| Error::Io)?;
+            let mut stdout = std::io::stdout().lock();
+            writeln!(stdout, "BADFS_LIFECYCLE_TRACE_JSON {encoded}").map_err(|_| Error::Io)?;
+            stdout.flush().map_err(|_| Error::Io)?;
+        }
+        Ok(())
     }
 }
 
@@ -647,7 +673,7 @@ impl LifecycleTrace {
 pub struct LifecycleStore {
     backend: Arc<dyn BlockBackend>,
     max_extents: Option<usize>,
-    direct_grants: Mutex<BTreeSet<(u64, u64, u64, u64, u64)>>,
+    direct_grants: Mutex<BTreeMap<(u64, u64, u64, u64, u64), BackendDirectMapping>>,
     read_leases: Mutex<ReadLeaseRegistry>,
     next_read_lease_id: std::sync::atomic::AtomicU64,
     destructive_files: Mutex<BTreeSet<u64>>,
@@ -821,7 +847,7 @@ impl LifecycleStore {
         let store = Self {
             backend,
             max_extents,
-            direct_grants: Mutex::new(BTreeSet::new()),
+            direct_grants: Mutex::new(BTreeMap::new()),
             read_leases: Mutex::new(ReadLeaseRegistry::default()),
             next_read_lease_id: std::sync::atomic::AtomicU64::new(1),
             destructive_files: Mutex::new(BTreeSet::new()),
@@ -1315,7 +1341,72 @@ impl LifecycleStore {
         read_identity: LifecycleTraceReadIdentity,
         concurrency: LifecycleTraceConcurrencySnapshot,
     ) -> Result<(), Error> {
-        let layout_epoch = self.layout_epoch();
+        self.emit_transition_with_evidence(
+            event,
+            old,
+            new,
+            extent_id,
+            fault_point,
+            result,
+            error,
+            failpoint,
+            read_identity,
+            concurrency,
+            LifecycleTracePhysicalRange::default(),
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_transition_with_physical_range(
+        &self,
+        event: &str,
+        old: &ExtentRecord,
+        new: &ExtentRecord,
+        extent_id: u64,
+        fault_point: &str,
+        result: LifecycleOperationStatus,
+        error: &str,
+        failpoint: Option<&LifecycleFailpointSpec>,
+        mapping: BackendDirectMapping,
+        layout_epoch: u64,
+    ) -> Result<(), Error> {
+        self.emit_transition_with_evidence(
+            event,
+            old,
+            new,
+            extent_id,
+            fault_point,
+            result,
+            error,
+            failpoint,
+            LifecycleTraceReadIdentity::default(),
+            LifecycleTraceConcurrencySnapshot::default(),
+            LifecycleTracePhysicalRange {
+                mapping_offset: mapping.offset,
+                mapping_length: mapping.length,
+            },
+            Some(layout_epoch),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_transition_with_evidence(
+        &self,
+        event: &str,
+        old: &ExtentRecord,
+        new: &ExtentRecord,
+        extent_id: u64,
+        fault_point: &str,
+        result: LifecycleOperationStatus,
+        error: &str,
+        failpoint: Option<&LifecycleFailpointSpec>,
+        read_identity: LifecycleTraceReadIdentity,
+        concurrency: LifecycleTraceConcurrencySnapshot,
+        physical_range: LifecycleTracePhysicalRange,
+        layout_epoch: Option<u64>,
+    ) -> Result<(), Error> {
+        let layout_epoch = layout_epoch.unwrap_or_else(|| self.layout_epoch());
         self.trace.emit(LifecycleTraceEvent {
             schema_version: "badfs.lifecycle.v1".to_owned(),
             run_id: String::new(),
@@ -1363,6 +1454,8 @@ impl LifecycleStore {
             committed: new.committed,
             published: new.published,
             fenced: new.fenced,
+            mapping_offset: physical_range.mapping_offset,
+            mapping_length: physical_range.mapping_length,
             event: event.to_owned(),
         })
     }
@@ -1444,6 +1537,8 @@ impl LifecycleStore {
             committed: false,
             published: false,
             fenced: true,
+            mapping_offset: 0,
+            mapping_length: 0,
             event: event.to_owned(),
         })
     }
@@ -1538,20 +1633,28 @@ impl LifecycleStore {
         )
     }
 
-    fn remember_direct_grant(&self, lease: LifecycleLease) -> Result<(), Error> {
+    fn remember_direct_grant(
+        &self,
+        lease: LifecycleLease,
+        mapping: BackendDirectMapping,
+    ) -> Result<(), Error> {
         self.direct_grants
             .lock()
             .map_err(|_| Error::Io)?
-            .insert(Self::direct_grant_key(lease));
+            .insert(Self::direct_grant_key(lease), mapping);
         Ok(())
     }
 
-    fn has_direct_grant(&self, lease: LifecycleLease) -> Result<bool, Error> {
+    fn direct_grant_mapping(
+        &self,
+        lease: LifecycleLease,
+    ) -> Result<Option<BackendDirectMapping>, Error> {
         Ok(self
             .direct_grants
             .lock()
             .map_err(|_| Error::Io)?
-            .contains(&Self::direct_grant_key(lease)))
+            .get(&Self::direct_grant_key(lease))
+            .copied())
     }
 
     fn forget_direct_grant(&self, lease: LifecycleLease) -> Result<(), Error> {
@@ -1566,7 +1669,7 @@ impl LifecycleStore {
         self.direct_grants
             .lock()
             .map_err(|_| Error::Io)?
-            .retain(|key| key.0 != owner);
+            .retain(|key, _| key.0 != owner);
         Ok(())
     }
 
@@ -2060,7 +2163,7 @@ impl LifecycleStore {
         granted.direct_mapped = true;
         state.extents.insert(lease.extent_id, granted.clone());
         self.persist_locked(&state)?;
-        self.remember_direct_grant(lease)?;
+        self.remember_direct_grant(lease, mapping)?;
         drop(state);
         self.emit_transition(
             "grant_direct",
@@ -2120,10 +2223,38 @@ impl LifecycleStore {
         if !Self::candidate_matches(&old, lease) {
             return Err(Error::Invalid);
         }
-        if !self.has_direct_grant(lease)? {
-            return Err(Error::Invalid);
+        let granted_mapping = self.direct_grant_mapping(lease)?.ok_or(Error::Invalid)?;
+        let mapping = self
+            .backend
+            .direct_mapping(lease.extent_id, 0)
+            .ok_or(Error::Io)?;
+        if mapping != granted_mapping
+            || mapping.length < u64::from(lease.range.length)
+            || self.backend.map_alignment() == 0
+            || !mapping.offset.is_multiple_of(self.backend.map_alignment())
+            || !mapping.length.is_multiple_of(self.backend.map_alignment())
+            || mapping
+                .offset
+                .checked_add(mapping.length)
+                .filter(|end| *end <= self.backend.device_size())
+                .is_none()
+        {
+            return Err(Error::Io);
         }
+        let trace_layout_epoch = state.layout_epoch;
         if old.state == ExtentLifecycleState::Writing && old.fenced && !old.live_lease {
+            self.emit_transition_with_physical_range(
+                "store_direct_begin",
+                &old,
+                &old,
+                lease.extent_id,
+                "candidate_checksum",
+                LifecycleOperationStatus::Pending,
+                "",
+                failpoint.as_ref(),
+                mapping,
+                trace_layout_epoch,
+            )?;
             let actual = self.candidate_checksum(lease)?;
             if old.checksum != expected_full_checksum || actual != expected_full_checksum {
                 let (quarantined, result) = self.quarantine_checksum_mismatch(
@@ -2157,12 +2288,36 @@ impl LifecycleStore {
                 "",
                 failpoint.as_ref(),
             )?;
+            self.emit_transition_with_physical_range(
+                "store_direct_success",
+                &old,
+                &old,
+                lease.extent_id,
+                "candidate_checksum",
+                LifecycleOperationStatus::Pending,
+                "",
+                failpoint.as_ref(),
+                mapping,
+                trace_layout_epoch,
+            )?;
             return Ok(operation);
         }
         if old.state != ExtentLifecycleState::Prepared || !old.live_lease || old.fenced {
             return Err(Error::Invalid);
         }
 
+        self.emit_transition_with_physical_range(
+            "store_direct_begin",
+            &old,
+            &old,
+            lease.extent_id,
+            "candidate_checksum",
+            LifecycleOperationStatus::Pending,
+            "",
+            failpoint.as_ref(),
+            mapping,
+            trace_layout_epoch,
+        )?;
         let actual = self.candidate_checksum(lease)?;
         if actual != expected_full_checksum {
             let (quarantined, result) = self.quarantine_checksum_mismatch(
@@ -2216,6 +2371,18 @@ impl LifecycleStore {
         if let Some(spec) = fault {
             self.execute_fault(spec, lease.op_id, lease.file_id, lease.range)?;
         }
+        self.emit_transition_with_physical_range(
+            "store_direct_success",
+            &old,
+            &new,
+            lease.extent_id,
+            "candidate_checksum",
+            LifecycleOperationStatus::Pending,
+            "",
+            failpoint.as_ref(),
+            mapping,
+            trace_layout_epoch,
+        )?;
         Ok(result)
     }
 
@@ -3948,6 +4115,8 @@ mod tests {
         object.remove("read_lease_id");
         object.remove("active_candidate_op_ids");
         object.remove("active_read_lease_ids");
+        object.remove("mapping_offset");
+        object.remove("mapping_length");
         object.insert("seq".to_owned(), 41.into());
         object.insert("monotonic_ns".to_owned(), 41.into());
         assert!(old_json.get("request_owner").is_none());
@@ -3957,6 +4126,8 @@ mod tests {
         assert_eq!(old_event.read_lease_id, 0);
         assert!(old_event.active_candidate_op_ids.is_empty());
         assert!(old_event.active_read_lease_ids.is_empty());
+        assert_eq!(old_event.mapping_offset, 0);
+        assert_eq!(old_event.mapping_length, 0);
         std::fs::write(
             &trace_path,
             format!("{}\n", serde_json::to_string(&old_json).unwrap()),
@@ -3976,6 +4147,67 @@ mod tests {
         assert_eq!(events[1].read_lease_id, 0);
         assert!(events[1].active_candidate_op_ids.is_empty());
         assert!(events[1].active_read_lease_ids.is_empty());
+        assert_eq!(events[1].mapping_offset, 0);
+        assert_eq!(events[1].mapping_length, 0);
+    }
+
+    #[test]
+    fn lifecycle_trace_records_direct_store_physical_range() {
+        let fixture = Fixture::new("trace-direct-store-physical-range");
+        let trace_path = fixture.root.join("trace.jsonl");
+        let trace =
+            LifecycleTrace::open_with_stdout(&trace_path, "direct-range-run".to_owned(), true)
+                .unwrap();
+        let event = |name: &str| LifecycleTraceEvent {
+            schema_version: "badfs.lifecycle.v1".to_owned(),
+            run_id: String::new(),
+            seq: 0,
+            monotonic_ns: 0,
+            actor: "client-7".to_owned(),
+            host: String::new(),
+            pid: std::process::id(),
+            op_id: 9,
+            file_id: 1,
+            logical_range: "0:4096".to_owned(),
+            layout_epoch: 2,
+            extent_id: 3,
+            extent_generation: 4,
+            owner: 7,
+            request_owner: 0,
+            read_lease_id: 0,
+            active_candidate_op_ids: Vec::new(),
+            active_read_lease_ids: Vec::new(),
+            lease_id: "extent-3-4".to_owned(),
+            lease_epoch: 5,
+            state_from: "Prepared".to_owned(),
+            state_to: "Writing".to_owned(),
+            wal_lsn: 0,
+            snapshot_lsn: 0,
+            fault_point: String::new(),
+            fault_seed: 0,
+            fault_trigger_limit: 0,
+            result: "pending".to_owned(),
+            error: String::new(),
+            checksum: "0000000000000000".to_owned(),
+            persist_state: "not_persisted".to_owned(),
+            committed: false,
+            published: false,
+            fenced: false,
+            mapping_offset: 0x4000,
+            mapping_length: 0x1000,
+            event: name.to_owned(),
+        };
+        trace.emit(event("store_direct_begin")).unwrap();
+        trace.emit(event("store_direct_success")).unwrap();
+        drop(trace);
+
+        let events = read_lifecycle_trace(&trace_path);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].event, "store_direct_begin");
+        assert_eq!(events[1].event, "store_direct_success");
+        assert!(events
+            .iter()
+            .all(|event| event.mapping_offset == 0x4000 && event.mapping_length == 0x1000));
     }
 
     #[test]
@@ -4214,6 +4446,21 @@ mod tests {
             LifecycleOperationStatus::Success
         );
         assert_eq!(store.read(1, range).unwrap().data, b"new!");
+
+        let events = read_lifecycle_trace(&fixture.root.join("direct-trace.jsonl"));
+        let begin = events
+            .iter()
+            .find(|event| event.op_id == lease.op_id && event.event == "store_direct_begin")
+            .unwrap();
+        let success = events
+            .iter()
+            .find(|event| event.op_id == lease.op_id && event.event == "store_direct_success")
+            .unwrap();
+        assert_eq!(begin.mapping_offset, grant.mapping_offset);
+        assert_eq!(begin.mapping_length, grant.mapping_length);
+        assert_eq!(success.mapping_offset, grant.mapping_offset);
+        assert_eq!(success.mapping_length, grant.mapping_length);
+        assert!(begin.seq < success.seq);
     }
 
     #[cfg(target_os = "linux")]
