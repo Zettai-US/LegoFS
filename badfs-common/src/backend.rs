@@ -1027,7 +1027,10 @@ impl CxlDaxBackend {
             window_size_blocks,
             max_windows,
             geometry,
-            Arc::new(MsyncRangePersistProvider::new(None)),
+            Arc::new(MsyncRangePersistProvider::new(
+                None,
+                CXL_EXTENT_PAGE_SIZE as u64,
+            )),
         )
     }
 

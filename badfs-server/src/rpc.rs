@@ -442,7 +442,10 @@ pub fn build_range_persist_provider(
         .transpose()
         .map_err(|error| format!("range persistence trace initialization failed: {error}"))?;
     match cfg.cxl_persist_mode {
-        CxlPersistMode::Msync => Ok(Arc::new(MsyncRangePersistProvider::new(trace))),
+        CxlPersistMode::Msync => Ok(Arc::new(MsyncRangePersistProvider::new(
+            trace,
+            cfg.cxl_map_alignment as u64,
+        ))),
         CxlPersistMode::External => {
             let helper = cfg.cxl_persist_helper.as_ref().ok_or_else(|| {
                 "BADFS_CXL_PERSIST_MODE=external requires BADFS_CXL_PERSIST_HELPER".to_owned()
