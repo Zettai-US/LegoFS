@@ -15,6 +15,7 @@ pub async fn start_server(server_address: &str) {
     badfs_common::telemetry::init("badfs-server");
     let cfg = ServerConfig::from_env();
     let rpc_handler = BadfsServer::new(&cfg);
+    log::info!("BADFS_SERVER_INIT_STAGE=rpc_handler_ready");
 
     // Periodic snapshot in the background; the loop exits when the server
     // task terminates the runtime.
@@ -22,6 +23,10 @@ pub async fn start_server(server_address: &str) {
     tokio::spawn(stats_loop(rpc_handler.clone()));
 
     let listener = tokio::net::TcpListener::bind(server_address).await.unwrap();
+    log::info!(
+        "BADFS_SERVER_INIT_STAGE=listener_bound address={}",
+        server_address
+    );
     loop {
         let (stream, _) = listener.accept().await.unwrap();
         let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
