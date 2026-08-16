@@ -17,8 +17,14 @@ pub enum SomethingOpen {
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct OpenFileIdentity {
+    /// Metadata/lifecycle home server. File identifiers are allocated by each
+    /// server independently, so `file_id` is only unique inside this scope.
+    pub server_id: usize,
     pub file_id: u64,
     pub visible_size: usize,
+    /// Fixed lifecycle range granularity for this file. Zero means that no
+    /// range has been created yet or that the descriptor has not resolved it.
+    pub range_length: u32,
 }
 
 impl SomethingOpen {
@@ -100,6 +106,26 @@ impl SomethingOpen {
             f.record_write_end(end);
         }
     }
+    pub fn set_range_length(&mut self, range_length: u32) {
+        if let SomethingOpen::OpenFile(f) = self {
+            f.set_range_length(range_length);
+        }
+    }
+    pub fn refresh_visible_size(&mut self, size: usize) {
+        if let SomethingOpen::OpenFile(f) = self {
+            f.refresh_visible_size(size);
+        }
+    }
+    pub fn record_truncate(&mut self, size: usize) {
+        if let SomethingOpen::OpenFile(f) = self {
+            f.record_truncate(size);
+        }
+    }
+    pub fn mark_synced(&mut self) {
+        if let SomethingOpen::OpenFile(f) = self {
+            f.mark_synced();
+        }
+    }
     pub fn identity(&self) -> Option<OpenFileIdentity> {
         match self {
             SomethingOpen::OpenFile(f) => f.identity(),
@@ -110,6 +136,17 @@ impl SomethingOpen {
         match self {
             SomethingOpen::OpenFile(f) => f.dirty_size(),
             SomethingOpen::OpenDir(_) => None,
+        }
+    }
+    pub fn record_cached_read(&mut self) {
+        if let SomethingOpen::OpenFile(f) = self {
+            f.record_cached_read();
+        }
+    }
+    pub fn has_cached_read(&self) -> bool {
+        match self {
+            SomethingOpen::OpenFile(f) => f.has_cached_read(),
+            SomethingOpen::OpenDir(_) => false,
         }
     }
     pub fn as_dir<'x>(&mut self) -> &mut OpenDir {
@@ -132,6 +169,7 @@ pub struct OpenFile {
     identity: Option<OpenFileIdentity>,
     dirty: bool,
     max_written_offset: usize,
+    cached_read: bool,
 }
 
 /// OpenDir
@@ -157,6 +195,7 @@ impl OpenFile {
             identity,
             dirty: false,
             max_written_offset: 0,
+            cached_read: false,
         }
     }
     pub fn path(&self) -> &str {
@@ -187,14 +226,49 @@ impl OpenFile {
         self.offset = (self.offset as isize + delta) as usize
     }
     pub fn record_write_end(&mut self, end: usize) {
+        let visible_size = self
+            .identity
+            .map(|identity| identity.visible_size)
+            .unwrap_or(0);
         self.dirty = true;
-        self.max_written_offset = self.max_written_offset.max(end);
+        self.max_written_offset = self.max_written_offset.max(visible_size).max(end);
         if let Some(identity) = &mut self.identity {
             identity.visible_size = identity.visible_size.max(end);
         }
     }
+    pub fn set_range_length(&mut self, range_length: u32) {
+        if let Some(identity) = &mut self.identity {
+            identity.range_length = range_length;
+        }
+    }
+    pub fn refresh_visible_size(&mut self, size: usize) {
+        if let Some(identity) = &mut self.identity {
+            identity.visible_size = size;
+        }
+    }
+    pub fn record_truncate(&mut self, size: usize) {
+        // truncate(2) publishes its own authoritative size update. Any older
+        // pending write-size publication is therefore subsumed by this newer
+        // operation and must not re-extend or re-shrink the file on close.
+        self.dirty = false;
+        self.max_written_offset = size;
+        self.refresh_visible_size(size);
+    }
+    pub fn mark_synced(&mut self) {
+        self.dirty = false;
+        self.max_written_offset = self
+            .identity
+            .map(|identity| identity.visible_size)
+            .unwrap_or(self.max_written_offset);
+    }
     pub fn dirty_size(&self) -> Option<usize> {
         self.dirty.then_some(self.max_written_offset)
+    }
+    pub fn record_cached_read(&mut self) {
+        self.cached_read = true;
+    }
+    pub fn has_cached_read(&self) -> bool {
+        self.cached_read
     }
 }
 
@@ -409,6 +483,44 @@ mod tests {
         let mut unrelated = SomethingOpen::OpenFile(OpenFile::new("/oldish", libc::O_RDWR));
         unrelated.rewrite_path_after_rename("/old", "/new", false);
         assert_eq!(unrelated.path(), "/oldish");
+    }
+
+    #[test]
+    fn open_file_records_whether_a_cached_read_needs_close_time_release() {
+        let mut file = SomethingOpen::OpenFile(OpenFile::new("/data", libc::O_RDONLY));
+        assert!(!file.has_cached_read());
+        file.record_cached_read();
+        assert!(file.has_cached_read());
+
+        let mut dir =
+            SomethingOpen::OpenDir(OpenDir::new("/dir", libc::O_RDONLY, DirEntries::new()));
+        dir.record_cached_read();
+        assert!(!dir.has_cached_read());
+    }
+
+    #[test]
+    fn write_size_high_watermark_never_shrinks_and_sync_or_truncate_clears_it() {
+        let mut file = OpenFile::new_with_identity(
+            "/data",
+            libc::O_RDWR,
+            Some(OpenFileIdentity {
+                server_id: 0,
+                file_id: 7,
+                visible_size: 4096,
+                range_length: 0,
+            }),
+        );
+
+        file.record_write_end(8);
+        assert_eq!(file.dirty_size(), Some(4096));
+        file.mark_synced();
+        assert_eq!(file.dirty_size(), None);
+
+        file.record_write_end(8192);
+        assert_eq!(file.dirty_size(), Some(8192));
+        file.record_truncate(1024);
+        assert_eq!(file.dirty_size(), None);
+        assert_eq!(file.identity().unwrap().visible_size, 1024);
     }
 
     #[test]

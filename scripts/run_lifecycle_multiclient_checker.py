@@ -745,7 +745,7 @@ def validate_history_production_contract(summary: dict, production: Path) -> Non
         for lease, entries in groups.items():
             events = [event for _position, event in entries]
             if [event.get("event") for event in events] != [
-                "acquire", "validate", "mmap", "checksum", "unmap", "release"
+                "acquire", "mmap", "checksum", "unmap", "release"
             ]:
                 raise RuntimeError("direct-read lease lifecycle drifted")
             anchor = events[0]
@@ -782,8 +782,8 @@ def validate_history_production_contract(summary: dict, production: Path) -> Non
                     event.get("purpose") != "history_observation"
                     for event in events
                 )
-                or events[3].get("observed_checksum") != anchor["checksum"]
-                or events[3].get("checksum_match") is not True
+                or events[2].get("observed_checksum") != anchor["checksum"]
+                or events[2].get("checksum_match") is not True
                 or events[-1].get("completed") is not True
             ):
                 raise RuntimeError("direct-read observation result drifted")

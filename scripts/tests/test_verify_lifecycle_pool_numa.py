@@ -20,7 +20,7 @@ def geometry_prefix() -> bytes:
     struct.pack_into("<Q", prefix, 40, 25165824)
     struct.pack_into("<Q", prefix, 72, 4096)
     struct.pack_into("<Q", prefix, 80, 1048576)
-    struct.pack_into("<Q", prefix, 88, 1048576)
+    struct.pack_into("<Q", prefix, 88, 0)
     struct.pack_into("<Q", prefix, 96, 25165824)
     return bytes(prefix)
 
@@ -31,7 +31,7 @@ class LifecyclePoolNumaTests(unittest.TestCase):
         self.assertEqual(geometry["header_bytes"], 8192)
         self.assertEqual(geometry["data_bytes"], 25165824)
         self.assertEqual(geometry["descriptor_count"], 24)
-        self.assertEqual(geometry["slot_size"], 1048576)
+        self.assertEqual(geometry["slot_size"], 0)
 
     def test_geometry_rejects_wrong_magic(self):
         prefix = bytearray(geometry_prefix())

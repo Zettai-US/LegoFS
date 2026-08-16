@@ -163,6 +163,7 @@ dependencies = [
  "log",
  "once_cell",
  "opentelemetry",
+ "rand",
  "regex",
  "serde",
  "serde_bytes",

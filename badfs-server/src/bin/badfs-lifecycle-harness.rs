@@ -266,13 +266,17 @@ fn crash(
     ensure_baseline(&store)?;
     let failpoint = LifecycleFailpointSpec::crash(point, seed);
     if point == LifecycleFailpoint::RevokeInFlight {
-        let update = write_update(&store, root, request(&store, 2, 202, None), NEW, data_path)?;
-        if update.status != LifecycleOperationStatus::Success {
-            return Err(Error::Io);
-        }
-        let retired = store.retired_or_quarantined_extents()?;
-        let old_extent = *retired.first().ok_or(Error::Io)?;
-        store.fence(old_extent, Some(failpoint))?;
+        // Inject at the durable publish boundary after the replaced extent is
+        // retired but before the unmapped fast-recycle decision. This keeps
+        // the crash cut meaningful even when normal small Blob generations
+        // are recycled without a separate fence RPC.
+        let _ = write_update(
+            &store,
+            root,
+            request(&store, 2, 202, Some(failpoint)),
+            NEW,
+            data_path,
+        )?;
     } else {
         let _ = write_update(
             &store,

@@ -4,9 +4,11 @@ use crate::fabric::{
     CxlBufferRef, FabricBlockHandle, FabricEndpoint, FabricPathStats, FabricSession,
 };
 use crate::lifecycle::{
-    LifecycleAudit, LifecycleDirectGrant, LifecycleFailpointSpec, LifecycleFileInfo,
-    LifecycleLease, LifecycleOperationIdGrant, LifecycleOperationResult, LifecycleReadGrant,
-    LifecycleReadLease, LifecycleReadRelease, LifecycleReadResult, LifecycleReadValidation,
+    LifecycleAudit, LifecycleDirectGrant, LifecycleDirectPrepareResult,
+    LifecycleDirectWriteBatchItem, LifecycleFailpointSpec, LifecycleFileInfo, LifecycleLease,
+    LifecycleOperationIdGrant, LifecycleOperationResult, LifecycleReadGrant, LifecycleReadLease,
+    LifecycleReadRelease, LifecycleReadResult, LifecycleReadSnapshotGrant,
+    LifecycleReadSnapshotLease, LifecycleReadSnapshotRelease, LifecycleReadValidation,
     LifecycleReserveRequest, LogicalRange,
 };
 use crate::locks::{LockKind, LockScope};
@@ -14,6 +16,18 @@ use crate::metadata::metadata::Metadata;
 use serde::{Deserialize, Serialize};
 
 pub type RPCResult<T> = std::result::Result<T, Error>;
+
+/// Namespace metadata plus the fixed lifecycle data-range granularity, fetched
+/// in the same control RPC used by open/read/write setup.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct LifecycleMetadataView {
+    pub metadata: Metadata,
+    pub range_length: u32,
+    /// Present only when a read-only open requested and atomically received
+    /// the file's immutable layout lifetime in this same control reply.
+    #[serde(default)]
+    pub read_snapshot: Option<LifecycleReadSnapshotGrant>,
+}
 
 #[derive(Debug, Deserialize, Serialize, Clone, Eq, PartialEq)]
 pub struct StagedWriteRequest {
@@ -79,8 +93,12 @@ pub struct StatFs {
 #[tarpc::service]
 pub trait BadfsService {
     /* ----- metadata ----- */
-    async fn create_metadata(cred: Cred, path: String, metadata: Metadata) -> RPCResult<()>;
+    async fn create_metadata(cred: Cred, path: String, metadata: Metadata) -> RPCResult<Metadata>;
     async fn read_metadata(path: String) -> Option<Metadata>;
+    async fn read_lifecycle_metadata(
+        path: String,
+        acquire_read_snapshot: bool,
+    ) -> RPCResult<Option<LifecycleMetadataView>>;
     async fn read_metadata_by_inode(file_id: u64) -> Option<Metadata>;
     async fn update_file_metadata_size(
         cred: Cred,
@@ -168,12 +186,39 @@ pub trait BadfsService {
 
     /* ----- Crash-recoverable candidate lifecycle ----- */
     async fn lifecycle_ensure_file(file_id: u64, name: String) -> RPCResult<()>;
+    /// Retire a non-namespace data shard after its home namespace entry has
+    /// been durably removed. Replays are idempotent.
+    async fn lifecycle_unlink_data_shard(file_id: u64) -> RPCResult<()>;
     async fn lifecycle_file_info(file_id: u64) -> RPCResult<LifecycleFileInfo>;
     async fn lifecycle_grant_operation_ids(count: u32) -> RPCResult<LifecycleOperationIdGrant>;
     async fn lifecycle_range_generation(file_id: u64, range: LogicalRange) -> RPCResult<u64>;
     async fn lifecycle_reserve(
         request: LifecycleReserveRequest,
     ) -> RPCResult<LifecycleOperationResult>;
+    async fn lifecycle_prepare_direct_write(
+        request: LifecycleReserveRequest,
+    ) -> RPCResult<LifecycleDirectPrepareResult>;
+    /// Reserve owner-private, same-sized DAX slots in one control operation.
+    /// The payload never traverses this RPC channel.
+    async fn lifecycle_acquire_direct_write_arena(
+        count: u32,
+        slot_length: u32,
+    ) -> RPCResult<Vec<LifecycleDirectGrant>>;
+    /// Rebind and publish one fully overwritten arena slot as an unused file
+    /// range. Only mapping metadata is carried on the wire.
+    async fn lifecycle_commit_direct_write_arena_slot(
+        arena_lease: LifecycleLease,
+        request: LifecycleReserveRequest,
+    ) -> RPCResult<LifecycleOperationResult>;
+    /// Publish one fd-scoped owner-private DAX window and its final visible
+    /// size with one control round trip. Payload bytes never enter this RPC.
+    async fn lifecycle_commit_direct_write_arena_batch(
+        cred: Cred,
+        file_id: u64,
+        new_file_size: Option<usize>,
+        items: Vec<LifecycleDirectWriteBatchItem>,
+    ) -> RPCResult<Vec<LifecycleOperationResult>>;
+    async fn lifecycle_release_direct_write_arena(leases: Vec<LifecycleLease>) -> RPCResult<usize>;
     async fn lifecycle_prepare(
         lease: LifecycleLease,
         failpoint: Option<LifecycleFailpointSpec>,
@@ -184,6 +229,13 @@ pub trait BadfsService {
         data: Blob,
         failpoint: Option<LifecycleFailpointSpec>,
     ) -> RPCResult<LifecycleOperationResult>;
+    /// Production small-range path: perform the complete server-owned Blob
+    /// candidate transaction in one RPC and publish only after persistence.
+    async fn lifecycle_write_blob_atomic(
+        request: LifecycleReserveRequest,
+        dirty_offset: u32,
+        data: Blob,
+    ) -> RPCResult<LifecycleOperationResult>;
     async fn lifecycle_direct_grant(lease: LifecycleLease) -> RPCResult<LifecycleDirectGrant>;
     async fn lifecycle_store_direct(
         lease: LifecycleLease,
@@ -191,6 +243,12 @@ pub trait BadfsService {
         dirty_length: u32,
         checksum: u64,
         failpoint: Option<LifecycleFailpointSpec>,
+    ) -> RPCResult<LifecycleOperationResult>;
+    async fn lifecycle_finish_direct_write(
+        lease: LifecycleLease,
+        dirty_offset: u32,
+        dirty_length: u32,
+        checksum: u64,
     ) -> RPCResult<LifecycleOperationResult>;
     async fn lifecycle_persist(
         lease: LifecycleLease,
@@ -223,7 +281,10 @@ pub trait BadfsService {
     async fn close_path(cred: Cred, owner: u64, fd: i64, path: String) -> RPCResult<()>;
     /// Drop everything (locks + opens) for an owner. Called when a client
     /// process disappears.
-    async fn release_owner(owner: u64) -> RPCResult<()>;
+    async fn release_owner(
+        owner: u64,
+        never_mapped_arena_leases: Vec<LifecycleLease>,
+    ) -> RPCResult<()>;
 
     /* ----- advisory locks ----- */
     async fn lock_acquire(
@@ -247,6 +308,12 @@ pub trait BadfsService {
         file_id: u64,
         range: LogicalRange,
     ) -> RPCResult<LifecycleReadGrant>;
+    async fn lifecycle_acquire_reads(
+        file_id: u64,
+        ranges: Vec<LogicalRange>,
+    ) -> RPCResult<Vec<Option<LifecycleReadGrant>>>;
+    async fn lifecycle_acquire_read_snapshot(file_id: u64)
+        -> RPCResult<LifecycleReadSnapshotGrant>;
     async fn lifecycle_validate_read(
         lease: LifecycleReadLease,
     ) -> RPCResult<LifecycleReadValidation>;
@@ -254,4 +321,13 @@ pub trait BadfsService {
         lease: LifecycleReadLease,
         completed: bool,
     ) -> RPCResult<LifecycleReadRelease>;
+    async fn lifecycle_release_reads(
+        leases: Vec<LifecycleReadLease>,
+        completed: bool,
+    ) -> RPCResult<Vec<LifecycleReadRelease>>;
+    async fn lifecycle_release_read_snapshot(
+        lease: LifecycleReadSnapshotLease,
+        mapped_ranges: Vec<LogicalRange>,
+        completed: bool,
+    ) -> RPCResult<LifecycleReadSnapshotRelease>;
 }

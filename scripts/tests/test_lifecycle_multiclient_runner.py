@@ -221,7 +221,6 @@ def history_production_fixture(root: Path, *, direct_read: bool = True):
                 )
                 for event_name in (
                     "acquire",
-                    "validate",
                     "mmap",
                     "checksum",
                     "unmap",

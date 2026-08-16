@@ -24,28 +24,38 @@ def inspection_record(*, fresh=True):
             "staged_read_ops",
             "staged_write_ops",
             "trusted_direct_read_ops",
+            "trusted_direct_read_bytes",
             "trusted_direct_write_ops",
             "trusted_direct_write_bytes",
             "blob_read_ops",
             "blob_read_bytes",
             "blob_write_ops",
+            "blob_write_bytes",
         )
     }
     audit = {
         "published_ranges": 0,
         "pending_operations": 0,
+        "pending_arena_slots": 0,
         "quarantined_extents": 0,
         "reusable_extents": 0,
         "backend_live_extents": 0,
         "extent_states": {},
+        "trace_events": 0,
+        "trace_barriers": 0,
+        "trace_durable": False,
     }
     if not fresh:
         fabric.update(
             {
                 "trusted_direct_write_ops": 4,
                 "trusted_direct_write_bytes": 8192,
-                "blob_read_ops": 3,
-                "blob_read_bytes": 4096,
+                "trusted_direct_read_ops": 3,
+                "trusted_direct_read_bytes": 4096,
+                "blob_read_ops": 0,
+                "blob_read_bytes": 0,
+                "blob_write_ops": 2,
+                "blob_write_bytes": 7998,
             }
         )
         audit.update(
@@ -53,6 +63,7 @@ def inspection_record(*, fresh=True):
                 "published_ranges": 1,
                 "backend_live_extents": 2,
                 "extent_states": {"11": "published", "12": "retired"},
+                "trace_events": 9,
             }
         )
     return {
@@ -89,13 +100,19 @@ def valid_trace():
         "persist",
         "commit",
         "publish",
-        "read",
+        "grant_direct_read",
+        "release_direct_read",
     )
     events = []
     for sequence, name in enumerate(names, 1):
-        operation = 0 if name == "read" else 1
-        result = "success" if name in ("publish", "read") else "pending"
-        events.append(trace_event(sequence, name, operation=operation, result=result))
+        operation = 0 if name in ("grant_direct_read", "release_direct_read") else 1
+        result = "success" if name == "publish" else "pending"
+        event = trace_event(sequence, name, operation=operation, result=result)
+        if name == "grant_direct_read":
+            event.update(result="success", error="read_only")
+        elif name == "release_direct_read":
+            event.update(result="success", error="unmap_ack_not_revoke")
+        events.append(event)
     return events
 
 
@@ -109,25 +126,156 @@ def write_trace(path, events):
 def posix_stats(value=1):
     return {
         "open_ops": value,
+        "realpath_ops": value,
         "read_ops": value,
         "read_bytes": value,
+        "read_size_le_4k_ops": value,
+        "read_size_4k_to_64k_ops": 0,
+        "read_size_64k_to_1m_ops": 0,
+        "read_size_gt_1m_ops": 0,
+        "read_max_bytes": value,
         "write_ops": value,
         "write_bytes": value,
+        "write_size_le_4k_ops": value,
+        "write_size_4k_to_64k_ops": 0,
+        "write_size_64k_to_1m_ops": 0,
+        "write_size_gt_1m_ops": 0,
+        "write_max_bytes": value,
         "sync_ops": value,
         "close_ops": value,
         "rename_ops": 0,
         "truncate_ops": 0,
         "unlink_ops": value,
+        "direct_read_cache_hits": 0,
+        "direct_read_cache_misses": 0,
+        "direct_read_cache_cold_bypasses": 0,
+        "direct_read_cache_invalidations": 0,
+        "direct_read_descriptor_loads": 0,
+        "direct_read_data_maps": 0,
+        "direct_read_acquire_rpcs": 0,
+        "direct_read_acquire_ns": 0,
+        "direct_read_release_rpcs": 0,
+        "direct_read_release_leases": 0,
+        "direct_read_release_ns": 0,
+        "direct_read_snapshot_acquire_rpcs": 0,
+        "direct_read_snapshot_entries": 0,
+        "direct_read_snapshot_acquire_ns": 0,
+        "direct_read_snapshot_release_rpcs": 0,
+        "direct_read_snapshot_release_ns": 0,
+        "lifecycle_metadata_lookup_rpcs": 0,
+        "lifecycle_metadata_lookup_ns": 0,
+        "lifecycle_metadata_update_rpcs": 0,
+        "lifecycle_metadata_update_ns": 0,
+        "lifecycle_metadata_readback_rpcs": 0,
+        "lifecycle_metadata_readback_ns": 0,
+        "lifecycle_file_info_rpcs": 0,
+        "lifecycle_file_info_ns": 0,
+        "lifecycle_operation_id_grant_rpcs": 0,
+        "lifecycle_operation_id_grant_ns": 0,
+        "lifecycle_blob_read_rpcs": 0,
+        "lifecycle_blob_read_ns": 0,
+        "lifecycle_blob_write_rpcs": 0,
+        "lifecycle_blob_write_ns": 0,
+        "lifecycle_direct_write_prepare_rpcs": 0,
+        "lifecycle_direct_write_prepare_ns": 0,
+        "lifecycle_direct_write_finish_rpcs": 0,
+        "lifecycle_direct_write_finish_ns": 0,
+        "lifecycle_write_arena_acquire_rpcs": 0,
+        "lifecycle_write_arena_acquire_ns": 0,
+        "lifecycle_write_arena_commit_rpcs": 0,
+        "lifecycle_write_arena_commit_ns": 0,
+        "lifecycle_write_arena_release_rpcs": 0,
+        "lifecycle_write_arena_release_ns": 0,
+    }
+
+
+def syscall_classification(handled=1, forbidden=0):
+    row = {
+        "number": 1,
+        "name": "write",
+        "handled": handled,
+        "rejected": 0,
+        "non_badfs_forward": 0,
+        "forbidden_badfs_forward": forbidden,
+    }
+    return {
+        "totals": {
+            key: row[key]
+            for key in (
+                "handled",
+                "rejected",
+                "non_badfs_forward",
+                "forbidden_badfs_forward",
+            )
+        },
+        "syscalls": [row] if handled or forbidden else [],
     }
 
 
 class LifecycleIo500RunnerTests(unittest.TestCase):
-    def test_config_has_frozen_hash_tasks_and_geometry(self):
+    def test_config_has_fixed_semantics_tasks_and_geometry(self):
         record = MODULE.validate_config_source(MODULE.CONFIG_SOURCE)
-        self.assertEqual(record["sha256"], MODULE.CONFIG_SOURCE_SHA256)
         self.assertEqual(record["tasks"], list(MODULE.EXPECTED_TASKS))
-        self.assertEqual(MODULE.LIFECYCLE_MAX_EXTENTS, 2048)
+        self.assertEqual(record["profile"], "quick")
+        find_record = MODULE.validate_config_source(MODULE.FIND_VALID_CONFIG_SOURCE)
+        self.assertEqual(find_record["profile"], "find-valid")
+        self.assertEqual(find_record["stonewall_seconds"], 15)
+        official = MODULE.validate_config_source(MODULE.OFFICIAL_CONFIG_SOURCE)
+        self.assertEqual(official["profile"], "official-extended-300s")
+        self.assertEqual(official["stonewall_seconds"], 300)
+        self.assertEqual(MODULE.LIFECYCLE_MAX_EXTENTS, 524288)
         self.assertEqual(MODULE.POOL_DATA_BYTES, 2 * 1024 * 1024 * 1024)
+
+    def test_large_pool_keeps_descriptor_capacity_independent(self):
+        geometry = MODULE.make_pool_geometry(64 * MODULE.GIB, 524_288)
+        self.assertEqual(geometry.data_bytes, 64 * MODULE.GIB)
+        self.assertEqual(geometry.descriptor_count, MODULE.POOL_DESCRIPTOR_COUNT)
+        self.assertEqual(geometry.header_bytes, MODULE.POOL_HEADER_BYTES)
+        self.assertEqual(geometry.file_bytes, 64 * MODULE.GIB + MODULE.POOL_HEADER_BYTES)
+
+    def test_official_workload_axes_require_a_clean_verifier(self):
+        result = {"no_invalid": True}
+        verifier = {"rc": 0, "stdout": "[OK] All data is valid!\n", "stderr": ""}
+        axes = MODULE.validate_workload_axes(
+            0,
+            result,
+            verifier,
+            mpi_ranks=10,
+            profile="official-extended-300s",
+        )
+        self.assertTrue(axes["official_profile"])
+        self.assertTrue(axes["fair_comparison"])
+        self.assertEqual(axes["rank_scope"]["mpi_ranks"], 10)
+
+    def test_official_workload_axes_reject_invalid_result(self):
+        result = {"no_invalid": False}
+        verifier = {
+            "rc": 1,
+            "stdout": "[OK] But this is an invalid run!\n",
+            "stderr": "",
+        }
+        with self.assertRaisesRegex(MODULE.RunnerError, "verifier-clean"):
+            MODULE.validate_workload_axes(
+                0,
+                result,
+                verifier,
+                mpi_ranks=10,
+                profile="official-extended-300s",
+            )
+
+    def test_effective_config_matches_find_workers_to_mpi_ranks(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "effective.ini"
+            MODULE.render_effective_config(
+                MODULE.CONFIG_SOURCE,
+                output,
+                Path(temporary) / "data",
+                Path(temporary) / "results",
+                1,
+            )
+            config = MODULE.config_parser(output)
+            for section in MODULE.FIND_TASKS:
+                self.assertEqual(config.getint(section, "nproc"), 1)
 
     @unittest.skipUnless(MODULE.shutil.which("strings"), "strings is required")
     def test_binary_version_gate_requires_matching_io500_identity(self):
@@ -141,6 +289,11 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
             binary.write_bytes(b"prefix\0io500-isc26_v2-117\0suffix")
             record = MODULE.require_embedded_version(strings, binary)
             self.assertEqual(record["accepted"], ["io500-isc26_v2-117"])
+            binary.write_bytes(b"prefix\0io500-isc26_v2-1-g01be73b9c52e\0suffix")
+            record = MODULE.require_embedded_version(strings, binary)
+            self.assertEqual(
+                record["accepted"], ["io500-isc26_v2-1-g01be73b9c52e"]
+            )
             MODULE.require_matching_io500_identities(record, record)
             with self.assertRaises(MODULE.RunnerError):
                 MODULE.require_matching_io500_identities(
@@ -215,7 +368,7 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
             self.assertEqual(summary["controlled_outcomes"]["conflict:range_conflict"], 1)
             self.assertEqual(summary["controlled_outcomes"]["stale:file_unlinked"], 1)
 
-    def test_trace_rejects_reordered_publish_fault_and_missing_read(self):
+    def test_trace_rejects_reordered_publish_fault_and_missing_direct_read_release(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "trace.jsonl"
             reordered = valid_trace()
@@ -257,10 +410,69 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
         accepted = MODULE.validate_final_inspection(inspection_record(fresh=False))
         self.assertEqual(accepted["audit"]["backend_live_extents"], 2)
 
+        aggregate_only = inspection_record(fresh=False)
+        aggregate_only["audit"]["trace_events"] = 0
+        MODULE.validate_final_inspection(aggregate_only, trace_enabled=False)
+
+    def test_multiserver_inspection_preserves_per_server_and_aggregates_counters(self):
+        first = inspection_record(fresh=False)
+        second = inspection_record(fresh=False)
+        second["server"] = 1
+        output = "\n".join(
+            MODULE.INSPECTION_PREFIX + json.dumps(record)
+            for record in (second, first)
+        )
+        aggregate = MODULE.parse_inspection(output)
+        self.assertEqual(len(MODULE.inspection_servers(aggregate)), 2)
+        self.assertEqual(aggregate["fabric"]["blob_write_ops"], 4)
+        self.assertEqual(aggregate["audit"]["backend_live_extents"], 4)
+        self.assertEqual(
+            aggregate["audit"]["extent_states"],
+            {
+                "0:11": "published",
+                "0:12": "retired",
+                "1:11": "published",
+                "1:12": "retired",
+            },
+        )
+        MODULE.validate_final_inspection(aggregate)
+
+    def test_multiserver_client_environment_aligns_addresses_and_pools(self):
+        args = MODULE.argparse.Namespace(
+            server_port=4100,
+            server_count=2,
+            client_read_cache="on",
+            read_cache_entries=4096,
+        )
+        paths = MODULE.argparse.Namespace(intercept=Path("/tmp/libbadfs_intercept.so"))
+        environment = MODULE.client_environment(
+            args,
+            paths,
+            base_path=Path("/tmp/badfs"),
+            pools=[Path("/tmp/pool-0"), Path("/tmp/pool-1")],
+            posix_trace_dir=None,
+        )
+        self.assertEqual(environment["BADFS_SERVERS"], "127.0.0.1:4100,127.0.0.1:4101")
+        self.assertEqual(environment["BADFS_LIFECYCLE_DEVICES"], "/tmp/pool-0,/tmp/pool-1")
+        self.assertEqual(environment["BADFS_LIFECYCLE_READ_CACHE_ENTRIES"], "4096")
+        self.assertNotIn("BADFS_LIFECYCLE_DEVICE", environment)
+
+    def test_measured_arena_and_cache_defaults(self):
+        self.assertEqual(MODULE.DEFAULT_WRITE_ARENA_SLOTS, 32)
+        self.assertEqual(MODULE.DEFAULT_READ_CACHE_ENTRIES, 2048)
+        self.assertEqual(MODULE.DEFAULT_RUNNER_WATCHDOG_SECONDS, 12 * 60 * 60)
+
     def test_inspection_rejects_legacy_data_activity(self):
         record = inspection_record(fresh=False)
         record["fabric"]["legacy_write_file_block_ops"] = 1
         with self.assertRaises(MODULE.RunnerError):
+            MODULE.validate_final_inspection(record)
+
+    def test_direct_inspection_rejects_blob_payload_reads(self):
+        record = inspection_record(fresh=False)
+        record["fabric"]["blob_read_ops"] = 1
+        record["fabric"]["blob_read_bytes"] = 4096
+        with self.assertRaisesRegex(MODULE.RunnerError, "read payload"):
             MODULE.validate_final_inspection(record)
 
     def test_posix_summary_aggregates_rank_activity(self):
@@ -269,11 +481,16 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
             for rank in range(2):
                 for process in range(2):
                     record = {
-                        "schema_version": "badfs.posix.path-summary.v1",
+                        "schema_version": "badfs.posix.path-summary.v2",
                         "pid": 100 + rank * 2 + process,
+                        "tid": 1000 + rank * 2 + process,
                         "owner": 200 + rank * 2 + process,
                         "mpi_rank": rank,
+                        "intercept_enabled": True,
                         "stats": posix_stats(1 if process == 0 else 0),
+                        "syscall_classification": syscall_classification(
+                            1 if process == 0 else 0
+                        ),
                     }
                     (directory / f"posix-path-{rank}-{process}.json").write_text(
                         json.dumps(record), encoding="utf-8"
@@ -303,6 +520,179 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
             with self.assertRaises(MODULE.RunnerError):
                 MODULE.parse_posix_summaries(directory)
 
+    def test_posix_summary_supports_ten_ranks(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            for rank in range(10):
+                record = {
+                    "schema_version": "badfs.posix.path-summary.v2",
+                    "pid": 100 + rank,
+                    "tid": 1000 + rank,
+                    "owner": 200 + rank,
+                    "mpi_rank": rank,
+                    "intercept_enabled": True,
+                    "stats": posix_stats(),
+                    "syscall_classification": syscall_classification(),
+                }
+                (directory / f"posix-path-{rank}.json").write_text(
+                    json.dumps(record), encoding="utf-8"
+                )
+            summary = MODULE.parse_posix_summaries(directory, 10)
+            self.assertEqual(summary["mpi_ranks"], list(range(10)))
+            self.assertEqual(len(summary["rank_aggregates"]), 10)
+            self.assertEqual(summary["aggregate"]["write_ops"], 10)
+
+    def test_coherent_read_cache_requires_balanced_lifecycle_and_rpc_reduction(self):
+        aggregate = posix_stats(0)
+        aggregate.update(
+            {
+                "direct_read_cache_hits": 99,
+                "direct_read_cache_misses": 1,
+                "direct_read_descriptor_loads": 100,
+                "direct_read_data_maps": 1,
+                "direct_read_acquire_rpcs": 1,
+                "direct_read_release_rpcs": 1,
+                "direct_read_release_leases": 1,
+            }
+        )
+        evidence = MODULE.validate_coherent_read_cache({"aggregate": aggregate})
+        self.assertTrue(evidence["enabled"])
+        self.assertEqual(evidence["hit_ratio"], 0.99)
+        self.assertEqual(evidence["rpc_elimination_ratio"], 0.99)
+        aggregate["direct_read_release_rpcs"] = 0
+        with self.assertRaises(MODULE.RunnerError):
+            MODULE.validate_coherent_read_cache({"aggregate": aggregate})
+
+    def test_coherent_read_cache_requires_balanced_snapshot_release_rpcs(self):
+        aggregate = posix_stats(0)
+        aggregate.update(
+            {
+                "direct_read_cache_hits": 100,
+                "direct_read_cache_misses": 100,
+                "direct_read_descriptor_loads": 200,
+                "direct_read_data_maps": 100,
+                "direct_read_acquire_rpcs": 0,
+                "direct_read_release_rpcs": 100,
+                "direct_read_release_leases": 100,
+                "direct_read_snapshot_acquire_rpcs": 100,
+                "direct_read_snapshot_entries": 100,
+                "direct_read_snapshot_release_rpcs": 100,
+            }
+        )
+        evidence = MODULE.validate_coherent_read_cache({"aggregate": aggregate})
+        self.assertEqual(evidence["snapshot_release_rpcs"], 100)
+        self.assertEqual(evidence["release_batch_ratio"], 1)
+
+    def test_lifecycle_rpc_costs_report_exact_ops_wait_and_rank_totals(self):
+        aggregate = posix_stats(0)
+        aggregate.update(
+            {
+                "lifecycle_metadata_lookup_rpcs": 2,
+                "lifecycle_metadata_lookup_ns": 200_000,
+                "lifecycle_blob_write_rpcs": 1,
+                "lifecycle_blob_write_ns": 300_000,
+                "direct_read_acquire_rpcs": 1,
+                "direct_read_acquire_ns": 100_000,
+            }
+        )
+        rank_zero = posix_stats(0)
+        rank_zero.update(
+            {
+                "lifecycle_metadata_lookup_rpcs": 2,
+                "lifecycle_metadata_lookup_ns": 200_000,
+            }
+        )
+        rank_one = posix_stats(0)
+        rank_one.update(
+            {
+                "lifecycle_blob_write_rpcs": 1,
+                "lifecycle_blob_write_ns": 300_000,
+                "direct_read_acquire_rpcs": 1,
+                "direct_read_acquire_ns": 100_000,
+            }
+        )
+        evidence = MODULE.analyze_lifecycle_rpc_costs(
+            {
+                "aggregate": aggregate,
+                "rank_aggregates": [
+                    {"mpi_rank": 0, "stats": rank_zero},
+                    {"mpi_rank": 1, "stats": rank_one},
+                ],
+            }
+        )
+        self.assertEqual(evidence["aggregate"]["ops"], 4)
+        self.assertEqual(evidence["aggregate"]["wait_ns"], 600_000)
+        self.assertEqual(evidence["aggregate"]["rows"][0]["name"], "blob_write")
+        self.assertEqual(evidence["ranks"][0]["ops"], 2)
+        self.assertEqual(evidence["ranks"][1]["ops"], 2)
+
+        aggregate["lifecycle_file_info_ns"] = 1
+        with self.assertRaises(MODULE.RunnerError):
+            MODULE.summarize_lifecycle_rpc_costs(aggregate)
+
+    def test_uncached_direct_read_requires_zero_cache_work_and_balanced_rpc(self):
+        aggregate = posix_stats(0)
+        aggregate.update(
+            {
+                "direct_read_data_maps": 100,
+                "direct_read_acquire_rpcs": 100,
+                "direct_read_release_rpcs": 100,
+                "direct_read_release_leases": 100,
+            }
+        )
+        evidence = MODULE.validate_uncached_direct_read({"aggregate": aggregate})
+        self.assertFalse(evidence["enabled"])
+        self.assertEqual(evidence["rpc_elimination_ratio"], 0.0)
+
+        aggregate["direct_read_cache_hits"] = 1
+        with self.assertRaises(MODULE.RunnerError):
+            MODULE.validate_uncached_direct_read({"aggregate": aggregate})
+
+            for path in directory.glob("*.json"):
+                record = json.loads(path.read_text(encoding="utf-8"))
+                record["stats"] = posix_stats(1)
+                record["syscall_classification"] = syscall_classification(1)
+                path.write_text(json.dumps(record), encoding="utf-8")
+            escaped = directory / "posix-path-0-0.json"
+            record = json.loads(escaped.read_text(encoding="utf-8"))
+            record["syscall_classification"] = syscall_classification(1, forbidden=1)
+            escaped.write_text(json.dumps(record), encoding="utf-8")
+            with self.assertRaisesRegex(MODULE.RunnerError, "escaped to host kernel"):
+                MODULE.parse_posix_summaries(directory)
+
+    def test_extended_posix_coverage_requires_find_and_all_observed_interfaces(self):
+        required = (
+            "read",
+            "write",
+            "close",
+            "fstat",
+            "lseek",
+            "access",
+            "fsync",
+            "mkdir",
+            "rmdir",
+            "unlink",
+            "statfs",
+            "sync",
+            "getdents64",
+            "openat",
+            "newfstatat",
+        )
+        summary = {
+            "aggregate": {"realpath_ops": 6},
+            "syscalls": [
+                {"number": number, "name": name, "handled": 1}
+                for number, name in enumerate(required)
+            ],
+        }
+        self.assertEqual(
+            MODULE.validate_extended_posix_coverage(summary),
+            {name: 1 for name in required},
+        )
+        summary["aggregate"]["realpath_ops"] = 5
+        with self.assertRaisesRegex(MODULE.RunnerError, "realpath"):
+            MODULE.validate_extended_posix_coverage(summary)
+
     def test_bounded_workload_summary_requires_path_and_validity_axes(self):
         with tempfile.TemporaryDirectory() as temporary:
             result_path = Path(temporary) / "result.txt"
@@ -312,6 +702,9 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
                 encoding="utf-8",
             )
             result = MODULE.parse_io500_result(result_path)
+            self.assertEqual(result["mpi_ranks"], 2)
+            with self.assertRaisesRegex(MODULE.RunnerError, "exactly 1 MPI ranks"):
+                MODULE.parse_io500_result(result_path, 1)
             verifier = {
                 "rc": 1,
                 "stdout": "[OK] But this is an invalid run!\n",
@@ -326,8 +719,19 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
             self.assertFalse(axes["fair_comparison"])
             self.assertFalse(axes["correctness_proof"])
 
+    def test_find_valid_profile_requires_positive_non_invalid_matches(self):
+        result = {
+            "find": {
+                name: {"found": 1, "invalid": False} for name in MODULE.FIND_TASKS
+            }
+        }
+        MODULE.validate_find_coverage(result, "find-valid")
+        result["find"]["find-hard"]["found"] = 0
+        with self.assertRaisesRegex(MODULE.RunnerError, "find-hard"):
+            MODULE.validate_find_coverage(result, "find-valid")
+
     def test_pool_header_requires_exact_geometry(self):
-        header = bytearray(72)
+        header = bytearray(128)
         struct.pack_into("<II", header, 0, 0xBADF5C01, MODULE.POOL_LAYOUT_VERSION)
         struct.pack_into("<II", header, 16, MODULE.EXTENT_PAGE_BYTES, MODULE.EXTENT_DESCRIPTOR_BYTES)
         struct.pack_into("<Q", header, 24, MODULE.POOL_DESCRIPTOR_COUNT)
@@ -336,6 +740,9 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
         struct.pack_into("<Q", header, 48, 7)
         struct.pack_into("<Q", header, 56, 256)
         struct.pack_into("<Q", header, 64, 1)
+        struct.pack_into("<Q", header, 104, MODULE.POOL_PUBLICATION_DESCRIPTOR_OFFSET)
+        struct.pack_into("<Q", header, 112, MODULE.PUBLICATION_DESCRIPTOR_BYTES)
+        struct.pack_into("<Q", header, 120, MODULE.POOL_DESCRIPTOR_COUNT)
         record = MODULE.decode_pool_header(bytes(header), MODULE.POOL_BYTES)
         self.assertEqual(record["live_extents"], 1)
         self.assertEqual(record["allocated_pages"], 256)
@@ -346,6 +753,7 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
         values = MODULE.workload_rank_environment(
             {
                 "BADFS_POSIX_DATA_PATH": "lifecycle",
+                "INTERCEPT_ALL_OBJS": "1",
                 "LD_LIBRARY_PATH": "/runtime/lib",
                 "RUST_LOG": "warn",
                 "UNRELATED_SECRET": "must-not-appear",
@@ -353,6 +761,7 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
             Path("/runtime/lib/libbadfs_intercept.so"),
         )
         self.assertIn("BADFS_POSIX_DATA_PATH=lifecycle", values)
+        self.assertIn("INTERCEPT_ALL_OBJS=1", values)
         self.assertIn("LD_PRELOAD=/runtime/lib/libbadfs_intercept.so", values)
         self.assertFalse(any("UNRELATED_SECRET" in value for value in values))
 

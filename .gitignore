@@ -6,6 +6,8 @@ target/
 __pycache__/
 *.py[cod]
 .io500-runs/
+.cxl-bi-runs/
+.cxl-bi-tools/
 io500.*.btr
 .worktmp/
 __pycache__/

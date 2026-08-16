@@ -5,7 +5,7 @@ use crate::metadata::metadata_wrapper::RWLockMetadataWrapper;
 use crate::persistence::{MetaOp, MetadataSnapshot, SnapshotEntry, WalRecord, WalWriter};
 
 use bytes::BufMut;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -135,6 +135,66 @@ mod tests {
         assert_eq!(m.uid, 100);
         assert_eq!(m.size, 17);
         assert_eq!(m.mode & 0o777, 0o755);
+    }
+
+    #[test]
+    fn inode_size_batch_deduplicates_high_watermarks_and_replays() {
+        let dir = tempdir();
+        let wal_path = dir.join("metadata.wal");
+        let mut storage = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
+        storage.attach_wal(Arc::new(WalWriter::open(&wal_path).unwrap()));
+        storage
+            .create_logged("/a", Metadata::new_file(0o644, 0, 0, 1))
+            .unwrap();
+        storage
+            .create_logged("/b", Metadata::new_file(0o644, 0, 0, 1))
+            .unwrap();
+        let a = storage.read("/a").unwrap().ino;
+        let b = storage.read("/b").unwrap().ino;
+        let records = storage
+            .update_sizes_by_inode_logged_batch(&[(a, 7), (b, 11), (a, 9)])
+            .unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1].lsn, records[0].lsn + 1);
+        assert_eq!(storage.read("/a").unwrap().size, 9);
+        assert_eq!(storage.read("/b").unwrap().size, 11);
+        drop(storage);
+
+        let recovered = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
+        for record in read_wal(&wal_path).unwrap() {
+            recovered.replay_record(&record);
+        }
+        assert_eq!(recovered.read("/a").unwrap().size, 9);
+        assert_eq!(recovered.read("/b").unwrap().size, 11);
+    }
+
+    #[test]
+    fn create_batch_assigns_distinct_inodes_and_replays_one_durable_group() {
+        let dir = tempdir();
+        let wal_path = dir.join("metadata.wal");
+        let mut storage = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
+        storage.attach_wal(Arc::new(WalWriter::open(&wal_path).unwrap()));
+
+        let created = storage
+            .create_logged_batch(&[
+                ("/batch-a".to_owned(), Metadata::new_file(0o644, 10, 20, 1)),
+                ("/batch-b".to_owned(), Metadata::new_file(0o600, 30, 40, 2)),
+            ])
+            .unwrap();
+        assert_eq!(created.len(), 2);
+        assert_ne!(created[0].0.ino, created[1].0.ino);
+        assert_eq!(
+            created[1].1.as_ref().unwrap().lsn,
+            created[0].1.as_ref().unwrap().lsn + 1
+        );
+        drop(storage);
+
+        let recovered = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
+        for record in read_wal(&wal_path).unwrap() {
+            recovered.replay_record(&record);
+        }
+        assert_eq!(recovered.read("/batch-a").unwrap().uid, 10);
+        assert_eq!(recovered.read("/batch-b").unwrap().gid, 40);
     }
 
     #[test]
@@ -297,6 +357,39 @@ mod tests {
             .inner_dirent_read("/")
             .iter()
             .any(|(name, _)| name == "one"));
+    }
+
+    #[test]
+    fn remove_batch_preserves_individual_records_and_link_counts() {
+        let dir = tempdir();
+        let wal_path = dir.join("metadata.wal");
+        let mut storage = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
+        storage.attach_wal(Arc::new(WalWriter::open(&wal_path).unwrap()));
+        storage
+            .create_logged("/a", Metadata::new_file(0o644, 0, 0, 1))
+            .unwrap();
+        storage
+            .create_logged("/b", Metadata::new_file(0o644, 0, 0, 1))
+            .unwrap();
+        storage.link_logged("/a", "/alias").unwrap();
+        let records = storage
+            .remove_logged_batch(&["/a".to_owned(), "/b".to_owned()])
+            .unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1].lsn, records[0].lsn + 1);
+        assert!(storage.read("/a").is_none());
+        assert!(storage.read("/b").is_none());
+        assert_eq!(storage.read("/alias").unwrap().nlink, 1);
+        storage.remove_logged_batch(&["/alias".to_owned()]).unwrap();
+        drop(storage);
+
+        let recovered = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
+        for record in read_wal(&wal_path).unwrap() {
+            recovered.replay_record(&record);
+        }
+        assert!(recovered.read("/a").is_none());
+        assert!(recovered.read("/b").is_none());
+        assert!(recovered.read("/alias").is_none());
     }
 
     #[test]
@@ -618,6 +711,62 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
         Ok(record)
     }
 
+    /// Persist independent creates with one WAL barrier.  The batch changes
+    /// only the durability cut: every namespace operation retains its own LSN
+    /// and replay record, and nothing is published in memory until the full
+    /// batch is durable.
+    pub fn create_logged_batch(
+        &self,
+        entries: &[(String, Metadata)],
+    ) -> Result<Vec<(Metadata, Option<WalRecord>)>, crate::error::Error> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let _mutation = self.mutation.lock().map_err(|_| crate::error::Error::Io)?;
+        let mut unique = BTreeSet::<&str>::new();
+        let mut prepared = Vec::with_capacity(entries.len());
+        for (path, metadata) in entries {
+            if !unique.insert(path.as_str()) || self.metadata_storage.contains_key(path) {
+                return Err(crate::error::Error::Exists);
+            }
+            if let Some((parent, _)) = Self::get_parent_path(path) {
+                if !self.metadata_storage.contains_key(parent) {
+                    return Err(crate::error::Error::NotFound);
+                }
+            }
+            let mut metadata = metadata.clone();
+            if metadata.ino == 0 {
+                metadata.ino = self.next_inode.fetch_add(1, Ordering::SeqCst);
+            }
+            prepared.push((path.clone(), metadata));
+        }
+        let operations = prepared
+            .iter()
+            .map(|(path, metadata)| MetaOp::Create {
+                path: path.clone(),
+                metadata: metadata.clone(),
+            })
+            .collect::<Vec<_>>();
+        let records = match self.wal.as_ref() {
+            Some(wal) => wal.append_batch(&operations).map_err(|error| {
+                log::error!("WAL create batch append failed: {}", error);
+                crate::error::Error::Io
+            })?,
+            None => Vec::new(),
+        };
+        for (path, metadata) in &prepared {
+            self.create(path, metadata.clone());
+        }
+        if let Some(record) = records.last() {
+            self.finish_record(Some(record));
+        }
+        Ok(prepared
+            .into_iter()
+            .enumerate()
+            .map(|(index, (_, metadata))| (metadata, records.get(index).cloned()))
+            .collect())
+    }
+
     pub fn remove_logged(&self, path: &str) -> Result<Option<WalRecord>, crate::error::Error> {
         let _mutation = self.mutation.lock().map_err(|_| crate::error::Error::Io)?;
         if path == "/" {
@@ -638,6 +787,49 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
         self.apply_remove(path);
         self.finish_record(record.as_ref());
         Ok(record)
+    }
+
+    /// Persist independent namespace removals with one WAL barrier. Each path
+    /// remains a standalone replay record, so a torn unacknowledged group is
+    /// prefix-safe. Callers must validate permissions and directory emptiness
+    /// before entering this mutation.
+    pub fn remove_logged_batch(
+        &self,
+        paths: &[String],
+    ) -> Result<Vec<WalRecord>, crate::error::Error> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let _mutation = self.mutation.lock().map_err(|_| crate::error::Error::Io)?;
+        let mut unique = BTreeSet::<&str>::new();
+        let mut operations = Vec::with_capacity(paths.len());
+        for path in paths {
+            if path == "/" || !unique.insert(path.as_str()) {
+                return Err(crate::error::Error::Invalid);
+            }
+            let metadata = self
+                .inner_read(path)
+                .ok_or(crate::error::Error::NotFound)?
+                .access_ref(|metadata| metadata.clone());
+            operations.push(MetaOp::RemoveWithMetadata {
+                path: path.clone(),
+                metadata,
+            });
+        }
+        let records = match self.wal.as_ref() {
+            Some(wal) => wal.append_batch(&operations).map_err(|error| {
+                log::error!("WAL remove batch append failed: {}", error);
+                crate::error::Error::Io
+            })?,
+            None => Vec::new(),
+        };
+        for path in paths {
+            self.apply_remove(path);
+        }
+        if let Some(record) = records.last() {
+            self.finish_record(Some(record));
+        }
+        Ok(records)
     }
 
     pub fn update_size_logged(
@@ -688,6 +880,126 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
         wrapper.access_mut(|current| *current = metadata.clone());
         self.finish_record(record.as_ref());
         Ok(record)
+    }
+
+    /// Persist independent inode high-watermarks as one WAL durability group.
+    /// The caller has already made each file's data/layout durable. Records
+    /// remain individually replayable, while the shared fsync removes the
+    /// per-file metadata barrier from concurrent close/fsync operations.
+    pub fn update_sizes_by_inode_logged_batch(
+        &self,
+        updates: &[(u64, usize)],
+    ) -> Result<Vec<WalRecord>, crate::error::Error> {
+        if updates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let _mutation = self.mutation.lock().map_err(|_| crate::error::Error::Io)?;
+        let mut desired = BTreeMap::<u64, usize>::new();
+        for (ino, size) in updates {
+            if *ino == 0 || *size == 0 {
+                return Err(crate::error::Error::Invalid);
+            }
+            desired
+                .entry(*ino)
+                .and_modify(|current| *current = (*current).max(*size))
+                .or_insert(*size);
+        }
+
+        let mut selected = BTreeMap::<u64, (String, RWLockMetadataWrapper, Metadata)>::new();
+        for entry in self.metadata_storage.iter() {
+            let metadata = entry.value().access_ref(|metadata| metadata.clone());
+            if !desired.contains_key(&metadata.ino) {
+                continue;
+            }
+            let path = entry.key().clone();
+            match selected.entry(metadata.ino) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert((path, entry.value().clone(), metadata));
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot) if path < slot.get().0 => {
+                    slot.insert((path, entry.value().clone(), metadata));
+                }
+                std::collections::btree_map::Entry::Occupied(_) => {}
+            }
+        }
+
+        let now = Self::now();
+        let mut changes = Vec::new();
+        let mut operations = Vec::new();
+        for (ino, new_size) in desired {
+            let (path, wrapper, mut metadata) =
+                selected.remove(&ino).ok_or(crate::error::Error::NotFound)?;
+            if metadata.size >= new_size {
+                continue;
+            }
+            metadata.size = new_size;
+            metadata.mtime = now;
+            metadata.ctime = now;
+            operations.push(MetaOp::SetMetadata {
+                path,
+                metadata: metadata.clone(),
+            });
+            changes.push((wrapper, metadata));
+        }
+        if changes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let records = match self.wal.as_ref() {
+            Some(wal) => wal.append_batch(&operations).map_err(|error| {
+                log::error!("WAL batch append failed: {}", error);
+                crate::error::Error::Io
+            })?,
+            None => Vec::new(),
+        };
+        for (wrapper, metadata) in changes {
+            wrapper.access_mut(|current| *current = metadata.clone());
+        }
+        if let Some(record) = records.last() {
+            self.finish_record(Some(record));
+        }
+        Ok(records)
+    }
+
+    /// Rebuild/update the volatile inode view from attributes whose recovery
+    /// authority is the lifecycle state log. No metadata WAL record is
+    /// emitted: duplicating the same EOF commit in two durable logs creates a
+    /// second fsync and an avoidable cross-log recovery protocol.
+    pub fn project_file_attributes_by_inode(
+        &self,
+        attributes: &[(u64, usize, i64, i64)],
+    ) -> Result<(), crate::error::Error> {
+        if attributes.is_empty() {
+            return Ok(());
+        }
+        let _mutation = self.mutation.lock().map_err(|_| crate::error::Error::Io)?;
+        let desired = attributes
+            .iter()
+            .copied()
+            .map(|(ino, size, mtime, ctime)| (ino, (size, mtime, ctime)))
+            .collect::<BTreeMap<u64, (usize, i64, i64)>>();
+        if desired.len() != attributes.len() || desired.keys().any(|ino| *ino == 0) {
+            return Err(crate::error::Error::Invalid);
+        }
+        let mut wrappers = BTreeMap::<u64, Vec<RWLockMetadataWrapper>>::new();
+        for entry in self.metadata_storage.iter() {
+            let ino = entry.value().access_ref(|metadata| metadata.ino);
+            if desired.contains_key(&ino) {
+                wrappers.entry(ino).or_default().push(entry.value().clone());
+            }
+        }
+        if desired.keys().any(|ino| !wrappers.contains_key(ino)) {
+            return Err(crate::error::Error::NotFound);
+        }
+        for (ino, (size, mtime, ctime)) in desired {
+            for wrapper in wrappers.remove(&ino).unwrap_or_default() {
+                wrapper.access_mut(|metadata| {
+                    metadata.size = size;
+                    metadata.mtime = mtime;
+                    metadata.ctime = ctime;
+                });
+            }
+        }
+        Ok(())
     }
 
     pub fn truncate_logged(

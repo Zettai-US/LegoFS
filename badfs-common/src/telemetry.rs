@@ -38,6 +38,14 @@ pub fn init(service_name: &'static str) {
     });
 }
 
+/// Initialize the subscriber's per-thread span storage now. Preloaded clients
+/// call this before registering their own TLS destructor so their final RPCs
+/// run before tracing's thread-local state is torn down.
+pub fn prime_current_thread() {
+    let _ = tracing::Span::current();
+    let _ = rand::thread_rng();
+}
+
 fn make_tracer(service_name: &'static str) -> Tracer {
     // For now we always wire up the no-op SDK tracer. It satisfies tarpc's
     // OTel check and propagates baggage between calls without requiring an

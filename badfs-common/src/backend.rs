@@ -6,14 +6,14 @@
 //! exposed through the server-authoritative lifecycle protocol.
 
 use std::cell::UnsafeCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::{TryFrom, TryInto};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -30,9 +30,44 @@ use crate::range_persist::{
 
 pub const CXL_EXTENT_PAGE_SIZE: usize = 4096;
 pub const CXL_EXTENT_DESCRIPTOR_BYTES: usize = 32;
+pub const CXL_PUBLICATION_DESCRIPTOR_BYTES: usize = 64;
+pub const CXL_PUBLICATION_PUBLISHED_BIT: u64 = 1 << 32;
 const CXL_SUPERBLOCK_BYTES: usize = 4096;
 const CXL_PACKED_LAYOUT_VERSION: u32 = 2;
 const CXL_ALIGNED_LAYOUT_VERSION: u32 = 3;
+const CXL_CLEAN_ALIGNED_LAYOUT_VERSION: u32 = 4;
+const CXL_COHERENT_PUBLICATION_LAYOUT_VERSION: u32 = 5;
+const CXL_VARIABLE_COHERENT_PUBLICATION_LAYOUT_VERSION: u32 = 6;
+
+fn is_aligned_layout(version: u32) -> bool {
+    matches!(
+        version,
+        CXL_ALIGNED_LAYOUT_VERSION
+            | CXL_CLEAN_ALIGNED_LAYOUT_VERSION
+            | CXL_COHERENT_PUBLICATION_LAYOUT_VERSION
+            | CXL_VARIABLE_COHERENT_PUBLICATION_LAYOUT_VERSION
+    )
+}
+
+fn has_clean_free_extents(version: u32) -> bool {
+    matches!(
+        version,
+        CXL_CLEAN_ALIGNED_LAYOUT_VERSION
+            | CXL_COHERENT_PUBLICATION_LAYOUT_VERSION
+            | CXL_VARIABLE_COHERENT_PUBLICATION_LAYOUT_VERSION
+    )
+}
+
+fn has_coherent_publication(version: u32) -> bool {
+    matches!(
+        version,
+        CXL_COHERENT_PUBLICATION_LAYOUT_VERSION | CXL_VARIABLE_COHERENT_PUBLICATION_LAYOUT_VERSION
+    )
+}
+
+fn has_variable_extents(version: u32) -> bool {
+    version == CXL_VARIABLE_COHERENT_PUBLICATION_LAYOUT_VERSION
+}
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct CxlPoolGeometry {
@@ -45,6 +80,8 @@ pub struct CxlPoolGeometry {
     pub map_alignment: usize,
     pub logical_block_size: usize,
     pub slot_size: usize,
+    pub publication_descriptor_offset: usize,
+    pub publication_descriptor_count: usize,
 }
 
 /// Exact page-aligned physical range owned by one backend block.
@@ -56,6 +93,39 @@ pub struct CxlPoolGeometry {
 pub struct BackendDirectMapping {
     pub offset: u64,
     pub length: u64,
+}
+
+/// One client-modified backend interval whose intersecting cache lines must be
+/// owned by the server before the interval can enter the persistence domain.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct BackendCoherentRange {
+    pub window_id: u64,
+    pub block_index: usize,
+    pub offset: usize,
+    pub length: usize,
+}
+
+/// One cache-line publication record in the coherent control plane. It is a
+/// visibility hint rebuilt from the durable lifecycle state after restart;
+/// it is deliberately not a second crash-consistency log.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct LifecyclePublicationDescriptor {
+    pub server_epoch: u64,
+    pub file_id: u64,
+    pub range_start: u64,
+    pub range_length: u32,
+    pub published: bool,
+    pub extent_id: u64,
+    pub extent_generation: u64,
+    pub layout_epoch: u64,
+}
+
+/// Exact read-only control mapping and record offset returned with a data
+/// grant. `descriptor_offset` is absolute within the same fabric region.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct BackendPublicationMapping {
+    pub mapping: BackendDirectMapping,
+    pub descriptor_offset: u64,
 }
 
 impl CxlPoolGeometry {
@@ -118,6 +188,8 @@ impl CxlPoolGeometry {
             map_alignment: CXL_EXTENT_PAGE_SIZE,
             logical_block_size: BLOCK_SIZE,
             slot_size: 0,
+            publication_descriptor_offset: 0,
+            publication_descriptor_count: 0,
         })
     }
 
@@ -129,15 +201,108 @@ impl CxlPoolGeometry {
         max_windows: usize,
         map_alignment: usize,
     ) -> std::io::Result<Self> {
-        if map_alignment < CXL_EXTENT_PAGE_SIZE
-            || !map_alignment.is_power_of_two()
-            || !map_alignment.is_multiple_of(CXL_EXTENT_PAGE_SIZE)
-        {
+        Self::new_aligned_with_version(
+            window_size_blocks,
+            max_windows,
+            map_alignment,
+            CXL_ALIGNED_LAYOUT_VERSION,
+        )
+    }
+
+    /// Aligned layout whose free logical extent bytes are known zero. A fresh
+    /// pool must be provisioned from a zeroed device/file; every later release
+    /// sanitizes and persists an extent before returning it to the allocator.
+    pub fn new_clean_aligned(
+        window_size_blocks: usize,
+        max_windows: usize,
+        map_alignment: usize,
+    ) -> std::io::Result<Self> {
+        Self::new_aligned_with_version(
+            window_size_blocks,
+            max_windows,
+            map_alignment,
+            CXL_CLEAN_ALIGNED_LAYOUT_VERSION,
+        )
+    }
+
+    /// Layout v5: v4 clean-free data slots plus one coherent 64-byte
+    /// publication record per lifecycle extent.
+    pub fn new_coherent_publication_aligned(
+        window_size_blocks: usize,
+        max_windows: usize,
+        map_alignment: usize,
+    ) -> std::io::Result<Self> {
+        Self::new_aligned_with_version(
+            window_size_blocks,
+            max_windows,
+            map_alignment,
+            CXL_COHERENT_PUBLICATION_LAYOUT_VERSION,
+        )
+    }
+
+    /// Layout v6 keeps the coherent publication table but allocates only the
+    /// aligned pages required by each lifecycle range. The v5 one-MiB slot
+    /// remains available for legacy callers; v6 is used when the filesystem
+    /// binds a file to an adaptive 4 KiB/64 KiB/1 MiB semantic range.
+    pub fn new_variable_coherent_publication(
+        window_size_blocks: usize,
+        max_windows: usize,
+        map_alignment: usize,
+    ) -> std::io::Result<Self> {
+        Self::new_aligned_with_version(
+            window_size_blocks,
+            max_windows,
+            map_alignment,
+            CXL_VARIABLE_COHERENT_PUBLICATION_LAYOUT_VERSION,
+        )
+    }
+
+    /// Layout v6 for a fixed-size device. Data capacity and extent metadata
+    /// capacity are independent: a 2 GiB pool can contain either 2,048 one-MiB
+    /// extents or 524,288 four-KiB extents without changing its data capacity.
+    pub fn new_variable_coherent_publication_for_pool(
+        pool_size: u64,
+        max_extents: usize,
+        map_alignment: usize,
+    ) -> std::io::Result<Self> {
+        let pool_size = usize::try_from(pool_size).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "CXL variable pool size does not fit usize",
+            )
+        })?;
+        let probe = Self::new_aligned_with_capacity(
+            max_extents,
+            CXL_EXTENT_PAGE_SIZE,
+            map_alignment,
+            CXL_VARIABLE_COHERENT_PUBLICATION_LAYOUT_VERSION,
+        )?;
+        let data_bytes = pool_size.checked_sub(probe.header_bytes).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "CXL variable pool has no space after its descriptor tables",
+            )
+        })?;
+        if data_bytes == 0 || !data_bytes.is_multiple_of(CXL_EXTENT_PAGE_SIZE) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "CXL map alignment must be a power-of-two multiple of 4 KiB",
+                "CXL variable pool data capacity must be a non-zero multiple of 4 KiB",
             ));
         }
+        Self::new_aligned_with_capacity(
+            max_extents,
+            data_bytes,
+            map_alignment,
+            CXL_VARIABLE_COHERENT_PUBLICATION_LAYOUT_VERSION,
+        )
+    }
+
+    fn new_aligned_with_version(
+        window_size_blocks: usize,
+        max_windows: usize,
+        map_alignment: usize,
+        layout_version: u32,
+    ) -> std::io::Result<Self> {
         if window_size_blocks == 0 || max_windows == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -162,13 +327,64 @@ impl CxlPoolGeometry {
                 "CXL aligned logical capacity overflows usize",
             )
         })?;
-        let slot_size = align_up_checked(BLOCK_SIZE, map_alignment)?;
-        let data_bytes = descriptor_count.checked_mul(slot_size).ok_or_else(|| {
-            std::io::Error::new(
+        Self::new_aligned_with_capacity(
+            descriptor_count,
+            logical_data_bytes,
+            map_alignment,
+            layout_version,
+        )
+    }
+
+    fn new_aligned_with_capacity(
+        descriptor_count: usize,
+        logical_data_bytes: usize,
+        map_alignment: usize,
+        layout_version: u32,
+    ) -> std::io::Result<Self> {
+        if map_alignment < CXL_EXTENT_PAGE_SIZE
+            || !map_alignment.is_power_of_two()
+            || !map_alignment.is_multiple_of(CXL_EXTENT_PAGE_SIZE)
+        {
+            return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "CXL aligned physical capacity overflows usize",
-            )
-        })?;
+                "CXL map alignment must be a power-of-two multiple of 4 KiB",
+            ));
+        }
+        if descriptor_count == 0 || logical_data_bytes == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "CXL aligned geometry requires non-zero data and descriptor capacity",
+            ));
+        }
+        if descriptor_count > u32::MAX as usize {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "CXL aligned layout has too many candidate slots",
+            ));
+        }
+        if has_variable_extents(layout_version)
+            && !logical_data_bytes.is_multiple_of(CXL_EXTENT_PAGE_SIZE)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "CXL variable data capacity must be a multiple of 4 KiB",
+            ));
+        }
+        let slot_size = if has_variable_extents(layout_version) {
+            0
+        } else {
+            align_up_checked(BLOCK_SIZE, map_alignment)?
+        };
+        let data_bytes = if has_variable_extents(layout_version) {
+            logical_data_bytes
+        } else {
+            descriptor_count.checked_mul(slot_size).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "CXL aligned physical capacity overflows usize",
+                )
+            })?
+        };
         let descriptor_bytes = descriptor_count
             .checked_mul(CXL_EXTENT_DESCRIPTOR_BYTES)
             .ok_or_else(|| {
@@ -177,7 +393,7 @@ impl CxlPoolGeometry {
                     "CXL aligned descriptor table overflows usize",
                 )
             })?;
-        let header_raw = CXL_SUPERBLOCK_BYTES
+        let extent_table_end = CXL_SUPERBLOCK_BYTES
             .checked_add(descriptor_bytes)
             .ok_or_else(|| {
                 std::io::Error::new(
@@ -185,6 +401,27 @@ impl CxlPoolGeometry {
                     "CXL aligned header overflows usize",
                 )
             })?;
+        let (publication_descriptor_offset, publication_descriptor_count, header_raw) =
+            if has_coherent_publication(layout_version) {
+                let offset = align_up_checked(extent_table_end, CXL_PUBLICATION_DESCRIPTOR_BYTES)?;
+                let bytes = descriptor_count
+                    .checked_mul(CXL_PUBLICATION_DESCRIPTOR_BYTES)
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "CXL publication descriptor table overflows usize",
+                        )
+                    })?;
+                let end = offset.checked_add(bytes).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "CXL publication metadata size overflows usize",
+                    )
+                })?;
+                (offset, descriptor_count, end)
+            } else {
+                (0, 0, extent_table_end)
+            };
         let header_bytes = align_up_checked(header_raw, map_alignment)?;
         let required_bytes = header_bytes.checked_add(data_bytes).ok_or_else(|| {
             std::io::Error::new(
@@ -193,7 +430,7 @@ impl CxlPoolGeometry {
             )
         })?;
         Ok(Self {
-            layout_version: CXL_ALIGNED_LAYOUT_VERSION,
+            layout_version,
             descriptor_count,
             header_bytes,
             data_bytes,
@@ -202,6 +439,8 @@ impl CxlPoolGeometry {
             map_alignment,
             logical_block_size: BLOCK_SIZE,
             slot_size,
+            publication_descriptor_offset,
+            publication_descriptor_count,
         })
     }
 }
@@ -268,8 +507,9 @@ pub trait BlockBackend: Send + Sync {
     /// Used byte length of a single block.
     fn block_len(&self, window_id: u64, block_index: usize) -> usize;
     /// Reserve the range described by `write_offset` and `write_length`.
-    /// Lifecycle direct writes use this to prepare a server-owned candidate
-    /// before granting the client a bounded mapping.
+    /// Newly exposed bytes up to the reserved end must read as zero. Lifecycle
+    /// therefore does not initialize a new candidate a second time before it
+    /// grants a bounded direct mapping.
     fn set_block_used(&self, window_id: u64, block_index: usize, used: usize);
     fn reserve_block(
         &self,
@@ -293,7 +533,109 @@ pub trait BlockBackend: Send + Sync {
             Err(Error::NoSpace)
         }
     }
+    /// Allocate several previously unseen one-block windows. Backends that
+    /// keep persistent allocation metadata can override this to make the
+    /// entire refill one durability operation.
+    fn reserve_fresh_windows_batch(&self, windows: &[(u64, usize)]) -> Result<(), Error> {
+        let mut seen = HashSet::with_capacity(windows.len());
+        for &(window_id, used_len) in windows {
+            if window_id == 0
+                || used_len == 0
+                || used_len > BLOCK_SIZE
+                || !seen.insert(window_id)
+                || self.block_count(window_id) != 0
+            {
+                return Err(Error::Invalid);
+            }
+        }
+        for &(window_id, used_len) in windows {
+            self.reserve_block(window_id, 0, 0, used_len)?;
+        }
+        Ok(())
+    }
     fn read(&self, window_id: u64, block_index: usize, offset: usize, length: usize) -> Vec<u8>;
+    /// Copy bytes between two already-reserved backend ranges without making
+    /// either range durable. The lifecycle layer persists the destination
+    /// only after it has materialized the complete next generation.
+    fn copy_range(
+        &self,
+        source_window_id: u64,
+        source_block_index: usize,
+        source_offset: usize,
+        destination_window_id: u64,
+        destination_block_index: usize,
+        destination_offset: usize,
+        length: usize,
+    ) -> Result<(), Error> {
+        if length == 0 {
+            return Err(Error::Invalid);
+        }
+        let bytes = self.read(source_window_id, source_block_index, source_offset, length);
+        if bytes.len() != length
+            || self.write(
+                destination_window_id,
+                destination_block_index,
+                destination_offset,
+                &bytes,
+            ) != length
+        {
+            return Err(Error::Io);
+        }
+        Ok(())
+    }
+    /// Initialize an already-reserved backend range without a temporary
+    /// payload buffer. As with `copy_range`, durability is a separate step.
+    fn zero_range(
+        &self,
+        window_id: u64,
+        block_index: usize,
+        offset: usize,
+        length: usize,
+    ) -> Result<(), Error> {
+        if length == 0 {
+            return Err(Error::Invalid);
+        }
+        let zeros = vec![0u8; length];
+        if self.write(window_id, block_index, offset, &zeros) != length {
+            return Err(Error::Io);
+        }
+        Ok(())
+    }
+    /// Acquire ownership of every cache line intersecting a client-written
+    /// range before persistence. Backends without coherent direct mappings
+    /// conservatively read the requested bytes; CXL/DAX overrides this with
+    /// one load per cache line so BI returns dirty data without a payload scan.
+    fn acquire_coherent_range(
+        &self,
+        window_id: u64,
+        block_index: usize,
+        offset: usize,
+        length: usize,
+    ) -> Result<(), Error> {
+        if length == 0 {
+            return Err(Error::Invalid);
+        }
+        let data = self.read(window_id, block_index, offset, length);
+        if data.len() == length {
+            Ok(())
+        } else {
+            Err(Error::Io)
+        }
+    }
+    /// Acquire several independent dirty intervals as one ownership barrier.
+    /// The default preserves backend semantics; coherent DAX may issue
+    /// independent cache-set transactions concurrently.
+    fn acquire_coherent_ranges(&self, ranges: &[BackendCoherentRange]) -> Result<(), Error> {
+        for range in ranges {
+            self.acquire_coherent_range(
+                range.window_id,
+                range.block_index,
+                range.offset,
+                range.length,
+            )?;
+        }
+        Ok(())
+    }
     fn write(&self, window_id: u64, block_index: usize, offset: usize, data: &[u8]) -> usize;
     fn truncate(&self, window_id: u64, new_size: usize);
     fn resize_window(&self, window_id: u64, new_size: usize) -> Result<(), Error> {
@@ -321,10 +663,39 @@ pub trait BlockBackend: Send + Sync {
         self.flush(window_id);
         Ok(())
     }
+    /// Persist several logical ranges under one filesystem durability
+    /// boundary. Backends may merge physically adjacent ranges; the default
+    /// preserves the existing one-range behavior.
+    fn persist_ranges(&self, ranges: &[(u64, usize, usize, usize)]) -> Result<(), Error> {
+        if ranges.is_empty() {
+            return Err(Error::Invalid);
+        }
+        for &(window_id, block_index, offset, length) in ranges {
+            self.persist_range(window_id, block_index, offset, length)?;
+        }
+        Ok(())
+    }
     /// Return the exact physical pages backing one block when this backend can
     /// safely support a bounded direct-final mapping.
     fn direct_mapping(&self, _window_id: u64, _block_index: usize) -> Option<BackendDirectMapping> {
         None
+    }
+    /// Return the shared read-only control mapping and the exact publication
+    /// record for one lifecycle extent when the backend implements layout v5.
+    fn lifecycle_publication_mapping(&self, _extent_id: u64) -> Option<BackendPublicationMapping> {
+        None
+    }
+    /// Publish one coherent descriptor. Backends without the v5 control plane
+    /// keep the existing per-read RPC protocol and treat this as a no-op.
+    fn write_lifecycle_publication(
+        &self,
+        _descriptor: LifecyclePublicationDescriptor,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+    /// Clear all coherent publication records before restart reconstruction.
+    fn reset_lifecycle_publications(&self) -> Result<(), Error> {
+        Ok(())
     }
     /// Byte offset of this block within the fabric device, when applicable.
     fn device_offset(&self, window_id: u64, block_index: usize) -> u64;
@@ -776,6 +1147,13 @@ impl BlockBackend for MmapFileBackend {
         if window.block_used_len.len() <= block_index {
             window.block_used_len.resize(block_index + 1, 0);
         }
+        let old_used = window.block_used_len[block_index];
+        if write_end > old_used {
+            let base = block_index * BLOCK_SIZE + old_used;
+            unsafe {
+                std::ptr::write_bytes(window.map_ptr.add(base), 0, write_end - old_used);
+            }
+        }
         window.block_used_len[block_index] = window.block_used_len[block_index].max(write_end);
         self.persist_window_lengths(window_id, &window)
             .map_err(|_| Error::Io)
@@ -955,7 +1333,12 @@ pub struct CxlDaxBackend {
     device_path: String,
     device_identity: RangePersistDeviceIdentity,
     map_ptr: *mut u8,
+    /// Full client-visible CXL region mapping. Direct grants use absolute
+    /// offsets in this region, while this server allocates only `pool_len`
+    /// bytes beginning at `pool_offset`.
     map_len: usize,
+    pool_offset: usize,
+    pool_len: usize,
     window_size_blocks: usize,
     max_windows: usize,
     geometry: CxlPoolGeometry,
@@ -1007,6 +1390,9 @@ const CXL_SUPER_MAP_ALIGNMENT: usize = 72;
 const CXL_SUPER_LOGICAL_BLOCK_SIZE: usize = 80;
 const CXL_SUPER_SLOT_SIZE: usize = 88;
 const CXL_SUPER_LOGICAL_DATA_BYTES: usize = 96;
+const CXL_SUPER_PUBLICATION_DESCRIPTOR_OFFSET: usize = 104;
+const CXL_SUPER_PUBLICATION_DESCRIPTOR_SIZE: usize = 112;
+const CXL_SUPER_PUBLICATION_DESCRIPTOR_COUNT: usize = 120;
 
 unsafe impl Send for CxlDaxBackend {}
 unsafe impl Sync for CxlDaxBackend {}
@@ -1023,6 +1409,8 @@ impl CxlDaxBackend {
         let geometry = CxlPoolGeometry::new(window_size_blocks, max_windows)?;
         Self::open_with_geometry(
             device_path,
+            pool_size,
+            0,
             pool_size,
             window_size_blocks,
             max_windows,
@@ -1049,6 +1437,137 @@ impl CxlDaxBackend {
         Self::open_with_geometry(
             device_path,
             pool_size,
+            0,
+            pool_size,
+            window_size_blocks,
+            max_windows,
+            geometry,
+            persist_provider,
+        )
+    }
+
+    /// Open layout v4 with a persistent clean-free-extent invariant. When the
+    /// header is unformatted, the caller must have provisioned the complete
+    /// logical data area as zero (for example a new sparse backing file or a
+    /// device sanitize operation). Existing v4 pools preserve the invariant
+    /// by scrubbing before free.
+    pub fn open_clean_aligned(
+        device_path: &str,
+        pool_size: u64,
+        window_size_blocks: usize,
+        max_windows: usize,
+        map_alignment: usize,
+        persist_provider: Arc<dyn RangePersistProvider>,
+    ) -> std::io::Result<Self> {
+        let geometry =
+            CxlPoolGeometry::new_clean_aligned(window_size_blocks, max_windows, map_alignment)?;
+        Self::open_with_geometry(
+            device_path,
+            pool_size,
+            0,
+            pool_size,
+            window_size_blocks,
+            max_windows,
+            geometry,
+            persist_provider,
+        )
+    }
+
+    /// Open layout v5 with clean-free extents and a coherent publication
+    /// descriptor table used by cached direct readers.
+    pub fn open_coherent_publication_aligned(
+        device_path: &str,
+        pool_size: u64,
+        window_size_blocks: usize,
+        max_windows: usize,
+        map_alignment: usize,
+        persist_provider: Arc<dyn RangePersistProvider>,
+    ) -> std::io::Result<Self> {
+        let geometry = CxlPoolGeometry::new_coherent_publication_aligned(
+            window_size_blocks,
+            max_windows,
+            map_alignment,
+        )?;
+        Self::open_with_geometry(
+            device_path,
+            pool_size,
+            0,
+            pool_size,
+            window_size_blocks,
+            max_windows,
+            geometry,
+            persist_provider,
+        )
+    }
+
+    /// Open layout v6 with variable, mapping-aligned physical extents and the
+    /// same coherent publication descriptor contract as v5.
+    pub fn open_variable_coherent_publication(
+        device_path: &str,
+        pool_size: u64,
+        window_size_blocks: usize,
+        max_windows: usize,
+        map_alignment: usize,
+        persist_provider: Arc<dyn RangePersistProvider>,
+    ) -> std::io::Result<Self> {
+        let geometry = if pool_size == 0 {
+            CxlPoolGeometry::new_variable_coherent_publication(
+                window_size_blocks,
+                max_windows,
+                map_alignment,
+            )?
+        } else {
+            CxlPoolGeometry::new_variable_coherent_publication_for_pool(
+                pool_size,
+                max_windows,
+                map_alignment,
+            )?
+        };
+        Self::open_with_geometry(
+            device_path,
+            pool_size,
+            0,
+            pool_size,
+            window_size_blocks,
+            max_windows,
+            geometry,
+            persist_provider,
+        )
+    }
+
+    /// Open one allocator partition inside a larger client-visible CXL
+    /// region. Every server owns a disjoint `[pool_offset, pool_offset +
+    /// pool_size)` interval, but direct grants remain absolute offsets in the
+    /// shared `region_size` mapping. This is the multi-server form used by the
+    /// RISC-V CXL platform; it avoids both duplicate DAX devices and allocator
+    /// collisions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_variable_coherent_publication_at(
+        device_path: &str,
+        region_size: u64,
+        pool_offset: u64,
+        pool_size: u64,
+        window_size_blocks: usize,
+        max_windows: usize,
+        map_alignment: usize,
+        persist_provider: Arc<dyn RangePersistProvider>,
+    ) -> std::io::Result<Self> {
+        if region_size == 0 || pool_size == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "partitioned CXL pool requires non-zero region and pool sizes",
+            ));
+        }
+        let geometry = CxlPoolGeometry::new_variable_coherent_publication_for_pool(
+            pool_size,
+            max_windows,
+            map_alignment,
+        )?;
+        Self::open_with_geometry(
+            device_path,
+            region_size,
+            pool_offset,
+            pool_size,
             window_size_blocks,
             max_windows,
             geometry,
@@ -1058,12 +1577,26 @@ impl CxlDaxBackend {
 
     fn open_with_geometry(
         device_path: &str,
+        region_size: u64,
+        pool_offset: u64,
         pool_size: u64,
         window_size_blocks: usize,
         max_windows: usize,
         geometry: CxlPoolGeometry,
         persist_provider: Arc<dyn RangePersistProvider>,
     ) -> std::io::Result<Self> {
+        let pool_offset = usize::try_from(pool_offset).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "CXL pool offset does not fit usize",
+            )
+        })?;
+        if !pool_offset.is_multiple_of(geometry.map_alignment) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "CXL pool offset is not mapping-aligned",
+            ));
+        }
         let mut opts = OpenOptions::new();
         opts.read(true).write(true);
         if !Path::new(device_path).exists() {
@@ -1080,7 +1613,7 @@ impl CxlDaxBackend {
                 ));
             }
             let mut prefix = [0u8; 8];
-            if file.read_at(&mut prefix, 0)? != prefix.len() {
+            if file.read_at(&mut prefix, pool_offset as u64)? != prefix.len() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
                     "unable to read the existing CXL pool header",
@@ -1112,24 +1645,41 @@ impl CxlDaxBackend {
                 }
             }
         }
-        if pool_size > 0 && metadata.file_type().is_file() && original_len == 0 {
-            file.set_len(pool_size)?;
+        if region_size > 0 && metadata.file_type().is_file() && original_len == 0 {
+            file.set_len(region_size)?;
         }
         let len = if metadata.file_type().is_file() {
             file.metadata()?.len() as usize
-        } else if pool_size > 0 {
-            pool_size as usize
+        } else if region_size > 0 {
+            region_size as usize
         } else {
             original_len as usize
         };
 
-        let required_len = geometry.required_bytes;
-        if len < required_len {
+        let pool_len = if pool_size > 0 {
+            usize::try_from(pool_size).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "CXL pool length does not fit usize",
+                )
+            })?
+        } else {
+            len.checked_sub(pool_offset).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "CXL pool offset exceeds region length",
+                )
+            })?
+        };
+        let pool_end = pool_offset.checked_add(pool_len).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "CXL pool range overflows")
+        })?;
+        if pool_len < geometry.required_bytes || pool_end > len {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!(
-                    "CXL pool too small: {} bytes, need at least {} bytes for {} windows of {} blocks",
-                    len, required_len, max_windows, window_size_blocks
+                    "CXL pool partition [{pool_offset}, {pool_end}) in {len} bytes cannot hold {} bytes for {} windows of {} blocks",
+                    geometry.required_bytes, max_windows, window_size_blocks
                 ),
             ));
         }
@@ -1173,6 +1723,8 @@ impl CxlDaxBackend {
             device_identity,
             map_ptr: ptr as *mut u8,
             map_len: len,
+            pool_offset,
+            pool_len,
             window_size_blocks,
             max_windows,
             geometry,
@@ -1191,7 +1743,7 @@ impl CxlDaxBackend {
         if initialized {
             backend
                 .persist_bytes(
-                    0,
+                    backend.pool_offset,
                     CXL_SUPERBLOCK_BYTES,
                     RangePersistPurpose::PoolHeader,
                     true,
@@ -1208,36 +1760,52 @@ impl CxlDaxBackend {
 
     unsafe fn read_u32(&self, off: usize) -> u32 {
         let mut raw = [0u8; 4];
-        std::ptr::copy_nonoverlapping(self.map_ptr.add(off), raw.as_mut_ptr(), raw.len());
+        std::ptr::copy_nonoverlapping(
+            self.map_ptr.add(self.pool_offset + off),
+            raw.as_mut_ptr(),
+            raw.len(),
+        );
         u32::from_le_bytes(raw)
     }
 
     unsafe fn write_u32(&self, off: usize, v: u32) {
         let raw = v.to_le_bytes();
-        std::ptr::copy_nonoverlapping(raw.as_ptr(), self.map_ptr.add(off), raw.len());
+        std::ptr::copy_nonoverlapping(
+            raw.as_ptr(),
+            self.map_ptr.add(self.pool_offset + off),
+            raw.len(),
+        );
     }
 
     unsafe fn read_u64(&self, off: usize) -> u64 {
         let mut raw = [0u8; 8];
-        std::ptr::copy_nonoverlapping(self.map_ptr.add(off), raw.as_mut_ptr(), raw.len());
+        std::ptr::copy_nonoverlapping(
+            self.map_ptr.add(self.pool_offset + off),
+            raw.as_mut_ptr(),
+            raw.len(),
+        );
         u64::from_le_bytes(raw)
     }
 
     unsafe fn write_u64(&self, off: usize, v: u64) {
         let raw = v.to_le_bytes();
-        std::ptr::copy_nonoverlapping(raw.as_ptr(), self.map_ptr.add(off), raw.len());
+        std::ptr::copy_nonoverlapping(
+            raw.as_ptr(),
+            self.map_ptr.add(self.pool_offset + off),
+            raw.len(),
+        );
     }
 
     fn load_or_init_header(&self) -> std::io::Result<bool> {
         let magic = unsafe { self.read_u32(0) };
         let version = unsafe { self.read_u32(4) };
         if magic == 0 && version == 0 {
-            if self.geometry.layout_version == CXL_ALIGNED_LAYOUT_VERSION {
+            if is_aligned_layout(self.geometry.layout_version) {
                 // Only the superblock and descriptor table are format-owned
                 // metadata.  The rest of header_bytes is alignment padding;
                 // reading it is unnecessary and can be very expensive on a
                 // device whose mappings are serviced a cacheline at a time.
-                let metadata_bytes = CXL_SUPERBLOCK_BYTES
+                let extent_metadata_bytes = CXL_SUPERBLOCK_BYTES
                     .checked_add(
                         self.geometry
                             .descriptor_count
@@ -1255,7 +1823,32 @@ impl CxlDaxBackend {
                             "CXL metadata size overflows usize",
                         )
                     })?;
-                let metadata = unsafe { std::slice::from_raw_parts(self.map_ptr, metadata_bytes) };
+                let metadata_bytes = if has_coherent_publication(self.geometry.layout_version) {
+                    self.geometry
+                        .publication_descriptor_offset
+                        .checked_add(
+                            self.geometry
+                                .publication_descriptor_count
+                                .checked_mul(CXL_PUBLICATION_DESCRIPTOR_BYTES)
+                                .ok_or_else(|| {
+                                    std::io::Error::new(
+                                        std::io::ErrorKind::InvalidData,
+                                        "CXL publication table size overflows usize",
+                                    )
+                                })?,
+                        )
+                        .ok_or_else(|| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "CXL publication metadata size overflows usize",
+                            )
+                        })?
+                } else {
+                    extent_metadata_bytes
+                };
+                let metadata = unsafe {
+                    std::slice::from_raw_parts(self.map_ptr.add(self.pool_offset), metadata_bytes)
+                };
                 if metadata.iter().any(|byte| *byte != 0) {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
@@ -1282,7 +1875,7 @@ impl CxlDaxBackend {
                 self.write_u64(CXL_SUPER_NEXT_DESCRIPTOR, 0);
                 self.write_u64(CXL_SUPER_ALLOCATED_PAGES, 0);
                 self.write_u64(CXL_SUPER_LIVE_EXTENTS, 0);
-                if self.geometry.layout_version == CXL_ALIGNED_LAYOUT_VERSION {
+                if is_aligned_layout(self.geometry.layout_version) {
                     self.write_u64(CXL_SUPER_MAP_ALIGNMENT, self.geometry.map_alignment as u64);
                     self.write_u64(
                         CXL_SUPER_LOGICAL_BLOCK_SIZE,
@@ -1292,6 +1885,22 @@ impl CxlDaxBackend {
                     self.write_u64(
                         CXL_SUPER_LOGICAL_DATA_BYTES,
                         self.geometry.logical_data_bytes as u64,
+                    );
+                    self.write_u64(
+                        CXL_SUPER_PUBLICATION_DESCRIPTOR_OFFSET,
+                        self.geometry.publication_descriptor_offset as u64,
+                    );
+                    self.write_u64(
+                        CXL_SUPER_PUBLICATION_DESCRIPTOR_SIZE,
+                        if has_coherent_publication(self.geometry.layout_version) {
+                            CXL_PUBLICATION_DESCRIPTOR_BYTES as u64
+                        } else {
+                            0
+                        },
+                    );
+                    self.write_u64(
+                        CXL_SUPER_PUBLICATION_DESCRIPTOR_COUNT,
+                        self.geometry.publication_descriptor_count as u64,
                     );
                 }
             }
@@ -1340,16 +1949,32 @@ impl CxlDaxBackend {
         let saved_slot_size = unsafe { self.read_u64(CXL_SUPER_SLOT_SIZE) as usize };
         let saved_logical_data_bytes =
             unsafe { self.read_u64(CXL_SUPER_LOGICAL_DATA_BYTES) as usize };
+        let saved_publication_descriptor_offset =
+            unsafe { self.read_u64(CXL_SUPER_PUBLICATION_DESCRIPTOR_OFFSET) as usize };
+        let saved_publication_descriptor_size =
+            unsafe { self.read_u64(CXL_SUPER_PUBLICATION_DESCRIPTOR_SIZE) as usize };
+        let saved_publication_descriptor_count =
+            unsafe { self.read_u64(CXL_SUPER_PUBLICATION_DESCRIPTOR_COUNT) as usize };
         if saved_page_size != CXL_EXTENT_PAGE_SIZE
             || saved_descriptor_size != CXL_EXTENT_DESCRIPTOR_BYTES
             || saved_descriptor_count != self.geometry.descriptor_count
             || saved_header_bytes != self.geometry.header_bytes
             || saved_data_bytes != self.geometry.data_bytes
-            || (self.geometry.layout_version == CXL_ALIGNED_LAYOUT_VERSION
+            || (is_aligned_layout(self.geometry.layout_version)
                 && (saved_map_alignment != self.geometry.map_alignment
                     || saved_logical_block_size != self.geometry.logical_block_size
                     || saved_slot_size != self.geometry.slot_size
-                    || saved_logical_data_bytes != self.geometry.logical_data_bytes))
+                    || saved_logical_data_bytes != self.geometry.logical_data_bytes
+                    || saved_publication_descriptor_offset
+                        != self.geometry.publication_descriptor_offset
+                    || saved_publication_descriptor_count
+                        != self.geometry.publication_descriptor_count
+                    || saved_publication_descriptor_size
+                        != if has_coherent_publication(self.geometry.layout_version) {
+                            CXL_PUBLICATION_DESCRIPTOR_BYTES
+                        } else {
+                            0
+                        }))
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -1435,18 +2060,25 @@ impl CxlDaxBackend {
         let page_count = u32::from_le_bytes(raw[20..24].try_into().unwrap()) as usize;
         let generation = u32::from_le_bytes(raw[24..28].try_into().unwrap());
         let total_pages = self.geometry.data_bytes / CXL_EXTENT_PAGE_SIZE;
-        let expected_page_count = if self.geometry.layout_version == CXL_ALIGNED_LAYOUT_VERSION {
+        let expected_page_count = if has_variable_extents(self.geometry.layout_version) {
+            align_up_checked(used_len, self.geometry.map_alignment)? / CXL_EXTENT_PAGE_SIZE
+        } else if is_aligned_layout(self.geometry.layout_version) {
             self.geometry.slot_size / CXL_EXTENT_PAGE_SIZE
         } else {
             pages_for_bytes(used_len)
+        };
+        let required_start_alignment = if has_variable_extents(self.geometry.layout_version) {
+            self.geometry.map_alignment / CXL_EXTENT_PAGE_SIZE
+        } else {
+            expected_page_count
         };
         if window_id == 0
             || block_index >= self.window_size_blocks
             || used_len == 0
             || used_len > BLOCK_SIZE
             || page_count != expected_page_count
-            || (self.geometry.layout_version == CXL_ALIGNED_LAYOUT_VERSION
-                && !start_page.is_multiple_of(expected_page_count))
+            || (is_aligned_layout(self.geometry.layout_version)
+                && !start_page.is_multiple_of(required_start_alignment))
             || generation == 0
             || start_page
                 .checked_add(page_count)
@@ -1501,11 +2133,111 @@ impl CxlDaxBackend {
     }
 
     fn descriptor_offset(&self, slot: usize) -> usize {
-        CXL_SUPERBLOCK_BYTES + slot * CXL_EXTENT_DESCRIPTOR_BYTES
+        self.pool_offset + CXL_SUPERBLOCK_BYTES + slot * CXL_EXTENT_DESCRIPTOR_BYTES
+    }
+
+    fn publication_descriptor_offset(&self, slot: usize) -> Option<usize> {
+        if !has_coherent_publication(self.geometry.layout_version)
+            || slot >= self.geometry.publication_descriptor_count
+        {
+            return None;
+        }
+        let relative = self
+            .geometry
+            .publication_descriptor_offset
+            .checked_add(slot.checked_mul(CXL_PUBLICATION_DESCRIPTOR_BYTES)?)
+            .filter(|offset| {
+                offset
+                    .checked_add(CXL_PUBLICATION_DESCRIPTOR_BYTES)
+                    .map(|end| end <= self.geometry.header_bytes)
+                    .unwrap_or(false)
+            })?;
+        self.pool_offset.checked_add(relative)
+    }
+
+    /// Replace one cache-line descriptor using a sequence counter. The
+    /// lifecycle lock serializes semantic writers; the CAS also makes this
+    /// primitive safe against maintenance/reset callers.
+    fn write_publication_slot(
+        &self,
+        slot: usize,
+        descriptor: LifecyclePublicationDescriptor,
+    ) -> Result<(), Error> {
+        let offset = self
+            .publication_descriptor_offset(slot)
+            .ok_or(Error::NotSupported)?;
+        let base = unsafe { self.map_ptr.add(offset) };
+        if !(base as usize).is_multiple_of(std::mem::align_of::<AtomicU64>()) {
+            return Err(Error::Io);
+        }
+        let words = base.cast::<AtomicU64>();
+        let sequence = unsafe { &*words };
+        let even = loop {
+            let current = sequence.load(Ordering::Acquire);
+            if current & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            match sequence.compare_exchange_weak(
+                current,
+                current.wrapping_add(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break current,
+                Err(_) => std::hint::spin_loop(),
+            }
+        };
+        let packed = u64::from(descriptor.range_length)
+            | if descriptor.published {
+                CXL_PUBLICATION_PUBLISHED_BIT
+            } else {
+                0
+            };
+        unsafe {
+            (&*words.add(1)).store(descriptor.server_epoch, Ordering::Relaxed);
+            (&*words.add(2)).store(descriptor.file_id, Ordering::Relaxed);
+            (&*words.add(3)).store(descriptor.range_start, Ordering::Relaxed);
+            (&*words.add(4)).store(descriptor.extent_generation, Ordering::Relaxed);
+            (&*words.add(5)).store(descriptor.layout_epoch, Ordering::Relaxed);
+            (&*words.add(6)).store(packed, Ordering::Relaxed);
+            (&*words.add(7)).store(descriptor.extent_id, Ordering::Relaxed);
+        }
+        sequence.store(even.wrapping_add(2), Ordering::Release);
+        Ok(())
+    }
+
+    /// Startup-only invalidation. This deliberately takes over an odd
+    /// sequence left by a crashed writer; no new server requests are admitted
+    /// until lifecycle reconstruction completes.
+    fn reset_publication_slot(&self, slot: usize) -> Result<(), Error> {
+        let offset = self
+            .publication_descriptor_offset(slot)
+            .ok_or(Error::NotSupported)?;
+        let base = unsafe { self.map_ptr.add(offset) };
+        if !(base as usize).is_multiple_of(std::mem::align_of::<AtomicU64>()) {
+            return Err(Error::Io);
+        }
+        let words = base.cast::<AtomicU64>();
+        let sequence = unsafe { &*words };
+        let current = sequence.load(Ordering::Acquire);
+        let odd = if current & 1 == 0 {
+            current.wrapping_add(1)
+        } else {
+            current.wrapping_add(2)
+        };
+        sequence.store(odd, Ordering::SeqCst);
+        unsafe {
+            for index in 1..8 {
+                (&*words.add(index)).store(0, Ordering::Relaxed);
+            }
+        }
+        sequence.store(odd.wrapping_add(1), Ordering::Release);
+        Ok(())
     }
 
     fn data_page_offset(&self, start_page: usize) -> usize {
-        self.geometry.header_bytes + start_page * CXL_EXTENT_PAGE_SIZE
+        self.pool_offset + self.geometry.header_bytes + start_page * CXL_EXTENT_PAGE_SIZE
     }
 
     fn extent_for(state: &CxlState, window_id: u64, block_index: usize) -> Option<CxlBlockExtent> {
@@ -1548,6 +2280,28 @@ impl CxlDaxBackend {
             self.write_u64(CXL_SUPER_ALLOCATED_PAGES, allocated_pages as u64);
             self.write_u64(CXL_SUPER_LIVE_EXTENTS, live_extents as u64);
         }
+    }
+
+    fn persist_header_through_descriptor(
+        &self,
+        descriptor_slot: usize,
+        purpose: RangePersistPurpose,
+    ) -> Result<(), Error> {
+        let end = self
+            .descriptor_offset(descriptor_slot)
+            .checked_add(CXL_EXTENT_DESCRIPTOR_BYTES)
+            .ok_or(Error::Invalid)?;
+        // The superblock counters and the selected descriptor are recovery
+        // metadata in the same mapped header. One range-persistence request
+        // covers both dirty locations. Recovery already tolerates a crash at
+        // any point before this request returns, so two ordered msync calls
+        // created no stronger atomicity and only added a second barrier.
+        self.persist_bytes(
+            self.pool_offset,
+            end.checked_sub(self.pool_offset).ok_or(Error::Invalid)?,
+            purpose,
+            true,
+        )
     }
 
     fn ensure_healthy(&self) -> Result<(), Error> {
@@ -1605,10 +2359,24 @@ impl CxlDaxBackend {
     }
 
     fn allocation_page_count(&self, used_len: usize) -> usize {
-        if self.geometry.layout_version == CXL_ALIGNED_LAYOUT_VERSION {
+        if has_variable_extents(self.geometry.layout_version) {
+            // Geometry validation already proved this cannot overflow for a
+            // logical block-sized request.
+            (used_len + self.geometry.map_alignment - 1) / self.geometry.map_alignment
+                * self.geometry.map_alignment
+                / CXL_EXTENT_PAGE_SIZE
+        } else if is_aligned_layout(self.geometry.layout_version) {
             self.geometry.slot_size / CXL_EXTENT_PAGE_SIZE
         } else {
             pages_for_bytes(used_len)
+        }
+    }
+
+    fn allocation_alignment_pages(&self) -> usize {
+        if is_aligned_layout(self.geometry.layout_version) {
+            self.geometry.map_alignment / CXL_EXTENT_PAGE_SIZE
+        } else {
+            1
         }
     }
 
@@ -1618,6 +2386,14 @@ impl CxlDaxBackend {
 
     pub fn geometry(&self) -> CxlPoolGeometry {
         self.geometry
+    }
+
+    pub fn pool_offset(&self) -> u64 {
+        self.pool_offset as u64
+    }
+
+    pub fn pool_size(&self) -> u64 {
+        self.pool_len as u64
     }
 
     pub fn slot_size(&self) -> u64 {
@@ -1645,6 +2421,19 @@ impl CxlDaxBackend {
                 len,
             );
         }
+    }
+
+    fn sanitize_extent_before_free(&self, extent: &CxlBlockExtent) -> Result<(), Error> {
+        if !has_clean_free_extents(self.geometry.layout_version) || extent.used_len == 0 {
+            return Ok(());
+        }
+        self.zero_extent_range(extent, 0, extent.used_len);
+        self.persist_bytes(
+            self.data_page_offset(extent.start_page),
+            extent.used_len,
+            RangePersistPurpose::Sanitize,
+            true,
+        )
     }
 
     fn copy_extent_prefix(&self, from: &CxlBlockExtent, to: &CxlBlockExtent) {
@@ -1689,6 +2478,16 @@ impl CxlDaxBackend {
         let target_pages = self.allocation_page_count(target_used);
         let newly_allocated = existing.is_none();
 
+        if existing.is_some_and(|extent| {
+            target_pages <= extent.page_count && target_used == extent.used_len
+        }) {
+            // reserve_block followed by write() is the normal Blob path. Once
+            // the physical extent already covers the complete semantic range,
+            // neither its descriptor nor allocator counters change. The
+            // payload gets its own ordered persistence barrier before publish.
+            return Ok(());
+        }
+
         let mut extent = if let Some(old) = existing {
             if target_pages <= old.page_count {
                 old
@@ -1704,7 +2503,7 @@ impl CxlDaxBackend {
             } else {
                 let start_page = state
                     .allocator
-                    .allocate(target_pages)
+                    .allocate_aligned(target_pages, self.allocation_alignment_pages())
                     .map_err(map_extent_allocation_error)?;
                 let relocated = CxlBlockExtent {
                     start_page,
@@ -1722,14 +2521,9 @@ impl CxlDaxBackend {
         } else {
             let start_page = state
                 .allocator
-                .allocate(target_pages)
+                .allocate_aligned(target_pages, self.allocation_alignment_pages())
                 .map_err(map_extent_allocation_error)?;
-            if self.geometry.layout_version == CXL_ALIGNED_LAYOUT_VERSION
-                && !start_page.is_multiple_of(target_pages)
-            {
-                let _ = state.allocator.release(start_page, target_pages);
-                return Err(Error::Io);
-            }
+            debug_assert!(start_page.is_multiple_of(self.allocation_alignment_pages()));
             let descriptor_slot = match self.allocate_descriptor_slot(&mut state) {
                 Ok(slot) => slot,
                 Err(error) => {
@@ -1748,7 +2542,11 @@ impl CxlDaxBackend {
             }
         };
 
-        if newly_allocated && self.geometry.layout_version == CXL_ALIGNED_LAYOUT_VERSION {
+        if has_clean_free_extents(self.geometry.layout_version) {
+            // Layout v4 provisions every free logical slot as zero and
+            // persists the same invariant before free. Allocation therefore
+            // performs no payload-sized initialization on the write hot path.
+        } else if newly_allocated && is_aligned_layout(self.geometry.layout_version) {
             // Alignment padding is not logical backend data.  The slot is
             // candidate-exclusive, direct users are bounded by data_length,
             // and direct-mapped slots are not reusable without revocation.
@@ -1764,19 +2562,175 @@ impl CxlDaxBackend {
         self.write_descriptor(window_id, &extent);
         Self::upsert_extent(&mut state, window_id, extent);
         self.persist_usage_counters(&state);
-        self.persist_bytes(
-            self.descriptor_offset(extent.descriptor_slot),
-            CXL_EXTENT_DESCRIPTOR_BYTES,
-            RangePersistPurpose::ExtentDescriptor,
-            true,
-        )?;
-        self.persist_bytes(
-            0,
-            CXL_SUPERBLOCK_BYTES,
+        self.persist_header_through_descriptor(
+            extent.descriptor_slot,
             RangePersistPurpose::AllocationMetadata,
-            true,
         )?;
         Ok(())
+    }
+
+    fn persist_ranges_coalesced(&self, ranges: &[(u64, usize, usize, usize)]) -> Result<(), Error> {
+        self.ensure_healthy()?;
+        if ranges.is_empty() {
+            return Err(Error::Invalid);
+        }
+        let mut physical = Vec::with_capacity(ranges.len());
+        {
+            let state = self.state.lock().map_err(|_| Error::Io)?;
+            for &(window_id, block_index, offset, length) in ranges {
+                let end = offset.checked_add(length).ok_or(Error::Invalid)?;
+                if length == 0 {
+                    return Err(Error::Invalid);
+                }
+                let extent =
+                    Self::extent_for(&state, window_id, block_index).ok_or(Error::NotFound)?;
+                if end > extent.used_len || end > extent.page_count * CXL_EXTENT_PAGE_SIZE {
+                    return Err(Error::Invalid);
+                }
+                let extent_start = self.data_page_offset(extent.start_page);
+                let extent_end = extent_start
+                    .checked_add(
+                        extent
+                            .page_count
+                            .checked_mul(CXL_EXTENT_PAGE_SIZE)
+                            .ok_or(Error::Invalid)?,
+                    )
+                    .ok_or(Error::Invalid)?;
+                let requested_start = extent_start.checked_add(offset).ok_or(Error::Invalid)?;
+                let requested_end = requested_start.checked_add(length).ok_or(Error::Invalid)?;
+                // Range-persistence providers operate at the mapping's
+                // physical alignment. Expand before merging so adjacent
+                // operation-sized extents such as 47,008-byte records do not
+                // become one msync per padded 4 KiB tail. Persisting private
+                // padding (or an adjacent unpublished candidate) early is
+                // harmless: the lifecycle WAL remains the sole publication
+                // authority.
+                let alignment = self.geometry.map_alignment;
+                let effective_start = requested_start / alignment * alignment;
+                let effective_end =
+                    align_up_checked(requested_end, alignment).map_err(|_| Error::Invalid)?;
+                if effective_start < extent_start
+                    || effective_end > extent_end
+                    || effective_end > self.map_len
+                {
+                    return Err(Error::Io);
+                }
+                physical.push((effective_start, effective_end - effective_start));
+            }
+        }
+        physical.sort_unstable_by_key(|range| range.0);
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(physical.len());
+        for (offset, length) in physical {
+            if let Some((previous_offset, previous_length)) = merged.last_mut() {
+                let previous_end = previous_offset
+                    .checked_add(*previous_length)
+                    .ok_or(Error::Invalid)?;
+                if offset <= previous_end {
+                    let end = offset.checked_add(length).ok_or(Error::Invalid)?;
+                    *previous_length = previous_end.max(end) - *previous_offset;
+                    continue;
+                }
+            }
+            merged.push((offset, length));
+        }
+        for (offset, length) in merged {
+            self.persist_bytes(offset, length, RangePersistPurpose::Payload, false)?;
+        }
+        Ok(())
+    }
+
+    /// Allocate a refill of independent DAX windows and persist the allocator
+    /// counters plus all new descriptors with one range barrier. This is the
+    /// physical counterpart of an owner arena RPC; payload pages remain
+    /// unpublished and get their durability barrier only when consumed.
+    pub fn try_reserve_fresh_windows_batch(&self, windows: &[(u64, usize)]) -> Result<(), Error> {
+        self.ensure_healthy()?;
+        if windows.is_empty() {
+            return Ok(());
+        }
+        let mut seen = HashSet::with_capacity(windows.len());
+        for &(window_id, used_len) in windows {
+            if window_id == 0 || used_len == 0 || used_len > BLOCK_SIZE || !seen.insert(window_id) {
+                return Err(Error::Invalid);
+            }
+        }
+
+        let mut state = self.state.lock().map_err(|_| Error::Io)?;
+        if windows
+            .iter()
+            .any(|(window_id, _)| state.windows.contains_key(window_id))
+        {
+            return Err(Error::Invalid);
+        }
+        let saved_free_descriptor_slots = state.free_descriptor_slots.clone();
+        let saved_next_descriptor_slot = state.next_descriptor_slot;
+        let mut allocated = Vec::with_capacity(windows.len());
+        let mut failure = None;
+        for &(window_id, used_len) in windows {
+            let page_count = self.allocation_page_count(used_len);
+            let start_page = match state
+                .allocator
+                .allocate_aligned(page_count, self.allocation_alignment_pages())
+                .map_err(map_extent_allocation_error)
+            {
+                Ok(start_page) => start_page,
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+            };
+            let descriptor_slot = match self.allocate_descriptor_slot(&mut state) {
+                Ok(slot) => slot,
+                Err(error) => {
+                    let _ = state.allocator.release(start_page, page_count);
+                    failure = Some(error);
+                    break;
+                }
+            };
+            let extent = CxlBlockExtent {
+                window_id,
+                block_index: 0,
+                used_len,
+                start_page,
+                page_count,
+                descriptor_slot,
+                // Match the first generation produced by try_reserve_block.
+                generation: 2,
+            };
+            if !has_clean_free_extents(self.geometry.layout_version) {
+                self.zero_extent_range(&extent, 0, used_len);
+            }
+            self.write_descriptor(window_id, &extent);
+            Self::upsert_extent(&mut state, window_id, extent);
+            allocated.push(extent);
+        }
+        if let Some(error) = failure {
+            for extent in &allocated {
+                let _ = state
+                    .allocator
+                    .release(extent.start_page, extent.page_count);
+                state.windows.remove(&extent.window_id);
+                self.clear_descriptor(extent.descriptor_slot);
+            }
+            state.free_descriptor_slots = saved_free_descriptor_slots;
+            state.next_descriptor_slot = saved_next_descriptor_slot;
+            unsafe {
+                self.write_u64(CXL_SUPER_NEXT_DESCRIPTOR, saved_next_descriptor_slot as u64);
+            }
+            self.persist_usage_counters(&state);
+            return Err(error);
+        }
+
+        self.persist_usage_counters(&state);
+        let last_descriptor = allocated
+            .iter()
+            .map(|extent| extent.descriptor_slot)
+            .max()
+            .ok_or(Error::Io)?;
+        self.persist_header_through_descriptor(
+            last_descriptor,
+            RangePersistPurpose::AllocationMetadata,
+        )
     }
 
     pub fn try_truncate(&self, window_id: u64, new_size: usize) -> Result<(), Error> {
@@ -1850,17 +2804,9 @@ impl CxlDaxBackend {
         self.write_descriptor(window_id, &extent);
         Self::upsert_extent(&mut state, window_id, extent);
         self.persist_usage_counters(&state);
-        self.persist_bytes(
-            self.descriptor_offset(extent.descriptor_slot),
-            CXL_EXTENT_DESCRIPTOR_BYTES,
-            RangePersistPurpose::ExtentDescriptor,
-            true,
-        )?;
-        self.persist_bytes(
-            0,
-            CXL_SUPERBLOCK_BYTES,
+        self.persist_header_through_descriptor(
+            extent.descriptor_slot,
             RangePersistPurpose::ReleaseMetadata,
-            true,
         )?;
         Ok(())
     }
@@ -1877,6 +2823,7 @@ impl CxlDaxBackend {
             Some(found) => found,
             None => return Ok(()),
         };
+        self.sanitize_extent_before_free(&extent)?;
         state
             .allocator
             .release(extent.start_page, extent.page_count)
@@ -1889,17 +2836,9 @@ impl CxlDaxBackend {
             state.windows.remove(&window_id);
         }
         self.persist_usage_counters(&state);
-        self.persist_bytes(
-            self.descriptor_offset(extent.descriptor_slot),
-            CXL_EXTENT_DESCRIPTOR_BYTES,
-            RangePersistPurpose::ExtentDescriptor,
-            true,
-        )?;
-        self.persist_bytes(
-            0,
-            CXL_SUPERBLOCK_BYTES,
+        self.persist_header_through_descriptor(
+            extent.descriptor_slot,
             RangePersistPurpose::ReleaseMetadata,
-            true,
         )?;
         Ok(())
     }
@@ -2018,6 +2957,10 @@ impl BlockBackend for CxlDaxBackend {
         self.try_reserve_block(window_id, block_index, write_offset, write_length)
     }
 
+    fn reserve_fresh_windows_batch(&self, windows: &[(u64, usize)]) -> Result<(), Error> {
+        self.try_reserve_fresh_windows_batch(windows)
+    }
+
     fn read(&self, window_id: u64, block_index: usize, offset: usize, length: usize) -> Vec<u8> {
         let state = self.state.lock().unwrap();
         let extent = match Self::extent_for(&state, window_id, block_index) {
@@ -2039,6 +2982,191 @@ impl BlockBackend for CxlDaxBackend {
             );
         }
         out
+    }
+
+    fn copy_range(
+        &self,
+        source_window_id: u64,
+        source_block_index: usize,
+        source_offset: usize,
+        destination_window_id: u64,
+        destination_block_index: usize,
+        destination_offset: usize,
+        length: usize,
+    ) -> Result<(), Error> {
+        self.ensure_healthy()?;
+        if length == 0 {
+            return Err(Error::Invalid);
+        }
+        let source_end = source_offset.checked_add(length).ok_or(Error::Invalid)?;
+        let destination_end = destination_offset
+            .checked_add(length)
+            .ok_or(Error::Invalid)?;
+        let state = self.state.lock().map_err(|_| Error::Io)?;
+        let source = Self::extent_for(&state, source_window_id, source_block_index)
+            .ok_or(Error::NotFound)?;
+        let destination = Self::extent_for(&state, destination_window_id, destination_block_index)
+            .ok_or(Error::NotFound)?;
+        if source_end > source.used_len || destination_end > destination.used_len {
+            return Err(Error::Invalid);
+        }
+        unsafe {
+            std::ptr::copy(
+                self.map_ptr
+                    .add(self.data_page_offset(source.start_page) + source_offset),
+                self.map_ptr
+                    .add(self.data_page_offset(destination.start_page) + destination_offset),
+                length,
+            );
+        }
+        Ok(())
+    }
+
+    fn zero_range(
+        &self,
+        window_id: u64,
+        block_index: usize,
+        offset: usize,
+        length: usize,
+    ) -> Result<(), Error> {
+        self.ensure_healthy()?;
+        if length == 0 {
+            return Err(Error::Invalid);
+        }
+        let end = offset.checked_add(length).ok_or(Error::Invalid)?;
+        let state = self.state.lock().map_err(|_| Error::Io)?;
+        let extent = Self::extent_for(&state, window_id, block_index).ok_or(Error::NotFound)?;
+        if end > extent.used_len {
+            return Err(Error::Invalid);
+        }
+        self.zero_extent_range(&extent, offset, length);
+        Ok(())
+    }
+
+    fn acquire_coherent_ranges(&self, ranges: &[BackendCoherentRange]) -> Result<(), Error> {
+        const CACHE_LINE_BYTES: usize = 64;
+        const LINES_PER_TASK: usize = 256;
+        const MIN_LINES_PER_WORKER: usize = 256;
+
+        if ranges.is_empty() {
+            return Ok(());
+        }
+        let mut intervals = Vec::<(usize, usize)>::with_capacity(ranges.len());
+        {
+            let state = self.state.lock().map_err(|_| Error::Io)?;
+            for range in ranges {
+                let end = range
+                    .offset
+                    .checked_add(range.length)
+                    .ok_or(Error::Invalid)?;
+                if range.length == 0 {
+                    return Err(Error::Invalid);
+                }
+                let extent = Self::extent_for(&state, range.window_id, range.block_index)
+                    .ok_or(Error::NotFound)?;
+                if end > extent.used_len || end > extent.page_count * CXL_EXTENT_PAGE_SIZE {
+                    return Err(Error::Invalid);
+                }
+                let base = self.data_page_offset(extent.start_page);
+                let first_line = range.offset / CACHE_LINE_BYTES * CACHE_LINE_BYTES;
+                let line_end = end
+                    .checked_add(CACHE_LINE_BYTES - 1)
+                    .ok_or(Error::Invalid)?
+                    / CACHE_LINE_BYTES
+                    * CACHE_LINE_BYTES;
+                let absolute_start = base.checked_add(first_line).ok_or(Error::Invalid)?;
+                let absolute_end = base.checked_add(line_end).ok_or(Error::Invalid)?;
+                if absolute_end > self.map_len {
+                    return Err(Error::Invalid);
+                }
+                intervals.push((absolute_start, absolute_end));
+            }
+        }
+
+        intervals.sort_unstable();
+        let mut merged = Vec::<(usize, usize)>::with_capacity(intervals.len());
+        for (start, end) in intervals {
+            if let Some((_, previous_end)) = merged.last_mut() {
+                if start <= *previous_end {
+                    *previous_end = (*previous_end).max(end);
+                    continue;
+                }
+            }
+            merged.push((start, end));
+        }
+
+        let total_lines = merged
+            .iter()
+            .map(|(start, end)| (end - start) / CACHE_LINE_BYTES)
+            .sum::<usize>();
+        let mut tasks = Vec::<(usize, usize)>::new();
+        for (start, end) in merged {
+            let mut cursor = start;
+            while cursor < end {
+                let task_end = cursor
+                    .saturating_add(LINES_PER_TASK * CACHE_LINE_BYTES)
+                    .min(end);
+                tasks.push((cursor, task_end));
+                cursor = task_end;
+            }
+        }
+        let available_workers = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1);
+        let worker_count = available_workers
+            .min(total_lines.div_ceil(MIN_LINES_PER_WORKER))
+            .max(1);
+        let map_ptr = self.map_ptr as usize;
+
+        if worker_count == 1 {
+            for (start, end) in &tasks {
+                let mut line = *start;
+                while line < *end {
+                    unsafe {
+                        std::ptr::read_volatile((map_ptr + line) as *const u8);
+                    }
+                    line += CACHE_LINE_BYTES;
+                }
+            }
+        } else {
+            let next_task = AtomicUsize::new(0);
+            std::thread::scope(|scope| {
+                for _ in 0..worker_count {
+                    let tasks = &tasks;
+                    let next_task = &next_task;
+                    scope.spawn(move || loop {
+                        let index = next_task.fetch_add(1, Ordering::Relaxed);
+                        let Some(&(start, end)) = tasks.get(index) else {
+                            break;
+                        };
+                        let mut line = start;
+                        while line < end {
+                            unsafe {
+                                std::ptr::read_volatile((map_ptr + line) as *const u8);
+                            }
+                            line += CACHE_LINE_BYTES;
+                        }
+                    });
+                }
+            });
+        }
+        fence(Ordering::Acquire);
+        Ok(())
+    }
+
+    fn acquire_coherent_range(
+        &self,
+        window_id: u64,
+        block_index: usize,
+        offset: usize,
+        length: usize,
+    ) -> Result<(), Error> {
+        self.acquire_coherent_ranges(&[BackendCoherentRange {
+            window_id,
+            block_index,
+            offset,
+            length,
+        }])
     }
 
     fn write(&self, window_id: u64, block_index: usize, offset: usize, data: &[u8]) -> usize {
@@ -2084,7 +3212,11 @@ impl BlockBackend for CxlDaxBackend {
     fn release_checked(&self, window_id: u64) -> Result<(), Error> {
         self.ensure_healthy()?;
         let mut state = self.state.lock().map_err(|_| Error::Io)?;
-        if let Some(blocks) = state.windows.remove(&window_id) {
+        if let Some(blocks) = state.windows.get(&window_id).cloned() {
+            for extent in &blocks {
+                self.sanitize_extent_before_free(extent)?;
+            }
+            state.windows.remove(&window_id);
             for extent in &blocks {
                 state
                     .allocator
@@ -2094,20 +3226,12 @@ impl BlockBackend for CxlDaxBackend {
                 state.free_descriptor_slots.push(extent.descriptor_slot);
             }
             self.persist_usage_counters(&state);
-            for extent in &blocks {
-                self.persist_bytes(
-                    self.descriptor_offset(extent.descriptor_slot),
-                    CXL_EXTENT_DESCRIPTOR_BYTES,
-                    RangePersistPurpose::ExtentDescriptor,
-                    true,
+            if let Some(last_slot) = blocks.iter().map(|extent| extent.descriptor_slot).max() {
+                self.persist_header_through_descriptor(
+                    last_slot,
+                    RangePersistPurpose::ReleaseMetadata,
                 )?;
             }
-            self.persist_bytes(
-                0,
-                CXL_SUPERBLOCK_BYTES,
-                RangePersistPurpose::ReleaseMetadata,
-                true,
-            )?;
         }
         Ok(())
     }
@@ -2160,27 +3284,23 @@ impl BlockBackend for CxlDaxBackend {
             extent
         };
 
-        // Preserve data-before-descriptor/superblock ordering and surface all
-        // provider failures to the lifecycle persist gate.
+        // Allocation made the extent descriptor and allocator superblock
+        // durable before a writable mapping could be granted. Neither record
+        // changes while the client fills that candidate, so persisting both
+        // again here adds two barriers without creating a new recovery cut.
+        // The lifecycle commit remains ordered after this payload barrier and
+        // is the only publication authority.
         self.persist_bytes(
             self.data_page_offset(extent.start_page) + offset,
             length,
             RangePersistPurpose::Payload,
             false,
         )?;
-        self.persist_bytes(
-            self.descriptor_offset(extent.descriptor_slot),
-            CXL_EXTENT_DESCRIPTOR_BYTES,
-            RangePersistPurpose::ExtentDescriptor,
-            true,
-        )?;
-        self.persist_bytes(
-            0,
-            CXL_SUPERBLOCK_BYTES,
-            RangePersistPurpose::AllocationMetadata,
-            true,
-        )?;
         Ok(())
+    }
+
+    fn persist_ranges(&self, ranges: &[(u64, usize, usize, usize)]) -> Result<(), Error> {
+        self.persist_ranges_coalesced(ranges)
     }
 
     fn direct_mapping(&self, window_id: u64, block_index: usize) -> Option<BackendDirectMapping> {
@@ -2198,6 +3318,53 @@ impl BlockBackend for CxlDaxBackend {
             return None;
         }
         Some(BackendDirectMapping { offset, length })
+    }
+
+    fn lifecycle_publication_mapping(&self, extent_id: u64) -> Option<BackendPublicationMapping> {
+        self.ensure_healthy().ok()?;
+        if !has_coherent_publication(self.geometry.layout_version) {
+            return None;
+        }
+        let state = self.state.lock().ok()?;
+        let extent = Self::extent_for(&state, extent_id, 0)?;
+        let descriptor_offset =
+            u64::try_from(self.publication_descriptor_offset(extent.descriptor_slot)?).ok()?;
+        let mapping = BackendDirectMapping {
+            offset: u64::try_from(self.pool_offset).ok()?,
+            length: u64::try_from(self.geometry.header_bytes).ok()?,
+        };
+        mapping
+            .offset
+            .checked_add(mapping.length)
+            .filter(|end| *end <= self.map_len as u64)?;
+        Some(BackendPublicationMapping {
+            mapping,
+            descriptor_offset,
+        })
+    }
+
+    fn write_lifecycle_publication(
+        &self,
+        descriptor: LifecyclePublicationDescriptor,
+    ) -> Result<(), Error> {
+        self.ensure_healthy()?;
+        if !has_coherent_publication(self.geometry.layout_version) {
+            return Ok(());
+        }
+        let state = self.state.lock().map_err(|_| Error::Io)?;
+        let extent = Self::extent_for(&state, descriptor.extent_id, 0).ok_or(Error::NotFound)?;
+        self.write_publication_slot(extent.descriptor_slot, descriptor)
+    }
+
+    fn reset_lifecycle_publications(&self) -> Result<(), Error> {
+        self.ensure_healthy()?;
+        if !has_coherent_publication(self.geometry.layout_version) {
+            return Ok(());
+        }
+        for slot in 0..self.geometry.publication_descriptor_count {
+            self.reset_publication_slot(slot)?;
+        }
+        Ok(())
     }
 
     fn device_offset(&self, window_id: u64, block_index: usize) -> u64 {
@@ -2604,6 +3771,40 @@ impl BlockBackend for CxlPgasBackend {
         }
     }
 
+    fn reserve_block(
+        &self,
+        window_id: u64,
+        block_index: usize,
+        write_offset: usize,
+        write_length: usize,
+    ) -> Result<(), Error> {
+        let write_end = write_offset
+            .checked_add(write_length)
+            .ok_or(Error::Invalid)?;
+        if window_id == 0 || block_index >= self.window_size_blocks || write_end > BLOCK_SIZE {
+            return Err(Error::Invalid);
+        }
+        if write_length == 0 {
+            return Ok(());
+        }
+        let (slot, old_used) = {
+            let mut state = self.state.lock().map_err(|_| Error::Io)?;
+            let slot = self.allocate_slot(&mut state, window_id);
+            (slot, state.block_used_len[slot][block_index])
+        };
+        if write_end > old_used {
+            let zeros = vec![0u8; write_end - old_used];
+            let offset = self.window_byte_offset(slot) + block_index * BLOCK_SIZE + old_used;
+            if self.pgas_write(offset, &zeros) != zeros.len() {
+                return Err(Error::Io);
+            }
+        }
+        let mut state = self.state.lock().map_err(|_| Error::Io)?;
+        state.block_used_len[slot][block_index] =
+            state.block_used_len[slot][block_index].max(write_end);
+        Ok(())
+    }
+
     fn read(&self, window_id: u64, block_index: usize, offset: usize, length: usize) -> Vec<u8> {
         let slot = match self.slot_for(window_id) {
             None => return Vec::new(),
@@ -2721,6 +3922,7 @@ mod tests {
     #[derive(Clone)]
     struct RecordingPersistProvider {
         calls: Arc<Mutex<Vec<RangePersistPurpose>>>,
+        requests: Arc<Mutex<Vec<(RangePersistPurpose, u64, u64)>>>,
         fail_on: Option<RangePersistPurpose>,
     }
 
@@ -2728,6 +3930,7 @@ mod tests {
         fn successful() -> Self {
             Self {
                 calls: Arc::new(Mutex::new(Vec::new())),
+                requests: Arc::new(Mutex::new(Vec::new())),
                 fail_on: None,
             }
         }
@@ -2735,12 +3938,17 @@ mod tests {
         fn failing_on(purpose: RangePersistPurpose) -> Self {
             Self {
                 calls: Arc::new(Mutex::new(Vec::new())),
+                requests: Arc::new(Mutex::new(Vec::new())),
                 fail_on: Some(purpose),
             }
         }
 
         fn take_calls(&self) -> Vec<RangePersistPurpose> {
             std::mem::take(&mut *self.calls.lock().unwrap())
+        }
+
+        fn take_requests(&self) -> Vec<(RangePersistPurpose, u64, u64)> {
+            std::mem::take(&mut *self.requests.lock().unwrap())
         }
     }
 
@@ -2758,6 +3966,10 @@ mod tests {
             crate::range_persist::RangePersistError,
         > {
             self.calls.lock().unwrap().push(request.purpose);
+            self.requests
+                .lock()
+                .unwrap()
+                .push((request.purpose, request.offset, request.length));
             if self.fail_on == Some(request.purpose) {
                 return Err(crate::range_persist::RangePersistError {
                     class: "injected-provider-failure",
@@ -2927,6 +4139,333 @@ mod tests {
     }
 
     #[test]
+    fn cxl_v5_geometry_adds_one_aligned_cacheline_per_extent() {
+        let alignment = 2 * 1024 * 1024;
+        let geometry = CxlPoolGeometry::new_coherent_publication_aligned(1, 32, alignment).unwrap();
+        assert_eq!(
+            geometry.layout_version,
+            CXL_COHERENT_PUBLICATION_LAYOUT_VERSION
+        );
+        assert_eq!(geometry.publication_descriptor_count, 32);
+        assert_eq!(
+            geometry.publication_descriptor_offset,
+            CXL_SUPERBLOCK_BYTES + 32 * CXL_EXTENT_DESCRIPTOR_BYTES
+        );
+        assert!(geometry
+            .publication_descriptor_offset
+            .is_multiple_of(CXL_PUBLICATION_DESCRIPTOR_BYTES));
+        assert_eq!(geometry.header_bytes, alignment);
+        assert_eq!(geometry.required_bytes, 33 * alignment);
+    }
+
+    #[test]
+    fn cxl_v6_geometry_keeps_logical_capacity_without_fixed_slots() {
+        let alignment = 4 * 1024;
+        let geometry =
+            CxlPoolGeometry::new_variable_coherent_publication(1, 32, alignment).unwrap();
+        assert_eq!(
+            geometry.layout_version,
+            CXL_VARIABLE_COHERENT_PUBLICATION_LAYOUT_VERSION
+        );
+        assert_eq!(geometry.descriptor_count, 32);
+        assert_eq!(geometry.slot_size, 0);
+        assert_eq!(geometry.logical_data_bytes, 32 * BLOCK_SIZE);
+        assert_eq!(geometry.data_bytes, geometry.logical_data_bytes);
+        assert_eq!(geometry.publication_descriptor_count, 32);
+        assert!(geometry.header_bytes.is_multiple_of(alignment));
+    }
+
+    #[test]
+    fn cxl_v6_pool_capacity_is_independent_of_extent_count() {
+        let data_bytes = 2 * 1024 * 1024 * 1024usize;
+        let max_extents = data_bytes / CXL_EXTENT_PAGE_SIZE;
+        let header_bytes = align_up_checked(
+            CXL_SUPERBLOCK_BYTES
+                + max_extents * CXL_EXTENT_DESCRIPTOR_BYTES
+                + max_extents * CXL_PUBLICATION_DESCRIPTOR_BYTES,
+            4096,
+        )
+        .unwrap();
+        let pool_size = header_bytes + data_bytes;
+        let geometry = CxlPoolGeometry::new_variable_coherent_publication_for_pool(
+            pool_size as u64,
+            max_extents,
+            4096,
+        )
+        .unwrap();
+        assert_eq!(geometry.descriptor_count, max_extents);
+        assert_eq!(geometry.data_bytes, data_bytes);
+        assert_eq!(geometry.required_bytes, pool_size);
+    }
+
+    #[test]
+    fn partitioned_cxl_backends_share_one_region_without_overlapping() {
+        let dir = tempdir();
+        let pool = dir.join("partitioned-pool.bin");
+        let region_size = 16 * 1024 * 1024u64;
+        let partition_size = region_size / 2;
+        let open = |offset| {
+            CxlDaxBackend::open_variable_coherent_publication_at(
+                pool.to_str().unwrap(),
+                region_size,
+                offset,
+                partition_size,
+                1,
+                32,
+                4096,
+                Arc::new(MsyncRangePersistProvider::new(None, 4096)),
+            )
+            .unwrap()
+        };
+
+        {
+            let first = open(0);
+            let second = open(partition_size);
+            assert_eq!(first.device_size(), region_size);
+            assert_eq!(second.device_size(), region_size);
+            assert_eq!(first.pool_offset(), 0);
+            assert_eq!(second.pool_offset(), partition_size);
+            assert_eq!(first.pool_size(), partition_size);
+            assert_eq!(second.pool_size(), partition_size);
+
+            first.try_reserve_block(1, 0, 0, 4096).unwrap();
+            second.try_reserve_block(1, 0, 0, 4096).unwrap();
+            let first_mapping = first.direct_mapping(1, 0).unwrap();
+            let second_mapping = second.direct_mapping(1, 0).unwrap();
+            assert!(first_mapping.offset + first_mapping.length <= partition_size);
+            assert!(second_mapping.offset >= partition_size);
+            assert!(second_mapping.offset + second_mapping.length <= region_size);
+            assert_eq!(first.write(1, 0, 0, b"server-zero"), 11);
+            assert_eq!(second.write(1, 0, 0, b"server-one!"), 11);
+            first.flush(1);
+            second.flush(1);
+        }
+
+        let first = open(0);
+        let second = open(partition_size);
+        assert_eq!(first.read(1, 0, 0, 11), b"server-zero");
+        assert_eq!(second.read(1, 0, 0, 11), b"server-one!");
+    }
+
+    #[test]
+    fn cxl_v6_allocates_only_each_semantic_range_envelope() {
+        let dir = tempdir();
+        let pool = dir.join("pool-variable-ranges.bin");
+        let geometry = CxlPoolGeometry::new_variable_coherent_publication(1, 3, 4096).unwrap();
+        let backend = CxlDaxBackend::open_variable_coherent_publication(
+            pool.to_str().unwrap(),
+            geometry.required_bytes as u64,
+            1,
+            3,
+            4096,
+            Arc::new(RecordingPersistProvider::successful()),
+        )
+        .unwrap();
+
+        for (extent_id, range_length) in [(1, 4_096), (2, 65_536), (3, BLOCK_SIZE)] {
+            backend
+                .try_reserve_block(extent_id, 0, 0, range_length)
+                .unwrap();
+            let mapping = backend.direct_mapping(extent_id, 0).unwrap();
+            assert_eq!(mapping.length, range_length as u64);
+            assert!(mapping.offset.is_multiple_of(4096));
+        }
+        assert_eq!(
+            backend.space_usage().allocated_bytes,
+            (4_096 + 65_536 + BLOCK_SIZE) as u64
+        );
+    }
+
+    #[test]
+    fn cxl_v6_materializes_reserved_ranges_without_temporary_payloads() {
+        let dir = tempdir();
+        let pool = dir.join("pool-direct-materialize.bin");
+        let geometry = CxlPoolGeometry::new_variable_coherent_publication(1, 2, 4096).unwrap();
+        let provider = RecordingPersistProvider::successful();
+        let backend = CxlDaxBackend::open_variable_coherent_publication(
+            pool.to_str().unwrap(),
+            geometry.required_bytes as u64,
+            1,
+            2,
+            4096,
+            Arc::new(provider.clone()),
+        )
+        .unwrap();
+        backend
+            .try_reserve_fresh_windows_batch(&[(1, 4096), (2, 4096)])
+            .unwrap();
+        provider.take_calls();
+        assert_eq!(backend.write(1, 0, 64, b"source-data"), 11);
+        assert_eq!(backend.write(2, 0, 0, &[0xa5; 32]), 32);
+
+        backend.copy_range(1, 0, 64, 2, 0, 8, 11).unwrap();
+        backend.zero_range(2, 0, 16, 3).unwrap();
+        assert_eq!(&backend.read(2, 0, 0, 32)[8..19], b"source-d\0\0\0");
+        assert!(matches!(
+            backend.copy_range(1, 0, 4090, 2, 0, 0, 16),
+            Err(Error::Invalid)
+        ));
+        assert!(matches!(
+            backend.zero_range(2, 0, 4095, 2),
+            Err(Error::Invalid)
+        ));
+        assert!(provider.take_calls().is_empty());
+    }
+
+    #[test]
+    fn cxl_v6_batches_owner_arena_allocation_into_one_metadata_barrier() {
+        let dir = tempdir();
+        let pool = dir.join("pool-owner-arena.bin");
+        let geometry = CxlPoolGeometry::new_variable_coherent_publication(1, 8, 4096).unwrap();
+        let provider = RecordingPersistProvider::successful();
+        {
+            let backend = CxlDaxBackend::open_variable_coherent_publication(
+                pool.to_str().unwrap(),
+                geometry.required_bytes as u64,
+                1,
+                8,
+                4096,
+                Arc::new(provider.clone()),
+            )
+            .unwrap();
+            provider.take_calls();
+            backend
+                .try_reserve_fresh_windows_batch(&[(1, 4096), (2, 4096), (3, 4096), (4, 4096)])
+                .unwrap();
+            assert_eq!(
+                provider.take_calls(),
+                vec![RangePersistPurpose::AllocationMetadata]
+            );
+            assert_eq!(backend.space_usage().allocated_bytes, 4 * 4096);
+            for extent_id in 1..=4 {
+                assert_eq!(backend.read(extent_id, 0, 0, 4096), vec![0; 4096]);
+                assert_eq!(backend.direct_mapping(extent_id, 0).unwrap().length, 4096);
+                assert_eq!(backend.write(extent_id, 0, 0, &[extent_id as u8]), 1);
+            }
+            let backend_trait: &dyn BlockBackend = &backend;
+            backend_trait
+                .persist_ranges(&[
+                    (1, 0, 0, 4096),
+                    (2, 0, 0, 4096),
+                    (3, 0, 0, 4096),
+                    (4, 0, 0, 4096),
+                ])
+                .unwrap();
+            assert_eq!(provider.take_calls(), vec![RangePersistPurpose::Payload]);
+        }
+        let reopened = CxlDaxBackend::open_variable_coherent_publication(
+            pool.to_str().unwrap(),
+            geometry.required_bytes as u64,
+            1,
+            8,
+            4096,
+            Arc::new(RecordingPersistProvider::successful()),
+        )
+        .unwrap();
+        assert_eq!(reopened.live_window_ids(), vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn cxl_v6_coalesces_page_padded_operation_sized_payloads() {
+        let dir = tempdir();
+        let pool = dir.join("pool-operation-sized-persist.bin");
+        let geometry = CxlPoolGeometry::new_variable_coherent_publication(1, 8, 4096).unwrap();
+        let provider = RecordingPersistProvider::successful();
+        let backend = CxlDaxBackend::open_variable_coherent_publication(
+            pool.to_str().unwrap(),
+            geometry.required_bytes as u64,
+            1,
+            8,
+            4096,
+            Arc::new(provider.clone()),
+        )
+        .unwrap();
+        backend
+            .try_reserve_fresh_windows_batch(&[(1, 47_008), (2, 47_008), (3, 47_008), (4, 47_008)])
+            .unwrap();
+        provider.take_calls();
+        provider.take_requests();
+
+        let backend_trait: &dyn BlockBackend = &backend;
+        backend_trait
+            .persist_ranges(&[
+                (1, 0, 0, 47_008),
+                (2, 0, 0, 47_008),
+                (3, 0, 0, 47_008),
+                (4, 0, 0, 47_008),
+            ])
+            .unwrap();
+
+        assert_eq!(provider.take_calls(), vec![RangePersistPurpose::Payload]);
+        let requests = provider.take_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].0, RangePersistPurpose::Payload);
+        assert_eq!(requests[0].2, 4 * 12 * 4096);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cxl_v5_publication_record_roundtrips_and_reset_recovers_odd_sequence() {
+        use crate::fabric_mapping::{FabricMapAccess, FabricRegionMapping};
+
+        let dir = tempdir();
+        let pool = dir.join("coherent.pool");
+        let geometry = CxlPoolGeometry::new_coherent_publication_aligned(1, 2, 4096).unwrap();
+        let backend = CxlDaxBackend::open_coherent_publication_aligned(
+            pool.to_str().unwrap(),
+            geometry.required_bytes as u64,
+            1,
+            2,
+            4096,
+            Arc::new(RecordingPersistProvider::successful()),
+        )
+        .unwrap();
+        backend.reserve_block(7, 0, 0, 64).unwrap();
+        let publication = backend.lifecycle_publication_mapping(7).unwrap();
+        let mapping = FabricRegionMapping::open_aligned(
+            &pool,
+            publication.mapping.offset,
+            publication.mapping.length,
+            FabricMapAccess::ReadOnly,
+            4096,
+        )
+        .unwrap();
+        let expected = LifecyclePublicationDescriptor {
+            server_epoch: 3,
+            file_id: 9,
+            range_start: 4096,
+            range_length: 64,
+            published: true,
+            extent_id: 7,
+            extent_generation: 11,
+            layout_epoch: 13,
+        };
+        backend.write_lifecycle_publication(expected).unwrap();
+        assert_eq!(
+            mapping
+                .read_lifecycle_publication_descriptor(publication.descriptor_offset)
+                .unwrap(),
+            expected
+        );
+
+        // Model a server dying after it marks the record writer-active.
+        let sequence = unsafe {
+            &*(backend
+                .map_ptr
+                .add(publication.descriptor_offset as usize)
+                .cast::<AtomicU64>())
+        };
+        let current = sequence.load(Ordering::Acquire);
+        sequence.store(current | 1, Ordering::Release);
+        backend.reset_lifecycle_publications().unwrap();
+        let reset = mapping
+            .read_lifecycle_publication_descriptor(publication.descriptor_offset)
+            .unwrap();
+        assert!(!reset.published);
+        assert_eq!(reset.extent_id, 0);
+    }
+
+    #[test]
     fn cxl_v3_mapping_error_identifies_device_and_geometry() {
         let error = CxlDaxBackend::open_aligned(
             "/dev/null",
@@ -3044,6 +4583,47 @@ mod tests {
     }
 
     #[test]
+    fn cxl_v4_allocates_clean_extent_without_hot_path_zero_and_scrubs_before_free() {
+        let dir = tempdir();
+        let pool = dir.join("pool-clean-free.bin");
+        let alignment = 2 * 1024 * 1024;
+        let geometry = CxlPoolGeometry::new_clean_aligned(1, 2, alignment).unwrap();
+        let provider = RecordingPersistProvider::successful();
+        let backend = CxlDaxBackend::open_clean_aligned(
+            pool.to_str().unwrap(),
+            geometry.required_bytes as u64,
+            1,
+            2,
+            alignment,
+            Arc::new(provider.clone()),
+        )
+        .unwrap();
+        assert_eq!(backend.layout_version(), CXL_CLEAN_ALIGNED_LAYOUT_VERSION);
+        provider.take_calls();
+
+        backend.try_reserve_block(1, 0, 0, 4096).unwrap();
+        assert_eq!(backend.read(1, 0, 0, 4096), vec![0; 4096]);
+        let allocation_calls = provider.take_calls();
+        assert_eq!(
+            allocation_calls,
+            vec![RangePersistPurpose::AllocationMetadata]
+        );
+        assert_eq!(backend.write(1, 0, 0, &[0xa5; 4096]), 4096);
+        assert!(provider.take_calls().is_empty());
+
+        backend.release_checked(1).unwrap();
+        assert_eq!(
+            provider.take_calls(),
+            vec![
+                RangePersistPurpose::Sanitize,
+                RangePersistPurpose::ReleaseMetadata,
+            ]
+        );
+        backend.try_reserve_block(2, 0, 0, 4096).unwrap();
+        assert_eq!(backend.read(2, 0, 0, 4096), vec![0; 4096]);
+    }
+
+    #[test]
     fn cxl_v3_direct_ranges_are_aligned_exclusive_and_reopenable() {
         let dir = tempdir();
         let pool = dir.join("pool-aligned.bin");
@@ -3095,7 +4675,7 @@ mod tests {
     }
 
     #[test]
-    fn cxl_v3_persist_orders_payload_before_descriptor_and_allocation_metadata() {
+    fn cxl_v3_persist_does_not_repeat_durable_allocation_metadata() {
         let dir = tempdir();
         let pool = dir.join("pool-persist-order.bin");
         let alignment = 2 * 1024 * 1024;
@@ -3115,14 +4695,7 @@ mod tests {
         provider.take_calls();
 
         backend.persist_range(1, 0, 0, 4).unwrap();
-        assert_eq!(
-            provider.take_calls(),
-            vec![
-                RangePersistPurpose::Payload,
-                RangePersistPurpose::ExtentDescriptor,
-                RangePersistPurpose::AllocationMetadata,
-            ]
-        );
+        assert_eq!(provider.take_calls(), vec![RangePersistPurpose::Payload]);
     }
 
     #[test]
@@ -3131,7 +4704,8 @@ mod tests {
         let pool = dir.join("pool-metadata-failure.bin");
         let alignment = 2 * 1024 * 1024;
         let geometry = CxlPoolGeometry::new_aligned(1, 2, alignment).unwrap();
-        let provider = RecordingPersistProvider::failing_on(RangePersistPurpose::ExtentDescriptor);
+        let provider =
+            RecordingPersistProvider::failing_on(RangePersistPurpose::AllocationMetadata);
         let backend = CxlDaxBackend::open_aligned(
             pool.to_str().unwrap(),
             geometry.required_bytes as u64,

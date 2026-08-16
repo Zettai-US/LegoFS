@@ -8,7 +8,6 @@ from collections import Counter, defaultdict
 import configparser
 from dataclasses import dataclass
 from datetime import datetime, timezone
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -26,45 +25,63 @@ import uuid
 
 
 MIB = 1024 * 1024
+GIB = 1024 * MIB
 EXTENT_PAGE_BYTES = 4096
 EXTENT_DESCRIPTOR_BYTES = 32
+PUBLICATION_DESCRIPTOR_BYTES = 64
 POOL_SUPERBLOCK_BYTES = 4096
-LIFECYCLE_MAX_EXTENTS = 2048
-POOL_DATA_BYTES = LIFECYCLE_MAX_EXTENTS * MIB
-POOL_LAYOUT_VERSION = 3
-POOL_DESCRIPTOR_COUNT = LIFECYCLE_MAX_EXTENTS
-POOL_HEADER_BYTES = (
-    (
-        POOL_SUPERBLOCK_BYTES
-        + POOL_DESCRIPTOR_COUNT * EXTENT_DESCRIPTOR_BYTES
-        + EXTENT_PAGE_BYTES
-        - 1
-    )
-    // EXTENT_PAGE_BYTES
-) * EXTENT_PAGE_BYTES
-POOL_BYTES = POOL_HEADER_BYTES + POOL_DATA_BYTES
-CONFIG_SOURCE = Path(__file__).with_name("lifecycle-io500-bounded.ini")
+POOL_LAYOUT_VERSION = 6
+DEFAULT_POOL_DATA_GIB = 2
+# Layout v6 keeps byte capacity and descriptor capacity independent. The
+# default descriptor bound still covers every 4 KiB page in the 2 GiB
+# development pool, while larger performance pools need not grow the header.
+DEFAULT_LIFECYCLE_MAX_EXTENTS = 524_288
+DEFAULT_WRITE_ARENA_SLOTS = 32
+DEFAULT_READ_CACHE_ENTRIES = 2048
+DEFAULT_RUNNER_WATCHDOG_SECONDS = 12 * 60 * 60
+MAX_MPI_RANKS = 256
+CONFIG_SOURCE = Path(__file__).with_name("lifecycle-io500-all-bounded.ini")
+FIND_VALID_CONFIG_SOURCE = Path(__file__).with_name(
+    "lifecycle-io500-find-valid-bounded.ini"
+)
+OFFICIAL_CONFIG_SOURCE = Path(__file__).with_name(
+    "lifecycle-io500-official-300s.ini"
+)
 DIRECTORY_SMOKE_SOURCE = Path(__file__).with_name("posix_directory_smoke.py")
-CONFIG_SOURCE_SHA256 = "3d1dfca10ecc1dc87d995095ebdd7d565941f1bce24fe737b328d9481e6740b8"
 IO500_VERSION = "io500-isc26_v2"
 RUN_SCHEMA = "badfs.lifecycle.io500-run.v1"
 OWNERSHIP_SCHEMA = "badfs.lifecycle.io500-ownership.v1"
 INSPECTION_PREFIX = "badfs_lifecycle_inspection "
 EXPECTED_TASKS = (
     "ior-easy-write",
+    "ior-rnd4K-write",
     "mdtest-easy-write",
+    "ior-rnd1MB-write",
+    "mdworkbench-create",
+    "find-easy",
     "ior-hard-write",
     "mdtest-hard-write",
     "find",
+    "ior-rnd4K-read",
+    "ior-rnd1MB-read",
+    "find-hard",
+    "mdworkbench-bench",
     "ior-easy-read",
     "mdtest-easy-stat",
     "ior-hard-read",
     "mdtest-hard-stat",
+    "mdworkbench-delete",
     "mdtest-easy-delete",
     "mdtest-hard-read",
     "mdtest-hard-delete",
     "ior-rnd4K-easy-read",
 )
+FIND_TASKS = ("find-easy", "find", "find-hard")
+BOUNDED_CONFIG_PROFILES = {
+    (1, 64, 32): "quick",
+    (15, 1024, 256): "find-valid",
+    (300, 1_000_000, 1_000_000): "official-extended-300s",
+}
 REQUIRED_TRACE_EVENTS = (
     "reserve",
     "prepare",
@@ -72,7 +89,8 @@ REQUIRED_TRACE_EVENTS = (
     "persist",
     "commit",
     "publish",
-    "read",
+    "grant_direct_read",
+    "release_direct_read",
 )
 LEGACY_COUNTERS = (
     "legacy_read_file_block_ops",
@@ -104,6 +122,68 @@ class RunnerError(RuntimeError):
 
 
 @dataclass(frozen=True)
+class PoolGeometry:
+    data_bytes: int
+    max_extents: int
+    descriptor_count: int
+    publication_descriptor_offset: int
+    header_bytes: int
+    file_bytes: int
+
+
+def make_pool_geometry(data_bytes: int, max_extents: int) -> PoolGeometry:
+    if data_bytes <= 0 or data_bytes % EXTENT_PAGE_BYTES:
+        raise RunnerError("pool data capacity must be a positive 4 KiB multiple")
+    if not 1 <= max_extents <= 0xFFFF_FFFF:
+        raise RunnerError("pool max extents must be between 1 and 2^32-1")
+    descriptor_count = max_extents
+    publication_offset = (
+        POOL_SUPERBLOCK_BYTES
+        + descriptor_count * EXTENT_DESCRIPTOR_BYTES
+        + PUBLICATION_DESCRIPTOR_BYTES
+        - 1
+    ) // PUBLICATION_DESCRIPTOR_BYTES * PUBLICATION_DESCRIPTOR_BYTES
+    header_bytes = (
+        (
+            publication_offset
+            + descriptor_count * PUBLICATION_DESCRIPTOR_BYTES
+            + EXTENT_PAGE_BYTES
+            - 1
+        )
+        // EXTENT_PAGE_BYTES
+    ) * EXTENT_PAGE_BYTES
+    return PoolGeometry(
+        data_bytes=data_bytes,
+        max_extents=max_extents,
+        descriptor_count=descriptor_count,
+        publication_descriptor_offset=publication_offset,
+        header_bytes=header_bytes,
+        file_bytes=header_bytes + data_bytes,
+    )
+
+
+DEFAULT_POOL_GEOMETRY = make_pool_geometry(
+    DEFAULT_POOL_DATA_GIB * GIB, DEFAULT_LIFECYCLE_MAX_EXTENTS
+)
+# Compatibility aliases used by focused tests and downstream analysis.
+POOL_DATA_BYTES = DEFAULT_POOL_GEOMETRY.data_bytes
+LIFECYCLE_MAX_EXTENTS = DEFAULT_POOL_GEOMETRY.max_extents
+POOL_DESCRIPTOR_COUNT = DEFAULT_POOL_GEOMETRY.descriptor_count
+POOL_PUBLICATION_DESCRIPTOR_OFFSET = (
+    DEFAULT_POOL_GEOMETRY.publication_descriptor_offset
+)
+POOL_HEADER_BYTES = DEFAULT_POOL_GEOMETRY.header_bytes
+POOL_BYTES = DEFAULT_POOL_GEOMETRY.file_bytes
+
+
+def configured_pool_geometry(args: argparse.Namespace) -> PoolGeometry:
+    return make_pool_geometry(
+        getattr(args, "pool_data_gib", DEFAULT_POOL_DATA_GIB) * GIB,
+        getattr(args, "pool_max_extents", DEFAULT_LIFECYCLE_MAX_EXTENTS),
+    )
+
+
+@dataclass(frozen=True)
 class RuntimePaths:
     allowed_root: Path
     run_root: Path
@@ -116,7 +196,6 @@ class RuntimePaths:
     mpirun: Path
     env: Path
     strings: Path
-    source_archive: Path
     config_source: Path
     directory_smoke: Path
     placement_verifier: Path | None
@@ -125,14 +204,6 @@ class RuntimePaths:
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
-
-
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as source:
-        for chunk in iter(lambda: source.read(MIB), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def write_json(path: Path, value: Any) -> None:
@@ -215,6 +286,10 @@ def require_embedded_version(strings: Path, binary: Path) -> dict[str, Any]:
         for version in versions
         if version == IO500_VERSION
         or re.fullmatch(re.escape(IO500_VERSION) + r"-[1-9][0-9]*", version)
+        or re.fullmatch(
+            re.escape(IO500_VERSION) + r"-[1-9][0-9]*-g[0-9a-f]{7,40}",
+            version,
+        )
     ]
     if not accepted:
         raise RunnerError(f"{binary} does not embed required version {IO500_VERSION}")
@@ -357,12 +432,13 @@ def host_snapshot(run_parent: Path, allowed_root: Path) -> dict[str, Any]:
 
 
 def validate_host(args: argparse.Namespace, snapshot: dict[str, Any]) -> None:
+    pool = configured_pool_geometry(args)
     expected_arch = "riscv64" if args.claim == "native-riscv64-file-backed" else "x86_64"
     if snapshot["architecture"] != expected_arch:
         raise RunnerError(
             f"host architecture {snapshot['architecture']} does not match {expected_arch}"
         )
-    if int(snapshot["run_disk"]["free"]) < POOL_BYTES + 512 * MIB:
+    if int(snapshot["run_disk"]["free"]) < pool.file_bytes + 512 * MIB:
         raise RunnerError("run filesystem lacks the bounded pool safety margin")
     if int(snapshot["allowed_root_disk"]["free"]) < 512 * MIB:
         raise RunnerError("bundle filesystem lacks the result safety margin")
@@ -414,34 +490,76 @@ def config_parser(path: Path) -> configparser.ConfigParser:
 
 
 def validate_config_source(path: Path) -> dict[str, Any]:
-    digest = sha256_file(path)
-    if digest != CONFIG_SOURCE_SHA256:
-        raise RunnerError(
-            f"bounded IO500 config hash {digest} differs from {CONFIG_SOURCE_SHA256}"
-        )
     config = config_parser(path)
-    if config.get("debug", "stonewall-time", fallback=None) != "1":
-        raise RunnerError("bounded IO500 config must use the fixed one-second stonewall")
-    if config.get("ior-easy", "blockSize", fallback=None) != "64m":
-        raise RunnerError("bounded IO500 easy block size changed")
-    if config.get("ior-hard", "segmentCount", fallback=None) != "256":
-        raise RunnerError("bounded IO500 hard segment count changed")
-    if config.get("mdtest-easy", "n", fallback=None) != "64":
-        raise RunnerError("bounded IO500 easy metadata count changed")
-    if config.get("mdtest-hard", "n", fallback=None) != "32":
-        raise RunnerError("bounded IO500 hard metadata count changed")
+    try:
+        geometry = (
+            config.getint("debug", "stonewall-time"),
+            config.getint("mdtest-easy", "n"),
+            config.getint("mdtest-hard", "n"),
+        )
+    except (configparser.Error, ValueError) as error:
+        raise RunnerError("bounded IO500 profile geometry is malformed") from error
+    profile = BOUNDED_CONFIG_PROFILES.get(geometry)
+    if profile is None:
+        raise RunnerError(
+            "IO500 config must match a reviewed stonewall/metadata profile"
+        )
+    if profile == "official-extended-300s":
+        if config.getboolean("global", "scc", fallback=True):
+            raise RunnerError("official 300-second profile must not use SCC rules")
+        if config.get("ior-easy", "transferSize", fallback=None) != "2m":
+            raise RunnerError("official IO500 easy transfer size changed")
+        if config.get("ior-easy", "blockSize", fallback=None) != "9920000m":
+            raise RunnerError("official IO500 easy block size changed")
+        if config.get("ior-hard", "segmentCount", fallback=None) != "10000000":
+            raise RunnerError("official IO500 hard segment count changed")
+        for section in ("ior-rnd4K", "ior-rnd1MB"):
+            if config.get(section, "blockSize", fallback=None) != "1073741824":
+                raise RunnerError(f"official IO500 {section} block size changed")
+        for option in ("precreatePerSet", "filesPerProc"):
+            if config.get("mdworkbench", option, fallback=None) != "":
+                raise RunnerError(
+                    f"official IO500 mdworkbench {option} must remain adaptive"
+                )
+    else:
+        if config.get("ior-easy", "blockSize", fallback=None) != "64m":
+            raise RunnerError("bounded IO500 easy block size changed")
+        if config.get("ior-hard", "segmentCount", fallback=None) != "256":
+            raise RunnerError("bounded IO500 hard segment count changed")
+        for section in ("ior-rnd4K", "ior-rnd1MB"):
+            if config.get(section, "blockSize", fallback=None) != "67108864":
+                raise RunnerError(f"bounded IO500 {section} block size changed")
+        if config.get("mdworkbench", "precreatePerSet", fallback=None) != "2":
+            raise RunnerError("bounded IO500 mdworkbench precreate count changed")
+        if config.get("mdworkbench", "filesPerProc", fallback=None) != "2":
+            raise RunnerError("bounded IO500 mdworkbench operation count changed")
     for task in EXPECTED_TASKS:
         if not config.has_section(task) or not config.has_option(task, "run"):
             raise RunnerError(f"required IO500 task lacks an explicit run setting: {task}")
         if not config.getboolean(task, "run"):
             raise RunnerError(f"required IO500 task is disabled: {task}")
-    return {"path": str(path), "sha256": digest, "tasks": list(EXPECTED_TASKS)}
+    return {
+        "path": str(path),
+        "profile": profile,
+        "stonewall_seconds": geometry[0],
+        "mdtest_easy_files_per_rank": geometry[1],
+        "mdtest_hard_files_per_rank": geometry[2],
+        "tasks": list(EXPECTED_TASKS),
+    }
 
 
-def render_effective_config(source: Path, output: Path, datadir: Path, resultdir: Path) -> None:
+def render_effective_config(
+    source: Path,
+    output: Path,
+    datadir: Path,
+    resultdir: Path,
+    mpi_ranks: int,
+) -> None:
     config = config_parser(source)
     config["global"]["datadir"] = str(datadir)
     config["global"]["resultdir"] = str(resultdir)
+    for section in FIND_TASKS:
+        config[section]["nproc"] = str(mpi_ranks)
     with output.open("w", encoding="utf-8") as target:
         config.write(target, space_around_delimiters=True)
 
@@ -508,7 +626,7 @@ def resolve_paths(args: argparse.Namespace) -> RuntimePaths:
         )
         numactl = resolve_file(args.numactl, "numactl", executable=True)
     elif any(value is not None for value in (args.cpu_node, args.memory_node, args.wrong_node)):
-        raise RunnerError("native RISC-V run must not set NUMA node options")
+        raise RunnerError("file-backed runs must not set NUMA node options")
 
     return RuntimePaths(
         allowed_root=allowed,
@@ -522,7 +640,6 @@ def resolve_paths(args: argparse.Namespace) -> RuntimePaths:
         mpirun=resolve_file(args.mpirun, "mpirun", executable=True),
         env=resolve_file("/usr/bin/env", "environment launcher", executable=True),
         strings=resolve_file(strings_command, "binary string reader", executable=True),
-        source_archive=resolve_file(args.source_archive, "source archive", executable=False),
         config_source=config_source,
         directory_smoke=resolve_file(
             str(DIRECTORY_SMOKE_SOURCE), "POSIX directory smoke", executable=False
@@ -533,14 +650,15 @@ def resolve_paths(args: argparse.Namespace) -> RuntimePaths:
 
 
 def preflight(args: argparse.Namespace, paths: RuntimePaths) -> dict[str, Any]:
-    if not re.fullmatch(r"[0-9a-f]{7,64}", args.source_commit):
-        raise RunnerError("--source-commit is not a hexadecimal commit identity")
+    pool = configured_pool_geometry(args)
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", args.run_id):
         raise RunnerError("--run-id contains unsupported characters")
-    if not 1024 <= args.server_port <= 65535:
-        raise RunnerError("--server-port must be between 1024 and 65535")
-    if not port_is_free(args.server_port):
-        raise RunnerError(f"server port is already in use: {args.server_port}")
+    ports = [args.server_port + server for server in range(args.server_count)]
+    if not ports or ports[0] < 1024 or ports[-1] > 65535:
+        raise RunnerError("server port range must remain between 1024 and 65535")
+    occupied = [port for port in ports if not port_is_free(port)]
+    if occupied:
+        raise RunnerError(f"server ports are already in use: {occupied}")
     users = executable_users((paths.server, paths.io500))
     if users:
         raise RunnerError(f"matching workload executable is already running: {users}")
@@ -556,12 +674,10 @@ def preflight(args: argparse.Namespace, paths: RuntimePaths) -> dict[str, Any]:
         ("mpirun", paths.mpirun),
         ("environment_launcher", paths.env),
         ("binary_string_reader", paths.strings),
-        ("source_archive", paths.source_archive),
         ("posix_directory_smoke", paths.directory_smoke),
     ):
         artifacts[name] = {
             "path": str(path),
-            "sha256": sha256_file(path),
             "file": required_command(["file", str(path)])["stdout"].strip(),
         }
     mpi_version = required_command([str(paths.mpirun), "--version"], timeout=60)
@@ -573,13 +689,24 @@ def preflight(args: argparse.Namespace, paths: RuntimePaths) -> dict[str, Any]:
         "verdict": "accepted",
         "claim": args.claim,
         "run_id": args.run_id,
-        "source_commit": args.source_commit,
-        "rank_scope": {"mpi_ranks": 2, "physical_hosts": 1},
+        "rank_scope": {
+            "mpi_ranks": args.mpi_ranks,
+            "physical_hosts": 1,
+            "storage_servers": args.server_count,
+        },
+        "write_arena_slots": getattr(
+            args, "write_arena_slots", DEFAULT_WRITE_ARENA_SLOTS
+        ),
+        "read_cache_entries": getattr(
+            args, "read_cache_entries", DEFAULT_READ_CACHE_ENTRIES
+        ),
         "pool": {
-            "max_extents": LIFECYCLE_MAX_EXTENTS,
-            "data_bytes": POOL_DATA_BYTES,
-            "header_bytes": POOL_HEADER_BYTES,
-            "file_bytes": POOL_BYTES,
+            "max_extents": pool.max_extents,
+            "data_bytes": pool.data_bytes,
+            "header_bytes": pool.header_bytes,
+            "publication_descriptor_offset": pool.publication_descriptor_offset,
+            "publication_descriptor_count": pool.descriptor_count,
+            "file_bytes": pool.file_bytes,
         },
         "host": snapshot,
         "artifacts": artifacts,
@@ -620,7 +747,9 @@ def server_environment(
     data_dir: Path,
     pool: Path,
     trace: Path,
+    port: int | None = None,
 ) -> dict[str, str]:
+    geometry = configured_pool_geometry(args)
     environment = clean_subprocess_env()
     environment.update(
         {
@@ -629,15 +758,19 @@ def server_environment(
             "BADFS_WAL": "1",
             "BADFS_DISABLE_WAL": "0",
             "BADFS_SNAPSHOT_EVERY": "1000000000",
-            "BADFS_SERVER_ADDR": f"127.0.0.1:{args.server_port}",
+            "BADFS_SERVER_ADDR": f"127.0.0.1:{args.server_port if port is None else port}",
             "BADFS_FABRIC_STAGED_IO": "0",
             "BADFS_LIFECYCLE_BLOB": "1",
             "BADFS_LIFECYCLE_DIRECT_FINAL": "1",
+            "BADFS_LIFECYCLE_DIRECT_READ": "1",
+            "BADFS_LIFECYCLE_COHERENT_READ_CACHE": "1",
+            "BADFS_LIFECYCLE_CLEAN_FREE_POOL": "1",
             "BADFS_LIFECYCLE_DEVICE": str(pool),
-            "BADFS_LIFECYCLE_POOL_SIZE": str(POOL_BYTES),
-            "BADFS_LIFECYCLE_MAX_EXTENTS": str(LIFECYCLE_MAX_EXTENTS),
+            "BADFS_LIFECYCLE_POOL_SIZE": str(geometry.file_bytes),
+            "BADFS_LIFECYCLE_MAX_EXTENTS": str(geometry.max_extents),
             "BADFS_LIFECYCLE_FAILPOINTS": "0",
             "BADFS_LIFECYCLE_TRACE": str(trace),
+            "BADFS_LIFECYCLE_TRACE_MODE": getattr(args, "lifecycle_trace", "full"),
             "BADFS_LIFECYCLE_RUN_ID": args.run_id,
             "BADFS_ROOT_UID": str(os.geteuid()),
             "BADFS_ROOT_GID": str(os.getegid()),
@@ -653,13 +786,19 @@ def client_environment(
     paths: RuntimePaths,
     *,
     base_path: Path,
-    pool: Path,
+    pool: Path | None = None,
+    pools: list[Path] | None = None,
     posix_trace_dir: Path | None,
 ) -> dict[str, str]:
     environment = clean_subprocess_env()
+    coherent_read_cache = getattr(args, "client_read_cache", "on") == "on"
+    configured_pools = pools if pools is not None else ([pool] if pool is not None else [])
+    if len(configured_pools) != args.server_count:
+        raise RunnerError("client lifecycle pools must match the server count")
+    ports = [args.server_port + server for server in range(args.server_count)]
     environment.update(
         {
-            "BADFS_SERVERS": f"127.0.0.1:{args.server_port}",
+            "BADFS_SERVERS": ",".join(f"127.0.0.1:{port}" for port in ports),
             "BADFS_BASE_PATH": str(base_path),
             "BADFS_DISTRIBUTOR": "consistent",
             "BADFS_FSYNC_ON_CLOSE": "1",
@@ -668,10 +807,31 @@ def client_environment(
             "BADFS_FABRIC_STAGED_IO": "0",
             "BADFS_DISABLE_FABRIC_MMAP": "0",
             "BADFS_LIFECYCLE_DIRECT_FINAL": "1",
-            "BADFS_LIFECYCLE_DEVICE": str(pool),
+            "BADFS_LIFECYCLE_DIRECT_READ": "1",
+            "BADFS_LIFECYCLE_COHERENT_PUBLICATION": "1",
+            "BADFS_LIFECYCLE_COHERENT_READ_CACHE": "1" if coherent_read_cache else "0",
+            "BADFS_LIFECYCLE_READ_CACHE_ENTRIES": str(
+                getattr(args, "read_cache_entries", DEFAULT_READ_CACHE_ENTRIES)
+            ),
+            "BADFS_LIFECYCLE_WRITE_ARENA_SLOTS": str(
+                getattr(args, "write_arena_slots", DEFAULT_WRITE_ARENA_SLOTS)
+            ),
+            # libsyscall_intercept patches libc by default. IO500 and its
+            # dependencies may also contain direct syscall instructions, so
+            # strict coverage patches every initially loaded object. The
+            # backend aborts during patching if any such site cannot be
+            # redirected; silently running that call against the host kernel
+            # is not an acceptable benchmark fallback.
+            "INTERCEPT_ALL_OBJS": "1",
             "RUST_LOG": "warn,tarpc=error",
         }
     )
+    if len(configured_pools) == 1:
+        environment["BADFS_LIFECYCLE_DEVICE"] = str(configured_pools[0])
+    else:
+        environment["BADFS_LIFECYCLE_DEVICES"] = ",".join(
+            str(configured_pool) for configured_pool in configured_pools
+        )
     if posix_trace_dir is not None:
         environment["BADFS_POSIX_TRACE_DIR"] = str(posix_trace_dir)
     library_path = str(paths.intercept.parent)
@@ -767,19 +927,76 @@ def run_directory_smoke(
 
 def parse_inspection(output: str) -> dict[str, Any]:
     lines = [line for line in output.splitlines() if line.startswith(INSPECTION_PREFIX)]
-    if len(lines) != 1:
-        raise RunnerError(f"expected one lifecycle inspection record, found {len(lines)}")
-    try:
-        record = json.loads(lines[0][len(INSPECTION_PREFIX) :])
-    except json.JSONDecodeError as error:
-        raise RunnerError(f"invalid lifecycle inspection JSON: {error}") from error
-    if record.get("schema_version") != "badfs.lifecycle.inspection.v1":
-        raise RunnerError("unexpected lifecycle inspection schema")
-    if record.get("server") != 0:
-        raise RunnerError("bounded lifecycle workload requires exactly server 0")
-    if not isinstance(record.get("fabric"), dict) or not isinstance(record.get("audit"), dict):
-        raise RunnerError("lifecycle inspection lacks fabric or audit data")
-    return record
+    if not lines:
+        raise RunnerError("lifecycle inspection emitted no server records")
+    records = []
+    for line in lines:
+        try:
+            record = json.loads(line[len(INSPECTION_PREFIX) :])
+        except json.JSONDecodeError as error:
+            raise RunnerError(f"invalid lifecycle inspection JSON: {error}") from error
+        if record.get("schema_version") != "badfs.lifecycle.inspection.v1":
+            raise RunnerError("unexpected lifecycle inspection schema")
+        if not isinstance(record.get("server"), int):
+            raise RunnerError("lifecycle inspection lacks a numeric server index")
+        if not isinstance(record.get("fabric"), dict) or not isinstance(record.get("audit"), dict):
+            raise RunnerError("lifecycle inspection lacks fabric or audit data")
+        records.append(record)
+    records.sort(key=lambda record: record["server"])
+    if [record["server"] for record in records] != list(range(len(records))):
+        raise RunnerError("lifecycle inspection server indices are not contiguous")
+    if len(records) == 1:
+        return records[0]
+
+    fabric: Counter[str] = Counter()
+    audit: dict[str, Any] = {}
+    extent_states: dict[str, str] = {}
+    epoch_fields = {"server_epoch", "layout_epoch", "namespace_epoch", "metadata_lsn"}
+    for record in records:
+        for key, value in record["fabric"].items():
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                raise RunnerError(f"invalid fabric counter {key}: {value!r}")
+            fabric[key] += value
+        for key, value in record["audit"].items():
+            if key == "extent_states":
+                if not isinstance(value, dict):
+                    raise RunnerError("invalid lifecycle extent state map")
+                extent_states.update(
+                    {f"{record['server']}:{extent}": state for extent, state in value.items()}
+                )
+            elif isinstance(value, bool):
+                audit[key] = bool(audit.get(key, False) or value)
+            elif isinstance(value, int) and value >= 0:
+                if key in epoch_fields:
+                    audit[key] = max(int(audit.get(key, 0)), value)
+                else:
+                    audit[key] = int(audit.get(key, 0)) + value
+            else:
+                raise RunnerError(f"invalid lifecycle audit field {key}: {value!r}")
+    audit["extent_states"] = extent_states
+    return {
+        "schema_version": "badfs.lifecycle.inspection.aggregate.v1",
+        "server": "aggregate",
+        "fabric": dict(fabric),
+        "audit": audit,
+        "servers": records,
+    }
+
+
+def inspection_servers(record: dict[str, Any]) -> list[dict[str, Any]]:
+    servers = record.get("servers")
+    return servers if isinstance(servers, list) else [record]
+
+
+def aggregate_pool_snapshots(snapshots: list[dict[str, int]]) -> dict[str, Any]:
+    if len(snapshots) == 1:
+        return snapshots[0]
+    return {
+        "servers": snapshots,
+        "allocated_pages": sum(snapshot["allocated_pages"] for snapshot in snapshots),
+        "live_extents": sum(snapshot["live_extents"] for snapshot in snapshots),
+        "file_size": sum(snapshot["file_size"] for snapshot in snapshots),
+    }
 
 
 def counter_value(record: dict[str, Any], key: str) -> int:
@@ -806,6 +1023,7 @@ def validate_fresh_inspection(record: dict[str, Any]) -> None:
     for key in (
         "published_ranges",
         "pending_operations",
+        "pending_arena_slots",
         "quarantined_extents",
         "reusable_extents",
         "backend_live_extents",
@@ -816,7 +1034,12 @@ def validate_fresh_inspection(record: dict[str, Any]) -> None:
         raise RunnerError("fresh lifecycle namespace already contains extents")
 
 
-def validate_final_inspection(record: dict[str, Any]) -> dict[str, Any]:
+def validate_final_inspection(
+    record: dict[str, Any],
+    write_arena_slots: int = 0,
+    max_extents: int = LIFECYCLE_MAX_EXTENTS,
+    trace_enabled: bool = True,
+) -> dict[str, Any]:
     fabric = record["fabric"]
     audit = record["audit"]
     for key in LEGACY_COUNTERS:
@@ -826,36 +1049,65 @@ def validate_final_inspection(record: dict[str, Any]) -> dict[str, Any]:
         raise RunnerError("lifecycle route recorded no direct candidate writes")
     if counter_value(fabric, "trusted_direct_write_bytes") <= 0:
         raise RunnerError("lifecycle route recorded no direct candidate bytes")
-    if counter_value(fabric, "blob_read_ops") <= 0 or counter_value(fabric, "blob_read_bytes") <= 0:
-        raise RunnerError("lifecycle route recorded no published Blob reads")
-    for key in (
-        "staged_read_ops",
-        "staged_write_ops",
-        "trusted_direct_read_ops",
+    if (
+        counter_value(fabric, "trusted_direct_read_ops") <= 0
+        or counter_value(fabric, "trusted_direct_read_bytes") <= 0
     ):
+        raise RunnerError("lifecycle route recorded no direct published reads")
+    if write_arena_slots == 0 and (
+        counter_value(fabric, "blob_write_ops") <= 0
+        or counter_value(fabric, "blob_write_bytes") <= 0
+    ):
+        raise RunnerError("baseline workload recorded no small-range Blob writes")
+    if (
+        counter_value(fabric, "blob_read_ops") != 0
+        or counter_value(fabric, "blob_read_bytes") != 0
+    ):
+        raise RunnerError("direct lifecycle workload copied read payload through Blob RPC")
+    if write_arena_slots != 0 and (
+        counter_value(fabric, "blob_write_ops") != 0
+        or counter_value(fabric, "blob_write_bytes") != 0
+    ):
+        raise RunnerError("direct lifecycle workload copied write payload through Blob RPC")
+    for key in ("staged_read_ops", "staged_write_ops"):
         if counter_value(fabric, key) != 0:
             raise RunnerError(f"lifecycle workload used an unintended data path: {key}")
-    for key in ("pending_operations", "quarantined_extents", "reusable_extents"):
+    for key in ("pending_operations", "pending_arena_slots", "quarantined_extents"):
         if counter_value(audit, key) != 0:
             raise RunnerError(f"final lifecycle audit is not quiescent: {key}")
+    trace_events = counter_value(audit, "trace_events")
+    if trace_enabled and trace_events <= 0:
+        raise RunnerError("trace-enabled workload emitted no lifecycle trace evidence")
+    if not trace_enabled and trace_events != 0:
+        raise RunnerError("trace-disabled workload unexpectedly emitted lifecycle events")
+    if counter_value(audit, "trace_barriers") != 0 or audit.get("trace_durable") is not False:
+        raise RunnerError("normal performance workload used per-event durable tracing")
     live = counter_value(audit, "backend_live_extents")
-    if live <= 0 or live > LIFECYCLE_MAX_EXTENTS:
+    if live <= 0 or live > max_extents * len(inspection_servers(record)):
         raise RunnerError("final lifecycle extent count is outside the bounded pool")
     states = audit.get("extent_states")
-    if not isinstance(states, dict) or len(states) != live:
-        raise RunnerError("lifecycle extent-state count disagrees with backend live extents")
+    if not isinstance(states, dict) or len(states) < live:
+        raise RunnerError("lifecycle state has fewer extents than the backend")
     unsafe = {
         str(extent): state
         for extent, state in states.items()
-        if state not in ("published", "retired")
+        if state not in ("published", "retired", "free")
     }
     if unsafe:
         raise RunnerError(f"final lifecycle audit contains unsafe extent states: {unsafe}")
+    reusable = counter_value(audit, "reusable_extents")
+    free = sum(state == "free" for state in states.values())
+    if free != reusable:
+        raise RunnerError("logical free extents disagree with the reusable set")
     return {"fabric": fabric, "audit": audit}
 
 
-def decode_pool_header(prefix: bytes, file_size: int) -> dict[str, int]:
-    if len(prefix) < 72:
+def decode_pool_header(
+    prefix: bytes,
+    file_size: int,
+    geometry: PoolGeometry = DEFAULT_POOL_GEOMETRY,
+) -> dict[str, int]:
+    if len(prefix) < 128:
         raise RunnerError("lifecycle pool header is truncated")
     magic, version = struct.unpack_from("<II", prefix, 0)
     page_size, descriptor_size = struct.unpack_from("<II", prefix, 16)
@@ -865,15 +1117,21 @@ def decode_pool_header(prefix: bytes, file_size: int) -> dict[str, int]:
     next_descriptor = struct.unpack_from("<Q", prefix, 48)[0]
     allocated_pages = struct.unpack_from("<Q", prefix, 56)[0]
     live_extents = struct.unpack_from("<Q", prefix, 64)[0]
+    publication_descriptor_offset = struct.unpack_from("<Q", prefix, 104)[0]
+    publication_descriptor_size = struct.unpack_from("<Q", prefix, 112)[0]
+    publication_descriptor_count = struct.unpack_from("<Q", prefix, 120)[0]
     expected = {
         "magic": 0xBADF5C01,
         "version": POOL_LAYOUT_VERSION,
         "page_size": EXTENT_PAGE_BYTES,
         "descriptor_size": EXTENT_DESCRIPTOR_BYTES,
-        "descriptor_count": POOL_DESCRIPTOR_COUNT,
-        "header_bytes": POOL_HEADER_BYTES,
-        "data_bytes": POOL_DATA_BYTES,
-        "file_size": POOL_BYTES,
+        "descriptor_count": geometry.descriptor_count,
+        "header_bytes": geometry.header_bytes,
+        "data_bytes": geometry.data_bytes,
+        "file_size": geometry.file_bytes,
+        "publication_descriptor_offset": geometry.publication_descriptor_offset,
+        "publication_descriptor_size": PUBLICATION_DESCRIPTOR_BYTES,
+        "publication_descriptor_count": geometry.descriptor_count,
     }
     actual = {
         "magic": magic,
@@ -884,6 +1142,9 @@ def decode_pool_header(prefix: bytes, file_size: int) -> dict[str, int]:
         "header_bytes": header_bytes,
         "data_bytes": data_bytes,
         "file_size": file_size,
+        "publication_descriptor_offset": publication_descriptor_offset,
+        "publication_descriptor_size": publication_descriptor_size,
+        "publication_descriptor_count": publication_descriptor_count,
     }
     if actual != expected:
         raise RunnerError(f"lifecycle pool geometry changed: {actual} != {expected}")
@@ -895,12 +1156,14 @@ def decode_pool_header(prefix: bytes, file_size: int) -> dict[str, int]:
     }
 
 
-def pool_snapshot(path: Path) -> dict[str, int]:
+def pool_snapshot(
+    path: Path, geometry: PoolGeometry = DEFAULT_POOL_GEOMETRY
+) -> dict[str, int]:
     if not path.is_file() or path.is_symlink():
         raise RunnerError(f"lifecycle pool is not a regular file: {path}")
     with path.open("rb", buffering=0) as source:
-        prefix = source.read(72)
-    return decode_pool_header(prefix, path.stat().st_size)
+        prefix = source.read(128)
+    return decode_pool_header(prefix, path.stat().st_size, geometry)
 
 
 def parse_trace(path: Path, run_id: str) -> dict[str, Any]:
@@ -1049,6 +1312,21 @@ def parse_trace(path: Path, run_id: str) -> dict[str, Any]:
             and result_name == "success"
             and fault_point == "revoke_fence"
             and error_name == "no_mmap_server_fence"
+        ) or (
+            name == "grant_direct_read"
+            and result_name == "success"
+            and fault_point == ""
+            and error_name == "read_only"
+        ) or (
+            name in ("release_direct_read", "replay_release_direct_read")
+            and result_name == "success"
+            and fault_point == ""
+            and error_name
+            in (
+                "unmap_ack_not_revoke",
+                "trusted_unmap_complete",
+                "unmap_incomplete_guarded",
+            )
         )
         if error_name and not informational_error:
             raise RunnerError(
@@ -1062,46 +1340,120 @@ def parse_trace(path: Path, run_id: str) -> dict[str, Any]:
         "event_counts": dict(sorted(counts.items())),
         "result_counts": dict(sorted(result_counts.items())),
         "controlled_outcomes": dict(sorted(controlled_outcomes.items())),
-        "sha256": sha256_file(path),
     }
 
 
-def parse_posix_summaries(directory: Path) -> dict[str, Any]:
+def parse_posix_summaries(directory: Path, mpi_ranks: int = 2) -> dict[str, Any]:
     files = sorted(directory.glob("posix-path-*.json"))
-    if len(files) < 2:
-        raise RunnerError(f"expected POSIX summaries for two MPI ranks, found {len(files)}")
+    expected_ranks = set(range(mpi_ranks))
+    if len(files) < mpi_ranks:
+        raise RunnerError(
+            f"expected POSIX summaries for {mpi_ranks} MPI ranks, found {len(files)}"
+        )
     aggregate: Counter[str] = Counter()
-    rank_aggregates: dict[int, Counter[str]] = {0: Counter(), 1: Counter()}
+    rank_aggregates: dict[int, Counter[str]] = {
+        rank: Counter() for rank in expected_ranks
+    }
     active_file_counts: Counter[int] = Counter()
-    identities: set[tuple[int, int]] = set()
+    identities: set[tuple[int, int, int]] = set()
     ranks: set[int] = set()
     records = []
     required_keys = {
         "open_ops",
+        "realpath_ops",
         "read_ops",
         "read_bytes",
+        "read_size_le_4k_ops",
+        "read_size_4k_to_64k_ops",
+        "read_size_64k_to_1m_ops",
+        "read_size_gt_1m_ops",
+        "read_max_bytes",
         "write_ops",
         "write_bytes",
+        "write_size_le_4k_ops",
+        "write_size_4k_to_64k_ops",
+        "write_size_64k_to_1m_ops",
+        "write_size_gt_1m_ops",
+        "write_max_bytes",
         "sync_ops",
         "close_ops",
         "rename_ops",
         "truncate_ops",
         "unlink_ops",
+        "direct_read_cache_hits",
+        "direct_read_cache_misses",
+        "direct_read_cache_cold_bypasses",
+        "direct_read_cache_invalidations",
+        "direct_read_descriptor_loads",
+        "direct_read_data_maps",
+        "direct_read_acquire_rpcs",
+        "direct_read_acquire_ns",
+        "direct_read_release_rpcs",
+        "direct_read_release_leases",
+        "direct_read_release_ns",
+        "direct_read_snapshot_acquire_rpcs",
+        "direct_read_snapshot_entries",
+        "direct_read_snapshot_acquire_ns",
+        "direct_read_snapshot_release_rpcs",
+        "direct_read_snapshot_release_ns",
+        "lifecycle_metadata_lookup_rpcs",
+        "lifecycle_metadata_lookup_ns",
+        "lifecycle_metadata_update_rpcs",
+        "lifecycle_metadata_update_ns",
+        "lifecycle_metadata_readback_rpcs",
+        "lifecycle_metadata_readback_ns",
+        "lifecycle_file_info_rpcs",
+        "lifecycle_file_info_ns",
+        "lifecycle_operation_id_grant_rpcs",
+        "lifecycle_operation_id_grant_ns",
+        "lifecycle_blob_read_rpcs",
+        "lifecycle_blob_read_ns",
+        "lifecycle_blob_write_rpcs",
+        "lifecycle_blob_write_ns",
+        "lifecycle_direct_write_prepare_rpcs",
+        "lifecycle_direct_write_prepare_ns",
+        "lifecycle_direct_write_finish_rpcs",
+        "lifecycle_direct_write_finish_ns",
+        "lifecycle_write_arena_acquire_rpcs",
+        "lifecycle_write_arena_acquire_ns",
+        "lifecycle_write_arena_commit_rpcs",
+        "lifecycle_write_arena_commit_ns",
+        "lifecycle_write_arena_release_rpcs",
+        "lifecycle_write_arena_release_ns",
+    }
+    disposition_keys = {
+        "handled",
+        "rejected",
+        "non_badfs_forward",
+        "forbidden_badfs_forward",
+    }
+    disposition_aggregate: Counter[str] = Counter()
+    syscall_aggregate: dict[int, dict[str, Any]] = {}
+    rank_dispositions: dict[int, Counter[str]] = {
+        rank: Counter() for rank in expected_ranks
     }
     for path in files:
         record = read_json(path)
-        if record.get("schema_version") != "badfs.posix.path-summary.v1":
+        if record.get("schema_version") != "badfs.posix.path-summary.v2":
             raise RunnerError(f"unexpected POSIX summary schema: {path}")
         pid = record.get("pid")
+        tid = record.get("tid")
         owner = record.get("owner")
         mpi_rank = record.get("mpi_rank")
-        if not isinstance(pid, int) or not isinstance(owner, int):
+        if (
+            not isinstance(pid, int)
+            or not isinstance(tid, int)
+            or tid <= 0
+            or not isinstance(owner, int)
+        ):
             raise RunnerError(f"invalid POSIX summary identity: {path}")
-        if not isinstance(mpi_rank, int) or mpi_rank not in (0, 1):
+        if not isinstance(mpi_rank, int) or mpi_rank not in expected_ranks:
             raise RunnerError(f"invalid POSIX summary MPI rank: {path}")
-        if (pid, owner) in identities:
+        if record.get("intercept_enabled") is not True:
+            raise RunnerError(f"POSIX summary lacks an enabled thread record: {path}")
+        if (pid, tid, owner) in identities:
             raise RunnerError("duplicate POSIX summary identity")
-        identities.add((pid, owner))
+        identities.add((pid, tid, owner))
         ranks.add(mpi_rank)
         stats = record.get("stats")
         if not isinstance(stats, dict) or set(stats) != required_keys:
@@ -1111,19 +1463,85 @@ def parse_posix_summaries(directory: Path) -> dict[str, Any]:
                 raise RunnerError(f"invalid POSIX counter {key} in {path}")
             aggregate[key] += value
             rank_aggregates[mpi_rank][key] += value
+
+        classification = record.get("syscall_classification")
+        if not isinstance(classification, dict) or set(classification) != {
+            "totals",
+            "syscalls",
+        }:
+            raise RunnerError(f"invalid syscall classification record: {path}")
+        totals = classification["totals"]
+        syscalls = classification["syscalls"]
+        if not isinstance(totals, dict) or set(totals) != disposition_keys:
+            raise RunnerError(f"unexpected syscall disposition totals: {path}")
+        if not isinstance(syscalls, list):
+            raise RunnerError(f"invalid per-syscall disposition list: {path}")
+        recomputed: Counter[str] = Counter()
+        syscall_numbers: set[int] = set()
+        for syscall in syscalls:
+            if not isinstance(syscall, dict) or set(syscall) != {
+                "number",
+                "name",
+                *disposition_keys,
+            }:
+                raise RunnerError(f"invalid per-syscall disposition row: {path}")
+            number = syscall["number"]
+            name = syscall["name"]
+            if (
+                not isinstance(number, int)
+                or number in syscall_numbers
+                or not isinstance(name, str)
+                or not name
+            ):
+                raise RunnerError(f"invalid per-syscall identity: {path}")
+            syscall_numbers.add(number)
+            aggregate_row = syscall_aggregate.setdefault(
+                number,
+                {
+                    "number": number,
+                    "name": name,
+                    **{key: 0 for key in disposition_keys},
+                },
+            )
+            if aggregate_row["name"] != name:
+                raise RunnerError(f"inconsistent syscall name for number {number}: {path}")
+            row_total = 0
+            for key in disposition_keys:
+                value = syscall[key]
+                if not isinstance(value, int) or value < 0:
+                    raise RunnerError(f"invalid syscall disposition {key}: {path}")
+                recomputed[key] += value
+                aggregate_row[key] += value
+                row_total += value
+            if row_total <= 0:
+                raise RunnerError(f"empty per-syscall disposition row: {path}")
+        for key in disposition_keys:
+            value = totals[key]
+            if not isinstance(value, int) or value < 0 or value != recomputed[key]:
+                raise RunnerError(f"inconsistent syscall disposition total {key}: {path}")
+            disposition_aggregate[key] += value
+            rank_dispositions[mpi_rank][key] += value
+        if totals["forbidden_badfs_forward"] != 0:
+            raise RunnerError(f"BadFS-owned syscall escaped to host kernel: {path}")
         if any(stats.values()):
             active_file_counts[mpi_rank] += 1
+            if totals["handled"] <= 0:
+                raise RunnerError(f"active POSIX thread handled no BadFS syscall: {path}")
         records.append(
             {
                 "path": str(path),
                 "pid": pid,
+                "tid": tid,
                 "owner": owner,
                 "mpi_rank": mpi_rank,
                 "stats": stats,
+                "syscall_classification": classification,
             }
         )
-    if ranks != {0, 1}:
-        raise RunnerError(f"POSIX summaries do not cover MPI ranks 0 and 1: {sorted(ranks)}")
+    if ranks != expected_ranks:
+        raise RunnerError(
+            f"POSIX summaries do not cover MPI ranks {sorted(expected_ranks)}: {sorted(ranks)}"
+        )
     activity_keys = (
         "open_ops",
         "read_ops",
@@ -1134,7 +1552,7 @@ def parse_posix_summaries(directory: Path) -> dict[str, Any]:
         "close_ops",
         "unlink_ops",
     )
-    for rank in (0, 1):
+    for rank in sorted(expected_ranks):
         if active_file_counts[rank] <= 0:
             raise RunnerError(f"MPI rank {rank} has no active POSIX summary")
         for key in activity_keys:
@@ -1143,43 +1561,283 @@ def parse_posix_summaries(directory: Path) -> dict[str, Any]:
                     f"MPI rank {rank} produced no intercepted POSIX activity for {key}"
                 )
     return {
-        "schema_version": "badfs.posix.path-aggregate.v1",
+        "schema_version": "badfs.posix.path-aggregate.v2",
         "file_count": len(files),
         "active_file_count": sum(active_file_counts.values()),
         "mpi_ranks": sorted(ranks),
         "aggregate": dict(sorted(aggregate.items())),
+        "syscall_classification": dict(sorted(disposition_aggregate.items())),
+        "syscalls": [syscall_aggregate[number] for number in sorted(syscall_aggregate)],
         "rank_aggregates": [
             {
                 "mpi_rank": rank,
                 "file_count": sum(record["mpi_rank"] == rank for record in records),
                 "active_file_count": active_file_counts[rank],
+                "threads": sorted(
+                    {
+                        (record["pid"], record["tid"])
+                        for record in records
+                        if record["mpi_rank"] == rank
+                    }
+                ),
                 "stats": dict(sorted(rank_aggregates[rank].items())),
+                "syscall_classification": dict(sorted(rank_dispositions[rank].items())),
             }
-            for rank in (0, 1)
+            for rank in sorted(expected_ranks)
         ],
         "records": records,
     }
 
 
-def parse_io500_result(path: Path) -> dict[str, Any]:
+def validate_extended_posix_coverage(
+    summary: dict[str, Any], mpi_ranks: int = 2
+) -> dict[str, int]:
+    if counter_value(summary["aggregate"], "realpath_ops") < 3 * mpi_ranks:
+        raise RunnerError("extended IO500 did not exercise realpath for all find phases/ranks")
+    handled_by_name = {
+        row["name"]: row["handled"]
+        for row in summary["syscalls"]
+        if isinstance(row.get("name"), str) and isinstance(row.get("handled"), int)
+    }
+    required = (
+        "read",
+        "write",
+        "close",
+        "fstat",
+        "lseek",
+        "access",
+        "fsync",
+        "mkdir",
+        "rmdir",
+        "unlink",
+        "statfs",
+        "sync",
+        "getdents64",
+        "openat",
+        "newfstatat",
+    )
+    missing = [name for name in required if handled_by_name.get(name, 0) <= 0]
+    if missing:
+        raise RunnerError(f"extended IO500 missed required POSIX calls: {missing}")
+    return {name: handled_by_name[name] for name in required}
+
+
+def validate_coherent_read_cache(summary: dict[str, Any]) -> dict[str, Any]:
+    aggregate = summary["aggregate"]
+    hits = counter_value(aggregate, "direct_read_cache_hits")
+    misses = counter_value(aggregate, "direct_read_cache_misses")
+    cold_bypasses = counter_value(aggregate, "direct_read_cache_cold_bypasses")
+    descriptor_loads = counter_value(aggregate, "direct_read_descriptor_loads")
+    data_maps = counter_value(aggregate, "direct_read_data_maps")
+    acquire_rpcs = counter_value(aggregate, "direct_read_acquire_rpcs")
+    release_rpcs = counter_value(aggregate, "direct_read_release_rpcs")
+    release_leases = counter_value(aggregate, "direct_read_release_leases")
+    snapshot_acquires = counter_value(
+        aggregate, "direct_read_snapshot_acquire_rpcs"
+    )
+    snapshot_entries = counter_value(aggregate, "direct_read_snapshot_entries")
+    snapshot_release_rpcs = counter_value(
+        aggregate, "direct_read_snapshot_release_rpcs"
+    )
+    if hits <= 0 or misses <= 0:
+        raise RunnerError("coherent direct-read cache produced no hit or no miss")
+    if descriptor_loads + cold_bypasses < hits + misses:
+        raise RunnerError("publication descriptor loads do not cover cache lookups")
+    if snapshot_release_rpcs != snapshot_acquires:
+        raise RunnerError("direct-read snapshot lifetime is not balanced")
+    range_leases = release_leases - snapshot_release_rpcs
+    if range_leases < 0 or data_maps > snapshot_entries + range_leases:
+        raise RunnerError("direct-read mappings exceed their protected generations")
+    if snapshot_acquires == 0 and data_maps != range_leases:
+        raise RunnerError("direct-read range mapping/lease lifecycle is not balanced")
+    if release_rpcs <= 0 or release_rpcs > release_leases:
+        raise RunnerError("direct-read release batching counters are invalid")
+    if acquire_rpcs >= hits + misses:
+        raise RunnerError("coherent read cache did not eliminate any acquire RPC")
+    return {
+        "enabled": True,
+        "hits": hits,
+        "misses": misses,
+        "cold_bypasses": cold_bypasses,
+        "invalidations": counter_value(
+            aggregate, "direct_read_cache_invalidations"
+        ),
+        "descriptor_loads": descriptor_loads,
+        "data_maps": data_maps,
+        "acquire_rpcs": acquire_rpcs,
+        "release_rpcs": release_rpcs,
+        "release_leases": release_leases,
+        "snapshot_acquires": snapshot_acquires,
+        "snapshot_entries": snapshot_entries,
+        "snapshot_release_rpcs": snapshot_release_rpcs,
+        "release_batch_ratio": release_leases / release_rpcs,
+        "hit_ratio": hits / (hits + misses),
+        "rpc_elimination_ratio": 1.0 - acquire_rpcs / (hits + misses),
+    }
+
+
+LIFECYCLE_RPC_TIMERS = (
+    ("metadata_lookup", "lifecycle_metadata_lookup", "metadata"),
+    ("metadata_update", "lifecycle_metadata_update", "metadata"),
+    ("metadata_readback", "lifecycle_metadata_readback", "metadata"),
+    ("file_info", "lifecycle_file_info", "metadata"),
+    ("operation_id_grant", "lifecycle_operation_id_grant", "metadata"),
+    ("blob_read", "lifecycle_blob_read", "data"),
+    ("blob_write", "lifecycle_blob_write", "data"),
+    ("direct_write_prepare", "lifecycle_direct_write_prepare", "data"),
+    ("direct_write_finish", "lifecycle_direct_write_finish", "data"),
+    ("write_arena_acquire", "lifecycle_write_arena_acquire", "data"),
+    ("write_arena_commit", "lifecycle_write_arena_commit", "data"),
+    ("write_arena_release", "lifecycle_write_arena_release", "data"),
+    ("direct_read_acquire", "direct_read_acquire", "data"),
+    ("direct_read_release", "direct_read_release", "data"),
+)
+
+
+def summarize_lifecycle_rpc_costs(stats: dict[str, Any]) -> dict[str, Any]:
+    rows = []
+    category_totals: dict[str, dict[str, int]] = {
+        "metadata": {"ops": 0, "wait_ns": 0},
+        "data": {"ops": 0, "wait_ns": 0},
+    }
+    for name, prefix, category in LIFECYCLE_RPC_TIMERS:
+        ops = counter_value(stats, f"{prefix}_rpcs")
+        wait_ns = counter_value(stats, f"{prefix}_ns")
+        if ops == 0 and wait_ns != 0:
+            raise RunnerError(f"RPC timer {name} has wait time without an operation")
+        category_totals[category]["ops"] += ops
+        category_totals[category]["wait_ns"] += wait_ns
+        rows.append(
+            {
+                "name": name,
+                "category": category,
+                "ops": ops,
+                "wait_ns": wait_ns,
+                "wait_ms": wait_ns / 1_000_000,
+                "mean_us": wait_ns / ops / 1_000 if ops else 0.0,
+            }
+        )
+    total_ops = sum(entry["ops"] for entry in category_totals.values())
+    total_wait_ns = sum(entry["wait_ns"] for entry in category_totals.values())
+    for row in rows:
+        row["wait_share"] = row["wait_ns"] / total_wait_ns if total_wait_ns else 0.0
+    rows.sort(key=lambda row: (-row["wait_ns"], row["name"]))
+    categories = {
+        category: {
+            **values,
+            "wait_ms": values["wait_ns"] / 1_000_000,
+            "wait_share": values["wait_ns"] / total_wait_ns if total_wait_ns else 0.0,
+        }
+        for category, values in category_totals.items()
+    }
+    return {
+        "ops": total_ops,
+        "wait_ns": total_wait_ns,
+        "wait_ms": total_wait_ns / 1_000_000,
+        "categories": categories,
+        "rows": rows,
+    }
+
+
+def analyze_lifecycle_rpc_costs(summary: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "clock": "client monotonic elapsed around RPC await",
+        "aggregation": "sum across intercepted threads; not workload wall time",
+        "aggregate": summarize_lifecycle_rpc_costs(summary["aggregate"]),
+        "ranks": [
+            {
+                "mpi_rank": rank["mpi_rank"],
+                **summarize_lifecycle_rpc_costs(rank["stats"]),
+            }
+            for rank in summary["rank_aggregates"]
+        ],
+    }
+
+
+def validate_uncached_direct_read(summary: dict[str, Any]) -> dict[str, Any]:
+    aggregate = summary["aggregate"]
+    hits = counter_value(aggregate, "direct_read_cache_hits")
+    misses = counter_value(aggregate, "direct_read_cache_misses")
+    cold_bypasses = counter_value(aggregate, "direct_read_cache_cold_bypasses")
+    invalidations = counter_value(aggregate, "direct_read_cache_invalidations")
+    descriptor_loads = counter_value(aggregate, "direct_read_descriptor_loads")
+    data_maps = counter_value(aggregate, "direct_read_data_maps")
+    acquire_rpcs = counter_value(aggregate, "direct_read_acquire_rpcs")
+    release_rpcs = counter_value(aggregate, "direct_read_release_rpcs")
+    release_leases = counter_value(aggregate, "direct_read_release_leases")
+    if any((hits, misses, cold_bypasses, invalidations, descriptor_loads)):
+        raise RunnerError("uncached control unexpectedly used coherent read-cache state")
+    if (
+        acquire_rpcs <= 0
+        or data_maps != acquire_rpcs
+        or release_rpcs != acquire_rpcs
+        or release_leases != acquire_rpcs
+    ):
+        raise RunnerError("uncached direct-read mapping/lease lifecycle is not balanced")
+    return {
+        "enabled": False,
+        "hits": hits,
+        "misses": misses,
+        "cold_bypasses": cold_bypasses,
+        "invalidations": invalidations,
+        "descriptor_loads": descriptor_loads,
+        "data_maps": data_maps,
+        "acquire_rpcs": acquire_rpcs,
+        "release_rpcs": release_rpcs,
+        "release_leases": release_leases,
+        "hit_ratio": 0.0,
+        "rpc_elimination_ratio": 0.0,
+    }
+
+
+def parse_io500_result(path: Path, mpi_ranks: int = 2) -> dict[str, Any]:
     text = path.read_text(encoding="utf-8", errors="replace")
     sections = re.findall(r"^\[([^]]+)\]\s*$", text, flags=re.MULTILINE)
     missing = [task for task in EXPECTED_TASKS if task not in sections]
     if missing:
         raise RunnerError(f"IO500 result lacks required tasks: {missing}")
     procs = re.search(r"^procs\s*=\s*(\d+)\s*$", text, flags=re.MULTILINE)
-    if procs is None or int(procs.group(1)) != 2:
-        raise RunnerError("IO500 result does not report exactly two MPI ranks")
+    if procs is None or int(procs.group(1)) != mpi_ranks:
+        raise RunnerError(
+            f"IO500 result does not report exactly {mpi_ranks} MPI ranks"
+        )
     score = re.search(r"^SCORE\s*=\s*(.+)$", text, flags=re.MULTILINE)
     if score is None:
         raise RunnerError("IO500 result lacks the aggregate score record")
+    find = {}
+    for task in FIND_TASKS:
+        block_match = re.search(
+            rf"(?ms)^\[{re.escape(task)}\]\s*$\n(.*?)(?=^\[[^]]+\]\s*$|\Z)",
+            text,
+        )
+        block = block_match.group(1) if block_match else ""
+        found_match = re.search(r"^found\s*=\s*(\d+)\s*$", block, flags=re.MULTILINE)
+        find[task] = {
+            "found": int(found_match.group(1)) if found_match else None,
+            "invalid": "INVALID" in block,
+        }
     return {
         "sections": sections,
         "expected_tasks": list(EXPECTED_TASKS),
+        "mpi_ranks": mpi_ranks,
         "score_record": score.group(1).strip(),
         "no_invalid": "INVALID" not in text,
-        "sha256": sha256_file(path),
+        "find": find,
     }
+
+
+def validate_find_coverage(result: dict[str, Any], profile: str) -> None:
+    if profile not in ("find-valid", "official-extended-300s"):
+        return
+    missing = [
+        task
+        for task in FIND_TASKS
+        if result["find"][task]["found"] is None
+        or result["find"][task]["found"] <= 0
+        or result["find"][task]["invalid"]
+    ]
+    if missing:
+        raise RunnerError(f"{profile} profile did not produce valid find matches: {missing}")
 
 
 def verifier_axes(result: dict[str, Any], verifier: dict[str, Any]) -> dict[str, bool]:
@@ -1195,21 +1853,35 @@ def verifier_axes(result: dict[str, Any], verifier: dict[str, Any]) -> dict[str,
     }
 
 
-def validate_workload_axes(io500_rc: int, result: dict[str, Any], verifier: dict[str, Any]) -> dict[str, Any]:
+def validate_workload_axes(
+    io500_rc: int,
+    result: dict[str, Any],
+    verifier: dict[str, Any],
+    mpi_ranks: int = 2,
+    profile: str = "quick",
+) -> dict[str, Any]:
     axes = verifier_axes(result, verifier)
     if io500_rc != 0:
         raise RunnerError(f"IO500 exited with rc={io500_rc}")
-    if axes["no_invalid"]:
-        raise RunnerError("fixed semantic workload unexpectedly omitted INVALID")
-    if axes["verify_clean"]:
-        raise RunnerError("fixed semantic workload must not be reported as verifier-clean")
-    if not axes["verify_hash_ok"] or not axes["expected_invalid_diagnosis"]:
-        raise RunnerError("corrected verifier did not confirm the expected invalid package")
+    official = profile == "official-extended-300s"
+    if official:
+        if not axes["no_invalid"] or not axes["verify_clean"]:
+            raise RunnerError("official IO500 profile was not verifier-clean")
+        if not axes["verify_hash_ok"] or axes["expected_invalid_diagnosis"]:
+            raise RunnerError("official IO500 package has an invalid verifier outcome")
+    else:
+        if axes["no_invalid"]:
+            raise RunnerError("fixed semantic workload unexpectedly omitted INVALID")
+        if axes["verify_clean"]:
+            raise RunnerError("fixed semantic workload must not be reported as verifier-clean")
+        if not axes["verify_hash_ok"] or not axes["expected_invalid_diagnosis"]:
+            raise RunnerError("corrected verifier did not confirm the expected invalid package")
     return {
         "program_path": True,
         **axes,
-        "rank_scope": {"mpi_ranks": 2, "physical_hosts": 1},
-        "fair_comparison": False,
+        "rank_scope": {"mpi_ranks": mpi_ranks, "physical_hosts": 1},
+        "official_profile": official,
+        "fair_comparison": official,
         "correctness_proof": False,
     }
 
@@ -1218,7 +1890,9 @@ def workload_rank_environment(environment: dict[str, str], intercept: Path) -> l
     rank_values = {
         key: value
         for key, value in environment.items()
-        if key.startswith("BADFS_") or key in ("LD_LIBRARY_PATH", "RUST_LOG")
+        if key.startswith("BADFS_")
+        or key.startswith("INTERCEPT_")
+        or key in ("LD_LIBRARY_PATH", "RUST_LOG")
     }
     rank_values["LD_PRELOAD"] = str(intercept)
     return [f"{key}={value}" for key, value in sorted(rank_values.items())]
@@ -1257,7 +1931,7 @@ def run_io500(
         "--wdir",
         str(workdir),
         "-np",
-        "2",
+        str(args.mpi_ranks),
     ]
     if os.geteuid() == 0:
         command.append("--allow-run-as-root")
@@ -1268,6 +1942,7 @@ def run_io500(
             *rank_environment,
             str(paths.io500),
             str(config),
+            "--mode=extended",
         ]
     )
     mpi_environment = mpi_runtime_environment()
@@ -1347,20 +2022,8 @@ def cleanup_owned_run(run_root: Path, token: str) -> dict[str, Any]:
     return {"run_root": str(run_root), "absent": not run_root.exists()}
 
 
-def write_sha256s(bundle: Path) -> None:
-    lines = []
-    for path in sorted(bundle.rglob("*")):
-        if path.is_file() and path.name != "SHA256SUMS":
-            lines.append(f"{sha256_file(path)}  {path.relative_to(bundle)}")
-    sums = bundle / "SHA256SUMS"
-    sums.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    for line in lines:
-        expected, relative = line.split("  ", 1)
-        if sha256_file(bundle / relative) != expected:
-            raise RunnerError(f"bundle hash verification failed: {relative}")
-
-
 def run_workload(args: argparse.Namespace, paths: RuntimePaths, preflight_record: dict[str, Any]) -> dict[str, Any]:
+    pool_geometry = configured_pool_geometry(args)
     token = uuid.uuid4().hex
     paths.bundle.mkdir(parents=True)
     paths.run_root.mkdir(mode=0o700)
@@ -1374,71 +2037,114 @@ def run_workload(args: argparse.Namespace, paths: RuntimePaths, preflight_record
     write_json(paths.bundle / "ownership.json", marker_record)
     write_json(paths.bundle / "preflight.json", preflight_record)
 
-    server_dir = paths.run_root / "server"
+    server_dirs = (
+        [paths.run_root / "server"]
+        if args.server_count == 1
+        else [paths.run_root / f"server-{server}" for server in range(args.server_count)]
+    )
     base_path = paths.run_root / "namespace"
     client_work = paths.run_root / "client-work"
     results = paths.bundle / "io500-results"
     posix_dir = paths.bundle / "posix-path-summaries"
-    for directory in (server_dir, base_path / "io500", client_work, results, posix_dir):
+    for directory in (*server_dirs, base_path / "io500", client_work, results, posix_dir):
         directory.mkdir(parents=True)
-    pool = server_dir / "lifecycle.pool"
-    trace = paths.bundle / "lifecycle-trace.jsonl"
+    pools = [server_dir / "lifecycle.pool" for server_dir in server_dirs]
+    traces = (
+        [paths.bundle / "lifecycle-trace.jsonl"]
+        if args.server_count == 1
+        else [
+            paths.bundle / f"lifecycle-trace-server-{server}.jsonl"
+            for server in range(args.server_count)
+        ]
+    )
     config_copy = paths.bundle / "config-source.ini"
     config_effective = paths.bundle / "config-effective.ini"
     shutil.copy2(paths.config_source, config_copy)
-    render_effective_config(paths.config_source, config_effective, base_path / "io500", results)
-    source_copy = paths.bundle / paths.source_archive.name
-    shutil.copy2(paths.source_archive, source_copy)
-
+    render_effective_config(
+        paths.config_source,
+        config_effective,
+        base_path / "io500",
+        results,
+        args.mpi_ranks,
+    )
     before_host = host_snapshot(paths.run_root.parent, paths.allowed_root)
     before_ras = ras_snapshot()
     write_json(paths.bundle / "host-before.json", before_host)
     write_json(paths.bundle / "ras-before.json", before_ras)
 
-    server_env = server_environment(
-        args,
-        paths,
-        data_dir=server_dir,
-        pool=pool,
-        trace=trace,
-    )
+    server_envs = [
+        server_environment(
+            args,
+            paths,
+            data_dir=server_dirs[server],
+            pool=pools[server],
+            trace=traces[server],
+            port=args.server_port + server,
+        )
+        for server in range(args.server_count)
+    ]
     client_env = client_environment(
         args,
         paths,
         base_path=base_path,
-        pool=pool,
+        pools=pools,
         posix_trace_dir=posix_dir,
     )
     write_json(
         paths.bundle / "environment.json",
         {
-            "server": {key: server_env[key] for key in sorted(server_env) if key.startswith("BADFS_")},
+            "servers": [
+                {key: environment[key] for key in sorted(environment) if key.startswith("BADFS_")}
+                for environment in server_envs
+            ],
             "client": {key: client_env[key] for key in sorted(client_env) if key.startswith("BADFS_")},
-            "region_id": "derived-from-local-pool-identity",
+            "region_ids": ["derived-from-local-pool-identity"] * args.server_count,
         },
     )
 
-    server_log = paths.bundle / "server.log"
+    server_logs = (
+        [paths.bundle / "server.log"]
+        if args.server_count == 1
+        else [
+            paths.bundle / f"server-{server}.log" for server in range(args.server_count)
+        ]
+    )
     io500_log = paths.bundle / "io500.log"
-    server_process: subprocess.Popen[Any] | None = None
+    server_processes: list[subprocess.Popen[Any]] = []
     cleanup: dict[str, Any] | None = None
     result: dict[str, Any] | None = None
     failure: Exception | None = None
     try:
         server_command = [*numa_prefix(args, paths), str(paths.server)]
-        with server_log.open("wb", buffering=0) as output:
-            server_process = subprocess.Popen(
-                server_command,
-                stdin=subprocess.DEVNULL,
-                stdout=output,
-                stderr=subprocess.STDOUT,
-                env=server_env,
-                start_new_session=True,
-            )
-        wait_for_server(server_process, args.server_port)
+        for server, (server_log, server_env) in enumerate(zip(server_logs, server_envs)):
+            with server_log.open("wb", buffering=0) as output:
+                server_processes.append(
+                    subprocess.Popen(
+                        server_command,
+                        stdin=subprocess.DEVNULL,
+                        stdout=output,
+                        stderr=subprocess.STDOUT,
+                        env=server_env,
+                        start_new_session=True,
+                    )
+                )
+            wait_for_server(server_processes[-1], args.server_port + server)
         write_json(
-            paths.bundle / "server-command.json",
-            {"command": server_command, "pid": server_process.pid},
+            paths.bundle
+            / ("server-command.json" if args.server_count == 1 else "server-commands.json"),
+            (
+                {"command": server_command, "pid": server_processes[0].pid}
+                if args.server_count == 1
+                else [
+                    {
+                        "server": server,
+                        "port": args.server_port + server,
+                        "command": server_command,
+                        "pid": process.pid,
+                    }
+                    for server, process in enumerate(server_processes)
+                ]
+            ),
         )
 
         fresh = run_inspector(
@@ -1452,7 +2158,8 @@ def run_workload(args: argparse.Namespace, paths: RuntimePaths, preflight_record
             base_path,
             paths.bundle / "posix-directory-smoke.log",
         )
-        pool_before = pool_snapshot(pool)
+        pool_before_snapshots = [pool_snapshot(pool, pool_geometry) for pool in pools]
+        pool_before = aggregate_pool_snapshots(pool_before_snapshots)
         if pool_before["allocated_pages"] != 0 or pool_before["live_extents"] != 0:
             raise RunnerError("fresh lifecycle pool is already allocated")
 
@@ -1464,58 +2171,138 @@ def run_workload(args: argparse.Namespace, paths: RuntimePaths, preflight_record
             workdir=client_work,
             log=io500_log,
         )
-        if server_process.poll() is not None:
-            raise RunnerError(f"BadFS server exited during IO500 rc={server_process.returncode}")
+        failed_servers = [
+            {"server": server, "rc": process.returncode}
+            for server, process in enumerate(server_processes)
+            if process.poll() is not None
+        ]
+        if failed_servers:
+            raise RunnerError(f"BadFS servers exited during IO500: {failed_servers}")
         final = run_inspector(
             args, paths, client_env, paths.bundle / "inspection-after.log"
         )
-        semantic = validate_final_inspection(final)
-        pool_after = pool_snapshot(pool)
+        semantic = validate_final_inspection(
+            final,
+            args.write_arena_slots,
+            pool_geometry.max_extents,
+            args.lifecycle_trace == "full",
+        )
+        pool_after_snapshots = [pool_snapshot(pool, pool_geometry) for pool in pools]
+        pool_after = aggregate_pool_snapshots(pool_after_snapshots)
         live = semantic["audit"]["backend_live_extents"]
         if pool_after["live_extents"] != live:
             raise RunnerError("pool live-extent count disagrees with lifecycle audit")
-        if pool_after["allocated_pages"] != live * (MIB // EXTENT_PAGE_BYTES):
-            raise RunnerError("pool allocated-page count disagrees with full lifecycle ranges")
+        allocated_bytes = semantic["audit"]["backend_allocated_bytes"]
+        if allocated_bytes % EXTENT_PAGE_BYTES:
+            raise RunnerError("backend allocation is not extent-page aligned")
+        if pool_after["allocated_pages"] != allocated_bytes // EXTENT_PAGE_BYTES:
+            raise RunnerError("pool allocated-page count disagrees with lifecycle audit")
+        if pool_after["allocated_pages"] < live:
+            raise RunnerError("a live lifecycle extent has no physical page")
+        final_servers = inspection_servers(final)
+        if len(final_servers) != len(pool_after_snapshots):
+            raise RunnerError("inspection and pool server counts differ")
+        for server, (inspection, snapshot) in enumerate(
+            zip(final_servers, pool_after_snapshots)
+        ):
+            server_audit = inspection["audit"]
+            if snapshot["live_extents"] != counter_value(
+                server_audit, "backend_live_extents"
+            ):
+                raise RunnerError(f"server {server} pool live-extent count disagrees with audit")
+            server_allocated = counter_value(server_audit, "backend_allocated_bytes")
+            if server_allocated % EXTENT_PAGE_BYTES:
+                raise RunnerError(f"server {server} backend allocation is not page aligned")
+            if snapshot["allocated_pages"] != server_allocated // EXTENT_PAGE_BYTES:
+                raise RunnerError(f"server {server} pool allocation disagrees with audit")
 
         placement = None
         negative_placement = None
         if args.claim == "cxl-numa-samehost":
-            placement = run_placement(
-                paths,
-                pool,
-                args.memory_node,
-                paths.bundle / "pool-placement.json",
-                pool_after["allocated_pages"],
+            placements = []
+            negative_placements = []
+            for server, pool in enumerate(pools):
+                suffix = "" if args.server_count == 1 else f"-server-{server}"
+                current = run_placement(
+                    paths,
+                    pool,
+                    args.memory_node,
+                    paths.bundle / f"pool-placement{suffix}.json",
+                    pool_after_snapshots[server]["allocated_pages"],
+                )
+                if (
+                    current["rc"] != 0
+                    or not current["record"]
+                    or not current["record"].get("accepted")
+                ):
+                    raise RunnerError(
+                        f"server {server} expected-node lifecycle pool placement was rejected"
+                    )
+                negative = run_placement(
+                    paths,
+                    pool,
+                    args.wrong_node,
+                    paths.bundle / f"pool-placement-negative{suffix}.json",
+                    1,
+                )
+                if (
+                    negative["rc"] != 2
+                    or not negative["record"]
+                    or negative["record"].get("accepted")
+                ):
+                    raise RunnerError(
+                        f"server {server} wrong-node placement control did not reject with rc 2"
+                    )
+                placements.append(current)
+                negative_placements.append(negative)
+            placement = placements[0] if args.server_count == 1 else placements
+            negative_placement = (
+                negative_placements[0]
+                if args.server_count == 1
+                else negative_placements
             )
-            if (
-                placement["rc"] != 0
-                or not placement["record"]
-                or not placement["record"].get("accepted")
-            ):
-                raise RunnerError("expected-node lifecycle pool placement was rejected")
-            negative_placement = run_placement(
-                paths,
-                pool,
-                args.wrong_node,
-                paths.bundle / "pool-placement-negative.json",
-                1,
-            )
-            if (
-                negative_placement["rc"] != 2
-                or not negative_placement["record"]
-                or negative_placement["record"].get("accepted")
-            ):
-                raise RunnerError("wrong-node placement control did not reject with rc 2")
 
-        trace_summary = parse_trace(trace, args.run_id)
-        posix_summary = parse_posix_summaries(posix_dir)
+        trace_summaries = (
+            [parse_trace(trace, args.run_id) for trace in traces]
+            if args.lifecycle_trace == "full"
+            else [
+                {"mode": "off", "event_count": 0, "path": str(trace)}
+                for trace in traces
+            ]
+        )
+        trace_summary = (
+            trace_summaries[0]
+            if args.server_count == 1
+            else {
+                "servers": trace_summaries,
+                "event_count": sum(summary["event_count"] for summary in trace_summaries),
+            }
+        )
+        if semantic["audit"]["trace_events"] != trace_summary["event_count"]:
+            raise RunnerError("lifecycle trace event count disagrees with server audit")
+        for server, (inspection, summary) in enumerate(
+            zip(final_servers, trace_summaries)
+        ):
+            if counter_value(inspection["audit"], "trace_events") != summary["event_count"]:
+                raise RunnerError(f"server {server} trace event count disagrees with audit")
+        posix_summary = parse_posix_summaries(posix_dir, args.mpi_ranks)
+        posix_coverage = validate_extended_posix_coverage(posix_summary, args.mpi_ranks)
+        coherent_read_cache = (
+            validate_coherent_read_cache(posix_summary)
+            if args.client_read_cache == "on"
+            else validate_uncached_direct_read(posix_summary)
+        )
+        lifecycle_rpc = analyze_lifecycle_rpc_costs(posix_summary)
         result_path = results / "result.txt"
         if not result_path.is_file():
             raise RunnerError("IO500 did not create result.txt")
         result_config = results / "config.ini"
         if not result_config.is_file():
             raise RunnerError("IO500 did not preserve its effective config.ini")
-        io500_result = parse_io500_result(result_path)
+        io500_result = parse_io500_result(result_path, args.mpi_ranks)
+        validate_find_coverage(
+            io500_result, str(preflight_record["config"]["profile"])
+        )
         verifier_result = command_result(
             [str(paths.verifier), str(result_config), str(result_path), "1"],
             cwd=paths.io500.parent,
@@ -1524,22 +2311,43 @@ def run_workload(args: argparse.Namespace, paths: RuntimePaths, preflight_record
         (paths.bundle / "io500-verify.log").write_text(
             verifier_result["stdout"] + verifier_result["stderr"], encoding="utf-8"
         )
-        axes = validate_workload_axes(io500_rc, io500_result, verifier_result)
+        axes = validate_workload_axes(
+            io500_rc,
+            io500_result,
+            verifier_result,
+            args.mpi_ranks,
+            str(preflight_record["config"]["profile"]),
+        )
         io500_text = io500_log.read_text(encoding="utf-8", errors="replace")
         if CLIENT_ERROR_PATTERN.search(io500_text):
             raise RunnerError("IO500 log contains a client error signature")
-        server_text = server_log.read_text(encoding="utf-8", errors="replace")
-        if FATAL_SERVER_PATTERN.search(server_text):
-            raise RunnerError("server log contains a fatal or wrong-path signature")
+        for server, server_log in enumerate(server_logs):
+            server_text = server_log.read_text(encoding="utf-8", errors="replace")
+            if FATAL_SERVER_PATTERN.search(server_text):
+                raise RunnerError(
+                    f"server {server} log contains a fatal or wrong-path signature"
+                )
 
-        server_stop = stop_owned_process(server_process)
-        server_process = None
-        if not server_stop["absent"] or not port_is_free(args.server_port):
-            raise RunnerError("owned server or listener remains after stop")
+        server_stops = [stop_owned_process(process) for process in server_processes]
+        server_processes.clear()
+        occupied = [
+            args.server_port + server
+            for server in range(args.server_count)
+            if not port_is_free(args.server_port + server)
+        ]
+        if any(not stop["absent"] for stop in server_stops) or occupied:
+            raise RunnerError(f"owned servers or listeners remain after stop: {occupied}")
+        server_stop = server_stops[0] if args.server_count == 1 else server_stops
         remaining_workloads = executable_users((paths.server, paths.io500))
         if remaining_workloads:
             raise RunnerError(f"workload processes remain after stop: {remaining_workloads}")
-        copy_server_state(server_dir, paths.bundle / "server-state", pool)
+        for server, (server_dir, pool) in enumerate(zip(server_dirs, pools)):
+            destination = (
+                paths.bundle / "server-state"
+                if args.server_count == 1
+                else paths.bundle / f"server-{server}-state"
+            )
+            copy_server_state(server_dir, destination, pool)
 
         after_ras = ras_snapshot()
         after_host = host_snapshot(paths.run_root.parent, paths.allowed_root)
@@ -1553,21 +2361,16 @@ def run_workload(args: argparse.Namespace, paths: RuntimePaths, preflight_record
         cleanup = cleanup_owned_run(paths.run_root, token)
         if not cleanup["absent"]:
             raise RunnerError("owned run root remains after cleanup")
-        hardware_claim = (
-            "native-riscv64 file-backed lifecycle workload"
-            if args.claim == "native-riscv64-file-backed"
-            else "same-host volatile CXL-NUMA lifecycle workload"
-        )
+        hardware_claim = {
+            "native-riscv64-file-backed": "native-riscv64 file-backed lifecycle workload",
+            "x86_64-file-backed": "x86_64 file-backed functional lifecycle workload",
+            "cxl-numa-samehost": "same-host volatile CXL-NUMA lifecycle workload",
+        }[args.claim]
         result = {
             "schema_version": RUN_SCHEMA,
             "verdict": "accepted",
             "claim": args.claim,
             "run_id": args.run_id,
-            "source_commit": args.source_commit,
-            "source_archive_sha256": sha256_file(source_copy),
-            "config_source_sha256": sha256_file(config_copy),
-            "config_effective_sha256": sha256_file(config_effective),
-            "result_config_sha256": sha256_file(result_config),
             "io500_command": io500_command,
             "io500_rc": io500_rc,
             "io500_result": io500_result,
@@ -1586,11 +2389,20 @@ def run_workload(args: argparse.Namespace, paths: RuntimePaths, preflight_record
             "posix_directory_smoke": directory_smoke,
             "trace": trace_summary,
             "posix_path": posix_summary,
+            "posix_coverage": posix_coverage,
+            "coherent_read_cache": coherent_read_cache,
+            "lifecycle_rpc": lifecycle_rpc,
             "pool_before": pool_before,
             "pool_after": pool_after,
-            "placement": placement["record"] if placement else None,
+            "placement": (
+                [entry["record"] for entry in placement]
+                if isinstance(placement, list)
+                else placement["record"] if placement else None
+            ),
             "negative_placement": (
-                negative_placement["record"] if negative_placement else None
+                [entry["record"] for entry in negative_placement]
+                if isinstance(negative_placement, list)
+                else negative_placement["record"] if negative_placement else None
             ),
             "ras_delta": delta,
             "server_stop": server_stop,
@@ -1602,15 +2414,19 @@ def run_workload(args: argparse.Namespace, paths: RuntimePaths, preflight_record
         write_json(paths.bundle / "result.json", result)
         boundary = (
             f"Accepted claim: {hardware_claim}.\n"
-            "This is an expected-INVALID workload/program-path result, not an IO500 score.\n"
-            "It does not prove full filesystem consistency, persistent CXL/DAX, cross-host "
-            "shared access, hardware revoke, safe cross-owner reuse, or fair performance.\n"
+            + (
+                "This package used the verifier-clean official 300-second IO500 profile.\n"
+                if axes["official_profile"]
+                else "This is an expected-INVALID workload/program-path result, not an IO500 score.\n"
+            )
+            + "It does not prove full filesystem consistency, persistent CXL/DAX, cross-host "
+            "shared access, hardware revoke, safe cross-owner reuse, or physical CXL/NAND performance.\n"
         )
         (paths.bundle / "claim-boundary.txt").write_text(boundary, encoding="utf-8")
     except Exception as error:
         failure = error
     finally:
-        if server_process is not None:
+        for server_process in server_processes:
             stop_owned_process(server_process)
         if paths.run_root.exists() and cleanup is None:
             try:
@@ -1629,7 +2445,6 @@ def run_workload(args: argparse.Namespace, paths: RuntimePaths, preflight_record
                     "cleanup": cleanup,
                 },
             )
-        write_sha256s(paths.bundle)
     if failure is not None:
         raise failure
     assert result is not None
@@ -1639,7 +2454,11 @@ def run_workload(args: argparse.Namespace, paths: RuntimePaths, preflight_record
 def add_common_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--claim",
-        choices=("native-riscv64-file-backed", "cxl-numa-samehost"),
+        choices=(
+            "native-riscv64-file-backed",
+            "x86_64-file-backed",
+            "cxl-numa-samehost",
+        ),
         required=True,
     )
     parser.add_argument("--run-id", required=True)
@@ -1652,11 +2471,58 @@ def add_common_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--io500-bin", required=True)
     parser.add_argument("--io500-verify", required=True)
     parser.add_argument("--mpirun", required=True)
-    parser.add_argument("--source-archive", required=True)
-    parser.add_argument("--source-commit", required=True)
     parser.add_argument("--config-source", default=str(CONFIG_SOURCE))
     parser.add_argument("--server-port", type=int, default=3345)
-    parser.add_argument("--timeout", type=int, default=1800)
+    parser.add_argument("--server-count", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--mpi-ranks", type=int, default=2)
+    parser.add_argument(
+        "--pool-data-gib",
+        type=int,
+        default=DEFAULT_POOL_DATA_GIB,
+        help="data capacity of each lifecycle pool in GiB",
+    )
+    parser.add_argument(
+        "--pool-max-extents",
+        type=int,
+        default=DEFAULT_LIFECYCLE_MAX_EXTENTS,
+        help="extent/publication descriptor capacity of each lifecycle pool",
+    )
+    parser.add_argument(
+        "--write-arena-slots",
+        type=int,
+        default=DEFAULT_WRITE_ARENA_SLOTS,
+        help=(
+            "owner-private DAX extents per server and semantic size-class refill; "
+            "zero disables the fast path"
+        ),
+    )
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=DEFAULT_RUNNER_WATCHDOG_SECONDS,
+        help=(
+            "whole-run safety watchdog in seconds; this does not replace or "
+            "shorten IO500's per-phase stonewall time"
+        ),
+    )
+    parser.add_argument(
+        "--lifecycle-trace",
+        choices=("full", "off"),
+        default="full",
+        help="full transition evidence, or aggregate-only performance measurement",
+    )
+    parser.add_argument(
+        "--client-read-cache",
+        choices=("on", "off"),
+        default="on",
+        help="enable the client mapping cache; the server publication plane remains enabled",
+    )
+    parser.add_argument(
+        "--read-cache-entries",
+        type=int,
+        default=DEFAULT_READ_CACHE_ENTRIES,
+        help="maximum coherent DAX read mappings retained by each client",
+    )
     parser.add_argument("--placement-verifier")
     parser.add_argument("--numactl", default="/usr/bin/numactl")
     parser.add_argument("--cpu-node", type=int)
@@ -1673,6 +2539,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.timeout < 1:
         raise RunnerError("--timeout must be positive")
+    if not 1 <= args.mpi_ranks <= MAX_MPI_RANKS:
+        raise RunnerError(f"--mpi-ranks must be between 1 and {MAX_MPI_RANKS}")
+    if not 1 <= args.pool_data_gib <= 1024:
+        raise RunnerError("--pool-data-gib must be between 1 and 1024")
+    configured_pool_geometry(args)
+    if not 0 <= args.write_arena_slots <= 256:
+        raise RunnerError("--write-arena-slots must be between 0 and 256")
+    if not 1 <= args.read_cache_entries <= 65_536:
+        raise RunnerError("--read-cache-entries must be between 1 and 65536")
     if args.claim == "cxl-numa-samehost":
         for name in ("cpu_node", "memory_node", "wrong_node"):
             value = getattr(args, name)

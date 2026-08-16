@@ -29,6 +29,10 @@ pub async fn start_server(server_address: &str) {
     );
     loop {
         let (stream, _) = listener.accept().await.unwrap();
+        if let Err(error) = stream.set_nodelay(true) {
+            log::error!("failed to enable TCP_NODELAY: {}", error);
+            continue;
+        }
         let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
         let server = server::BaseChannel::with_defaults(transport);
         let connection = rpc_handler.for_connection();

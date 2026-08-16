@@ -56,6 +56,45 @@ impl ExtentAllocator {
         Ok(run_start)
     }
 
+    /// Allocate an exact page count whose first page satisfies a mapping
+    /// alignment. Prefix/suffix fragments remain available; callers do not
+    /// need to reserve a maximum-sized slot merely to isolate mmap envelopes.
+    pub fn allocate_aligned(
+        &mut self,
+        page_count: usize,
+        alignment_pages: usize,
+    ) -> Result<usize, ExtentAllocError> {
+        if page_count == 0 || alignment_pages == 0 {
+            return Err(ExtentAllocError::ZeroLength);
+        }
+        let mut selected = None;
+        for &(run_len, run_start) in self.free_by_size.range((page_count, 0)..) {
+            let aligned_start = run_start
+                .checked_add(alignment_pages - 1)
+                .map(|value| value / alignment_pages * alignment_pages)
+                .ok_or(ExtentAllocError::OutOfBounds)?;
+            let allocation_end = aligned_start
+                .checked_add(page_count)
+                .ok_or(ExtentAllocError::OutOfBounds)?;
+            if allocation_end <= run_start + run_len {
+                selected = Some((run_start, run_len, aligned_start));
+                break;
+            }
+        }
+        let (run_start, run_len, aligned_start) = selected.ok_or(ExtentAllocError::NoSpace)?;
+        let allocation_end = aligned_start + page_count;
+        let run_end = run_start + run_len;
+        self.remove_free_run(run_start, run_len);
+        if run_start < aligned_start {
+            self.insert_free_run(run_start, aligned_start - run_start);
+        }
+        if allocation_end < run_end {
+            self.insert_free_run(allocation_end, run_end - allocation_end);
+        }
+        self.free_pages -= page_count;
+        Ok(aligned_start)
+    }
+
     /// Mark an exact range as allocated while rebuilding state from disk.
     pub fn reserve(
         &mut self,
@@ -252,6 +291,16 @@ mod tests {
         assert_eq!(start, 0);
         assert_eq!(allocator.free_pages(), 8);
         assert_eq!(allocator.allocate(8).unwrap(), 8);
+    }
+
+    #[test]
+    fn aligned_allocation_preserves_prefix_and_suffix_fragments() {
+        let mut allocator = ExtentAllocator::new(32).unwrap();
+        assert_eq!(allocator.allocate(1).unwrap(), 0);
+        assert_eq!(allocator.allocate_aligned(4, 8).unwrap(), 8);
+        assert_eq!(allocator.free_pages(), 27);
+        assert_eq!(allocator.allocate(7).unwrap(), 1);
+        assert_eq!(allocator.allocate(20).unwrap(), 12);
     }
 
     #[test]

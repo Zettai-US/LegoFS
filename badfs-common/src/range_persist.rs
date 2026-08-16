@@ -36,6 +36,7 @@ pub enum RangePersistPurpose {
     ExtentDescriptor,
     AllocationMetadata,
     Payload,
+    Sanitize,
     ReleaseMetadata,
 }
 
@@ -46,6 +47,7 @@ impl RangePersistPurpose {
             Self::ExtentDescriptor => "extent-descriptor",
             Self::AllocationMetadata => "allocation-metadata",
             Self::Payload => "payload",
+            Self::Sanitize => "sanitize",
             Self::ReleaseMetadata => "release-metadata",
         }
     }

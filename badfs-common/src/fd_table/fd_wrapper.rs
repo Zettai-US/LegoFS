@@ -83,6 +83,23 @@ where
             descriptor.access_mut(|open| open.rewrite_path_after_rename(from, to, exchange));
         }
     }
+
+    pub fn record_truncate_by_path(&self, path: &str, size: usize) {
+        let descriptors: Vec<T> = self
+            .map
+            .read()
+            .unwrap()
+            .values()
+            .map(FileDescriptorWrapper::clone)
+            .collect();
+        for descriptor in descriptors {
+            descriptor.access_mut(|open| {
+                if open.path() == path {
+                    open.record_truncate(size);
+                }
+            });
+        }
+    }
 }
 
 impl<T> FileDescriptorManager for HashMapFileDescriptorManager<T>

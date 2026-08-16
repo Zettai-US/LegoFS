@@ -61,6 +61,9 @@ impl FabricCapabilities {
     /// extent. The client resolves the selected region locally and maps only
     /// the granted range read-only.
     pub const LIFECYCLE_DIRECT_READ: Self = Self(1 << 8);
+    /// Layout-v5 coherent publication descriptors allow a client to retain an
+    /// immutable direct-read lease/mapping and validate it locally.
+    pub const LIFECYCLE_COHERENT_PUBLICATION: Self = Self(1 << 9);
     const KNOWN: Self = Self(
         Self::RPC_BLOB.0
             | Self::SHARED_REGION.0
@@ -69,7 +72,8 @@ impl FabricCapabilities {
             | Self::LIFECYCLE_BLOB.0
             | Self::LIFECYCLE_DIRECT_FINAL.0
             | Self::LIFECYCLE_NAMESPACE_RECOVERY.0
-            | Self::LIFECYCLE_DIRECT_READ.0,
+            | Self::LIFECYCLE_DIRECT_READ.0
+            | Self::LIFECYCLE_COHERENT_PUBLICATION.0,
     );
 
     pub fn contains(self, other: Self) -> bool {
@@ -168,6 +172,27 @@ pub fn negotiate_fabric(
         capabilities = rpc_fallback | lifecycle_namespace;
     }
 
+    // Protocol-v1 already carries a server-owned partition. When staged I/O
+    // is absent, use that field to attest the lifecycle allocator's exact
+    // subrange. Clients that map the same region for several servers can then
+    // prove the allocators do not overlap before enabling direct access.
+    let lifecycle_server_partition = selected_region
+        .filter(|_| {
+            capabilities.contains(FabricCapabilities::LIFECYCLE_DIRECT_FINAL)
+                || capabilities.contains(FabricCapabilities::LIFECYCLE_DIRECT_READ)
+        })
+        .and_then(|region_id| {
+            let range = server.server_partition?;
+            if !valid_partition_range(range, server.region_size, FABRIC_STAGING_ALIGNMENT) {
+                return None;
+            }
+            Some(FabricPartition {
+                region_id,
+                owner: server.endpoint.owner,
+                offset: range.offset,
+                length: range.length,
+            })
+        });
     let (client_partition, server_partition, staging_slot_size) = selected_region
         .filter(|_| capabilities.contains(FabricCapabilities::STAGED_IO))
         .and_then(|region_id| {
@@ -188,8 +213,9 @@ pub fn negotiate_fabric(
                     | FabricCapabilities::SHARED_REGION
                     | FabricCapabilities::LIFECYCLE_DIRECT_FINAL
                     | FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY
-                    | FabricCapabilities::LIFECYCLE_DIRECT_READ);
-            (None, None, 0)
+                    | FabricCapabilities::LIFECYCLE_DIRECT_READ
+                    | FabricCapabilities::LIFECYCLE_COHERENT_PUBLICATION);
+            (None, lifecycle_server_partition, 0)
         });
 
     if capabilities.contains(FabricCapabilities::BATCHED_IO) {
@@ -209,7 +235,8 @@ pub fn negotiate_fabric(
                     | FabricCapabilities::STAGED_IO
                     | FabricCapabilities::LIFECYCLE_DIRECT_FINAL
                     | FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY
-                    | FabricCapabilities::LIFECYCLE_DIRECT_READ);
+                    | FabricCapabilities::LIFECYCLE_DIRECT_READ
+                    | FabricCapabilities::LIFECYCLE_COHERENT_PUBLICATION);
         }
     }
 
@@ -358,10 +385,12 @@ impl FabricRegionId {
     }
 
     /// Derive a local, independently observed region identity from the backing
-    /// object rather than trusting a caller-supplied string. For file-backed
-    /// and device-backed test routes this intentionally uses kernel object
-    /// identity (device, inode, rdev, file type, and current length), not the
-    /// path text. Real shared-CXL routes can replace this with a hardware
+    /// object rather than trusting a caller-supplied string. A regular shared
+    /// file is identified by its filesystem object identity. A DAX character
+    /// device cannot use `st_ino` or the containing devtmpfs `st_dev`: those
+    /// values identify a host-local device node and are not stable across CXL
+    /// hosts. Device-backed test routes therefore use device identity and
+    /// capacity. Real shared-CXL routes can replace this with a hardware
     /// region attestation source while keeping the same fail-closed contract.
     #[cfg(unix)]
     pub fn derive_from_local_path(path: impl AsRef<std::path::Path>) -> std::io::Result<Self> {
@@ -378,22 +407,13 @@ impl FabricRegionId {
         } else {
             0
         };
-        let hi = stable_region_mix(
-            metadata.dev()
-                ^ metadata.rdev().rotate_left(17)
-                ^ metadata.len().rotate_left(31)
-                ^ kind.rotate_left(7),
-        );
-        let lo = stable_region_mix(
-            metadata.ino()
-                ^ metadata.dev().rotate_left(29)
-                ^ metadata.rdev().rotate_left(11)
-                ^ metadata.len(),
-        );
-        let mut bytes = [0u8; 16];
-        bytes[..8].copy_from_slice(&hi.to_be_bytes());
-        bytes[8..].copy_from_slice(&lo.to_be_bytes());
-        Ok(Self(bytes))
+        Ok(derive_region_id_from_unix_identity(
+            kind,
+            metadata.dev(),
+            metadata.rdev(),
+            metadata.len(),
+            metadata.ino(),
+        ))
     }
 
     #[cfg(not(unix))]
@@ -403,6 +423,35 @@ impl FabricRegionId {
             "fabric region derivation is only implemented on Unix targets",
         ))
     }
+}
+
+fn derive_region_id_from_unix_identity(
+    kind: u64,
+    device: u64,
+    raw_device: u64,
+    length: u64,
+    inode: u64,
+) -> FabricRegionId {
+    let (hi_input, lo_input) = if kind == 2 || kind == 3 {
+        // devtmpfs inode/allocation order is deliberately absent. Two guests
+        // exposing the same modeled DAX endpoint must derive the same ID even
+        // when their local /dev nodes have different inode numbers.
+        (
+            raw_device ^ length.rotate_left(31) ^ kind.rotate_left(7),
+            raw_device.rotate_left(11) ^ length ^ kind.rotate_left(43),
+        )
+    } else {
+        (
+            device ^ raw_device.rotate_left(17) ^ length.rotate_left(31) ^ kind.rotate_left(7),
+            inode ^ device.rotate_left(29) ^ raw_device.rotate_left(11) ^ length,
+        )
+    };
+    let hi = stable_region_mix(hi_input);
+    let lo = stable_region_mix(lo_input);
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&hi.to_be_bytes());
+    bytes[8..].copy_from_slice(&lo.to_be_bytes());
+    FabricRegionId::from_bytes(bytes)
 }
 
 fn stable_region_mix(mut value: u64) -> u64 {
@@ -510,6 +559,17 @@ pub struct FabricPathStats {
     pub trusted_direct_read_bytes: u64,
     pub trusted_direct_write_ops: u64,
     pub trusted_direct_write_bytes: u64,
+    /// Server durability groups formed from direct-write close/fsync RPCs.
+    pub direct_write_commit_groups: u64,
+    pub direct_write_commit_requests: u64,
+    pub direct_write_commit_grouped_requests: u64,
+    pub direct_write_commit_items: u64,
+    pub namespace_create_commit_groups: u64,
+    pub namespace_create_commit_requests: u64,
+    pub namespace_create_commit_grouped_requests: u64,
+    pub namespace_remove_commit_groups: u64,
+    pub namespace_remove_commit_requests: u64,
+    pub namespace_remove_commit_grouped_requests: u64,
     pub blob_read_ops: u64,
     pub blob_read_bytes: u64,
     pub blob_write_ops: u64,
@@ -546,6 +606,20 @@ impl FabricPathStats {
             trusted_direct_read_bytes: add!(trusted_direct_read_bytes),
             trusted_direct_write_ops: add!(trusted_direct_write_ops),
             trusted_direct_write_bytes: add!(trusted_direct_write_bytes),
+            direct_write_commit_groups: add!(direct_write_commit_groups),
+            direct_write_commit_requests: add!(direct_write_commit_requests),
+            direct_write_commit_grouped_requests: add!(direct_write_commit_grouped_requests),
+            direct_write_commit_items: add!(direct_write_commit_items),
+            namespace_create_commit_groups: add!(namespace_create_commit_groups),
+            namespace_create_commit_requests: add!(namespace_create_commit_requests),
+            namespace_create_commit_grouped_requests: add!(
+                namespace_create_commit_grouped_requests
+            ),
+            namespace_remove_commit_groups: add!(namespace_remove_commit_groups),
+            namespace_remove_commit_requests: add!(namespace_remove_commit_requests),
+            namespace_remove_commit_grouped_requests: add!(
+                namespace_remove_commit_grouped_requests
+            ),
             blob_read_ops: add!(blob_read_ops),
             blob_read_bytes: add!(blob_read_bytes),
             blob_write_ops: add!(blob_write_ops),
@@ -578,6 +652,16 @@ pub struct FabricPathCounters {
     trusted_direct_read_bytes: AtomicU64,
     trusted_direct_write_ops: AtomicU64,
     trusted_direct_write_bytes: AtomicU64,
+    direct_write_commit_groups: AtomicU64,
+    direct_write_commit_requests: AtomicU64,
+    direct_write_commit_grouped_requests: AtomicU64,
+    direct_write_commit_items: AtomicU64,
+    namespace_create_commit_groups: AtomicU64,
+    namespace_create_commit_requests: AtomicU64,
+    namespace_create_commit_grouped_requests: AtomicU64,
+    namespace_remove_commit_groups: AtomicU64,
+    namespace_remove_commit_requests: AtomicU64,
+    namespace_remove_commit_grouped_requests: AtomicU64,
     blob_read_ops: AtomicU64,
     blob_read_bytes: AtomicU64,
     blob_write_ops: AtomicU64,
@@ -626,6 +710,52 @@ impl FabricPathCounters {
 
     pub fn record_legacy_read_file_block(&self) {
         saturating_add(&self.legacy_read_file_block_ops, 1);
+    }
+
+    pub fn record_direct_write_commit_group(&self, requests: usize, items: usize) {
+        saturating_add(&self.direct_write_commit_groups, 1);
+        saturating_add(
+            &self.direct_write_commit_requests,
+            u64::try_from(requests).unwrap_or(u64::MAX),
+        );
+        if requests > 1 {
+            saturating_add(
+                &self.direct_write_commit_grouped_requests,
+                u64::try_from(requests).unwrap_or(u64::MAX),
+            );
+        }
+        saturating_add(
+            &self.direct_write_commit_items,
+            u64::try_from(items).unwrap_or(u64::MAX),
+        );
+    }
+
+    pub fn record_namespace_remove_commit_group(&self, requests: usize) {
+        saturating_add(&self.namespace_remove_commit_groups, 1);
+        saturating_add(
+            &self.namespace_remove_commit_requests,
+            u64::try_from(requests).unwrap_or(u64::MAX),
+        );
+        if requests > 1 {
+            saturating_add(
+                &self.namespace_remove_commit_grouped_requests,
+                u64::try_from(requests).unwrap_or(u64::MAX),
+            );
+        }
+    }
+
+    pub fn record_namespace_create_commit_group(&self, requests: usize) {
+        saturating_add(&self.namespace_create_commit_groups, 1);
+        saturating_add(
+            &self.namespace_create_commit_requests,
+            u64::try_from(requests).unwrap_or(u64::MAX),
+        );
+        if requests > 1 {
+            saturating_add(
+                &self.namespace_create_commit_grouped_requests,
+                u64::try_from(requests).unwrap_or(u64::MAX),
+            );
+        }
     }
 
     pub fn record_legacy_write_file_block(&self) {
@@ -683,6 +813,20 @@ impl FabricPathCounters {
             trusted_direct_read_bytes: load(&self.trusted_direct_read_bytes),
             trusted_direct_write_ops: load(&self.trusted_direct_write_ops),
             trusted_direct_write_bytes: load(&self.trusted_direct_write_bytes),
+            direct_write_commit_groups: load(&self.direct_write_commit_groups),
+            direct_write_commit_requests: load(&self.direct_write_commit_requests),
+            direct_write_commit_grouped_requests: load(&self.direct_write_commit_grouped_requests),
+            direct_write_commit_items: load(&self.direct_write_commit_items),
+            namespace_create_commit_groups: load(&self.namespace_create_commit_groups),
+            namespace_create_commit_requests: load(&self.namespace_create_commit_requests),
+            namespace_create_commit_grouped_requests: load(
+                &self.namespace_create_commit_grouped_requests,
+            ),
+            namespace_remove_commit_groups: load(&self.namespace_remove_commit_groups),
+            namespace_remove_commit_requests: load(&self.namespace_remove_commit_requests),
+            namespace_remove_commit_grouped_requests: load(
+                &self.namespace_remove_commit_grouped_requests,
+            ),
             blob_read_ops: load(&self.blob_read_ops),
             blob_read_bytes: load(&self.blob_read_bytes),
             blob_write_ops: load(&self.blob_write_ops),
@@ -1864,6 +2008,27 @@ mod negotiation_tests {
             .parse::<FabricRegionId>()
             .is_err());
         assert!("00112233".parse::<FabricRegionId>().is_err());
+    }
+
+    #[test]
+    fn device_region_identity_ignores_host_local_devtmpfs_inode() {
+        let first = derive_region_id_from_unix_identity(2, 11, 0x00f8_0000, 1 << 28, 101);
+        let second = derive_region_id_from_unix_identity(2, 99, 0x00f8_0000, 1 << 28, 707);
+        assert_eq!(first, second);
+
+        let other_device = derive_region_id_from_unix_identity(2, 11, 0x00f8_0001, 1 << 28, 101);
+        let other_capacity = derive_region_id_from_unix_identity(2, 11, 0x00f8_0000, 1 << 29, 101);
+        assert_ne!(first, other_device);
+        assert_ne!(first, other_capacity);
+    }
+
+    #[test]
+    fn regular_file_region_identity_keeps_filesystem_object_identity() {
+        let first = derive_region_id_from_unix_identity(1, 11, 0, 4096, 101);
+        let other_inode = derive_region_id_from_unix_identity(1, 11, 0, 4096, 102);
+        let other_filesystem = derive_region_id_from_unix_identity(1, 12, 0, 4096, 101);
+        assert_ne!(first, other_inode);
+        assert_ne!(first, other_filesystem);
     }
 
     #[test]

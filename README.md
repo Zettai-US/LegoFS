@@ -18,9 +18,10 @@ Current tree:
 
 - Metadata/control path uses `tarpc` over TCP and carries caller credentials
   (`Cred { uid, gid, groups }`) on every mutating RPC.
-- Data is striped across configured servers in 1 MiB blocks via either a
-  simple-hash distributor (default) or a consistent-hash ring
-  (`BADFS_DISTRIBUTOR=consistent`).
+- Legacy block data can be striped across configured servers in 1 MiB blocks.
+  The lifecycle/DAX POSIX path currently assigns each pathname/inode to one
+  server; multi-server routing works, but range striping of one hot file is a
+  measured open optimization.
 - The server keeps an in-memory metadata index and routes block I/O through a
   pluggable `BlockBackend`: in-memory, sparse-`mmap` files, or a real CXL/DAX
   device pool.
@@ -286,9 +287,10 @@ The server picks its data backend from `BADFS_BACKEND`:
   this remains a server-owned backend reached by Blob RPC or staging; it is not
   exported as a whole-pool client mapping.
 
-Lifecycle direct uses its own server-authoritative pool and client-local device
-configuration. The current lifecycle POSIX route requires exactly one server.
-A strict write/read setup uses, as applicable:
+Lifecycle direct uses a server-authoritative pool and one client-local device
+mapping per server. `BADFS_LIFECYCLE_DEVICE` configures the one-server case;
+`BADFS_LIFECYCLE_DEVICES` is a comma-separated list aligned one-to-one with
+`BADFS_SERVERS`. A strict write/read setup uses, as applicable:
 
 ```bash
 BADFS_POSIX_DATA_PATH=lifecycle
@@ -358,6 +360,59 @@ performance evidence.
   commit across the cluster.
 
 ## Development Notes
+
+### CXL BI iterative optimization
+
+The repository pins the back-invalidation integration platform at
+`platform/CXLMemSim-riscv`. Initialize its two explicit submodule levels with:
+
+```bash
+git submodule update --init platform/CXLMemSim-riscv
+git -C platform/CXLMemSim-riscv submodule update --init
+platform/CXLMemSim-riscv/scripts/check-deps.sh
+```
+
+Do not use a recursive update from this repository root: the platform already
+owns its required component gitlinks, while candidate LegoFS commits may
+themselves contain the platform gitlink.
+
+Use distribution packages for generic host dependencies. The one known
+version exception on Ubuntu 24.04 is Meson: the pinned QEMU requires Meson
+1.5 or newer, so this checkout keeps Meson 1.8.1 and `pycotap` in
+`.cxl-bi-tools/uv`; build/run output goes under `.cxl-bi-runs`. The wrapper
+automatically prepends that environment and does not require a repository-local
+APT sysroot. Rust is managed by rustup, with Cargo available from
+`$HOME/.cargo/bin` in zsh.
+
+The frozen baseline analysis is in
+[`docs/cxl-bi/current-problems-and-directions.md`](docs/cxl-bi/current-problems-and-directions.md).
+The interface-derived design, including the local 3FS/IO500 audit, checksum
+decision, per-operation protocol derivation, and coherence/persistency state
+machines, is in
+[`docs/cxl-bi/interface-derived-design-analysis.md`](docs/cxl-bi/interface-derived-design-analysis.md).
+The IO500-specific proposal assessment, existing-COW comparison, measured
+I09 baseline, I10--I12 optimizations, and next-iteration order are in
+[`docs/cxl-bi/io500-design-assessment.md`](docs/cxl-bi/io500-design-assessment.md).
+I11's coherent publication descriptor, read-mapping cache, correctness proof,
+and cache-off/on IO500 comparison are recorded in
+[`docs/cxl-bi/iterations/I11-coherent-publication-read-cache.md`](docs/cxl-bi/iterations/I11-coherent-publication-read-cache.md).
+I12's 22-phase extended coverage, actual syscall census, pfind `realpath`
+support, trace-barrier removal, and complete before/after table are recorded in
+[`docs/cxl-bi/iterations/I12-io500-extended-coverage-and-trace.md`](docs/cxl-bi/iterations/I12-io500-extended-coverage-and-trace.md).
+I13's small-Blob experiment is retained as history; I14 supersedes that data
+path with unified DAX, owner-private write arenas, trusted-unmap reclaim,
+linear state deltas, and 1C1S/2C1S/2C2S measurements:
+[`docs/cxl-bi/iterations/I14-unified-dax-arena-reclaim-multiserver.md`](docs/cxl-bi/iterations/I14-unified-dax-arena-reclaim-multiserver.md).
+The required inspect/change/coherence-and-persistency/measure/compare loop,
+including 1-client/1-server, 2-client/1-server, and 2-client/2-server gates, is in
+[`docs/cxl-bi/optimization-loop.md`](docs/cxl-bi/optimization-loop.md).
+
+The platform intentionally has no nested LegoFS submodule. Its Type-3 workflow
+always builds this parent repository. Committed and uncommitted trees are both
+allowed so the edit/build/run loop stays fast; use a fresh build/run directory
+when switching between baseline and candidate.
+
+## Source Map
 
 Useful places to start:
 

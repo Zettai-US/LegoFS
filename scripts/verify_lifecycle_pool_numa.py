@@ -16,8 +16,8 @@ from typing import Any, Iterable
 
 
 CXL_MAGIC = 0xBADF5C01
-CXL_VERSION = 3
-SUPPORTED_CXL_VERSIONS = (2, 3)
+CXL_VERSION = 6
+SUPPORTED_CXL_VERSIONS = (2, 3, 4, 5, 6)
 SUPERBLOCK_BYTES = 4096
 GEOMETRY_BYTES = 104
 
@@ -88,10 +88,16 @@ def parse_pool_geometry(prefix: bytes, file_size: int) -> dict[str, int]:
             raise PlacementError(f"invalid lifecycle map alignment {map_alignment}")
         if header_bytes % map_alignment:
             raise PlacementError("lifecycle header is not mapping-aligned")
-        if slot_size < logical_block_size or slot_size % map_alignment:
-            raise PlacementError("invalid aligned lifecycle slot size")
-        if descriptor_count * slot_size != data_bytes:
-            raise PlacementError("descriptor count does not match lifecycle slots")
+        if version == 6:
+            if slot_size != 0:
+                raise PlacementError("variable lifecycle layout has a fixed slot size")
+            if data_bytes != logical_data_bytes:
+                raise PlacementError("variable lifecycle physical/logical capacity differs")
+        else:
+            if slot_size < logical_block_size or slot_size % map_alignment:
+                raise PlacementError("invalid aligned lifecycle slot size")
+            if descriptor_count * slot_size != data_bytes:
+                raise PlacementError("descriptor count does not match lifecycle slots")
         if descriptor_count * logical_block_size != logical_data_bytes:
             raise PlacementError("descriptor count does not match logical capacity")
     required_bytes = header_bytes + data_bytes

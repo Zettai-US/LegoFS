@@ -10,11 +10,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use ctor::{ctor, dtor};
 use once_cell::sync::{Lazy, OnceCell};
 
-use libc::c_long;
+use libc::{c_char, c_long};
 
 use badfs_client::{
     reject_retired_trusted_direct_final_from_env, strict_lifecycle_direct_requested_from_env,
-    BadfsClient, PosixPathStats,
+    BadfsClient, PosixPathStats, SyscallDispositionSummary,
 };
 use badfs_common::error::Error;
 
@@ -28,6 +28,8 @@ struct ThreadClient(Option<BadfsClient>);
 impl Drop for ThreadClient {
     fn drop(&mut self) {
         if let Some(client) = self.0.as_ref() {
+            let _ = ENABLE_INTERCEPT.try_with(|enable| enable.set(false));
+            let _ = TOKIO_RUNTIME.try_with(|tokio| tokio.block_on(client.shutdown()));
             if let Err(error) = write_posix_path_summary(client) {
                 warn!(
                     "badfs: failed to write POSIX path summary from TLS teardown: {}",
@@ -107,10 +109,13 @@ fn init() {
         );
     });
 
-    // Register supporting TLS before the client, so reverse-order teardown
-    // can flush the client summary while dispatch state still exists.
+    // Register and enter the supporting runtime before the client. Merely
+    // constructing Tokio's Runtime is insufficient: its context TLS is
+    // initialized on first entry. Reverse-order teardown must drop the client
+    // before both the Tokio context and Runtime so it can release DAX arenas.
     ENABLE_INTERCEPT.with(|_| {});
-    TOKIO_RUNTIME.with(|_| {});
+    TOKIO_RUNTIME.with(|tokio| tokio.block_on(async {}));
+    badfs_common::telemetry::prime_current_thread();
     let has_client = THREAD_CLIENT.with(|client| client.borrow().0.is_some());
     if !has_client {
         let connected = TOKIO_RUNTIME.with(|tokio| {
@@ -154,21 +159,27 @@ fn init() {
     });
 }
 
-#[dtor]
-fn destroy() {
+fn shutdown_current_thread() {
     let _ = ENABLE_INTERCEPT.try_with(|enable| enable.set(false));
     uninstall_backend();
     let _ = TOKIO_RUNTIME.try_with(|tokio| {
         let _ = THREAD_CLIENT.try_with(|client| {
             if let Some(client) = client.borrow().0.as_ref() {
+                tokio.block_on(client.shutdown());
                 if let Err(error) = write_posix_path_summary(client) {
                     warn!("badfs: failed to write POSIX path summary: {}", error);
                 }
-                tokio.block_on(client.shutdown());
             }
         });
     });
     let _ = THREAD_CLIENT.try_with(|client| client.borrow_mut().0 = None);
+}
+
+#[dtor]
+fn destroy() {
+    // Fallback for dlclose. Normal process exit consumes the client during
+    // TLS teardown while its current-thread runtime is still alive.
+    shutdown_current_thread();
 }
 
 fn write_posix_path_summary(client: &BadfsClient) -> std::io::Result<()> {
@@ -178,10 +189,21 @@ fn write_posix_path_summary(client: &BadfsClient) -> std::io::Result<()> {
     write_posix_path_summary_record(
         &directory,
         std::process::id(),
+        current_tid(),
         client.lifecycle_owner(),
         mpi_rank_from_env(),
         client.posix_path_stats(),
+        client.syscall_disposition_summary(),
     )
+}
+
+fn current_tid() -> u64 {
+    let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+    if tid > 0 {
+        tid as u64
+    } else {
+        0
+    }
 }
 
 fn mpi_rank_from_env() -> Option<u32> {
@@ -193,9 +215,11 @@ fn mpi_rank_from_env() -> Option<u32> {
 fn write_posix_path_summary_record(
     directory: &Path,
     pid: u32,
+    tid: u64,
     owner: u64,
     mpi_rank: Option<u32>,
     stats: PosixPathStats,
+    syscall_classification: SyscallDispositionSummary,
 ) -> std::io::Result<()> {
     if !std::fs::symlink_metadata(&directory)?.file_type().is_dir() {
         return Err(std::io::Error::new(
@@ -203,13 +227,16 @@ fn write_posix_path_summary_record(
             "BADFS_POSIX_TRACE_DIR is not a real directory",
         ));
     }
-    let path = directory.join(format!("posix-path-{pid}-{owner:016x}.json"));
+    let path = directory.join(format!("posix-path-{pid}-{tid}-{owner:016x}.json"));
     let summary = serde_json::json!({
-        "schema_version": "badfs.posix.path-summary.v1",
+        "schema_version": "badfs.posix.path-summary.v2",
         "pid": pid,
+        "tid": tid,
         "owner": owner,
         "mpi_rank": mpi_rank,
+        "intercept_enabled": true,
         "stats": stats,
+        "syscall_classification": syscall_classification,
     });
     let mut output = OpenOptions::new().write(true).create_new(true).open(path)?;
     serde_json::to_writer(&mut output, &summary)
@@ -222,6 +249,7 @@ fn write_posix_path_summary_record(
 mod tests {
     use super::{
         badfs_enable_intercept_for_current_thread, write_posix_path_summary_record, PosixPathStats,
+        SyscallDispositionSummary,
     };
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
@@ -431,20 +459,43 @@ mod tests {
         std::fs::create_dir(&directory).unwrap();
         let stats = PosixPathStats {
             open_ops: 1,
+            realpath_ops: 1,
             write_ops: 2,
             write_bytes: 3,
             ..PosixPathStats::default()
         };
-        write_posix_path_summary_record(&directory, 17, 29, None, stats).unwrap();
-        let path = directory.join("posix-path-17-000000000000001d.json");
+        let classification = SyscallDispositionSummary::default();
+        write_posix_path_summary_record(
+            &directory,
+            17,
+            19,
+            29,
+            None,
+            stats,
+            classification.clone(),
+        )
+        .unwrap();
+        let path = directory.join("posix-path-17-19-000000000000001d.json");
         let record: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(record["schema_version"], "badfs.posix.path-summary.v1");
+        assert_eq!(record["schema_version"], "badfs.posix.path-summary.v2");
         assert_eq!(record["pid"], 17);
+        assert_eq!(record["tid"], 19);
         assert_eq!(record["owner"], 29);
         assert!(record["mpi_rank"].is_null());
+        assert_eq!(record["intercept_enabled"], true);
         assert_eq!(record["stats"]["write_bytes"], 3);
-        assert!(write_posix_path_summary_record(&directory, 17, 29, None, stats).is_err());
+        assert_eq!(record["stats"]["realpath_ops"], 1);
+        assert!(write_posix_path_summary_record(
+            &directory,
+            17,
+            19,
+            29,
+            None,
+            stats,
+            classification
+        )
+        .is_err());
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(directory).unwrap();
     }
@@ -572,6 +623,131 @@ fn errno_for_error(error: Error) -> c_long {
         0
     } else {
         error.to_errno() as c_long
+    }
+}
+
+enum RealpathDispatch {
+    Handled(String),
+    Forward,
+    Errno(c_long),
+}
+
+fn dispatch_realpath(pathname: *const c_char) -> RealpathDispatch {
+    let Some(_guard) = InterceptGuard::enter() else {
+        return RealpathDispatch::Forward;
+    };
+    if pathname.is_null() {
+        return RealpathDispatch::Errno(libc::EINVAL as c_long);
+    }
+    let path = match unsafe { std::ffi::CStr::from_ptr(pathname).to_str() } {
+        Ok(path) => path,
+        Err(_) => return RealpathDispatch::Forward,
+    };
+    let result = TOKIO_RUNTIME.try_with(|tokio| {
+        THREAD_CLIENT
+            .try_with(|slot| {
+                let client = slot.borrow();
+                let Some(client) = client.0.as_ref() else {
+                    return Err(Error::ForwardToKernel);
+                };
+                tokio.block_on(client.canonicalize_badfs_path(path))
+            })
+            .unwrap_or(Err(Error::ForwardToKernel))
+    });
+    match result {
+        Ok(Ok(path)) => RealpathDispatch::Handled(path),
+        Ok(Err(Error::ForwardToKernel)) | Err(_) => RealpathDispatch::Forward,
+        Ok(Err(error)) => RealpathDispatch::Errno(errno_for_error(error)),
+    }
+}
+
+unsafe fn next_realpath(pathname: *const c_char, resolved_path: *mut c_char) -> *mut c_char {
+    type Next = unsafe extern "C" fn(*const c_char, *mut c_char) -> *mut c_char;
+    let symbol = libc::dlsym(libc::RTLD_NEXT, b"realpath\0".as_ptr().cast());
+    if symbol.is_null() {
+        *libc::__errno_location() = libc::ENOSYS;
+        return std::ptr::null_mut();
+    }
+    let function: Next = std::mem::transmute(symbol);
+    function(pathname, resolved_path)
+}
+
+unsafe fn next_realpath_chk(
+    pathname: *const c_char,
+    resolved_path: *mut c_char,
+    resolved_length: libc::size_t,
+) -> *mut c_char {
+    type Next = unsafe extern "C" fn(*const c_char, *mut c_char, libc::size_t) -> *mut c_char;
+    let symbol = libc::dlsym(libc::RTLD_NEXT, b"__realpath_chk\0".as_ptr().cast());
+    if symbol.is_null() {
+        *libc::__errno_location() = libc::ENOSYS;
+        return std::ptr::null_mut();
+    }
+    let function: Next = std::mem::transmute(symbol);
+    function(pathname, resolved_path, resolved_length)
+}
+
+unsafe fn copy_resolved_path(
+    path: String,
+    resolved_path: *mut c_char,
+    resolved_capacity: Option<usize>,
+) -> *mut c_char {
+    let bytes = path.as_bytes();
+    if resolved_capacity
+        .map(|capacity| bytes.len() + 1 > capacity)
+        .unwrap_or(false)
+    {
+        *libc::__errno_location() = libc::ENAMETOOLONG;
+        return std::ptr::null_mut();
+    }
+    let destination = if resolved_path.is_null() {
+        libc::malloc(bytes.len() + 1).cast::<c_char>()
+    } else {
+        resolved_path
+    };
+    if destination.is_null() {
+        *libc::__errno_location() = libc::ENOMEM;
+        return std::ptr::null_mut();
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr().cast::<c_char>(), destination, bytes.len());
+    *destination.add(bytes.len()) = 0;
+    destination
+}
+
+/// glibc resolves `realpath(3)` internally and can bypass the syscall hook.
+/// Interpose it for virtual paths and leave ordinary host paths unchanged.
+#[no_mangle]
+pub unsafe extern "C" fn realpath(
+    pathname: *const c_char,
+    resolved_path: *mut c_char,
+) -> *mut c_char {
+    match dispatch_realpath(pathname) {
+        RealpathDispatch::Forward => next_realpath(pathname, resolved_path),
+        RealpathDispatch::Errno(errno) => {
+            *libc::__errno_location() = errno as libc::c_int;
+            std::ptr::null_mut()
+        }
+        RealpathDispatch::Handled(path) => copy_resolved_path(path, resolved_path, None),
+    }
+}
+
+/// Fortified C callers (including IO500 pfind) call this symbol instead of
+/// `realpath` when the destination array size is known at compile time.
+#[no_mangle]
+pub unsafe extern "C" fn __realpath_chk(
+    pathname: *const c_char,
+    resolved_path: *mut c_char,
+    resolved_length: libc::size_t,
+) -> *mut c_char {
+    match dispatch_realpath(pathname) {
+        RealpathDispatch::Forward => next_realpath_chk(pathname, resolved_path, resolved_length),
+        RealpathDispatch::Errno(errno) => {
+            *libc::__errno_location() = errno as libc::c_int;
+            std::ptr::null_mut()
+        }
+        RealpathDispatch::Handled(path) => {
+            copy_resolved_path(path, resolved_path, Some(resolved_length))
+        }
     }
 }
 

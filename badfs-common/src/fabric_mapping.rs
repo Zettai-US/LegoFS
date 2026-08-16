@@ -4,9 +4,12 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
-use std::sync::atomic::{fence, Ordering};
+use std::sync::atomic::{fence, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock, RwLockReadGuard};
 
+use crate::backend::{
+    LifecyclePublicationDescriptor, CXL_PUBLICATION_DESCRIPTOR_BYTES, CXL_PUBLICATION_PUBLISHED_BIT,
+};
 use crate::error::Error;
 use crate::fabric::{
     fabric_checksum, CxlBufferRef, FabricCapabilities, FabricDataPath, FabricIoDirection,
@@ -152,13 +155,71 @@ impl FabricRegionMapping {
     }
 
     pub fn read(&self, absolute_offset: u64, length: usize) -> io::Result<Vec<u8>> {
-        let local_offset = self.checked_local_range(absolute_offset, length)?;
-        fence(Ordering::Acquire);
         let mut output = vec![0u8; length];
-        unsafe {
-            std::ptr::copy_nonoverlapping(self.ptr.add(local_offset), output.as_mut_ptr(), length);
-        }
+        self.read_into(absolute_offset, &mut output)?;
         Ok(output)
+    }
+
+    pub fn read_into(&self, absolute_offset: u64, output: &mut [u8]) -> io::Result<()> {
+        let local_offset = self.checked_local_range(absolute_offset, output.len())?;
+        fence(Ordering::Acquire);
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.ptr.add(local_offset),
+                output.as_mut_ptr(),
+                output.len(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Atomically sample one v5 lifecycle publication record. A bounded retry
+    /// turns a server crash in the middle of a sequence-counter update into a
+    /// cache miss/error instead of an unbounded client spin.
+    pub fn read_lifecycle_publication_descriptor(
+        &self,
+        absolute_offset: u64,
+    ) -> io::Result<LifecyclePublicationDescriptor> {
+        let local_offset =
+            self.checked_local_range(absolute_offset, CXL_PUBLICATION_DESCRIPTOR_BYTES)?;
+        let base = unsafe { self.ptr.add(local_offset) };
+        if !(base as usize).is_multiple_of(std::mem::align_of::<AtomicU64>()) {
+            return Err(invalid_input(
+                "publication descriptor is not atomically aligned",
+            ));
+        }
+        let words = base.cast::<AtomicU64>();
+        for _ in 0..128 {
+            let first = unsafe { &*words }.load(Ordering::Acquire);
+            if first & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let server_epoch = unsafe { &*words.add(1) }.load(Ordering::Relaxed);
+            let file_id = unsafe { &*words.add(2) }.load(Ordering::Relaxed);
+            let range_start = unsafe { &*words.add(3) }.load(Ordering::Relaxed);
+            let extent_generation = unsafe { &*words.add(4) }.load(Ordering::Relaxed);
+            let layout_epoch = unsafe { &*words.add(5) }.load(Ordering::Relaxed);
+            let packed = unsafe { &*words.add(6) }.load(Ordering::Relaxed);
+            let extent_id = unsafe { &*words.add(7) }.load(Ordering::Relaxed);
+            let second = unsafe { &*words }.load(Ordering::Acquire);
+            if first == second && second & 1 == 0 {
+                return Ok(LifecyclePublicationDescriptor {
+                    server_epoch,
+                    file_id,
+                    range_start,
+                    range_length: packed as u32,
+                    published: packed & CXL_PUBLICATION_PUBLISHED_BIT != 0,
+                    extent_id,
+                    extent_generation,
+                    layout_epoch,
+                });
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "publication descriptor remained unstable",
+        ))
     }
 
     pub fn write(&self, absolute_offset: u64, data: &[u8]) -> io::Result<()> {
@@ -173,6 +234,102 @@ impl FabricRegionMapping {
             std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.add(local_offset), data.len());
         }
         fence(Ordering::Release);
+        Ok(())
+    }
+
+    /// Initialize an owner-private direct range without allocating a zero
+    /// payload in the caller. Publication remains a separate lifecycle step.
+    pub fn zero(&self, absolute_offset: u64, length: usize) -> io::Result<()> {
+        if self.access != FabricMapAccess::ReadWrite {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "fabric mapping is not writable",
+            ));
+        }
+        if length == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "fabric zero length must be non-zero",
+            ));
+        }
+        let local_offset = self.checked_local_range(absolute_offset, length)?;
+        unsafe {
+            std::ptr::write_bytes(self.ptr.add(local_offset), 0, length);
+        }
+        fence(Ordering::Release);
+        Ok(())
+    }
+
+    /// Persist locally modified byte intervals before relinquishing a direct
+    /// write lease. Intervals are mapping-relative; page expansion is needed
+    /// by msync but does not change filesystem visibility. The device's DAX
+    /// flush path supplies the final persistence-domain fence.
+    pub fn persist_local_ranges(&self, ranges: &[(u32, u32)]) -> io::Result<()> {
+        if self.access != FabricMapAccess::ReadWrite || ranges.is_empty() {
+            return Err(invalid_input("invalid fabric persistence ranges"));
+        }
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page_size <= 0 {
+            return Err(invalid_input("unable to determine system page size"));
+        }
+        let page_size = page_size as usize;
+        let mut expanded = Vec::with_capacity(ranges.len());
+        for &(offset, length) in ranges {
+            let start = offset as usize;
+            let end = start
+                .checked_add(length as usize)
+                .filter(|end| length != 0 && *end <= self.len)
+                .ok_or_else(|| invalid_input("fabric persistence range exceeds mapping"))?;
+            let page_start = start / page_size * page_size;
+            let page_end = end
+                .checked_add(page_size - 1)
+                .ok_or_else(|| invalid_input("fabric persistence range overflows"))?
+                / page_size
+                * page_size;
+            expanded.push((page_start, page_end.min(self.len)));
+        }
+        expanded.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(expanded.len());
+        for (start, end) in expanded {
+            if let Some((_, previous_end)) = merged.last_mut() {
+                if start <= *previous_end {
+                    *previous_end = (*previous_end).max(end);
+                    continue;
+                }
+            }
+            merged.push((start, end));
+        }
+        fence(Ordering::Release);
+        for (start, end) in merged {
+            let rc = unsafe {
+                libc::msync(
+                    self.ptr.add(start) as *mut libc::c_void,
+                    end - start,
+                    libc::MS_SYNC,
+                )
+            };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        fence(Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Persist the complete mapped envelope with one device durability
+    /// boundary. Callers use this for a physically contiguous batch of
+    /// owner-private candidates so page writeback is not followed by one
+    /// persistence fence per logical range.
+    pub fn persist_all(&self) -> io::Result<()> {
+        if self.access != FabricMapAccess::ReadWrite || self.len == 0 {
+            return Err(invalid_input("invalid fabric persistence mapping"));
+        }
+        fence(Ordering::Release);
+        let rc = unsafe { libc::msync(self.ptr as *mut libc::c_void, self.len, libc::MS_SYNC) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        fence(Ordering::SeqCst);
         Ok(())
     }
 
@@ -660,6 +817,13 @@ mod tests {
         let readonly =
             FabricRegionMapping::open(&path, 4096, 4096, FabricMapAccess::ReadOnly).unwrap();
         assert_eq!(readonly.read(4096, 6).unwrap(), b"staged");
+        let mut direct = [0u8; 4];
+        readonly.read_into(4097, &mut direct).unwrap();
+        assert_eq!(&direct, b"tage");
+        assert_eq!(
+            readonly.read_into(8190, &mut direct).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
         assert_eq!(
             readonly.write(4096, b"blocked").unwrap_err().kind(),
             std::io::ErrorKind::PermissionDenied
@@ -740,6 +904,34 @@ mod tests {
         )
         .is_err());
 
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn complete_mapping_persistence_is_writable_only() {
+        let path = test_file();
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(2 * 4096).unwrap();
+
+        let writable =
+            FabricRegionMapping::open(&path, 0, 2 * 4096, FabricMapAccess::ReadWrite).unwrap();
+        writable.write(4096, b"durable").unwrap();
+        writable.persist_all().unwrap();
+        writable.unmap().unwrap();
+
+        let readonly =
+            FabricRegionMapping::open(&path, 0, 2 * 4096, FabricMapAccess::ReadOnly).unwrap();
+        assert_eq!(
+            readonly.persist_all().unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(readonly.read(4096, 7).unwrap(), b"durable");
+        readonly.unmap().unwrap();
         std::fs::remove_file(path).unwrap();
     }
 

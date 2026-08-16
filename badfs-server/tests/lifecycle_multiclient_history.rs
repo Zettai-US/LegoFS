@@ -335,9 +335,7 @@ fn production_multiclient_direct_reads_are_mapped_read_only_without_blob() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    for event_name in [
-        "acquire", "validate", "mmap", "checksum", "unmap", "release",
-    ] {
+    for event_name in ["acquire", "mmap", "checksum", "unmap", "release"] {
         assert_eq!(
             events
                 .iter()

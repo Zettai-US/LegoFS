@@ -270,18 +270,44 @@ impl WalWriter {
     }
 
     pub fn append(&self, op: &MetaOp) -> std::io::Result<WalRecord> {
-        let mut state = self.state.lock().unwrap();
-        if let Some(faults) = &self.faults {
-            faults.check(PersistenceFaultPoint::WalAppend)?;
+        self.append_batch(std::slice::from_ref(op))?
+            .pop()
+            .ok_or_else(|| std::io::Error::other("empty WAL append"))
+    }
+
+    /// Append a durability group with one file barrier. Each operation keeps
+    /// its own framed record and LSN, so replay remains prefix-safe after a
+    /// torn, unacknowledged group. A successful fsync durably covers the
+    /// complete returned group.
+    pub fn append_batch(&self, ops: &[MetaOp]) -> std::io::Result<Vec<WalRecord>> {
+        if ops.is_empty() {
+            return Ok(Vec::new());
         }
-        let record = WalRecord {
-            lsn: state.next_lsn,
-            operation_id: state.next_lsn,
-            op: op.clone(),
-        };
-        let frame = encode_record(&record)?;
+        let mut state = self.state.lock().unwrap();
+        let next_lsn = state
+            .next_lsn
+            .checked_add(ops.len() as u64)
+            .ok_or_else(|| std::io::Error::other("WAL LSN overflow"))?;
+        let mut records = Vec::with_capacity(ops.len());
+        let mut frames = Vec::new();
+        for (index, op) in ops.iter().enumerate() {
+            if let Some(faults) = &self.faults {
+                faults.check(PersistenceFaultPoint::WalAppend)?;
+            }
+            let lsn = state
+                .next_lsn
+                .checked_add(index as u64)
+                .ok_or_else(|| std::io::Error::other("WAL LSN overflow"))?;
+            let record = WalRecord {
+                lsn,
+                operation_id: lsn,
+                op: op.clone(),
+            };
+            frames.extend_from_slice(&encode_record(&record)?);
+            records.push(record);
+        }
         let start = state.file.metadata()?.len();
-        if let Err(error) = state.file.write_all(&frame) {
+        if let Err(error) = state.file.write_all(&frames) {
             let _ = state.file.set_len(start);
             return Err(error);
         }
@@ -297,8 +323,8 @@ impl WalWriter {
             let _ = crate::backend::fsync_file(&state.file);
             return Err(error);
         }
-        state.next_lsn = state.next_lsn.saturating_add(1);
-        Ok(record)
+        state.next_lsn = next_lsn;
+        Ok(records)
     }
 
     /// Remove records covered by a durable snapshot while retaining any later
@@ -697,6 +723,54 @@ mod tests {
     }
 
     #[test]
+    fn wal_batch_keeps_individual_replay_records_and_one_lsn_interval() {
+        let dir = tempdir();
+        let path = dir.join("wal-batch");
+        let wal = WalWriter::open(&path).unwrap();
+        let records = wal
+            .append_batch(&[
+                MetaOp::Create {
+                    path: "/a".into(),
+                    metadata: Metadata::new_file(0o644, 0, 0, 1),
+                },
+                MetaOp::Create {
+                    path: "/b".into(),
+                    metadata: Metadata::new_file(0o644, 0, 0, 1),
+                },
+            ])
+            .unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1].lsn, records[0].lsn + 1);
+        drop(wal);
+
+        let replayed = read_wal(&path).unwrap();
+        assert_eq!(replayed.len(), records.len());
+        assert_eq!(
+            replayed.iter().map(|record| record.lsn).collect::<Vec<_>>(),
+            records.iter().map(|record| record.lsn).collect::<Vec<_>>()
+        );
+        assert!(matches!(
+            &replayed[0].op,
+            MetaOp::Create { path, .. } if path == "/a"
+        ));
+        assert!(matches!(
+            &replayed[1].op,
+            MetaOp::Create { path, .. } if path == "/b"
+        ));
+        let reopened = WalWriter::open(&path).unwrap();
+        assert_eq!(
+            reopened
+                .append(&MetaOp::UpdateSize {
+                    path: "/a".into(),
+                    new_size: 7,
+                })
+                .unwrap()
+                .lsn,
+            records[1].lsn + 1
+        );
+    }
+
+    #[test]
     fn checkpoint_trim_preserves_post_cut_wal_tail() {
         let dir = tempdir();
         let path = dir.join("wal-cut");
@@ -766,7 +840,7 @@ mod tests {
 }
 
 /// Standard CRC-32 (IEEE 802.3) used to detect torn writes.
-fn crc32(data: &[u8]) -> u32 {
+pub(crate) fn crc32(data: &[u8]) -> u32 {
     static TABLE: once_cell::sync::Lazy<[u32; 256]> = once_cell::sync::Lazy::new(|| {
         let mut t = [0u32; 256];
         for i in 0..256u32 {

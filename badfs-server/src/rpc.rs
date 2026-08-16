@@ -11,11 +11,14 @@ use badfs_common::fabric::{
 };
 use badfs_common::fabric_mapping::{FabricStagingServer, FabricTransferError};
 use badfs_common::lifecycle::{
-    LifecycleAudit, LifecycleDirectGrant, LifecycleFailpointSpec, LifecycleFileInfo,
-    LifecycleLease, LifecycleNamespaceEntry, LifecycleOperationIdGrant, LifecycleOperationResult,
-    LifecycleOperationStatus, LifecycleReadGrant, LifecycleReadLease, LifecycleReadRelease,
-    LifecycleReadResult, LifecycleReadValidation, LifecycleReserveRequest, LifecycleStore,
-    LifecycleWritePrecondition, LogicalRange, LIFECYCLE_RECOVERY_OWNER,
+    lifecycle_remote_shard_identity, LifecycleAudit, LifecycleDirectGrant,
+    LifecycleDirectPrepareResult, LifecycleDirectWriteBatchItem, LifecycleFailpointSpec,
+    LifecycleFileAttributes, LifecycleFileInfo, LifecycleLease, LifecycleNamespaceEntry,
+    LifecycleOperationIdGrant, LifecycleOperationResult, LifecycleOperationStatus,
+    LifecycleReadGrant, LifecycleReadLease, LifecycleReadRelease, LifecycleReadResult,
+    LifecycleReadSnapshotGrant, LifecycleReadSnapshotLease, LifecycleReadSnapshotRelease,
+    LifecycleReadValidation, LifecycleReserveRequest, LifecycleStore, LifecycleWritePrecondition,
+    LogicalRange, LIFECYCLE_DIRECT_ARENA_MAX_SLOTS, LIFECYCLE_RECOVERY_OWNER,
 };
 use badfs_common::locks::{LockError, LockKind, LockManager, LockScope};
 use badfs_common::metadata::metadata_storage::{DashMapMetadataStorage, MetadataStorage};
@@ -35,6 +38,7 @@ use badfs_common::data::data_storage::{DashMapDataStorage, DataStorage};
 use badfs_common::metadata::metadata::Metadata;
 use badfs_common::rpc::*;
 
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::convert::TryFrom;
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
@@ -49,6 +53,7 @@ use serde::{Deserialize, Serialize};
 static SESSION_ID: AtomicU64 = AtomicU64::new(1);
 static SERVER_EPOCH_NONCE: AtomicU64 = AtomicU64::new(1);
 const STORAGE_EXECUTOR_QUEUE_DEPTH: usize = 64;
+const LIFECYCLE_WRITE_GROUP_WAIT: Duration = Duration::from_millis(1);
 
 type StorageJob = Box<dyn FnOnce() + Send + 'static>;
 
@@ -186,9 +191,15 @@ pub struct ServerConfig {
     pub lifecycle_blob: bool,
     pub lifecycle_direct_final: bool,
     pub lifecycle_direct_read: bool,
+    pub lifecycle_coherent_read_cache: bool,
     pub lifecycle_device: Option<String>,
+    /// Full client-visible CXL address-space length.
+    pub lifecycle_region_size: u64,
+    /// Start of this server's exclusive allocator partition in that region.
+    pub lifecycle_pool_offset: u64,
     pub lifecycle_pool_size: u64,
     pub lifecycle_max_extents: usize,
+    pub lifecycle_clean_free_pool: bool,
     pub lifecycle_failpoints: bool,
     pub lifecycle_trace_path: Option<PathBuf>,
     pub lifecycle_run_id: String,
@@ -309,8 +320,11 @@ impl ServerConfig {
             env_bool("BADFS_LIFECYCLE_DIRECT_FINAL", false) || lifecycle_direct_required;
         let lifecycle_direct_read_required =
             env_bool_strict("BADFS_LIFECYCLE_DIRECT_READ_REQUIRED", false);
-        let lifecycle_direct_read =
-            env_bool("BADFS_LIFECYCLE_DIRECT_READ", false) || lifecycle_direct_read_required;
+        let lifecycle_coherent_read_cache =
+            env_bool_strict("BADFS_LIFECYCLE_COHERENT_READ_CACHE", false);
+        let lifecycle_direct_read = env_bool("BADFS_LIFECYCLE_DIRECT_READ", false)
+            || lifecycle_direct_read_required
+            || lifecycle_coherent_read_cache;
         let lifecycle_blob = env_bool("BADFS_LIFECYCLE_BLOB", false)
             || lifecycle_direct_final
             || lifecycle_direct_read
@@ -321,10 +335,30 @@ impl ServerConfig {
             .ok()
             .map(|value| parse_size(&value))
             .unwrap_or(256 * 1024 * 1024);
+        let lifecycle_pool_offset = std::env::var("BADFS_LIFECYCLE_POOL_OFFSET")
+            .ok()
+            .map(|value| parse_size(&value))
+            .unwrap_or(0);
+        let lifecycle_region_size = std::env::var("BADFS_LIFECYCLE_REGION_SIZE")
+            .ok()
+            .map(|value| parse_size(&value))
+            .unwrap_or_else(|| {
+                lifecycle_pool_offset
+                    .checked_add(lifecycle_pool_size)
+                    .unwrap_or_else(|| panic!("lifecycle pool range overflows"))
+            });
+        assert!(
+            lifecycle_pool_offset
+                .checked_add(lifecycle_pool_size)
+                .is_some_and(|end| end <= lifecycle_region_size),
+            "BADFS lifecycle pool partition exceeds BADFS_LIFECYCLE_REGION_SIZE"
+        );
         let lifecycle_max_extents = std::env::var("BADFS_LIFECYCLE_MAX_EXTENTS")
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(128);
+        let lifecycle_clean_free_pool = env_bool_strict("BADFS_LIFECYCLE_CLEAN_FREE_POOL", false)
+            || lifecycle_coherent_read_cache;
         let lifecycle_failpoints = env_bool("BADFS_LIFECYCLE_FAILPOINTS", false);
         let lifecycle_trace_path = std::env::var("BADFS_LIFECYCLE_TRACE")
             .ok()
@@ -364,9 +398,13 @@ impl ServerConfig {
             lifecycle_blob,
             lifecycle_direct_final,
             lifecycle_direct_read,
+            lifecycle_coherent_read_cache,
             lifecycle_device,
+            lifecycle_region_size,
+            lifecycle_pool_offset,
             lifecycle_pool_size,
             lifecycle_max_extents,
+            lifecycle_clean_free_pool,
             lifecycle_failpoints,
             lifecycle_trace_path,
             lifecycle_run_id,
@@ -434,6 +472,7 @@ pub fn build_range_persist_provider(
     let strict_trace = cfg.lifecycle_device_required
         || cfg.lifecycle_direct_required
         || cfg.lifecycle_direct_read_required
+        || cfg.lifecycle_coherent_read_cache
         || cfg.cxl_persist_mode == CxlPersistMode::External;
     let trace = cfg
         .cxl_persist_trace_path
@@ -961,6 +1000,317 @@ fn migrate_legacy_data_to_lifecycle(
     Ok(())
 }
 
+fn lifecycle_namespace_entries_from_storage(
+    metadata_storage: &DashMapMetadataStorage<RWLockMetadataWrapper>,
+) -> Result<Vec<LifecycleNamespaceEntry>, Error> {
+    metadata_storage
+        .snapshot()
+        .entries
+        .into_iter()
+        .filter(|entry| !entry.metadata.is_dir() && !entry.metadata.is_symlink())
+        .map(|entry| {
+            Ok(LifecycleNamespaceEntry {
+                file_id: entry.metadata.ino,
+                name: entry.path,
+                size: u64::try_from(entry.metadata.size).map_err(|_| Error::Invalid)?,
+                mtime: entry.metadata.mtime,
+                ctime: entry.metadata.ctime,
+            })
+        })
+        .collect()
+}
+
+fn lifecycle_file_exists_for_recovery(
+    lifecycle: &LifecycleStore,
+    file_id: u64,
+) -> Result<bool, Error> {
+    match lifecycle.file_info(file_id) {
+        Ok(info) => Ok(info.exists),
+        Err(Error::NotFound) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Replay the metadata operations that change lifecycle-owned identities,
+/// extents, or file attributes. At restart no open descriptions survive, so
+/// a final unlink can retire immediately.
+fn apply_recovered_lifecycle_record(
+    lifecycle: &LifecycleStore,
+    record: &WalRecord,
+) -> Result<(), Error> {
+    if record.lsn <= lifecycle.metadata_lsn() {
+        return Ok(());
+    }
+    let mut watermark_committed = false;
+    match &record.op {
+        MetaOp::Create { path, metadata } if !metadata.is_dir() && !metadata.is_symlink() => {
+            lifecycle.ensure_file_at_metadata_lsn(metadata.ino, path.clone(), record.lsn)?;
+            watermark_committed = true;
+        }
+        MetaOp::SetMetadata { metadata, .. }
+            if !metadata.is_dir()
+                && !metadata.is_symlink()
+                && lifecycle_file_exists_for_recovery(lifecycle, metadata.ino)? =>
+        {
+            lifecycle.update_file_attributes_at_metadata_lsn(
+                metadata.ino,
+                LifecycleFileAttributes {
+                    size: u64::try_from(metadata.size).map_err(|_| Error::Invalid)?,
+                    mtime: metadata.mtime,
+                    ctime: metadata.ctime,
+                },
+                record.lsn,
+            )?;
+            watermark_committed = true;
+        }
+        MetaOp::TruncateWithMetadata { metadata, .. }
+            if !metadata.is_dir()
+                && !metadata.is_symlink()
+                && lifecycle_file_exists_for_recovery(lifecycle, metadata.ino)? =>
+        {
+            lifecycle.truncate_file_at_metadata_lsn(
+                metadata.ino,
+                LifecycleFileAttributes {
+                    size: u64::try_from(metadata.size).map_err(|_| Error::Invalid)?,
+                    mtime: metadata.mtime,
+                    ctime: metadata.ctime,
+                },
+                record.lsn,
+            )?;
+            watermark_committed = true;
+        }
+        MetaOp::RemoveWithMetadata { metadata, .. }
+            if !metadata.is_dir()
+                && !metadata.is_symlink()
+                && metadata.nlink <= 1
+                && lifecycle_file_exists_for_recovery(lifecycle, metadata.ino)? =>
+        {
+            lifecycle.unlink_file_at_metadata_lsn(metadata.ino, record.lsn)?;
+            watermark_committed = true;
+        }
+        MetaOp::RenameWithMetadata {
+            from,
+            to,
+            flags,
+            source,
+            replaced,
+        } => {
+            const RENAME_EXCHANGE: u32 = 2;
+            if !source.is_dir()
+                && !source.is_symlink()
+                && lifecycle_file_exists_for_recovery(lifecycle, source.ino)?
+            {
+                lifecycle.rename_file(source.ino, to.clone())?;
+            }
+            if flags & RENAME_EXCHANGE != 0 {
+                if let Some(peer) = replaced {
+                    if !peer.is_dir()
+                        && !peer.is_symlink()
+                        && lifecycle_file_exists_for_recovery(lifecycle, peer.ino)?
+                    {
+                        lifecycle.rename_file(peer.ino, from.clone())?;
+                    }
+                }
+            } else if let Some(old_destination) = replaced {
+                if old_destination.ino != source.ino
+                    && !old_destination.is_dir()
+                    && !old_destination.is_symlink()
+                    && old_destination.nlink <= 1
+                    && lifecycle_file_exists_for_recovery(lifecycle, old_destination.ino)?
+                {
+                    lifecycle.unlink_file(old_destination.ino)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    if watermark_committed {
+        Ok(())
+    } else {
+        lifecycle.advance_metadata_lsn(record.lsn)
+    }
+}
+
+fn project_lifecycle_attributes(
+    metadata_storage: &DashMapMetadataStorage<RWLockMetadataWrapper>,
+    lifecycle: &LifecycleStore,
+    entries: &[LifecycleNamespaceEntry],
+) -> Result<(), Error> {
+    let mut attributes = BTreeMap::new();
+    for entry in entries {
+        let info = lifecycle.file_info(entry.file_id)?;
+        if info.exists {
+            if let Some(value) = info.attributes {
+                attributes.insert(
+                    entry.file_id,
+                    (
+                        usize::try_from(value.size).map_err(|_| Error::Invalid)?,
+                        value.mtime,
+                        value.ctime,
+                    ),
+                );
+            }
+        }
+    }
+    let attributes = attributes
+        .into_iter()
+        .map(|(file_id, (size, mtime, ctime))| (file_id, size, mtime, ctime))
+        .collect::<Vec<_>>();
+    metadata_storage.project_file_attributes_by_inode(&attributes)
+}
+
+type LifecycleAdmissionKey = (u64, LogicalRange);
+
+#[derive(Default)]
+struct LifecycleWriteAdmission {
+    state: Mutex<LifecycleWriteAdmissionState>,
+}
+
+#[derive(Default)]
+struct LifecycleWriteAdmissionState {
+    gates: HashMap<LifecycleAdmissionKey, Arc<tokio::sync::Mutex<()>>>,
+    active: HashMap<u64, ActiveLifecycleWrite>,
+}
+
+struct ActiveLifecycleWrite {
+    owner: u64,
+    key: LifecycleAdmissionKey,
+    _gate: Arc<tokio::sync::Mutex<()>>,
+    _permit: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl LifecycleWriteAdmission {
+    async fn acquire(&self, request: &LifecycleReserveRequest) -> Result<(), Error> {
+        if request.op_id == 0 || request.owner == 0 || request.file_id == 0 {
+            return Err(Error::Invalid);
+        }
+        let key = (request.file_id, request.range);
+        let gate = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(active) = state.active.get(&request.op_id) {
+                return if active.owner == request.owner && active.key == key {
+                    Ok(())
+                } else {
+                    Err(Error::Invalid)
+                };
+            }
+            state
+                .gates
+                .entry(key)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+
+        // Tokio mutex waiters are FIFO. Waiting happens on an async executor,
+        // never on the single lifecycle storage worker.
+        let permit = gate.clone().lock_owned().await;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(active) = state.active.get(&request.op_id) {
+            return if active.owner == request.owner && active.key == key {
+                Ok(())
+            } else {
+                Err(Error::Invalid)
+            };
+        }
+        state.active.insert(
+            request.op_id,
+            ActiveLifecycleWrite {
+                owner: request.owner,
+                key,
+                _gate: gate,
+                _permit: permit,
+            },
+        );
+        Ok(())
+    }
+
+    fn release_operation(&self, op_id: u64) -> bool {
+        let active = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .active
+            .remove(&op_id);
+        let Some(active) = active else {
+            return false;
+        };
+        let key = active.key;
+        drop(active);
+
+        // Drop idle keys so the admission table follows active/queued ranges
+        // instead of every range ever written.
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let unused = state
+            .gates
+            .get(&key)
+            .is_some_and(|gate| Arc::strong_count(gate) == 1);
+        if unused {
+            state.gates.remove(&key);
+        }
+        true
+    }
+
+    fn release_owner(&self, owner: u64) {
+        let operation_ids: Vec<u64> = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .active
+            .iter()
+            .filter_map(|(op_id, active)| (active.owner == owner).then_some(*op_id))
+            .collect();
+        for op_id in operation_ids {
+            self.release_operation(op_id);
+        }
+    }
+
+    fn release_range(&self, file_id: u64, range: LogicalRange) {
+        let operation_ids: Vec<u64> = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .active
+            .iter()
+            .filter_map(|(op_id, active)| (active.key == (file_id, range)).then_some(*op_id))
+            .collect();
+        for op_id in operation_ids {
+            self.release_operation(op_id);
+        }
+    }
+
+    fn release_file(&self, file_id: u64) {
+        let operation_ids: Vec<u64> = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .active
+            .iter()
+            .filter_map(|(op_id, active)| (active.key.0 == file_id).then_some(*op_id))
+            .collect();
+        for op_id in operation_ids {
+            self.release_operation(op_id);
+        }
+    }
+
+    #[cfg(test)]
+    fn active_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .active
+            .len()
+    }
+}
+
 struct BadfsServerInner {
     metadata_storage: DashMapMetadataStorage<RWLockMetadataWrapper>,
     data_storage: DashMapDataStorage,
@@ -976,8 +1326,64 @@ struct BadfsServerInner {
     fabric_staging_device: Option<PathBuf>,
     fabric_staging_session: Mutex<Option<Arc<ServerStagingSession>>>,
     fabric_counters: FabricPathCounters,
+    lifecycle_write_admission: LifecycleWriteAdmission,
+    lifecycle_write_group: tokio::sync::Mutex<LifecycleWriteGroupState>,
+    lifecycle_create_group: tokio::sync::Mutex<LifecycleCreateGroupState>,
+    lifecycle_remove_group: tokio::sync::Mutex<LifecycleRemoveGroupState>,
     locks: LockManager,
     opens: OpenSet,
+}
+
+struct LifecycleWriteGroupRequest {
+    cred: Cred,
+    file_id: u64,
+    new_file_size: Option<usize>,
+    dirty_bytes: usize,
+    items: Vec<LifecycleDirectWriteBatchItem>,
+}
+
+struct LifecycleWriteGroupEntry {
+    request: LifecycleWriteGroupRequest,
+    reply: tokio::sync::oneshot::Sender<RPCResult<Vec<LifecycleOperationResult>>>,
+}
+
+#[derive(Default)]
+struct LifecycleWriteGroupState {
+    leader_active: bool,
+    pending: VecDeque<LifecycleWriteGroupEntry>,
+}
+
+struct LifecycleCreateGroupRequest {
+    cred: Cred,
+    path: String,
+    metadata: Metadata,
+}
+
+struct LifecycleCreateGroupEntry {
+    request: LifecycleCreateGroupRequest,
+    reply: tokio::sync::oneshot::Sender<RPCResult<Metadata>>,
+}
+
+#[derive(Default)]
+struct LifecycleCreateGroupState {
+    leader_active: bool,
+    pending: VecDeque<LifecycleCreateGroupEntry>,
+}
+
+struct LifecycleRemoveGroupRequest {
+    cred: Cred,
+    path: String,
+}
+
+struct LifecycleRemoveGroupEntry {
+    request: LifecycleRemoveGroupRequest,
+    reply: tokio::sync::oneshot::Sender<RPCResult<()>>,
+}
+
+#[derive(Default)]
+struct LifecycleRemoveGroupState {
+    leader_active: bool,
+    pending: VecDeque<LifecycleRemoveGroupEntry>,
 }
 
 #[derive(Debug)]
@@ -1065,6 +1471,19 @@ impl ServerConnectionState {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take()
     }
+
+    fn finish_owner_release(&self, owner: u64) {
+        let mut registration = self
+            .registration
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if registration
+            .as_ref()
+            .is_some_and(|registration| registration.owner == owner)
+        {
+            registration.take();
+        }
+    }
 }
 
 impl Drop for ServerConnectionState {
@@ -1141,6 +1560,17 @@ impl BadfsServerInner {
             }
         };
 
+        // Programmatic test/embedding configurations created before pool
+        // partitioning used zero to mean "the pool is the whole region".
+        // Preserve that unambiguous form while production environment parsing
+        // always records the explicit region length.
+        let lifecycle_region_size = if cfg.lifecycle_region_size == 0 {
+            cfg.lifecycle_pool_offset
+                .checked_add(cfg.lifecycle_pool_size)
+                .expect("lifecycle pool range overflows")
+        } else {
+            cfg.lifecycle_region_size
+        };
         let mut metadata_storage = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
         let data_storage = match &data_dir {
             Some(dir) => {
@@ -1158,10 +1588,12 @@ impl BadfsServerInner {
                 let wants_device_backend = cfg.lifecycle_device.is_some()
                     || cfg.lifecycle_device_required
                     || cfg.lifecycle_direct_final
-                    || cfg.lifecycle_direct_read;
+                    || cfg.lifecycle_direct_read
+                    || cfg.lifecycle_coherent_read_cache;
                 let strict_backend = cfg.lifecycle_device_required
                     || cfg.lifecycle_direct_required
-                    || cfg.lifecycle_direct_read_required;
+                    || cfg.lifecycle_direct_read_required
+                    || cfg.lifecycle_coherent_read_cache;
                 let lifecycle_backend: Arc<dyn BlockBackend> = if wants_device_backend {
                     let attempt = (|| -> Result<(CxlDaxBackend, String), String> {
                         if cfg.staged_io {
@@ -1203,14 +1635,53 @@ impl BadfsServerInner {
                             Some(provider) => provider.clone(),
                             None => build_range_persist_provider(cfg)?,
                         };
-                        CxlDaxBackend::open_aligned(
-                            &path,
-                            cfg.lifecycle_pool_size,
-                            1,
-                            cfg.lifecycle_max_extents,
-                            cfg.cxl_map_alignment,
-                            provider,
-                        )
+                        let backend = if cfg.lifecycle_coherent_read_cache {
+                            CxlDaxBackend::open_variable_coherent_publication_at(
+                                &path,
+                                lifecycle_region_size,
+                                cfg.lifecycle_pool_offset,
+                                cfg.lifecycle_pool_size,
+                                1,
+                                cfg.lifecycle_max_extents,
+                                cfg.cxl_map_alignment,
+                                provider,
+                            )
+                        } else if cfg.lifecycle_clean_free_pool {
+                            if cfg.lifecycle_pool_offset != 0
+                                || lifecycle_region_size != cfg.lifecycle_pool_size
+                            {
+                                return Err(
+                                    "partitioned lifecycle pools require coherent variable layout"
+                                        .to_owned(),
+                                );
+                            }
+                            CxlDaxBackend::open_clean_aligned(
+                                &path,
+                                cfg.lifecycle_pool_size,
+                                1,
+                                cfg.lifecycle_max_extents,
+                                cfg.cxl_map_alignment,
+                                provider,
+                            )
+                        } else {
+                            if cfg.lifecycle_pool_offset != 0
+                                || lifecycle_region_size != cfg.lifecycle_pool_size
+                            {
+                                return Err(
+                                    "partitioned lifecycle pools require coherent variable layout"
+                                        .to_owned(),
+                                );
+                            }
+                            CxlDaxBackend::open_aligned(
+                                &path,
+                                cfg.lifecycle_pool_size,
+                                1,
+                                cfg.lifecycle_max_extents,
+                                cfg.cxl_map_alignment,
+                                provider,
+                            )
+                        };
+                        backend
                         .map(|backend| (backend, path))
                         .map_err(|error| format!("lifecycle device backend init failed: {error}"))
                     })();
@@ -1252,11 +1723,15 @@ impl BadfsServerInner {
                                     "device_major": identity.major,
                                     "device_minor": identity.minor,
                                     "pool_length": backend.device_size(),
+                                    "pool_offset": backend.pool_offset(),
+                                    "pool_partition_length": backend.pool_size(),
                                     "layout_version": geometry.layout_version,
                                     "header_bytes": geometry.header_bytes,
                                     "logical_data_bytes": geometry.logical_data_bytes,
                                     "physical_data_bytes": geometry.data_bytes,
                                     "descriptor_count": geometry.descriptor_count,
+                                    "publication_descriptor_offset": geometry.publication_descriptor_offset,
+                                    "publication_descriptor_count": geometry.publication_descriptor_count,
                                     "map_alignment": geometry.map_alignment,
                                     "logical_block_size": geometry.logical_block_size,
                                     "slot_size": geometry.slot_size,
@@ -1264,6 +1739,7 @@ impl BadfsServerInner {
                                     "direct_capability": lifecycle_direct_region_id.is_some(),
                                     "direct_write_capability": cfg.lifecycle_direct_final && lifecycle_direct_region_id.is_some(),
                                     "direct_read_capability": cfg.lifecycle_direct_read && lifecycle_direct_region_id.is_some(),
+                                    "coherent_publication_capability": cfg.lifecycle_coherent_read_cache && lifecycle_direct_region_id.is_some(),
                                 })
                             );
                             lifecycle_backend_bounded = true;
@@ -1337,6 +1813,7 @@ impl BadfsServerInner {
             if cfg.lifecycle_device_required
                 || cfg.lifecycle_direct_required
                 || cfg.lifecycle_direct_read_required
+                || cfg.lifecycle_coherent_read_cache
             {
                 panic!("required lifecycle backend needs BADFS_DATA_DIR");
             }
@@ -1352,10 +1829,16 @@ impl BadfsServerInner {
         {
             panic!("BADFS_LIFECYCLE_DIRECT_READ_REQUIRED could not enable direct capability");
         }
+        if cfg.lifecycle_coherent_read_cache
+            && (lifecycle_direct_region_id.is_none() || lifecycle_direct_region_size == 0)
+        {
+            panic!("BADFS_LIFECYCLE_COHERENT_READ_CACHE could not enable coherent publication");
+        }
 
         // Recover persisted state. Root bootstrap applies only when neither
         // the snapshot nor WAL contains an existing namespace.
         let mut recovered_namespace = false;
+        let mut recovered_wal_tail = Vec::new();
         if let Some(dir) = &data_dir {
             std::fs::create_dir_all(dir).ok();
             let snap_path = dir.join("metadata.snap");
@@ -1381,6 +1864,7 @@ impl BadfsServerInner {
                             .expect("replay durable layout record");
                     }
                 }
+                recovered_wal_tail = tail;
             }
 
             if cfg.wal_enabled {
@@ -1411,17 +1895,8 @@ impl BadfsServerInner {
             }
         }
 
-        let entries: Vec<LifecycleNamespaceEntry> = metadata_storage
-            .snapshot()
-            .entries
-            .into_iter()
-            .filter(|entry| !entry.metadata.is_dir() && !entry.metadata.is_symlink())
-            .map(|entry| LifecycleNamespaceEntry {
-                file_id: entry.metadata.ino,
-                name: entry.path,
-                size: entry.metadata.size as u64,
-            })
-            .collect();
+        let mut entries = lifecycle_namespace_entries_from_storage(&metadata_storage)
+            .expect("build lifecycle namespace view");
 
         info!(
             "BADFS_SERVER_INIT_STAGE={} entries={} metadata_lsn={}",
@@ -1431,9 +1906,17 @@ impl BadfsServerInner {
         );
 
         let data_domain = if let Some(lifecycle) = &lifecycle_store {
+            for record in &recovered_wal_tail {
+                apply_recovered_lifecycle_record(lifecycle, record)
+                    .expect("replay metadata WAL into lifecycle state");
+            }
             lifecycle
                 .reconcile_namespace(&entries, metadata_storage.last_applied_lsn())
                 .expect("reconcile lifecycle namespace with recovered metadata");
+            project_lifecycle_attributes(&metadata_storage, lifecycle, &entries)
+                .expect("project lifecycle file attributes into metadata cache");
+            entries = lifecycle_namespace_entries_from_storage(&metadata_storage)
+                .expect("refresh lifecycle namespace view");
             info!(
                 "BADFS_SERVER_INIT_STAGE={}",
                 "lifecycle_namespace_reconciled"
@@ -1509,7 +1992,9 @@ impl BadfsServerInner {
                 lifecycle_direct_region_size = 0;
             }
         }
-        if (cfg.lifecycle_direct_required || cfg.lifecycle_direct_read_required)
+        if (cfg.lifecycle_direct_required
+            || cfg.lifecycle_direct_read_required
+            || cfg.lifecycle_coherent_read_cache)
             && lifecycle_direct_region_size == 0
         {
             panic!("required lifecycle direct mode lost its negotiated region geometry");
@@ -1534,15 +2019,40 @@ impl BadfsServerInner {
         if has_shared_region && lifecycle_direct_region_size > 0 && cfg.lifecycle_direct_read {
             fabric_capabilities = fabric_capabilities | FabricCapabilities::LIFECYCLE_DIRECT_READ;
         }
-        if staging_device.is_some() {
+        if has_shared_region
+            && lifecycle_direct_region_size > 0
+            && cfg.lifecycle_coherent_read_cache
+        {
+            fabric_capabilities =
+                fabric_capabilities | FabricCapabilities::LIFECYCLE_COHERENT_PUBLICATION;
+        }
+        // Protocol-v1 has one server-partition field. Lifecycle direct access
+        // uses it as allocator-partition attestation; do not advertise the
+        // unrelated staged transport in the same negotiated session.
+        let staging_enabled = staging_device.is_some() && lifecycle_direct_region_size == 0;
+        if staging_device.is_some() && !staging_enabled {
+            warn!(
+                "badfs: staged fabric disabled because lifecycle direct owns the negotiated region partition"
+            );
+        }
+        if staging_enabled {
             fabric_capabilities = fabric_capabilities | FabricCapabilities::STAGED_IO;
             if cfg.batched_io {
                 fabric_capabilities = fabric_capabilities | FabricCapabilities::BATCHED_IO;
             }
         }
-        let (server_partition, client_partition) = staging_ranges
-            .map(|(server, client)| (Some(server), Some(client)))
-            .unwrap_or((None, None));
+        let lifecycle_partition =
+            (lifecycle_direct_region_size > 0).then_some(FabricPartitionRange {
+                offset: cfg.lifecycle_pool_offset,
+                length: cfg.lifecycle_pool_size,
+            });
+        let (server_partition, client_partition) = if staging_enabled {
+            staging_ranges
+                .map(|(server, client)| (Some(server), Some(client)))
+                .unwrap_or((None, None))
+        } else {
+            (lifecycle_partition, None)
+        };
         let fabric_offer = FabricServerOffer {
             endpoint: FabricEndpoint {
                 protocol_version: FABRIC_PROTOCOL_VERSION,
@@ -1559,7 +2069,7 @@ impl BadfsServerInner {
             region_size: if has_shared_region { region_size } else { 0 },
             client_partition,
             server_partition,
-            staging_slot_size: if staging_device.is_some() {
+            staging_slot_size: if staging_enabled {
                 cfg.fabric_slot_size
             } else {
                 0
@@ -1581,9 +2091,13 @@ impl BadfsServerInner {
             data_dir,
             namespace_layout: Mutex::new(()),
             fabric_offer,
-            fabric_staging_device: staging_device,
+            fabric_staging_device: staging_enabled.then_some(staging_device).flatten(),
             fabric_staging_session: Mutex::new(None),
             fabric_counters: FabricPathCounters::default(),
+            lifecycle_write_admission: LifecycleWriteAdmission::default(),
+            lifecycle_write_group: tokio::sync::Mutex::new(LifecycleWriteGroupState::default()),
+            lifecycle_create_group: tokio::sync::Mutex::new(LifecycleCreateGroupState::default()),
+            lifecycle_remove_group: tokio::sync::Mutex::new(LifecycleRemoveGroupState::default()),
             locks: LockManager::new(),
             opens: OpenSet::new(),
         }
@@ -1650,11 +2164,20 @@ impl BadfsServerInner {
     fn release_connection(&self, registration: ConnectionRegistration) {
         if let Some(session_id) = registration.staged_session_id {
             self.disconnect_staging_session(session_id, registration.owner);
+        } else {
+            // Staged transports account for teardown while quarantining their
+            // leases. Lifecycle-direct/blob connections have no staging
+            // transport, so account for their ungraceful disconnect here.
+            self.fabric_counters.record_owner_teardown();
         }
         self.release_owner_resources(registration.owner);
     }
 
-    fn release_owner_state(&self, owner: u64) {
+    fn release_owner_state(
+        &self,
+        owner: u64,
+        never_mapped_arena_leases: &[LifecycleLease],
+    ) -> Result<(), Error> {
         let staged_session_id = self
             .fabric_staging_session
             .lock()
@@ -1665,16 +2188,25 @@ impl BadfsServerInner {
         if let Some(session_id) = staged_session_id {
             self.disconnect_staging_session(session_id, owner);
         }
-        self.release_owner_resources(owner);
+        if let Some(lifecycle) = &self.lifecycle_store {
+            lifecycle.release_owner_gracefully_with_unmapped(owner, never_mapped_arena_leases)?;
+        }
+        self.release_owner_non_lifecycle_resources(owner);
+        Ok(())
     }
 
     fn release_owner_resources(&self, owner: u64) {
-        self.locks.release_owner(owner);
         if let Some(lifecycle) = &self.lifecycle_store {
             if let Err(error) = lifecycle.owner_died(owner) {
                 log::error!("lifecycle owner cleanup failed for {}: {}", owner, error);
             }
         }
+        self.release_owner_non_lifecycle_resources(owner);
+    }
+
+    fn release_owner_non_lifecycle_resources(&self, owner: u64) {
+        self.locks.release_owner(owner);
+        self.lifecycle_write_admission.release_owner(owner);
         for release in self.opens.release_owner(owner) {
             let release_path = release.path.clone();
             if let Err(error) = self.release_open_storage(release) {
@@ -2001,19 +2533,7 @@ impl BadfsServerInner {
     }
 
     fn lifecycle_namespace_entries(&self) -> Result<Vec<LifecycleNamespaceEntry>, Error> {
-        self.metadata_storage
-            .snapshot()
-            .entries
-            .into_iter()
-            .filter(|entry| !entry.metadata.is_dir() && !entry.metadata.is_symlink())
-            .map(|entry| {
-                Ok(LifecycleNamespaceEntry {
-                    file_id: entry.metadata.ino,
-                    name: entry.path,
-                    size: u64::try_from(entry.metadata.size).map_err(|_| Error::Invalid)?,
-                })
-            })
-            .collect()
+        lifecycle_namespace_entries_from_storage(&self.metadata_storage)
     }
 
     fn repair_lifecycle_tail_locked(&self) -> Result<(), Error> {
@@ -2024,11 +2544,17 @@ impl BadfsServerInner {
         if lifecycle.metadata_lsn() >= metadata_lsn {
             return Ok(());
         }
-        let entries = self.lifecycle_namespace_entries()?;
-        lifecycle.reconcile_namespace(&entries, metadata_lsn)?;
+        let dir = self.data_dir.as_ref().ok_or(Error::Io)?;
+        let records = read_wal(dir.join("metadata.wal")).map_err(|_| Error::Io)?;
+        for record in &records {
+            self.apply_lifecycle_record_locked(record)?;
+        }
         if lifecycle.metadata_lsn() < metadata_lsn {
             return Err(Error::Io);
         }
+        let entries = self.lifecycle_namespace_entries()?;
+        lifecycle.reconcile_namespace(&entries, metadata_lsn)?;
+        project_lifecycle_attributes(&self.metadata_storage, lifecycle, &entries)?;
         Ok(())
     }
 
@@ -2061,19 +2587,43 @@ impl BadfsServerInner {
         if record.lsn <= lifecycle.metadata_lsn() {
             return Ok(());
         }
+        let mut watermark_committed = false;
         match &record.op {
             MetaOp::Create { path, metadata } if !metadata.is_dir() && !metadata.is_symlink() => {
-                lifecycle.ensure_file(metadata.ino, path.clone())?;
+                lifecycle.ensure_file_at_metadata_lsn(metadata.ino, path.clone(), record.lsn)?;
+                watermark_committed = true;
+            }
+            MetaOp::SetMetadata { metadata, .. }
+                if !metadata.is_dir()
+                    && !metadata.is_symlink()
+                    && Self::lifecycle_file_exists(lifecycle, metadata.ino)? =>
+            {
+                lifecycle.update_file_attributes_at_metadata_lsn(
+                    metadata.ino,
+                    LifecycleFileAttributes {
+                        size: u64::try_from(metadata.size).map_err(|_| Error::Invalid)?,
+                        mtime: metadata.mtime,
+                        ctime: metadata.ctime,
+                    },
+                    record.lsn,
+                )?;
+                watermark_committed = true;
             }
             MetaOp::TruncateWithMetadata { metadata, .. }
                 if !metadata.is_dir()
                     && !metadata.is_symlink()
                     && Self::lifecycle_file_exists(lifecycle, metadata.ino)? =>
             {
-                lifecycle.truncate_file(
+                lifecycle.truncate_file_at_metadata_lsn(
                     metadata.ino,
-                    u64::try_from(metadata.size).map_err(|_| Error::Invalid)?,
+                    LifecycleFileAttributes {
+                        size: u64::try_from(metadata.size).map_err(|_| Error::Invalid)?,
+                        mtime: metadata.mtime,
+                        ctime: metadata.ctime,
+                    },
+                    record.lsn,
                 )?;
+                watermark_committed = true;
             }
             MetaOp::RemoveWithMetadata { path, metadata }
                 if !metadata.is_dir()
@@ -2082,7 +2632,8 @@ impl BadfsServerInner {
                     && Self::lifecycle_file_exists(lifecycle, metadata.ino)? =>
             {
                 if self.opens.unlink_file(path, metadata.ino) {
-                    lifecycle.unlink_file(metadata.ino)?;
+                    lifecycle.unlink_file_at_metadata_lsn(metadata.ino, record.lsn)?;
+                    watermark_committed = true;
                 }
             }
             MetaOp::RenameWithMetadata {
@@ -2121,7 +2672,11 @@ impl BadfsServerInner {
             }
             _ => {}
         }
-        lifecycle.advance_metadata_lsn(record.lsn)
+        if watermark_committed {
+            Ok(())
+        } else {
+            lifecycle.advance_metadata_lsn(record.lsn)
+        }
     }
 
     fn apply_unlogged_create_locked(&self, path: &str) -> Result<(), Error> {
@@ -2142,6 +2697,378 @@ impl BadfsServerInner {
             self.data_storage.apply_wal_record(record)?;
         }
         self.apply_lifecycle_record_locked(record)
+    }
+
+    /// Commit independent owner-private DAX windows as one durability group.
+    /// Payloads never enter this function: the client has already written and
+    /// unmapped each private extent. Permission failures are isolated before
+    /// the shared lifecycle cut; successful data, layouts, and inode
+    /// high-watermarks share one recovery-authority frame.
+    fn commit_lifecycle_write_group(
+        &self,
+        requests: &[LifecycleWriteGroupRequest],
+    ) -> Vec<RPCResult<Vec<LifecycleOperationResult>>> {
+        let mut outcomes = (0..requests.len())
+            .map(|_| None)
+            .collect::<Vec<Option<RPCResult<Vec<LifecycleOperationResult>>>>>();
+        let mut valid = Vec::new();
+        for (index, request) in requests.iter().enumerate() {
+            match self.metadata_storage.read_by_inode(request.file_id) {
+                Some((_, metadata)) => {
+                    if !request.cred.check_access(
+                        metadata.mode,
+                        metadata.uid,
+                        metadata.gid,
+                        libc::W_OK as u32,
+                    ) {
+                        outcomes[index] = Some(Err(Error::PermissionDenied));
+                        continue;
+                    }
+                }
+                // A marked data shard has no local namespace replica. Access
+                // was checked by its home server before the fd was created;
+                // this server still requires the connection's direct-CXL
+                // capability and an existing durable shard identity.
+                None if lifecycle_remote_shard_identity(request.file_id).is_some() => {}
+                None => {
+                    outcomes[index] = Some(Err(Error::NotFound));
+                    continue;
+                }
+            }
+            valid.push(index);
+        }
+
+        let lifecycle = match self.lifecycle() {
+            Ok(lifecycle) => lifecycle.clone(),
+            Err(error) => {
+                for index in valid {
+                    outcomes[index] = Some(Err(error));
+                }
+                return outcomes
+                    .into_iter()
+                    .map(|outcome| outcome.unwrap_or(Err(Error::Io)))
+                    .collect();
+            }
+        };
+        let flat_items = valid
+            .iter()
+            .flat_map(|index| requests[*index].items.iter().cloned())
+            .collect::<Vec<_>>();
+        let now = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs() as i64)
+            .unwrap_or(0);
+        let mut grouped_attributes = BTreeMap::<u64, LifecycleFileAttributes>::new();
+        for index in &valid {
+            let request = &requests[*index];
+            let Some(size) = request.new_file_size else {
+                continue;
+            };
+            let size = match u64::try_from(size) {
+                Ok(size) => size,
+                Err(_) => {
+                    outcomes[*index] = Some(Err(Error::Invalid));
+                    continue;
+                }
+            };
+            grouped_attributes
+                .entry(request.file_id)
+                .and_modify(|attributes| attributes.size = attributes.size.max(size))
+                .or_insert(LifecycleFileAttributes {
+                    size,
+                    mtime: now,
+                    ctime: now,
+                });
+        }
+        let grouped_attributes = grouped_attributes.into_iter().collect::<Vec<_>>();
+        let grouped = lifecycle
+            .commit_direct_write_arena_batch_with_attributes(&flat_items, &grouped_attributes);
+        match grouped {
+            Ok(results) if results.len() == flat_items.len() => {
+                let mut cursor = 0usize;
+                for index in &valid {
+                    let count = requests[*index].items.len();
+                    outcomes[*index] = Some(Ok(results[cursor..cursor + count].to_vec()));
+                    cursor += count;
+                }
+            }
+            // A replayed request can be grouped beside a fresh request. The
+            // lifecycle store deliberately rejects that mixed idempotence
+            // shape, so retry each independent fd window without weakening
+            // the normal grouped fast path.
+            _ => {
+                for index in &valid {
+                    let attributes = requests[*index]
+                        .new_file_size
+                        .and_then(|size| u64::try_from(size).ok())
+                        .map(|size| {
+                            vec![(
+                                requests[*index].file_id,
+                                LifecycleFileAttributes {
+                                    size,
+                                    mtime: now,
+                                    ctime: now,
+                                },
+                            )]
+                        })
+                        .unwrap_or_default();
+                    outcomes[*index] =
+                        Some(lifecycle.commit_direct_write_arena_batch_with_attributes(
+                            &requests[*index].items,
+                            &attributes,
+                        ));
+                }
+            }
+        }
+
+        let successful = valid
+            .iter()
+            .copied()
+            .filter(|index| {
+                matches!(
+                    outcomes[*index].as_ref(),
+                    Some(Ok(results))
+                        if results.len() == requests[*index].items.len()
+                            && results.iter().all(|result| {
+                                result.status == LifecycleOperationStatus::Success
+                            })
+                )
+            })
+            .collect::<Vec<_>>();
+        let attribute_file_ids = successful
+            .iter()
+            .filter_map(|index| {
+                requests[*index]
+                    .new_file_size
+                    .filter(|_| lifecycle_remote_shard_identity(requests[*index].file_id).is_none())
+                    .map(|_| requests[*index].file_id)
+            })
+            .collect::<HashSet<_>>();
+        if !attribute_file_ids.is_empty() {
+            let metadata_result = (|| -> Result<(), Error> {
+                let mut attributes = Vec::with_capacity(attribute_file_ids.len());
+                for file_id in attribute_file_ids {
+                    let authoritative =
+                        lifecycle.file_info(file_id)?.attributes.ok_or(Error::Io)?;
+                    attributes.push((
+                        file_id,
+                        usize::try_from(authoritative.size).map_err(|_| Error::Invalid)?,
+                        authoritative.mtime,
+                        authoritative.ctime,
+                    ));
+                }
+                self.metadata_storage
+                    .project_file_attributes_by_inode(&attributes)
+            })();
+            match metadata_result {
+                Ok(()) => {
+                    self.bump_and_maybe_snapshot();
+                }
+                Err(error) => {
+                    for index in successful {
+                        outcomes[index] = Some(Err(error));
+                    }
+                }
+            }
+        }
+
+        outcomes
+            .into_iter()
+            .map(|outcome| outcome.unwrap_or(Err(Error::Io)))
+            .collect()
+    }
+
+    /// Commit independent namespace creates with one metadata WAL fsync and
+    /// one lifecycle identity/watermark frame.  Data is not part of this
+    /// group; later writes still use owner-private DAX extents.
+    fn commit_lifecycle_create_group(
+        &self,
+        requests: &[LifecycleCreateGroupRequest],
+    ) -> Vec<RPCResult<Metadata>> {
+        let mut outcomes = (0..requests.len())
+            .map(|_| None)
+            .collect::<Vec<Option<RPCResult<Metadata>>>>();
+        let mut seen_paths = HashSet::new();
+        let mut valid = Vec::<(usize, String, Metadata)>::new();
+        for (index, request) in requests.iter().enumerate() {
+            if !seen_paths.insert(request.path.clone())
+                || self.metadata_storage.read(&request.path).is_some()
+            {
+                outcomes[index] = Some(Err(Error::Exists));
+                continue;
+            }
+            if let Err(error) = self.parent_writable(&request.path, &request.cred) {
+                outcomes[index] = Some(Err(error));
+                continue;
+            }
+            let mut metadata = request.metadata.clone();
+            if !request.cred.is_root() {
+                metadata.uid = request.cred.uid;
+                metadata.gid = request.cred.gid;
+            }
+            valid.push((index, request.path.clone(), metadata));
+        }
+        if valid.is_empty() {
+            return outcomes
+                .into_iter()
+                .map(|outcome| outcome.unwrap_or(Err(Error::Io)))
+                .collect();
+        }
+
+        let commit = (|| -> Result<Vec<(usize, Metadata)>, Error> {
+            let _namespace_layout = self
+                .namespace_layout
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.repair_all_layout_tails_locked()?;
+            let entries = valid
+                .iter()
+                .map(|(_, path, metadata)| (path.clone(), metadata.clone()))
+                .collect::<Vec<_>>();
+            let created = self.metadata_storage.create_logged_batch(&entries)?;
+            let lifecycle = self.lifecycle()?.clone();
+            let files = valid
+                .iter()
+                .zip(&created)
+                .filter_map(|((_, path, _), (metadata, _))| {
+                    (!metadata.is_dir() && !metadata.is_symlink())
+                        .then(|| (metadata.ino, path.clone()))
+                })
+                .collect::<Vec<_>>();
+            if let Some(last) = created
+                .iter()
+                .filter_map(|(_, record)| record.as_ref())
+                .last()
+            {
+                lifecycle.ensure_files_at_metadata_lsn_deferred(&files, last.lsn)?;
+            } else {
+                lifecycle.ensure_files_deferred(&files)?;
+            }
+            Ok(valid
+                .iter()
+                .zip(created)
+                .map(|((index, _, _), (metadata, _))| (*index, metadata))
+                .collect())
+        })();
+        match commit {
+            Ok(created) => {
+                for (index, metadata) in created {
+                    outcomes[index] = Some(Ok(metadata));
+                }
+                self.bump_and_maybe_snapshot();
+            }
+            Err(error) => {
+                for (index, _, _) in &valid {
+                    outcomes[*index] = Some(Err(error));
+                }
+            }
+        }
+        outcomes
+            .into_iter()
+            .map(|outcome| outcome.unwrap_or(Err(Error::Io)))
+            .collect()
+    }
+
+    /// Commit independent namespace removals with one metadata-WAL barrier
+    /// and one lifecycle retirement/watermark barrier. Namespace records are
+    /// still replayed individually; only their durability cut is shared.
+    fn commit_lifecycle_remove_group(
+        &self,
+        requests: &[LifecycleRemoveGroupRequest],
+    ) -> Vec<RPCResult<()>> {
+        let mut outcomes = (0..requests.len())
+            .map(|_| None)
+            .collect::<Vec<Option<RPCResult<()>>>>();
+        let mut seen_paths = HashSet::new();
+        let mut valid = Vec::<(usize, String, Metadata)>::new();
+        for (index, request) in requests.iter().enumerate() {
+            if !seen_paths.insert(request.path.clone()) {
+                outcomes[index] = Some(Err(Error::NotFound));
+                continue;
+            }
+            let Some(metadata) = self.metadata_storage.read(&request.path) else {
+                outcomes[index] = Some(Err(Error::NotFound));
+                continue;
+            };
+            if let Err(error) = self.parent_writable(&request.path, &request.cred) {
+                outcomes[index] = Some(Err(error));
+                continue;
+            }
+            if metadata.is_dir() && !self.metadata_storage.read_dirents(&request.path).is_empty() {
+                outcomes[index] = Some(Err(Error::NotEmpty));
+                continue;
+            }
+            valid.push((index, request.path.clone(), metadata));
+        }
+        if valid.is_empty() {
+            return outcomes
+                .into_iter()
+                .map(|outcome| outcome.unwrap_or(Err(Error::Io)))
+                .collect();
+        }
+
+        let commit = (|| -> Result<(), Error> {
+            let _namespace_layout = self
+                .namespace_layout
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.repair_all_layout_tails_locked()?;
+            let paths = valid
+                .iter()
+                .map(|(_, path, _)| path.clone())
+                .collect::<Vec<_>>();
+            let records = self.metadata_storage.remove_logged_batch(&paths)?;
+            let lifecycle = self.lifecycle()?.clone();
+            let mut immediate = BTreeMap::<u64, String>::new();
+            for (_, path, metadata) in &valid {
+                if metadata.is_dir()
+                    || metadata.is_symlink()
+                    || self.metadata_storage.read_by_inode(metadata.ino).is_some()
+                    || immediate.contains_key(&metadata.ino)
+                {
+                    continue;
+                }
+                if self.opens.unlink_file(path, metadata.ino) {
+                    immediate.insert(metadata.ino, path.clone());
+                }
+            }
+            let file_ids = immediate.keys().copied().collect::<Vec<_>>();
+            if let Some(last) = records.last() {
+                let has_data = file_ids.iter().try_fold(false, |has_data, file_id| {
+                    lifecycle
+                        .file_info(*file_id)
+                        .map(|info| has_data || info.range_length != 0)
+                })?;
+                if has_data {
+                    lifecycle.unlink_files_at_metadata_lsn(&file_ids, last.lsn)?;
+                } else {
+                    lifecycle.unlink_empty_files_at_metadata_lsn_deferred(&file_ids, last.lsn)?;
+                }
+            } else {
+                lifecycle.unlink_files(&file_ids)?;
+            }
+            for file_id in file_ids {
+                self.lifecycle_write_admission.release_file(file_id);
+            }
+            Ok(())
+        })();
+        match commit {
+            Ok(()) => {
+                for (index, _, _) in &valid {
+                    outcomes[*index] = Some(Ok(()));
+                }
+                self.bump_and_maybe_snapshot();
+            }
+            Err(error) => {
+                for (index, _, _) in &valid {
+                    outcomes[*index] = Some(Err(error));
+                }
+            }
+        }
+        outcomes
+            .into_iter()
+            .map(|outcome| outcome.unwrap_or(Err(Error::Io)))
+            .collect()
     }
 }
 
@@ -2299,6 +3226,267 @@ impl BadfsServer {
         Ok(registration)
     }
 
+    fn validate_lifecycle_read_snapshot_grant(
+        registration: ConnectionRegistration,
+        owner: u64,
+        file_id: u64,
+        region_id: FabricRegionId,
+        grant: &LifecycleReadSnapshotGrant,
+    ) -> Result<(), Error> {
+        if grant.lease.read_snapshot_id == 0
+            || grant.lease.owner != owner
+            || grant.lease.file_id != file_id
+            || grant.lease.server_epoch == 0
+            || grant.region_id != region_id
+            || grant.entries.iter().any(|entry| {
+                entry.range.length == 0
+                    || entry
+                        .range
+                        .start
+                        .checked_add(u64::from(entry.range.length))
+                        .is_none()
+                    || entry.data_length != entry.range.length
+                    || entry.extent_id == 0
+                    || entry.extent_generation == 0
+                    || entry.mapping_length < u64::from(entry.data_length)
+                    || entry
+                        .mapping_offset
+                        .checked_add(entry.mapping_length)
+                        .filter(|end| *end <= registration.region_size)
+                        .is_none()
+                    || entry.publication.is_none()
+            })
+        {
+            return Err(Error::Io);
+        }
+        Ok(())
+    }
+
+    async fn enqueue_lifecycle_write_group(
+        &self,
+        request: LifecycleWriteGroupRequest,
+    ) -> RPCResult<Vec<LifecycleOperationResult>> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        let start_leader = {
+            let mut group = self.data.lifecycle_write_group.lock().await;
+            group
+                .pending
+                .push_back(LifecycleWriteGroupEntry { request, reply });
+            if group.leader_active {
+                false
+            } else {
+                group.leader_active = true;
+                true
+            }
+        };
+        if start_leader {
+            let server = self.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(LIFECYCLE_WRITE_GROUP_WAIT).await;
+                server.drain_lifecycle_write_groups().await;
+            });
+        }
+        result.await.unwrap_or(Err(Error::Io))
+    }
+
+    async fn drain_lifecycle_write_groups(self) {
+        loop {
+            let entries = {
+                let mut group = self.data.lifecycle_write_group.lock().await;
+                if group.pending.is_empty() {
+                    group.leader_active = false;
+                    return;
+                }
+                let mut item_count = 0usize;
+                let mut entries = Vec::new();
+                while let Some(next) = group.pending.front() {
+                    let next_count = next.request.items.len();
+                    if !entries.is_empty()
+                        && item_count + next_count > LIFECYCLE_DIRECT_ARENA_MAX_SLOTS as usize
+                    {
+                        break;
+                    }
+                    let next = group.pending.pop_front().expect("front entry exists");
+                    item_count += next_count;
+                    entries.push(next);
+                    if item_count >= LIFECYCLE_DIRECT_ARENA_MAX_SLOTS as usize {
+                        break;
+                    }
+                }
+                entries
+            };
+
+            let mut requests = Vec::with_capacity(entries.len());
+            let mut replies = Vec::with_capacity(entries.len());
+            let mut dirty_bytes = Vec::with_capacity(entries.len());
+            let total_items = entries
+                .iter()
+                .map(|entry| entry.request.items.len())
+                .sum::<usize>();
+            for entry in entries {
+                dirty_bytes.push(entry.request.dirty_bytes);
+                requests.push(entry.request);
+                replies.push(entry.reply);
+            }
+            let expected = requests.len();
+            self.data
+                .fabric_counters
+                .record_direct_write_commit_group(expected, total_items);
+            let grouped = self
+                .run_storage_blocking(move |data| Ok(data.commit_lifecycle_write_group(&requests)))
+                .await;
+            let outcomes = match grouped {
+                Ok(outcomes) if outcomes.len() == expected => outcomes,
+                _ => (0..expected).map(|_| Err(Error::Io)).collect(),
+            };
+            for ((reply, outcome), bytes) in replies.into_iter().zip(outcomes).zip(dirty_bytes) {
+                if matches!(
+                    &outcome,
+                    Ok(results)
+                        if !results.is_empty()
+                            && results.iter().all(|result| {
+                                result.status == LifecycleOperationStatus::Success
+                            })
+                ) {
+                    self.data.fabric_counters.record_data(
+                        FabricDataPath::TrustedDirect,
+                        FabricIoDirection::Write,
+                        bytes,
+                    );
+                }
+                let _ = reply.send(outcome);
+            }
+        }
+    }
+
+    async fn enqueue_lifecycle_create_group(
+        &self,
+        request: LifecycleCreateGroupRequest,
+    ) -> RPCResult<Metadata> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        let start_leader = {
+            let mut group = self.data.lifecycle_create_group.lock().await;
+            group
+                .pending
+                .push_back(LifecycleCreateGroupEntry { request, reply });
+            if group.leader_active {
+                false
+            } else {
+                group.leader_active = true;
+                true
+            }
+        };
+        if start_leader {
+            let server = self.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(LIFECYCLE_WRITE_GROUP_WAIT).await;
+                server.drain_lifecycle_create_groups().await;
+            });
+        }
+        result.await.unwrap_or(Err(Error::Io))
+    }
+
+    async fn drain_lifecycle_create_groups(self) {
+        loop {
+            let entries = {
+                let mut group = self.data.lifecycle_create_group.lock().await;
+                if group.pending.is_empty() {
+                    group.leader_active = false;
+                    return;
+                }
+                let take = group
+                    .pending
+                    .len()
+                    .min(LIFECYCLE_DIRECT_ARENA_MAX_SLOTS as usize);
+                group.pending.drain(..take).collect::<Vec<_>>()
+            };
+            let mut requests = Vec::with_capacity(entries.len());
+            let mut replies = Vec::with_capacity(entries.len());
+            for entry in entries {
+                requests.push(entry.request);
+                replies.push(entry.reply);
+            }
+            let expected = requests.len();
+            self.data
+                .fabric_counters
+                .record_namespace_create_commit_group(expected);
+            let grouped = self
+                .run_storage_blocking(move |data| Ok(data.commit_lifecycle_create_group(&requests)))
+                .await;
+            let outcomes = match grouped {
+                Ok(outcomes) if outcomes.len() == expected => outcomes,
+                _ => (0..expected).map(|_| Err(Error::Io)).collect(),
+            };
+            for (reply, outcome) in replies.into_iter().zip(outcomes) {
+                let _ = reply.send(outcome);
+            }
+        }
+    }
+
+    async fn enqueue_lifecycle_remove_group(
+        &self,
+        request: LifecycleRemoveGroupRequest,
+    ) -> RPCResult<()> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        let start_leader = {
+            let mut group = self.data.lifecycle_remove_group.lock().await;
+            group
+                .pending
+                .push_back(LifecycleRemoveGroupEntry { request, reply });
+            if group.leader_active {
+                false
+            } else {
+                group.leader_active = true;
+                true
+            }
+        };
+        if start_leader {
+            let server = self.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(LIFECYCLE_WRITE_GROUP_WAIT).await;
+                server.drain_lifecycle_remove_groups().await;
+            });
+        }
+        result.await.unwrap_or(Err(Error::Io))
+    }
+
+    async fn drain_lifecycle_remove_groups(self) {
+        loop {
+            let entries = {
+                let mut group = self.data.lifecycle_remove_group.lock().await;
+                if group.pending.is_empty() {
+                    group.leader_active = false;
+                    return;
+                }
+                let take = group
+                    .pending
+                    .len()
+                    .min(LIFECYCLE_DIRECT_ARENA_MAX_SLOTS as usize);
+                group.pending.drain(..take).collect::<Vec<_>>()
+            };
+            let mut requests = Vec::with_capacity(entries.len());
+            let mut replies = Vec::with_capacity(entries.len());
+            for entry in entries {
+                requests.push(entry.request);
+                replies.push(entry.reply);
+            }
+            let expected = requests.len();
+            self.data
+                .fabric_counters
+                .record_namespace_remove_commit_group(expected);
+            let grouped = self
+                .run_storage_blocking(move |data| Ok(data.commit_lifecycle_remove_group(&requests)))
+                .await;
+            let outcomes = match grouped {
+                Ok(outcomes) if outcomes.len() == expected => outcomes,
+                _ => (0..expected).map(|_| Err(Error::Io)).collect(),
+            };
+            for (reply, outcome) in replies.into_iter().zip(outcomes) {
+                let _ = reply.send(outcome);
+            }
+        }
+    }
+
     async fn run_storage_blocking<T, F>(&self, operation: F) -> RPCResult<T>
     where
         T: Send + 'static,
@@ -2322,6 +3510,16 @@ impl BadfsServer {
             operation(lifecycle)
         })
         .await
+    }
+
+    fn release_lifecycle_admission_if_terminal(
+        &self,
+        op_id: u64,
+        result: &RPCResult<LifecycleOperationResult>,
+    ) {
+        if matches!(result, Ok(operation) if operation.status.is_terminal()) {
+            self.data.lifecycle_write_admission.release_operation(op_id);
+        }
     }
 
     pub fn log_stats(&self) {
@@ -2382,8 +3580,17 @@ impl BadfsService for BadfsServer {
         cred: Cred,
         path: String,
         mut metadata: Metadata,
-    ) -> RPCResult<()> {
+    ) -> RPCResult<Metadata> {
         trace!("create_metadata {}", path);
+        if self.data.lifecycle_store.is_some() {
+            return self
+                .enqueue_lifecycle_create_group(LifecycleCreateGroupRequest {
+                    cred,
+                    path,
+                    metadata,
+                })
+                .await;
+        }
         self.run_storage_blocking(move |data| {
             // Inherit ownership and credentials from the caller unless caller is root.
             if !cred.is_root() {
@@ -2407,8 +3614,9 @@ impl BadfsService for BadfsServer {
                     data.apply_unlogged_create_locked(&path)?;
                 }
             }
+            let created = data.metadata_storage.read(&path).ok_or(Error::Io)?;
             data.bump_and_maybe_snapshot();
-            Ok(())
+            Ok(created)
         })
         .await
     }
@@ -2416,6 +3624,88 @@ impl BadfsService for BadfsServer {
     async fn read_metadata(self, _: Context, path: String) -> Option<Metadata> {
         trace!("read_metadata {}", path);
         self.data.metadata_storage.read(&path)
+    }
+
+    async fn read_lifecycle_metadata(
+        self,
+        _: Context,
+        path: String,
+        acquire_read_snapshot: bool,
+    ) -> RPCResult<Option<LifecycleMetadataView>> {
+        trace!("read_lifecycle_metadata {}", path);
+        let owner = self.lifecycle_connection_owner()?;
+        let Some(metadata) = self.data.metadata_storage.read(&path) else {
+            return Ok(None);
+        };
+        let mut read_snapshot = None;
+        let range_length = if !metadata.is_dir() && !metadata.is_symlink() {
+            let file_id = metadata.ino;
+            let direct_read = if acquire_read_snapshot && metadata.size != 0 {
+                match self.require_lifecycle_direct_read(owner) {
+                    Ok(registration) => Some((
+                        registration,
+                        registration.selected_region.ok_or(Error::Invalid)?,
+                    )),
+                    Err(Error::NotSupported) => None,
+                    Err(error) => return Err(error),
+                }
+            } else {
+                None
+            };
+            let lifecycle_view = self
+                .run_lifecycle_blocking(move |lifecycle| {
+                    let info = lifecycle.file_info(file_id)?;
+                    let snapshot = if let Some((_, region_id)) = direct_read {
+                        match lifecycle.acquire_read_snapshot(owner, file_id, region_id) {
+                            Ok(snapshot) => Some(snapshot),
+                            Err(Error::NotSupported) => None,
+                            Err(error) => return Err(error),
+                        }
+                    } else {
+                        None
+                    };
+                    Ok((info, snapshot))
+                })
+                .await;
+            let (info, snapshot) = match lifecycle_view {
+                Ok(info) => info,
+                // The metadata WAL is the namespace authority and is made
+                // durable immediately before the grouped lifecycle identity
+                // frame. A concurrent lookup may linearize in that narrow
+                // interval; an empty file needs no data layout yet and is a
+                // complete readable state.
+                Err(Error::NotFound) if metadata.size == 0 => {
+                    return Ok(Some(LifecycleMetadataView {
+                        metadata,
+                        range_length: 0,
+                        read_snapshot: None,
+                    }));
+                }
+                Err(error) => return Err(error),
+            };
+            if !info.exists {
+                return Ok(None);
+            }
+            if let Some(snapshot) = snapshot {
+                let (registration, region_id) = direct_read.ok_or(Error::Io)?;
+                Self::validate_lifecycle_read_snapshot_grant(
+                    registration,
+                    owner,
+                    file_id,
+                    region_id,
+                    &snapshot,
+                )?;
+                read_snapshot = Some(snapshot);
+            }
+            info.range_length
+        } else {
+            0
+        };
+        Ok(Some(LifecycleMetadataView {
+            metadata,
+            range_length,
+            read_snapshot,
+        }))
     }
 
     async fn read_metadata_by_inode(self, _: Context, file_id: u64) -> Option<Metadata> {
@@ -2515,6 +3805,11 @@ impl BadfsService for BadfsServer {
 
     async fn remove_metadata(self, _: Context, cred: Cred, path: String) -> RPCResult<()> {
         trace!("remove_metadata {}", path);
+        if self.data.lifecycle_store.is_some() {
+            return self
+                .enqueue_lifecycle_remove_group(LifecycleRemoveGroupRequest { cred, path })
+                .await;
+        }
         self.run_storage_blocking(move |data| {
             let meta = data.metadata_storage.read(&path).ok_or(Error::NotFound)?;
             data.parent_writable(&path, &cred)?;
@@ -3220,6 +4515,19 @@ impl BadfsService for BadfsServer {
             .await
     }
 
+    async fn lifecycle_unlink_data_shard(self, _: Context, file_id: u64) -> RPCResult<()> {
+        self.lifecycle_connection_owner()?;
+        if lifecycle_remote_shard_identity(file_id).is_none() {
+            return Err(Error::Invalid);
+        }
+        self.run_lifecycle_blocking(move |lifecycle| match lifecycle.file_info(file_id) {
+            Ok(info) if info.exists => lifecycle.unlink_file(file_id),
+            Ok(_) | Err(Error::NotFound) => Ok(()),
+            Err(error) => Err(error),
+        })
+        .await
+    }
+
     async fn lifecycle_file_info(self, _: Context, file_id: u64) -> RPCResult<LifecycleFileInfo> {
         self.lifecycle_connection_owner()?;
         self.run_lifecycle_blocking(move |lifecycle| lifecycle.file_info(file_id))
@@ -3253,8 +4561,202 @@ impl BadfsService for BadfsServer {
         request: LifecycleReserveRequest,
     ) -> RPCResult<LifecycleOperationResult> {
         self.require_lifecycle_owner(request.owner)?;
-        self.run_lifecycle_blocking(move |lifecycle| lifecycle.reserve(request))
+        let queued = request.precondition == LifecycleWritePrecondition::CurrentRange;
+        if queued {
+            self.data
+                .lifecycle_write_admission
+                .acquire(&request)
+                .await?;
+        }
+        let op_id = request.op_id;
+        let result = self
+            .run_lifecycle_blocking(move |lifecycle| lifecycle.reserve(request))
+            .await;
+        if queued && result.is_err() {
+            self.data.lifecycle_write_admission.release_operation(op_id);
+        } else {
+            self.release_lifecycle_admission_if_terminal(op_id, &result);
+        }
+        result
+    }
+
+    async fn lifecycle_prepare_direct_write(
+        self,
+        _: Context,
+        request: LifecycleReserveRequest,
+    ) -> RPCResult<LifecycleDirectPrepareResult> {
+        let registration = self.require_lifecycle_direct(request.owner)?;
+        let region_id = registration.selected_region.ok_or(Error::Invalid)?;
+        let queued = request.precondition == LifecycleWritePrecondition::CurrentRange;
+        if queued {
+            self.data
+                .lifecycle_write_admission
+                .acquire(&request)
+                .await?;
+        }
+        let op_id = request.op_id;
+        let result = self
+            .run_lifecycle_blocking(move |lifecycle| {
+                lifecycle.prepare_direct_write(request, region_id)
+            })
             .await
+            .and_then(|prepared| {
+                if prepared.operation.status.is_terminal() {
+                    if prepared.grant.is_some() {
+                        return Err(Error::Io);
+                    }
+                    return Ok(prepared);
+                }
+                let grant = prepared.grant.ok_or(Error::Io)?;
+                if grant.lease != prepared.operation.lease().ok_or(Error::Io)?
+                    || grant.region_id != region_id
+                    || grant.mapping_length == 0
+                    || grant.mapping_length < u64::from(grant.data_length)
+                    || grant
+                        .mapping_offset
+                        .checked_add(grant.mapping_length)
+                        .filter(|end| *end <= registration.region_size)
+                        .is_none()
+                {
+                    return Err(Error::Io);
+                }
+                Ok(LifecycleDirectPrepareResult {
+                    operation: prepared.operation,
+                    grant: Some(grant),
+                })
+            });
+        if result
+            .as_ref()
+            .map(|prepared| prepared.operation.status.is_terminal())
+            .unwrap_or(true)
+        {
+            self.data.lifecycle_write_admission.release_operation(op_id);
+        }
+        result
+    }
+
+    async fn lifecycle_acquire_direct_write_arena(
+        self,
+        _: Context,
+        count: u32,
+        slot_length: u32,
+    ) -> RPCResult<Vec<LifecycleDirectGrant>> {
+        let owner = self.lifecycle_connection_owner()?;
+        let registration = self.require_lifecycle_direct(owner)?;
+        let region_id = registration.selected_region.ok_or(Error::Invalid)?;
+        let grants = self
+            .run_lifecycle_blocking(move |lifecycle| {
+                lifecycle.acquire_direct_write_arena(owner, count, slot_length, region_id)
+            })
+            .await?;
+        if grants.len() != count as usize
+            || grants.iter().any(|grant| {
+                grant.lease.owner != owner
+                    || grant.region_id != region_id
+                    || grant.data_length != slot_length
+                    || grant.mapping_length < u64::from(grant.data_length)
+                    || grant
+                        .mapping_offset
+                        .checked_add(grant.mapping_length)
+                        .filter(|end| *end <= registration.region_size)
+                        .is_none()
+            })
+        {
+            return Err(Error::Io);
+        }
+        Ok(grants)
+    }
+
+    async fn lifecycle_commit_direct_write_arena_slot(
+        self,
+        _: Context,
+        arena_lease: LifecycleLease,
+        request: LifecycleReserveRequest,
+    ) -> RPCResult<LifecycleOperationResult> {
+        self.require_lifecycle_direct(request.owner)?;
+        if arena_lease.owner != request.owner {
+            return Err(Error::Invalid);
+        }
+        // Use the same per-range FIFO admission as the regular lifecycle
+        // write path. This adds no network round trip and makes an arena
+        // publish serialize cleanly with COW overwrites of the same range.
+        self.data
+            .lifecycle_write_admission
+            .acquire(&request)
+            .await?;
+        let op_id = request.op_id;
+        let physical_bytes = request.range.length as usize;
+        let result = self
+            .run_lifecycle_blocking(move |lifecycle| {
+                lifecycle.commit_direct_write_arena_slot(arena_lease, request)
+            })
+            .await;
+        if matches!(&result, Ok(operation) if operation.status == LifecycleOperationStatus::Success)
+        {
+            self.data.fabric_counters.record_data(
+                FabricDataPath::TrustedDirect,
+                FabricIoDirection::Write,
+                physical_bytes,
+            );
+        }
+        self.release_lifecycle_admission_if_terminal(op_id, &result);
+        if result.is_err() {
+            self.data.lifecycle_write_admission.release_operation(op_id);
+        }
+        result
+    }
+
+    async fn lifecycle_commit_direct_write_arena_batch(
+        self,
+        _: Context,
+        cred: Cred,
+        file_id: u64,
+        new_file_size: Option<usize>,
+        items: Vec<LifecycleDirectWriteBatchItem>,
+    ) -> RPCResult<Vec<LifecycleOperationResult>> {
+        let owner = self.lifecycle_connection_owner()?;
+        self.require_lifecycle_direct(owner)?;
+        if file_id == 0
+            || new_file_size == Some(0)
+            || items.is_empty()
+            || items.len() > LIFECYCLE_DIRECT_ARENA_MAX_SLOTS as usize
+            || items.iter().any(|item| {
+                item.request.owner != owner
+                    || item.request.file_id != file_id
+                    || item.arena_lease.owner != owner
+            })
+        {
+            return Err(Error::Invalid);
+        }
+
+        let dirty_bytes = items
+            .iter()
+            .flat_map(|item| item.dirty_spans.iter())
+            .map(|span| span.length as usize)
+            .sum::<usize>();
+        let result = self
+            .enqueue_lifecycle_write_group(LifecycleWriteGroupRequest {
+                cred,
+                file_id,
+                new_file_size,
+                dirty_bytes,
+                items,
+            })
+            .await;
+        result
+    }
+
+    async fn lifecycle_release_direct_write_arena(
+        self,
+        _: Context,
+        leases: Vec<LifecycleLease>,
+    ) -> RPCResult<usize> {
+        let owner = self.lifecycle_connection_owner()?;
+        self.require_lifecycle_direct(owner)?;
+        self.run_lifecycle_blocking(move |lifecycle| {
+            lifecycle.release_direct_write_arena(owner, &leases)
+        })
+        .await
     }
 
     async fn lifecycle_prepare(
@@ -3264,8 +4766,11 @@ impl BadfsService for BadfsServer {
         failpoint: Option<LifecycleFailpointSpec>,
     ) -> RPCResult<LifecycleOperationResult> {
         self.require_lifecycle_owner(lease.owner)?;
-        self.run_lifecycle_blocking(move |lifecycle| lifecycle.prepare(lease, failpoint))
-            .await
+        let result = self
+            .run_lifecycle_blocking(move |lifecycle| lifecycle.prepare(lease, failpoint))
+            .await;
+        self.release_lifecycle_admission_if_terminal(lease.op_id, &result);
+        result
     }
 
     async fn lifecycle_store_blob(
@@ -3289,6 +4794,44 @@ impl BadfsService for BadfsServer {
                 FabricIoDirection::Write,
                 bytes,
             );
+        }
+        self.release_lifecycle_admission_if_terminal(lease.op_id, &result);
+        result
+    }
+
+    async fn lifecycle_write_blob_atomic(
+        self,
+        _: Context,
+        request: LifecycleReserveRequest,
+        dirty_offset: u32,
+        data: Blob,
+    ) -> RPCResult<LifecycleOperationResult> {
+        self.require_lifecycle_owner(request.owner)?;
+        let queued = request.precondition == LifecycleWritePrecondition::CurrentRange;
+        if queued {
+            self.data
+                .lifecycle_write_admission
+                .acquire(&request)
+                .await?;
+        }
+        let op_id = request.op_id;
+        let bytes = data.data.len();
+        let result = self
+            .run_lifecycle_blocking(move |lifecycle| {
+                lifecycle.write_blob_atomic(request, dirty_offset, &data.data)
+            })
+            .await;
+        if matches!(&result, Ok(operation) if operation.status == LifecycleOperationStatus::Success)
+        {
+            self.data.fabric_counters.record_data(
+                FabricDataPath::RpcBlob,
+                FabricIoDirection::Write,
+                bytes,
+            );
+        }
+        self.release_lifecycle_admission_if_terminal(op_id, &result);
+        if queued && result.is_err() {
+            self.data.lifecycle_write_admission.release_operation(op_id);
         }
         result
     }
@@ -3340,6 +4883,38 @@ impl BadfsService for BadfsServer {
                 dirty_length as usize,
             );
         }
+        self.release_lifecycle_admission_if_terminal(lease.op_id, &result);
+        result
+    }
+
+    async fn lifecycle_finish_direct_write(
+        self,
+        _: Context,
+        lease: LifecycleLease,
+        dirty_offset: u32,
+        dirty_length: u32,
+        checksum: u64,
+    ) -> RPCResult<LifecycleOperationResult> {
+        self.require_lifecycle_direct(lease.owner)?;
+        let result = self
+            .run_lifecycle_blocking(move |lifecycle| {
+                lifecycle.finish_direct_write(lease, dirty_offset, dirty_length, checksum)
+            })
+            .await;
+        if matches!(&result, Ok(operation) if operation.status == LifecycleOperationStatus::Success)
+        {
+            self.data.fabric_counters.record_data(
+                FabricDataPath::TrustedDirect,
+                FabricIoDirection::Write,
+                dirty_length as usize,
+            );
+        }
+        self.release_lifecycle_admission_if_terminal(lease.op_id, &result);
+        if result.is_err() {
+            self.data
+                .lifecycle_write_admission
+                .release_operation(lease.op_id);
+        }
         result
     }
 
@@ -3350,8 +4925,11 @@ impl BadfsService for BadfsServer {
         failpoint: Option<LifecycleFailpointSpec>,
     ) -> RPCResult<LifecycleOperationResult> {
         self.require_lifecycle_owner(lease.owner)?;
-        self.run_lifecycle_blocking(move |lifecycle| lifecycle.persist(lease, failpoint))
-            .await
+        let result = self
+            .run_lifecycle_blocking(move |lifecycle| lifecycle.persist(lease, failpoint))
+            .await;
+        self.release_lifecycle_admission_if_terminal(lease.op_id, &result);
+        result
     }
 
     async fn lifecycle_commit(
@@ -3362,8 +4940,11 @@ impl BadfsService for BadfsServer {
         failpoint: Option<LifecycleFailpointSpec>,
     ) -> RPCResult<LifecycleOperationResult> {
         self.require_lifecycle_owner(lease.owner)?;
-        self.run_lifecycle_blocking(move |lifecycle| lifecycle.commit(lease, checksum, failpoint))
-            .await
+        let result = self
+            .run_lifecycle_blocking(move |lifecycle| lifecycle.commit(lease, checksum, failpoint))
+            .await;
+        self.release_lifecycle_admission_if_terminal(lease.op_id, &result);
+        result
     }
 
     async fn lifecycle_publish(
@@ -3373,8 +4954,11 @@ impl BadfsService for BadfsServer {
         failpoint: Option<LifecycleFailpointSpec>,
     ) -> RPCResult<LifecycleOperationResult> {
         self.require_lifecycle_owner(lease.owner)?;
-        self.run_lifecycle_blocking(move |lifecycle| lifecycle.publish(lease, failpoint))
-            .await
+        let result = self
+            .run_lifecycle_blocking(move |lifecycle| lifecycle.publish(lease, failpoint))
+            .await;
+        self.release_lifecycle_admission_if_terminal(lease.op_id, &result);
+        result
     }
 
     async fn lifecycle_status(self, _: Context, op_id: u64) -> RPCResult<LifecycleOperationResult> {
@@ -3384,6 +4968,9 @@ impl BadfsService for BadfsServer {
             .await?;
         if result.owner != owner {
             return Err(Error::Invalid);
+        }
+        if result.status.is_terminal() {
+            self.data.lifecycle_write_admission.release_operation(op_id);
         }
         Ok(result)
     }
@@ -3419,6 +5006,69 @@ impl BadfsService for BadfsServer {
         Ok(grant)
     }
 
+    async fn lifecycle_acquire_reads(
+        self,
+        _: Context,
+        file_id: u64,
+        ranges: Vec<LogicalRange>,
+    ) -> RPCResult<Vec<Option<LifecycleReadGrant>>> {
+        let owner = self.lifecycle_connection_owner()?;
+        let registration = self.require_lifecycle_direct_read(owner)?;
+        let region_id = registration.selected_region.ok_or(Error::Invalid)?;
+        let requested_ranges = ranges.clone();
+        let grants = self
+            .run_lifecycle_blocking(move |lifecycle| {
+                lifecycle.acquire_reads(owner, file_id, &ranges, region_id)
+            })
+            .await?;
+        if grants.len() != requested_ranges.len() {
+            return Err(Error::Io);
+        }
+        for (range, grant) in requested_ranges.iter().zip(&grants) {
+            let Some(grant) = grant else {
+                continue;
+            };
+            if grant.lease.owner != owner
+                || grant.lease.file_id != file_id
+                || grant.lease.range != *range
+                || grant.region_id != region_id
+                || grant.mapping_length == 0
+                || grant.mapping_length < u64::from(grant.data_length)
+                || grant
+                    .mapping_offset
+                    .checked_add(grant.mapping_length)
+                    .filter(|end| *end <= registration.region_size)
+                    .is_none()
+            {
+                return Err(Error::Io);
+            }
+        }
+        Ok(grants)
+    }
+
+    async fn lifecycle_acquire_read_snapshot(
+        self,
+        _: Context,
+        file_id: u64,
+    ) -> RPCResult<LifecycleReadSnapshotGrant> {
+        let owner = self.lifecycle_connection_owner()?;
+        let registration = self.require_lifecycle_direct_read(owner)?;
+        let region_id = registration.selected_region.ok_or(Error::Invalid)?;
+        let grant = self
+            .run_lifecycle_blocking(move |lifecycle| {
+                lifecycle.acquire_read_snapshot(owner, file_id, region_id)
+            })
+            .await?;
+        Self::validate_lifecycle_read_snapshot_grant(
+            registration,
+            owner,
+            file_id,
+            region_id,
+            &grant,
+        )?;
+        Ok(grant)
+    }
+
     async fn lifecycle_validate_read(
         self,
         _: Context,
@@ -3449,6 +5099,32 @@ impl BadfsService for BadfsServer {
         Ok(release)
     }
 
+    async fn lifecycle_release_reads(
+        self,
+        _: Context,
+        leases: Vec<LifecycleReadLease>,
+        completed: bool,
+    ) -> RPCResult<Vec<LifecycleReadRelease>> {
+        let owner = self.lifecycle_connection_owner()?;
+        if leases.is_empty() || leases.iter().any(|lease| lease.owner != owner) {
+            return Err(Error::Invalid);
+        }
+        self.require_lifecycle_direct_read(owner)?;
+        let releases = self
+            .run_lifecycle_blocking(move |lifecycle| lifecycle.release_reads(&leases, completed))
+            .await?;
+        for release in &releases {
+            if release.first_release && release.completed {
+                self.data.fabric_counters.record_data(
+                    FabricDataPath::TrustedDirect,
+                    FabricIoDirection::Read,
+                    release.data_length as usize,
+                );
+            }
+        }
+        Ok(releases)
+    }
+
     async fn lifecycle_read(
         self,
         _: Context,
@@ -3475,6 +5151,41 @@ impl BadfsService for BadfsServer {
             .await
     }
 
+    async fn lifecycle_release_read_snapshot(
+        self,
+        _: Context,
+        lease: LifecycleReadSnapshotLease,
+        mapped_ranges: Vec<LogicalRange>,
+        completed: bool,
+    ) -> RPCResult<LifecycleReadSnapshotRelease> {
+        self.require_lifecycle_direct_read(lease.owner)?;
+        let completed_ranges = mapped_ranges.clone();
+        let release = self
+            .run_lifecycle_blocking(move |lifecycle| {
+                lifecycle.release_read_snapshot(lease, &mapped_ranges, completed)
+            })
+            .await?;
+        let mapped_bytes = completed_ranges
+            .iter()
+            .map(|range| u64::from(range.length))
+            .sum::<u64>();
+        if release.mapped_range_count as usize != completed_ranges.len()
+            || release.mapped_bytes != mapped_bytes
+        {
+            return Err(Error::Io);
+        }
+        if release.first_release && release.completed {
+            for range in completed_ranges {
+                self.data.fabric_counters.record_data(
+                    FabricDataPath::TrustedDirect,
+                    FabricIoDirection::Read,
+                    range.length as usize,
+                );
+            }
+        }
+        Ok(release)
+    }
+
     async fn lifecycle_truncate(
         self,
         _: Context,
@@ -3482,14 +5193,26 @@ impl BadfsService for BadfsServer {
         range: LogicalRange,
     ) -> RPCResult<()> {
         self.lifecycle_connection_owner()?;
-        self.run_lifecycle_blocking(move |lifecycle| lifecycle.truncate_range(file_id, range))
-            .await
+        let result = self
+            .run_lifecycle_blocking(move |lifecycle| lifecycle.truncate_range(file_id, range))
+            .await;
+        if result.is_ok() {
+            self.data
+                .lifecycle_write_admission
+                .release_range(file_id, range);
+        }
+        result
     }
 
     async fn lifecycle_unlink(self, _: Context, file_id: u64) -> RPCResult<()> {
         self.lifecycle_connection_owner()?;
-        self.run_lifecycle_blocking(move |lifecycle| lifecycle.unlink_file(file_id))
-            .await
+        let result = self
+            .run_lifecycle_blocking(move |lifecycle| lifecycle.unlink_file(file_id))
+            .await;
+        if result.is_ok() {
+            self.data.lifecycle_write_admission.release_file(file_id);
+        }
+        result
     }
 
     async fn lifecycle_fence(
@@ -3556,10 +5279,15 @@ impl BadfsService for BadfsServer {
         .await
     }
 
-    async fn release_owner(self, _: Context, owner: u64) -> RPCResult<()> {
-        self.data
-            .fabric_counters
-            .record_control(logical_metadata_bytes(&owner));
+    async fn release_owner(
+        self,
+        _: Context,
+        owner: u64,
+        never_mapped_arena_leases: Vec<LifecycleLease>,
+    ) -> RPCResult<()> {
+        self.data.fabric_counters.record_control(
+            logical_metadata_bytes(&owner) + logical_metadata_bytes(&never_mapped_arena_leases),
+        );
         if self
             .connection
             .as_ref()
@@ -3568,11 +5296,20 @@ impl BadfsService for BadfsServer {
         {
             return Err(Error::Invalid);
         }
-        self.run_storage_blocking(move |data| {
-            data.release_owner_state(owner);
-            Ok(())
-        })
-        .await
+        let result = self
+            .run_storage_blocking(move |data| {
+                data.release_owner_state(owner, &never_mapped_arena_leases)
+            })
+            .await;
+        if result.is_ok() {
+            if let Some(connection) = &self.connection {
+                // A successful explicit release is graceful. Consume the
+                // registration so the later socket close is not reported as
+                // an owner death and cannot clean the same owner twice.
+                connection.finish_owner_release(owner);
+            }
+        }
+        result
     }
 
     /* ----- advisory locks ----- */
@@ -3756,6 +5493,64 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn current_range_admission_waits_fifo_and_owner_release_wakes() {
+        fn request(op_id: u64, owner: u64, range: LogicalRange) -> LifecycleReserveRequest {
+            LifecycleReserveRequest {
+                op_id,
+                owner,
+                file_id: 7,
+                range,
+                precondition: LifecycleWritePrecondition::CurrentRange,
+                failpoint: None,
+            }
+        }
+
+        let admission = LifecycleWriteAdmission::default();
+        let range = LogicalRange::new(0, 4096).unwrap();
+        let first = request(1, 11, range);
+        let second = request(2, 22, range);
+        let third = request(3, 33, range);
+
+        admission.acquire(&first).await.unwrap();
+        assert_eq!(admission.active_count(), 1);
+
+        let second_wait = admission.acquire(&second);
+        futures::pin_mut!(second_wait);
+        assert!(matches!(
+            futures::poll!(second_wait.as_mut()),
+            std::task::Poll::Pending
+        ));
+        let third_wait = admission.acquire(&third);
+        futures::pin_mut!(third_wait);
+        assert!(matches!(
+            futures::poll!(third_wait.as_mut()),
+            std::task::Poll::Pending
+        ));
+
+        assert!(admission.release_operation(first.op_id));
+        second_wait.await.unwrap();
+        assert_eq!(admission.active_count(), 1);
+        // Lost-request replay for the active operation must not wait on itself.
+        admission.acquire(&second).await.unwrap();
+        assert!(matches!(
+            futures::poll!(third_wait.as_mut()),
+            std::task::Poll::Pending
+        ));
+
+        admission.release_owner(second.owner);
+        third_wait.await.unwrap();
+        assert_eq!(admission.active_count(), 1);
+        assert!(admission.release_operation(third.op_id));
+        assert_eq!(admission.active_count(), 0);
+        assert!(admission
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .gates
+            .is_empty());
+    }
+
     #[test]
     fn retired_trusted_direct_parser_accepts_only_unset_or_explicit_false() {
         for value in [None, Some("0"), Some("false"), Some("no"), Some("off")] {
@@ -3811,9 +5606,13 @@ mod tests {
             lifecycle_blob: false,
             lifecycle_direct_final: false,
             lifecycle_direct_read: false,
+            lifecycle_coherent_read_cache: false,
             lifecycle_device: None,
+            lifecycle_region_size: 0,
+            lifecycle_pool_offset: 0,
             lifecycle_pool_size: 0,
             lifecycle_max_extents: 0,
+            lifecycle_clean_free_pool: false,
             lifecycle_failpoints: false,
             lifecycle_trace_path: None,
             lifecycle_run_id: "test".to_owned(),
@@ -3967,9 +5766,13 @@ mod tests {
             lifecycle_blob: false,
             lifecycle_direct_final: false,
             lifecycle_direct_read: false,
+            lifecycle_coherent_read_cache: false,
             lifecycle_device: None,
+            lifecycle_region_size: 0,
+            lifecycle_pool_offset: 0,
             lifecycle_pool_size: 0,
             lifecycle_max_extents: 0,
+            lifecycle_clean_free_pool: false,
             lifecycle_failpoints: false,
             lifecycle_trace_path: None,
             lifecycle_run_id: "test".to_owned(),
@@ -5575,11 +7378,11 @@ mod tests {
         assert_eq!(stats.trusted_direct_read_ops, 1);
         assert_eq!(stats.trusted_direct_read_bytes, 4);
         assert_eq!(stats.blob_read_ops, 0);
-        assert_eq!(store.audit().unwrap().active_read_leases, 0);
-        assert!(matches!(
-            store.fence(first.extent_id, None),
-            Err(Error::NotSupported)
-        ));
+
+        let audit = store.audit().unwrap();
+        assert_eq!(audit.active_read_leases, 0);
+        assert_eq!(audit.reusable_extents, 1);
+        assert_eq!(audit.direct_mapped_extents, 1);
 
         drop(client);
         tokio::time::timeout(std::time::Duration::from_secs(2), server_task)
@@ -5948,6 +7751,82 @@ mod tests {
         );
         drop(final_recovery);
         let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[tokio::test]
+    async fn restart_projects_lifecycle_committed_attributes_without_second_metadata_wal() {
+        let path = test_file();
+        std::fs::create_dir_all(&path).unwrap();
+        let config = lifecycle_config(&path);
+        let server = BadfsServer::new(&config);
+        server
+            .clone()
+            .create_metadata(
+                Context::current(),
+                Cred::root(),
+                "/file".to_owned(),
+                Metadata::new_file(0o644, 0, 0, 1),
+            )
+            .await
+            .unwrap();
+        let file_id = server.data.metadata_storage.read("/file").unwrap().ino;
+        let metadata_lsn = server.data.metadata_storage.last_applied_lsn();
+        let wal_records = read_wal(path.join("metadata.wal")).unwrap().len();
+        server
+            .data
+            .lifecycle()
+            .unwrap()
+            .update_file_attributes_at_metadata_lsn(
+                file_id,
+                LifecycleFileAttributes {
+                    size: 3_901,
+                    mtime: 11,
+                    ctime: 12,
+                },
+                metadata_lsn,
+            )
+            .unwrap();
+        assert_eq!(server.data.metadata_storage.read("/file").unwrap().size, 0);
+        assert_eq!(
+            read_wal(path.join("metadata.wal")).unwrap().len(),
+            wal_records
+        );
+        drop(server);
+
+        let recovered = BadfsServer::new(&config);
+        let metadata = recovered.data.metadata_storage.read("/file").unwrap();
+        assert_eq!(metadata.size, 3_901);
+        assert_eq!(metadata.mtime, 11);
+        assert_eq!(metadata.ctime, 12);
+
+        recovered
+            .clone()
+            .utimens(Context::current(), Cred::root(), "/file".to_owned(), 21, 22)
+            .await
+            .unwrap();
+        let expected = recovered.data.metadata_storage.read("/file").unwrap();
+        assert_eq!(
+            recovered
+                .data
+                .lifecycle()
+                .unwrap()
+                .file_info(file_id)
+                .unwrap()
+                .attributes
+                .unwrap()
+                .mtime,
+            22
+        );
+        drop(recovered);
+
+        let recovered = BadfsServer::new(&config);
+        let metadata = recovered.data.metadata_storage.read("/file").unwrap();
+        assert_eq!(metadata.size, 3_901);
+        assert_eq!(metadata.atime, expected.atime);
+        assert_eq!(metadata.mtime, expected.mtime);
+        assert_eq!(metadata.ctime, expected.ctime);
+        drop(recovered);
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[tokio::test]
@@ -6630,6 +8509,35 @@ mod tests {
         assert!(fallback.capabilities.contains(FabricCapabilities::RPC_BLOB));
 
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn lifecycle_teardown_distinguishes_release_from_owner_death() {
+        let path = test_file();
+        std::fs::create_dir_all(&path).unwrap();
+        let server = BadfsServer::new(&lifecycle_config(&path));
+
+        let graceful = server.for_connection();
+        let graceful_session = graceful.connect_fabric_for_connection(lifecycle_endpoint(201));
+        BadfsService::release_owner(
+            graceful.clone(),
+            Context::current(),
+            graceful_session.client_owner,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        graceful.finish_connection().await.unwrap();
+        drop(graceful);
+        assert_eq!(server.data.fabric_stats().owner_teardowns, 0);
+
+        let crashed = server.for_connection();
+        crashed.connect_fabric_for_connection(lifecycle_endpoint(202));
+        crashed.finish_connection().await.unwrap();
+        drop(crashed);
+        assert_eq!(server.data.fabric_stats().owner_teardowns, 1);
+
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[tokio::test]

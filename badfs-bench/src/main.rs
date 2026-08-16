@@ -1,12 +1,15 @@
 use badfs_client::BadfsClient;
 use std::env;
 use std::ffi::CString;
-use std::time::Instant;
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpStream};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum BenchMode {
     Workload,
     Inspect,
+    TwoClient,
 }
 
 impl BenchMode {
@@ -14,8 +17,9 @@ impl BenchMode {
         match value.unwrap_or("workload") {
             "workload" => Ok(Self::Workload),
             "inspect" => Ok(Self::Inspect),
+            "2c1s" => Ok(Self::TwoClient),
             value => Err(format!(
-                "invalid BADFS_BENCH_MODE {value:?}; expected workload or inspect"
+                "invalid BADFS_BENCH_MODE {value:?}; expected workload, inspect, or 2c1s"
             )),
         }
     }
@@ -114,6 +118,12 @@ async fn main() {
         return;
     }
 
+    if mode == BenchMode::TwoClient {
+        run_two_client_case(&client, &config).await;
+        client.shutdown().await;
+        return;
+    }
+
     let base_path =
         env::var("BADFS_BASE_PATH").unwrap_or_else(|_| "/storage/io500-test".to_owned());
     let create_path = intercept_path(&base_path, &config.path);
@@ -202,6 +212,200 @@ async fn main() {
     }
 }
 
+const TWO_CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
+const CRASH_EXIT_CODE: i32 = 86;
+
+async fn create_file(client: &BadfsClient, base_path: &str, server_path: &str) {
+    let path = CString::new(intercept_path(base_path, server_path)).unwrap();
+    let fd = client
+        .syscall(
+            libc::SYS_openat as libc::c_long,
+            libc::AT_FDCWD as libc::c_long,
+            path.as_ptr() as libc::c_long,
+            (libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC) as libc::c_long,
+            0o644,
+            0,
+            0,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("create {server_path} failed: {error:?}"));
+    client
+        .syscall(libc::SYS_close as libc::c_long, fd, 0, 0, 0, 0, 0)
+        .await
+        .unwrap_or_else(|error| panic!("close {server_path} failed: {error:?}"));
+}
+
+async fn sync_file(client: &BadfsClient, base_path: &str, server_path: &str) {
+    let path = CString::new(intercept_path(base_path, server_path)).unwrap();
+    let fd = client
+        .syscall(
+            libc::SYS_openat as libc::c_long,
+            libc::AT_FDCWD as libc::c_long,
+            path.as_ptr() as libc::c_long,
+            libc::O_RDWR as libc::c_long,
+            0,
+            0,
+            0,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("open-for-sync {server_path} failed: {error:?}"));
+    client
+        .syscall(libc::SYS_fsync as libc::c_long, fd, 0, 0, 0, 0, 0)
+        .await
+        .unwrap_or_else(|error| panic!("fsync {server_path} failed: {error:?}"));
+    client
+        .syscall(libc::SYS_close as libc::c_long, fd, 0, 0, 0, 0, 0)
+        .await
+        .unwrap_or_else(|error| panic!("sync close {server_path} failed: {error:?}"));
+}
+
+async fn write_exact(client: &BadfsClient, path: &str, offset: usize, bytes: &mut [u8]) {
+    let written = client
+        .write_at(path, offset, bytes)
+        .await
+        .unwrap_or_else(|error| panic!("write {path}@{offset} failed: {error:?}"));
+    assert_eq!(written as usize, bytes.len(), "short write for {path}");
+}
+
+async fn read_exact(client: &BadfsClient, path: &str, offset: usize, expected: &[u8]) {
+    let mut observed = vec![0_u8; expected.len()];
+    let read = client
+        .read_at(path, offset, &mut observed)
+        .await
+        .unwrap_or_else(|error| panic!("read {path}@{offset} failed: {error:?}"));
+    assert_eq!(read as usize, expected.len(), "short read for {path}");
+    assert_eq!(
+        observed, expected,
+        "exact data mismatch for {path}@{offset}"
+    );
+}
+
+fn pattern(length: usize, client_id: usize, salt: usize) -> Vec<u8> {
+    (0..length)
+        .map(|index| ((index + salt + client_id * 97) % 251) as u8)
+        .collect()
+}
+
+fn barrier(client_id: usize, name: &str) {
+    let address = env::var("BADFS_BENCH_BARRIER_ADDR")
+        .expect("BADFS_BENCH_BARRIER_ADDR is required in 2c1s mode");
+    let mut stream = TcpStream::connect(&address)
+        .unwrap_or_else(|error| panic!("connect barrier {name} at {address} failed: {error}"));
+    stream.set_read_timeout(Some(TWO_CLIENT_TIMEOUT)).unwrap();
+    stream.set_write_timeout(Some(TWO_CLIENT_TIMEOUT)).unwrap();
+    writeln!(stream, "{name} {client_id}")
+        .unwrap_or_else(|error| panic!("publish barrier {name} failed: {error}"));
+    stream.shutdown(Shutdown::Write).unwrap();
+    let mut response = [0_u8; 3];
+    stream
+        .read_exact(&mut response)
+        .unwrap_or_else(|error| panic!("wait barrier {name} failed: {error}"));
+    assert_eq!(&response, b"GO\n", "invalid barrier response for {name}");
+}
+
+async fn run_two_client_case(client: &BadfsClient, config: &Config) {
+    let client_id = parse_env("BADFS_BENCH_CLIENT_ID", usize::MAX);
+    assert!(client_id < 2, "BADFS_BENCH_CLIENT_ID must be 0 or 1");
+    let case = env::var("BADFS_BENCH_CASE").expect("BADFS_BENCH_CASE is required");
+    let base_path =
+        env::var("BADFS_BASE_PATH").unwrap_or_else(|_| "/storage/io500-test".to_owned());
+    assert!(config.file_size >= 4096 && config.file_size % 2 == 0);
+
+    match case.as_str() {
+        "disjoint-write" => {
+            let file = "/2c1s-disjoint.dat";
+            if client_id == 0 {
+                create_file(client, &base_path, file).await;
+            }
+            barrier(client_id, "disjoint-created");
+            let half = config.file_size / 2;
+            let mut own = pattern(half, client_id, 11);
+            write_exact(client, file, client_id * half, &mut own).await;
+            barrier(client_id, "disjoint-written");
+            read_exact(client, file, 0, &pattern(half, 0, 11)).await;
+            read_exact(client, file, half, &pattern(half, 1, 11)).await;
+        }
+        "same-range" => {
+            let file = "/2c1s-same-range.dat";
+            if client_id == 0 {
+                create_file(client, &base_path, file).await;
+            }
+            barrier(client_id, "same-created");
+            let mut own = pattern(config.file_size, client_id, 23);
+            write_exact(client, file, 0, &mut own).await;
+            barrier(client_id, "same-written");
+            let mut observed = vec![0_u8; config.file_size];
+            let read = client.read_at(file, 0, &mut observed).await.unwrap();
+            assert_eq!(read as usize, observed.len());
+            let first = pattern(config.file_size, 0, 23);
+            let second = pattern(config.file_size, 1, 23);
+            assert!(
+                observed == first || observed == second,
+                "same-range write produced a torn mixed result"
+            );
+        }
+        "writer-reader-handoff" => {
+            let file = "/2c1s-handoff.dat";
+            let expected = pattern(config.file_size, 0, 37);
+            if client_id == 0 {
+                create_file(client, &base_path, file).await;
+                let mut payload = expected.clone();
+                write_exact(client, file, 0, &mut payload).await;
+                sync_file(client, &base_path, file).await;
+                barrier(client_id, "handoff-committed");
+                barrier(client_id, "handoff-observed");
+            } else {
+                barrier(client_id, "handoff-committed");
+                read_exact(client, file, 0, &expected).await;
+                barrier(client_id, "handoff-observed");
+            }
+        }
+        "shared-read" => {
+            let file = "/2c1s-shared-read.dat";
+            let expected = pattern(config.file_size, 0, 51);
+            if client_id == 0 {
+                create_file(client, &base_path, file).await;
+                let mut payload = expected.clone();
+                write_exact(client, file, 0, &mut payload).await;
+                sync_file(client, &base_path, file).await;
+            }
+            barrier(client_id, "shared-read-ready");
+            read_exact(client, file, 0, &expected).await;
+            barrier(client_id, "shared-read-done");
+        }
+        "client-crash" => {
+            let file = "/2c1s-crash.dat";
+            if client_id == 0 {
+                create_file(client, &base_path, file).await;
+                let mut payload = pattern(config.file_size, 0, 71);
+                write_exact(client, file, 0, &mut payload).await;
+                sync_file(client, &base_path, file).await;
+                barrier(client_id, "crash-armed");
+                println!("BADFS_2C1S_CRASH_ARMED client=0");
+                std::io::stdout().flush().unwrap();
+                unsafe { libc::_exit(CRASH_EXIT_CODE) }
+            }
+            barrier(client_id, "crash-armed");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let mut recovered = pattern(config.file_size, 1, 83);
+            write_exact(client, file, 0, &mut recovered).await;
+            sync_file(client, &base_path, file).await;
+            read_exact(client, file, 0, &recovered).await;
+        }
+        value => panic!("unsupported BADFS_BENCH_CASE {value:?}"),
+    }
+
+    let summary = serde_json::json!({
+        "schema_version": "badfs.2c1s.case.v1",
+        "case": case,
+        "client": client_id,
+        "status": "passed",
+        "bytes": config.file_size,
+        "validation": "exact-byte-comparison",
+    });
+    println!("badfs_2c1s_result {summary}");
+}
+
 fn parse_env(name: &str, default: usize) -> usize {
     env::var(name)
         .ok()
@@ -233,6 +437,7 @@ mod tests {
         assert_eq!(BenchMode::parse(None), Ok(BenchMode::Workload));
         assert_eq!(BenchMode::parse(Some("workload")), Ok(BenchMode::Workload));
         assert_eq!(BenchMode::parse(Some("inspect")), Ok(BenchMode::Inspect));
+        assert_eq!(BenchMode::parse(Some("2c1s")), Ok(BenchMode::TwoClient));
         assert!(BenchMode::parse(Some("other")).is_err());
     }
 

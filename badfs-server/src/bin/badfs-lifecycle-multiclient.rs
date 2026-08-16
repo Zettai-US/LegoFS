@@ -6,9 +6,8 @@ use badfs_common::fabric::{
 use badfs_common::fabric_mapping::{FabricMapAccess, FabricRegionMapping};
 use badfs_common::lifecycle::{
     LifecycleAudit, LifecycleFailpoint, LifecycleFailpointSpec, LifecycleFileInfo, LifecycleLease,
-    LifecycleOperationResult, LifecycleOperationStatus, LifecycleReadGrant,
-    LifecycleReadLeaseStatus, LifecycleReadResult, LifecycleReserveRequest,
-    LifecycleWritePrecondition, LogicalRange,
+    LifecycleOperationResult, LifecycleOperationStatus, LifecycleReadGrant, LifecycleReadResult,
+    LifecycleReserveRequest, LifecycleWritePrecondition, LogicalRange,
 };
 use badfs_common::rpc::{BadfsService, BadfsServiceClient};
 use badfs_server::{
@@ -559,22 +558,6 @@ impl HistoryClient {
         self.require_direct_read_grant(file_id, range, &grant)?;
         trace.record(direct_read_event("acquire", self, &grant))?;
 
-        let validation = self
-            .rpc
-            .lifecycle_validate_read(rpc_context(), grant.lease)
-            .await??;
-        require(
-            validation.lease == grant.lease
-                && matches!(
-                    validation.status,
-                    LifecycleReadLeaseStatus::Active | LifecycleReadLeaseStatus::Retired
-                ),
-            "direct-read validation rejected a published generation",
-        )?;
-        let mut validation_event = direct_read_event("validate", self, &grant);
-        validation_event["lease_status"] = json!(validation.status);
-        trace.record(validation_event)?;
-
         let metadata = std::fs::metadata(&self.pool_path)?;
         let file_type = if metadata.file_type().is_char_device() {
             "character-device"
@@ -724,7 +707,10 @@ impl HistoryClient {
     }
 
     async fn release(&self) {
-        let _ = self.rpc.release_owner(rpc_context(), self.owner).await;
+        let _ = self
+            .rpc
+            .release_owner(rpc_context(), self.owner, Vec::new())
+            .await;
     }
 }
 
@@ -1722,9 +1708,13 @@ fn server_config(
         lifecycle_blob: true,
         lifecycle_direct_final: true,
         lifecycle_direct_read: direct_read,
+        lifecycle_coherent_read_cache: false,
         lifecycle_device: Some(pool_path.display().to_string()),
+        lifecycle_region_size: POOL_SIZE,
+        lifecycle_pool_offset: 0,
         lifecycle_pool_size: POOL_SIZE,
         lifecycle_max_extents: MAX_EXTENTS,
+        lifecycle_clean_free_pool: false,
         lifecycle_failpoints: true,
         lifecycle_trace_path: Some(trace_path.to_path_buf()),
         lifecycle_run_id: "lifecycle-multiclient".to_owned(),
@@ -1744,6 +1734,7 @@ fn server_config(
 async fn serve(listener: tokio::net::TcpListener, handler: BadfsServer) -> AppResult<()> {
     loop {
         let (stream, _) = listener.accept().await?;
+        stream.set_nodelay(true)?;
         let transport = tarpc::serde_transport::Transport::from((stream, Bincode::default()));
         let channel = server::BaseChannel::with_defaults(transport);
         let connection = handler.for_connection_for_test();
