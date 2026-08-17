@@ -348,59 +348,44 @@ direct read/write counters to be non-zero and Blob/staging/legacy payload
 counters to be zero. File-backed and simulator results are not physical-CXL
 performance evidence.
 
-### Current multi-QEMU IO500 measurements
+### Current audited multi-QEMU CXL baseline
 
-The current measured topology is 10 client QEMUs and 2 LegoFS server QEMUs,
-with 5 vCPUs and 2 GiB guest DRAM per VM, 10 MPI ranks, one shared 64 GiB CXL
-Type-3 region, CXLMemSim `ssd-stream`, 64 KiB coherence ranges, 4 KiB residency
-pages, a 512 MiB device-DRAM cache, and a 32 MiB residency budget per endpoint.
-These are full-system emulation measurements, not physical-CXL results.
+The hardware-model path was reset on 2026-08-17. Three local optimizations were
+reverted because they changed the modeled interface: QEMU host-direct RAM
+mapping, CXLMemSim private range/residency grants, and Linux page-granular
+devdax plus a synthetic flush rule. The current guest instead sees a persistent,
+device-coherent, BI-capable CFMWS (`0x29`), 256-byte-flit root/endpoint links,
+an HDM-DB Type 3 endpoint, and a 64-byte Zicbom CMO description.
 
-The newest permission/residency-split binary was measured three times in the
-30-second, official-shaped random-4K diagnostic. Medians compare I83--I85 with
-the otherwise identical I78--I80 runs:
+The newest accepted result is a 1-client/1-server functional baseline, not an
+IO500 score:
 
-| phase or counter | I78--I80 median | I83--I85 median | change |
-|---|---:|---:|---:|
-| IOR easy write, GiB/s | 0.278366 | 0.305509 | +9.75% |
-| IOR random-4K read, GiB/s | 0.086815 | 0.092365 | +6.39% |
-| random-4K read, approximate 4 KiB IOPS | 22,758 | 24,213 | +6.39% |
-| GETS | 674,762 | 376,428 | -44.21% |
-| PUTS | 669,414 | 294,291 | -56.04% |
+| item | result |
+|---|---:|
+| payload | 65,536 B write + 65,536 B read |
+| write | 2.367172 s, 0.026 MiB/s |
+| read | 0.574604 s, 0.109 MiB/s |
+| GETS / GETM / PUTM | 1,024 / 2,188 / 1,164 |
+| dirty BI snoop / model ACK / completion | 1,024 / 1,024 / 1,024 |
+| request Fence / persistence completion | 1,778 / 1,778 |
+| timeout / protocol / delivery / copy failure | 0 / 0 / 0 / 0 |
 
-All three candidate runs completed MPI with rc=0, passed the IO500 integrity
-verifier, produced all 10 intercept summaries, and had no timeout, protocol,
-delivery, server-copy, cache-pressure, or residual-process failures. The other
-phases were deliberately disabled, so the overall IO500 `INVALID` marker is
-expected for this diagnostic.
+The result is under
+`platform/CXLMemSim-riscv/out/legofs-type3/runs/20260817T050653.116116Z-1842496`.
+It also exposes two immediate bottlenecks: one 64-byte synchronous simulator
+request per read cacheline, and four 16 KiB LegoFS extents each consuming a
+2 MiB devdax mapping envelope (8 MiB for 64 KiB of payload). These measurements
+are suitable only for A/B tests within the same QEMU/TCG + TCP functional model.
 
-The most recent accepted 10-client/2-server phase baselines for easy, hard, and
-metadata use the preceding binary and therefore still need to be rerun after
-the permission/residency split. Easy and hard are fixed-work smoke tests;
-metadata creates exactly 128 easy and 128 hard objects per rank:
+The earlier 10-client/2-server IO500 numbers are retained in `docs/perf` as
+forensic history, but are withdrawn as current baselines because they used the
+now-reverted custom paths or predated the standards audit. There is no accepted
+full 300-second IO500 run on the audited binary yet, and this repository makes
+no aggregate or leaderboard claim.
 
-| phase | median throughput | median time |
-|---|---:|---:|
-| IOR easy write | 0.318040 GiB/s | 2.1187 s |
-| IOR easy read | 0.895517 GiB/s | 0.8749 s |
-| IOR hard write | 0.014225 GiB/s | 0.6445 s |
-| IOR hard read | 0.038910 GiB/s | 0.3703 s |
-| MDTest easy create | 0.715854 kIOPS | 3.0879 s |
-| MDTest hard create | 0.174762 kIOPS | 8.5808 s |
-| Find | 12.934911 kIOPS | 0.3030 s |
-| MDTest easy stat | 2.581290 kIOPS | 1.7840 s |
-| MDTest hard stat | 3.122370 kIOPS | 1.6129 s |
-| MDTest easy delete | 0.468251 kIOPS | 3.9942 s |
-| MDTest hard read | 0.680751 kIOPS | 3.0738 s |
-| MDTest hard delete | 0.429740 kIOPS | 4.1286 s |
-
-There is not yet an accepted full 300-second IO500 run for the current binary,
-so this repository does not claim a valid aggregate or leaderboard score. The
-complete measurements, run IDs, correctness evidence, and component-level
-attribution are in
-[`docs/perf/qemu-permission-residency-split.md`](docs/perf/qemu-permission-residency-split.md)
-and
-[`docs/perf/qemu-bi-nodelay-two-phase-revoke.md`](docs/perf/qemu-bi-nodelay-two-phase-revoke.md).
+The exact provenance, defects, fixes, model boundaries, validation evidence,
+and component-level attribution are in
+[`docs/perf/cxl-platform-provenance-and-standards-audit.md`](docs/perf/cxl-platform-provenance-and-standards-audit.md).
 
 ## Known Limitations
 
