@@ -363,15 +363,15 @@ IO500 score:
 | item | result |
 |---|---:|
 | payload | 65,536 B write + 65,536 B read |
-| write | 2.367172 s, 0.026 MiB/s |
-| read | 0.574604 s, 0.109 MiB/s |
+| write | 2.387201 s, 0.026 MiB/s |
+| read | 0.632482 s, 0.099 MiB/s |
 | GETS / GETM / PUTM | 1,024 / 2,188 / 1,164 |
 | dirty BI snoop / model ACK / completion | 1,024 / 1,024 / 1,024 |
-| request Fence / persistence completion | 1,778 / 1,778 |
+| request Fence / persistence completion | 690 / 690 |
 | timeout / protocol / delivery / copy failure | 0 / 0 / 0 / 0 |
 
 The result is under
-`platform/CXLMemSim-riscv/out/legofs-type3/runs/20260817T050653.116116Z-1842496`.
+`platform/CXLMemSim-riscv/out/legofs-type3/runs/20260817T052858.048477Z-1864103`.
 It also exposes two immediate bottlenecks: one 64-byte synchronous simulator
 request per read cacheline, and four 16 KiB LegoFS extents each consuming a
 2 MiB devdax mapping envelope (8 MiB for 64 KiB of payload). These measurements

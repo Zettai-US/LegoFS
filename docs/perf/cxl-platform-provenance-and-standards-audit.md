@@ -49,6 +49,18 @@ git -C platform/CXLMemSim-riscv show \
 
 最后一条显示作者平台基线已经使用 `restrictions=0xe`。这不是刚才的性能优化引入的。
 
+当前三项底层修复的提交链如下。`tree identical` 表示回退提交的整棵源码树与作者边界
+一致，因此后续 A-* 修复不会夹带此前的性能捷径：
+
+| 组件 | 作者边界 | 我们引入的错误优化 | 回退点 | 当前标准修复 |
+|---|---|---|---|---|
+| QEMU | `8930574` | `9ddab18` | `4a2b6fe`（tree identical） | `e858800` |
+| CXLMemSim | `c8d3469` | `d1867e1` | `896acd9`（tree identical） | `dfff261` |
+| Linux | `ed6701f` | `5e577c9bb` | `1d5ed847e`（tree identical） | `86ff73f78` |
+
+平台 runner/table/validator 的标准化修复位于 `94bb621`。LegoFS 根仓库只更新平台指针和
+审计/性能说明；上述提交没有被压扁到 LegoFS 本体，后续仍可按组件单独审阅与回退。
+
 ## 我们引入并已回退的回归
 
 | ID | 层次 | 本地改动 | 问题 | 处理 |
@@ -218,7 +230,7 @@ IO500 runner 默认关闭，除非命令行明确请求。
 
 ```text
 platform/CXLMemSim-riscv/out/legofs-type3/runs/
-20260817T050653.116116Z-1842496/result.json
+20260817T052858.048477Z-1864103/result.json
 ```
 
 配置是 1 client + 1 LegoFS server、两台并发 `qemu-system-riscv64 -M sifive_u`、每台
@@ -226,11 +238,11 @@ platform/CXLMemSim-riscv/out/legofs-type3/runs/
 
 | 指标 | 实测 |
 |---|---:|
-| write | 2.367172 s，0.026 MiB/s |
-| read | 0.574604 s，0.109 MiB/s |
+| write | 2.387201 s，0.026 MiB/s |
+| read | 0.632482 s，0.099 MiB/s |
 | GETS / GETM / PUTM | 1,024 / 2,188 / 1,164 |
 | dirty `SNP_DATA_INV` / model ACK / completion | 1,024 / 1,024 / 1,024 |
-| request Fence / persistence completion | 1,778 / 1,778 |
+| request Fence / persistence completion | 690 / 690 |
 | timeout / protocol / delivery / copy failure | 全部 0 |
 | 残留 binding / 进程 | 0 / 0 |
 
@@ -242,7 +254,7 @@ platform/CXLMemSim-riscv/out/legofs-type3/runs/
 | LegoFS persistency | 3,085 B state log、13 次 state-log barrier；payload checksum scan 为 0 | checksum 已不在热路径；小量 metadata 仍有较多 durability boundary |
 | QEMU/private adapter | 64 KiB read 恰好产生 1,024 个 GETS，即每 64B 一个同步模型请求 | 当前读性能主要测到串行 TCP cacheline transaction，而不是真实 CXL 带宽 |
 | coherence handoff | 1,024 次 dirty BI，且每次携带 64B model data | 正确性证据强，但同步请求数量本身造成模拟器开销 |
-| CXLMemSim persistence | 1,778 个 Fence 均完成 backend flush | 持久化不再是假成功；其耗时需下一轮增加分层 latency histogram 才能量化 |
+| CXLMemSim persistence | 690 个 Fence 均完成 backend flush | 持久化不再是假成功；其耗时需下一轮增加分层 latency histogram 才能量化 |
 | QEMU/TCG | 全部 CPU、PCIe/CXL、Linux 在 TCG 中运行 | 端到端秒数不能外推到硬件 |
 
 所以当前性能数字只能用于同一标准功能模型下的 LegoFS A/B。下一轮应先减少 LegoFS 的
