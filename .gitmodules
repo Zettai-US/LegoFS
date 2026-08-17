@@ -1,3 +1,0 @@
-[submodule "platform/CXLMemSim-riscv"]
-	path = platform/CXLMemSim-riscv
-	url = https://github.com/SlugLab/CXLMemSim-riscv.git
