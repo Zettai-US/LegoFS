@@ -616,6 +616,12 @@ pub struct LifecycleAudit {
     pub state_log_bytes: u64,
     pub state_log_barriers: u64,
     pub state_checkpoints: u64,
+    /// Full durable-state validation is retained at recovery and real
+    /// durability boundaries. Deferred metadata-WAL projections are checked
+    /// by their transition preconditions and by debug-build assertions.
+    pub state_deferred_updates: u64,
+    pub state_validation_ops: u64,
+    pub state_validation_ns: u64,
     /// Diagnostic trace work is not recovery authority. It is made durable
     /// per event only while destructive failpoints are enabled.
     pub trace_events: u64,
@@ -1583,6 +1589,9 @@ pub struct LifecycleStore {
     state_log_bytes: AtomicU64,
     state_log_barriers: AtomicU64,
     state_checkpoints: AtomicU64,
+    state_deferred_updates: AtomicU64,
+    state_validation_ops: AtomicU64,
+    state_validation_ns: AtomicU64,
 }
 
 #[derive(Default)]
@@ -1946,6 +1955,9 @@ impl LifecycleStore {
             state_log_bytes: AtomicU64::new(0),
             state_log_barriers: AtomicU64::new(0),
             state_checkpoints: AtomicU64::new(0),
+            state_deferred_updates: AtomicU64::new(0),
+            state_validation_ops: AtomicU64::new(0),
+            state_validation_ns: AtomicU64::new(0),
         };
         store.rebuild_publications()?;
         for (event, extent_id, old, new) in recovery_events {
@@ -2068,20 +2080,36 @@ impl LifecycleStore {
         if !self.healthy.load(Ordering::Acquire) {
             return Err(Error::Io);
         }
-        let result = Self::validate_state(state).and_then(|()| {
+        // A deferred transition does not establish a recovery cut. Its
+        // caller has already made the namespace WAL authoritative, or a later
+        // lifecycle commit will carry the state. Re-walking every historical
+        // file, extent, layout and operation here is therefore neither a
+        // durability operation nor required for the transition's local
+        // correctness. Debug builds retain the whole-state assertion so new
+        // transition code is still checked exhaustively during development.
+        if !durable {
+            #[cfg(debug_assertions)]
+            if let Err(error) = Self::validate_state(state) {
+                self.healthy.store(false, Ordering::Release);
+                return Err(error);
+            }
+            self.state_deferred_updates.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+
+        let validation_started = Instant::now();
+        let validation = Self::validate_state(state);
+        self.state_validation_ops.fetch_add(1, Ordering::Relaxed);
+        self.state_validation_ns.fetch_add(
+            u64::try_from(validation_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        let result = validation.and_then(|()| {
             // Production direct-write helpers deliberately build one
             // recoverable state in memory between their two durability
-            // points.  Appending a complete state frame for every
-            // intermediate transition did not create a new durable cut: the
-            // later fsync was still required, while the redundant frames
-            // serialized and copied the growing operation/extent maps.  It
-            // also allowed an explicitly non-durable intermediate frame to
-            // reach storage opportunistically.  Keep those transitions
-            // memory-only and append exactly the state represented by each
-            // real durability point.
-            if !durable {
-                return Ok(());
-            }
+            // points. Appending exactly one state at each real durability
+            // boundary prevents intermediate frames from becoming durable
+            // opportunistically.
             let mut log = self.state_log.lock().map_err(|_| Error::Io)?;
             let bytes = log.append(state, true)?;
             self.state_log_appends.fetch_add(1, Ordering::Relaxed);
@@ -2525,6 +2553,9 @@ impl LifecycleStore {
             state_log_bytes: self.state_log_bytes.load(Ordering::Relaxed),
             state_log_barriers: self.state_log_barriers.load(Ordering::Relaxed),
             state_checkpoints: self.state_checkpoints.load(Ordering::Relaxed),
+            state_deferred_updates: self.state_deferred_updates.load(Ordering::Relaxed),
+            state_validation_ops: self.state_validation_ops.load(Ordering::Relaxed),
+            state_validation_ns: self.state_validation_ns.load(Ordering::Relaxed),
             trace_events: self.trace.event_count(),
             trace_barriers: self.trace.barrier_count(),
             trace_durable: self.trace.durable,
@@ -8534,6 +8565,11 @@ mod tests {
                 .unwrap();
             let after = store.audit().unwrap();
             assert_eq!(after.state_log_barriers, before.state_log_barriers);
+            assert_eq!(
+                after.state_deferred_updates,
+                before.state_deferred_updates + 1
+            );
+            assert_eq!(after.state_validation_ops, before.state_validation_ops);
             assert!(store.file_info(7).unwrap().exists);
             assert!(store.file_info(8).unwrap().exists);
         }
@@ -8603,6 +8639,11 @@ mod tests {
                 .unwrap();
             let after = store.audit().unwrap();
             assert_eq!(after.state_log_barriers, before.state_log_barriers);
+            assert_eq!(
+                after.state_deferred_updates,
+                before.state_deferred_updates + 1
+            );
+            assert_eq!(after.state_validation_ops, before.state_validation_ops);
             assert!(!store.file_info(7).unwrap().exists);
             assert!(!store.file_info(8).unwrap().exists);
         }
