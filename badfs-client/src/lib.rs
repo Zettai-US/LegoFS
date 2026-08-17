@@ -59,9 +59,11 @@ const DIRECT_TRACE_SCHEMA: &str = "badfs.direct-map-trace.v1";
 const LIFECYCLE_SMALL_RANGE: usize = 4 * 1024;
 const LIFECYCLE_MEDIUM_IO_MAX: usize = 64 * 1024;
 const LIFECYCLE_MEDIUM_RANGE: usize = 16 * 1024;
-// Bound each endpoint's owner-private dirty DAX residency. A full window is
-// persisted and unmapped as one batch, providing storage flow control without
-// falling back to a TCP payload path.
+// Bound each endpoint's owner-private dirty DAX residency. The reservation may
+// be coarse, but close/fsync persists only bytes that the writer actually
+// dirtied (plus a complete logical range when the writer established its zero
+// base). Allocation, ownership, and persistence therefore remain independent
+// granularities.
 const LIFECYCLE_WRITE_WINDOW_MAX_BYTES: usize = 32 * BLOCK_SIZE;
 const LIFECYCLE_WRITE_ARENA_REFILL_MAX_BYTES: usize = 16 * BLOCK_SIZE;
 const DEFAULT_LIFECYCLE_READ_CACHE_ENTRIES: usize = 2048;
@@ -2906,6 +2908,29 @@ impl BadfsClient {
         initialize_zero && (dirty_offset != 0 || dirty_length != range_length)
     }
 
+    fn lifecycle_local_persist_ranges(
+        range_length: u32,
+        dirty_spans: &[LifecycleDirtySpan],
+        zero_initialized: bool,
+    ) -> Result<Vec<(u32, u32)>> {
+        if range_length == 0 || dirty_spans.is_empty() {
+            return Err(Error::Invalid);
+        }
+        for span in dirty_spans {
+            span.offset
+                .checked_add(span.length)
+                .filter(|end| span.length != 0 && *end <= range_length)
+                .ok_or(Error::Invalid)?;
+        }
+        if zero_initialized {
+            return Ok(vec![(0, range_length)]);
+        }
+        Ok(dirty_spans
+            .iter()
+            .map(|span| (span.offset, span.length))
+            .collect())
+    }
+
     fn lifecycle_write_arena_refill_slots(configured_slots: u32, slot_length: u32) -> Result<u32> {
         if configured_slots == 0 || !lifecycle_direct_arena_slot_length_valid(slot_length) {
             return Err(Error::Invalid);
@@ -3096,48 +3121,21 @@ impl BadfsClient {
         }
         pending.sort_by_key(|(key, _)| key.2);
 
-        // Arena refills allocate candidates in physical runs. Flush each run
-        // as one DAX mapping so the kernel performs all cache writebacks and
-        // then emits one persistence-domain fence, rather than one fence per
-        // 4 KiB logical range.
-        let mut physical_runs = pending
-            .iter()
-            .map(|(_, pending)| {
-                pending
-                    .grant
-                    .mapping_offset
-                    .checked_add(pending.grant.mapping_length)
-                    .map(|end| (pending.grant.mapping_offset, end))
-                    .ok_or(Error::Invalid)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        physical_runs.sort_unstable_by_key(|run| run.0);
-        let mut merged_runs: Vec<(u64, u64)> = Vec::with_capacity(physical_runs.len());
-        for (start, end) in physical_runs {
-            if let Some((_, previous_end)) = merged_runs.last_mut() {
-                if start <= *previous_end {
-                    *previous_end = (*previous_end).max(end);
-                    continue;
-                }
-            }
-            merged_runs.push((start, end));
-        }
-        let device = self
-            .lifecycle_direct_devices
-            .get(server_id)
-            .and_then(Option::as_deref)
-            .ok_or(Error::NotSupported)?;
-        for (start, end) in merged_runs {
-            let mapping = FabricRegionMapping::open_aligned(
-                device,
-                start,
-                end.checked_sub(start).ok_or(Error::Invalid)?,
-                FabricMapAccess::ReadWrite,
-                self.cxl_map_alignment,
-            )
-            .map_err(|_| Error::Io)?;
-            mapping.persist_all().map_err(|_| Error::Io)?;
-            mapping.unmap().map_err(|_| Error::Io)?;
+        // The arena's mapping envelope exists only to amortize allocation and
+        // ownership. Persisting that envelope makes one short write scale with
+        // unused reservation capacity. Use the already-open candidate mappings
+        // and the exact tracked dirty spans.
+        // `persist_local_ranges` performs only the page expansion required by
+        // msync and supplies the persistence-domain fence before publication.
+        for ((_, _, range), item) in &pending {
+            let ranges = Self::lifecycle_local_persist_ranges(
+                range.length,
+                &item.dirty_spans,
+                item.zero_initialized,
+            )?;
+            item.mapping
+                .persist_local_ranges(&ranges)
+                .map_err(|_| Error::Io)?;
         }
 
         // This marker is emitted only when direct-map tracing is explicitly
@@ -8039,6 +8037,38 @@ mod test {
             8
         );
         assert!(BadfsClient::lifecycle_write_arena_refill_slots(0, 16 * 1024).is_err());
+    }
+
+    #[test]
+    fn lifecycle_persistence_uses_dirty_bytes_not_reservation_envelope() {
+        let full_megabyte = [LifecycleDirtySpan {
+            offset: 0,
+            length: BLOCK_SIZE as u32,
+        }];
+        assert_eq!(
+            BadfsClient::lifecycle_local_persist_ranges(BLOCK_SIZE as u32, &full_megabyte, false,)
+                .unwrap(),
+            vec![(0, BLOCK_SIZE as u32)]
+        );
+
+        let sparse = [
+            LifecycleDirtySpan {
+                offset: 4_096,
+                length: 4_096,
+            },
+            LifecycleDirtySpan {
+                offset: 64 * 1024,
+                length: 8_192,
+            },
+        ];
+        assert_eq!(
+            BadfsClient::lifecycle_local_persist_ranges(BLOCK_SIZE as u32, &sparse, false).unwrap(),
+            vec![(4_096, 4_096), (64 * 1024, 8_192)]
+        );
+        assert_eq!(
+            BadfsClient::lifecycle_local_persist_ranges(BLOCK_SIZE as u32, &sparse, true).unwrap(),
+            vec![(0, BLOCK_SIZE as u32)]
+        );
     }
 
     #[cfg(target_os = "linux")]
