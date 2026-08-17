@@ -3112,45 +3112,56 @@ impl BadfsClient {
                 })
                 .copied()
                 .collect::<Vec<_>>();
+            if keys.is_empty() {
+                return Ok(false);
+            }
+
+            // A write syscall has already acknowledged every byte in this
+            // window. Keep the candidates reachable until every local DAX
+            // persistence fence succeeds. If one fence fails, the next
+            // write/fsync/close retries the complete window instead of losing
+            // earlier successful writes and continuing from an empty cache.
+            // Holding the map lock also prevents a concurrent writer from
+            // changing a candidate between its fence and extraction.
+            for key in &keys {
+                let item = windows.get(key).ok_or(Error::Io)?;
+                let ranges = Self::lifecycle_local_persist_ranges(
+                    key.2.length,
+                    &item.dirty_spans,
+                    item.zero_initialized,
+                )?;
+                if let Err(error) = item.mapping.persist_local_ranges(&ranges) {
+                    log::warn!(
+                        "badfs: direct write-window persist failed server={} file={} range={}:{}: {}",
+                        server_id,
+                        file_id,
+                        key.2.start,
+                        key.2.length,
+                        error
+                    );
+                    return Err(Error::Io);
+                }
+            }
+
+            // This marker is emitted only when direct-map tracing is
+            // explicitly enabled. It proves that persistence completed before
+            // any candidate is removed from the retryable window or unmapped.
+            for key in &keys {
+                let item = windows.get(key).ok_or(Error::Io)?;
+                self.trace_direct_map_event(
+                    "persisted",
+                    item.grant.lease.op_id,
+                    item.grant,
+                    Some(item.facts),
+                    &Ok(()),
+                )?;
+            }
+
             keys.into_iter()
                 .filter_map(|key| windows.remove(&key).map(|pending| (key, pending)))
                 .collect::<Vec<_>>()
         };
-        if pending.is_empty() {
-            return Ok(false);
-        }
         pending.sort_by_key(|(key, _)| key.2);
-
-        // The arena's mapping envelope exists only to amortize allocation and
-        // ownership. Persisting that envelope makes one short write scale with
-        // unused reservation capacity. Use the already-open candidate mappings
-        // and the exact tracked dirty spans.
-        // `persist_local_ranges` performs only the page expansion required by
-        // msync and supplies the persistence-domain fence before publication.
-        for ((_, _, range), item) in &pending {
-            let ranges = Self::lifecycle_local_persist_ranges(
-                range.length,
-                &item.dirty_spans,
-                item.zero_initialized,
-            )?;
-            item.mapping
-                .persist_local_ranges(&ranges)
-                .map_err(|_| Error::Io)?;
-        }
-
-        // This marker is emitted only when direct-map tracing is explicitly
-        // enabled.  It proves that the merged DAX persistence fence completed
-        // before any candidate is unmapped or committed; normal operation has
-        // no trace formatting or I/O here.
-        for (_, item) in &pending {
-            self.trace_direct_map_event(
-                "persisted",
-                item.grant.lease.op_id,
-                item.grant,
-                Some(item.facts),
-                &Ok(()),
-            )?;
-        }
 
         let mut visible_size = requested_size;
         let mut items = Vec::with_capacity(pending.len());
@@ -3166,7 +3177,18 @@ impl BadfsClient {
                     *size = (*size).max(end);
                 }
             }
-            self.drop_lifecycle_direct_mapping(pending.mapping, pending.grant, pending.facts)?;
+            if let Err(error) =
+                self.drop_lifecycle_direct_mapping(pending.mapping, pending.grant, pending.facts)
+            {
+                log::warn!(
+                    "badfs: direct write-window unmap failed server={} file={} range={}:{}",
+                    server_id,
+                    file_id,
+                    range.start,
+                    range.length
+                );
+                return Err(error);
+            }
             items.push(LifecycleDirectWriteBatchItem {
                 arena_lease: pending.grant.lease,
                 request: LifecycleReserveRequest {
@@ -3227,6 +3249,13 @@ impl BadfsClient {
                 }
             }
             if !completed {
+                log::warn!(
+                    "badfs: direct write-window commit failed server={} file={} items={}: {:?}",
+                    server_id,
+                    file_id,
+                    chunk.len(),
+                    last_error
+                );
                 return Err(last_error);
             }
         }
@@ -8213,6 +8242,49 @@ mod test {
         tokio::task::JoinHandle<()>,
         std::path::PathBuf,
     ) {
+        lifecycle_coherent_contract_clients_with_max_extents(8).await
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn lifecycle_coherent_contract_clients_with_max_extents(
+        max_extents: usize,
+    ) -> (
+        BadfsClient,
+        BadfsClient,
+        tokio::task::JoinHandle<()>,
+        std::path::PathBuf,
+    ) {
+        let (mut clients, server_task, data_dir) =
+            lifecycle_coherent_contract_clients_many(max_extents, 2).await;
+        let second = clients.pop().unwrap();
+        let first = clients.pop().unwrap();
+        (first, second, server_task, data_dir)
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn lifecycle_coherent_contract_clients_many(
+        max_extents: usize,
+        client_count: usize,
+    ) -> (
+        Vec<BadfsClient>,
+        tokio::task::JoinHandle<()>,
+        std::path::PathBuf,
+    ) {
+        lifecycle_coherent_contract_clients_many_with_alignment(max_extents, client_count, 4096)
+            .await
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn lifecycle_coherent_contract_clients_many_with_alignment(
+        max_extents: usize,
+        client_count: usize,
+        map_alignment: usize,
+    ) -> (
+        Vec<BadfsClient>,
+        tokio::task::JoinHandle<()>,
+        std::path::PathBuf,
+    ) {
+        assert!(client_count > 0);
         use badfs_common::backend::CxlPoolGeometry;
         use badfs_server::{BackendKind, BadfsServer, ServerConfig};
         use tarpc::server::Channel;
@@ -8227,7 +8299,6 @@ mod test {
         ));
         std::fs::create_dir_all(&data_dir).unwrap();
         let pool = data_dir.join("lifecycle-v5.pool");
-        let max_extents = 8;
         let config = ServerConfig {
             backend_kind: BackendKind::Memory,
             data_dir: Some(data_dir.clone()),
@@ -8235,7 +8306,7 @@ mod test {
             cxl_pool_size: 0,
             cxl_window_size_blocks: 1,
             cxl_max_windows: 8,
-            cxl_map_alignment: 4096,
+            cxl_map_alignment: map_alignment,
             cxl_persist_mode: badfs_server::CxlPersistMode::Msync,
             cxl_persist_helper: None,
             cxl_persist_timeout_ms: 5000,
@@ -8254,7 +8325,7 @@ mod test {
             lifecycle_region_size: CxlPoolGeometry::new_coherent_publication_aligned(
                 1,
                 max_extents,
-                4096,
+                map_alignment,
             )
             .unwrap()
             .required_bytes as u64,
@@ -8262,7 +8333,7 @@ mod test {
             lifecycle_pool_size: CxlPoolGeometry::new_coherent_publication_aligned(
                 1,
                 max_extents,
-                4096,
+                map_alignment,
             )
             .unwrap()
             .required_bytes as u64,
@@ -8288,7 +8359,7 @@ mod test {
         let address = listener.local_addr().unwrap();
         let server_task = tokio::spawn(async move {
             let mut tasks = Vec::new();
-            for _ in 0..2 {
+            for _ in 0..client_count {
                 let (stream, _) = listener.accept().await.unwrap();
                 let transport =
                     tarpc::serde_transport::Transport::from((stream, Bincode::default()));
@@ -8376,9 +8447,11 @@ mod test {
             }
         }
 
-        let first = connect(address, region, &pool).await;
-        let second = connect(address, region, &pool).await;
-        (first, second, server_task, data_dir)
+        let mut clients = Vec::with_capacity(client_count);
+        for _ in 0..client_count {
+            clients.push(connect(address, region, &pool).await);
+        }
+        (clients, server_task, data_dir)
     }
 
     #[cfg(target_os = "linux")]
@@ -9658,6 +9731,183 @@ mod test {
         first.shutdown().await;
         second.shutdown().await;
         drop(first);
+        drop(second);
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn ten_clients_interleaved_47008_writes_survive_window_rollover() {
+        const RECORD_BYTES: usize = 47_008;
+        // Release coverage crosses the official failure point near record 668;
+        // debug coverage still crosses the 64-slot refill and 256-range window
+        // without making exhaustive invariant assertions dominate the suite.
+        let records_per_client = if cfg!(debug_assertions) { 32 } else { 72 };
+        const CLIENTS: usize = 10;
+
+        let (mut clients, server_task, data_dir) =
+            lifecycle_coherent_contract_clients_many_with_alignment(
+                32_760,
+                CLIENTS,
+                2 * 1024 * 1024,
+            )
+            .await;
+        for client in &mut clients {
+            client.posix_data_path = PosixDataPath::Lifecycle;
+            client.lifecycle_write_arena_slots = 64;
+        }
+        clients[0]
+            .mknod("/shared-ior-10", libc::S_IFREG | 0o644)
+            .await
+            .unwrap();
+        // The official hard path's first 47,008-byte transfer establishes a
+        // 16 KiB semantic range.  Do not manufacture a small header write:
+        // that would silently exercise the 4 KiB layout instead of the
+        // device/IO500 geometry that reached the rollover failure.
+        let mut fds = Vec::with_capacity(CLIENTS);
+        for client in &clients {
+            fds.push(
+                client
+                    .open_at("/shared-ior-10", libc::O_RDWR, 0o644)
+                    .await
+                    .unwrap(),
+            );
+        }
+
+        let mut expected = vec![0u8; RECORD_BYTES * records_per_client * CLIENTS];
+        for record in 0..records_per_client {
+            for rank in 0..CLIENTS {
+                let record_index = record * CLIENTS + rank;
+                let offset = record_index * RECORD_BYTES;
+                for index in 0..RECORD_BYTES {
+                    expected[offset + index] = ((record_index * 17 + index) % 251) as u8;
+                }
+            }
+        }
+        // IOR ranks advance independently; a barrier after every transfer
+        // hides the real rollover race because all clients flush the same
+        // generation window together.
+        let writes =
+            futures::future::join_all(clients.iter().zip(fds.iter().copied()).enumerate().map(
+                |(rank, (client, fd))| async move {
+                    for record in 0..records_per_client {
+                        let record_index = record * CLIENTS + rank;
+                        let offset = record_index * RECORD_BYTES;
+                        let payload = (0..RECORD_BYTES)
+                            .map(|index| ((record_index * 17 + index) % 251) as u8)
+                            .collect::<Vec<_>>();
+                        assert_eq!(
+                            client
+                                .pwrite_by_fd(fd, payload.as_ptr(), payload.len(), offset as i64)
+                                .await
+                                .unwrap(),
+                            RECORD_BYTES as c_long
+                        );
+                    }
+                },
+            ))
+            .await;
+        assert_eq!(writes.len(), CLIENTS);
+        let closes =
+            futures::future::join_all(clients.iter().zip(fds).map(|(client, fd)| client.close(fd)))
+                .await;
+        for close in closes {
+            close.unwrap();
+        }
+
+        let mut observed = vec![0u8; expected.len()];
+        assert_eq!(
+            clients[0]
+                .read_at("/shared-ior-10", 0, &mut observed)
+                .await
+                .unwrap(),
+            expected.len() as c_long
+        );
+        assert_eq!(observed, expected);
+
+        for client in &clients {
+            client.shutdown().await;
+        }
+        drop(clients);
+        tokio::time::timeout(Duration::from_secs(10), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn failed_precommit_flush_retains_the_acknowledged_write_window() {
+        let (mut client, second, server_task, data_dir) =
+            lifecycle_coherent_contract_clients_with_max_extents(16).await;
+        client.posix_data_path = PosixDataPath::Lifecycle;
+        client.lifecycle_write_arena_slots = 4;
+        let trace_path = data_dir.join("retryable-window-trace.jsonl");
+        client.cxl_direct_trace = Some(Arc::new(
+            DirectMapTrace::new(trace_path.clone(), true).unwrap(),
+        ));
+
+        client
+            .mknod("/retryable-window", libc::S_IFREG | 0o644)
+            .await
+            .unwrap();
+        let metadata = client.clients[0]
+            .read_metadata(client.context(), "/retryable-window".to_owned())
+            .await
+            .unwrap()
+            .unwrap();
+        let fd = client
+            .open_at("/retryable-window", libc::O_WRONLY, 0o644)
+            .await
+            .unwrap();
+        let payload = vec![0x5au8; LIFECYCLE_SMALL_RANGE];
+        assert_eq!(
+            client
+                .pwrite_by_fd(fd, payload.as_ptr(), payload.len(), 0)
+                .await
+                .unwrap(),
+            payload.len() as c_long
+        );
+
+        // Make the strict precommit trace fail after local persistence. The
+        // data is already acknowledged to the application, so it must remain
+        // reachable for a later flush attempt.
+        std::fs::remove_file(&trace_path).unwrap();
+        assert!(client
+            .flush_lifecycle_write_window(0, metadata.ino, Some(payload.len()))
+            .await
+            .is_err());
+        assert_eq!(client.lifecycle_write_windows.lock().await.len(), 1);
+
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&trace_path)
+            .unwrap();
+        assert!(client
+            .flush_lifecycle_write_window(0, metadata.ino, Some(payload.len()))
+            .await
+            .unwrap());
+        assert!(client.lifecycle_write_windows.lock().await.is_empty());
+        let mut observed = vec![0u8; payload.len()];
+        assert_eq!(
+            client
+                .read_at("/retryable-window", 0, &mut observed)
+                .await
+                .unwrap(),
+            payload.len() as c_long
+        );
+        assert_eq!(observed, payload);
+
+        client.close(fd).await.unwrap();
+        client.shutdown().await;
+        second.shutdown().await;
+        drop(client);
         drop(second);
         tokio::time::timeout(Duration::from_secs(2), server_task)
             .await

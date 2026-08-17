@@ -13,13 +13,16 @@
 2. 作者提供的基线本身存在标准路径缺口：ACPI 没有声明 BI CFMWS、链路没有一致地进入
    256B flit、Type 3 没有暴露/执行标准 BI Decoder、RHCT 没有 CMO 节点、RISC-V CBO
    在 QEMU 中是空操作、devdax `fsync` 缺少最终持久化排序、CXLMemSim `Fence` 也没有
-   刷新 backing store。这些不是本轮优化引入的，应该修复而不是回退。
+   刷新 backing store。把标准 Fence 接入长时间并发运行后，又暴露出 SSD cache flush
+   阻塞 miss、QEMU clean eviction 与更高 epoch snoop 竞争，以及 holder commit 与 grant
+   publication 缺少完整串行化的问题。这些都必须按通用 coherence/persistence 语义修复，
+   不能用 benchmark 特判绕开。
 3. 修复后的平台仍是功能模型：QEMU 与 CXLMemSim 之间的 TCP MESI v2 是私有适配协议，
    file-backed `ssd-stream` 不是具有 PLP 的物理 CXL-NAND SSD。它可以验证 coherence 与
    进程/主机文件系统范围内的 persist-before-publish 顺序，不能提供真实链路合规或性能结论。
 
-因此，旧的 10C2S IO500 数字保留为排障历史，但从当前有效性能基线中撤销。之后优化
-LegoFS 必须从本文记录的标准路径重新测量。
+因此，旧的定制硬件 IO500 数字只保留在本地未跟踪排障材料中，并从 Git 历史和当前有效
+性能基线中撤销。之后优化 LegoFS 必须从本文记录的标准路径重新测量。
 
 本文的“当前路径”特指 `run-legofs-type3*` 与 `run-legofs-io500.sh` 使用的 Type 3
 coherence-v2/HDM-DB 路径。平台原有的单机 `run.sh` SHM/volatile smoke 不启用
@@ -54,12 +57,13 @@ git -C platform/CXLMemSim-riscv show \
 
 | 组件 | 作者边界 | 我们引入的错误优化 | 回退点 | 当前标准修复 |
 |---|---|---|---|---|
-| QEMU | `8930574` | `9ddab18` | `4a2b6fe`（tree identical） | `e858800` |
-| CXLMemSim | `c8d3469` | `d1867e1` | `896acd9`（tree identical） | `dfff261` |
+| QEMU | `8930574` | `9ddab18` | `4a2b6fe`（tree identical） | `046947f`（含 `e858800`） |
+| CXLMemSim | `c8d3469` | `d1867e1` | `896acd9`（tree identical） | `f3574f2`（含 `dfff261`、`e1b487a`） |
 | Linux | `ed6701f` | `5e577c9bb` | `1d5ed847e`（tree identical） | `86ff73f78` |
 
-平台 runner/table/validator 的标准化修复位于 `94bb621`。LegoFS 根仓库只更新平台指针和
-审计/性能说明；上述提交没有被压扁到 LegoFS 本体，后续仍可按组件单独审阅与回退。
+平台 runner/table/validator 的当前标准化边界为 `ac0679c`（包含 `94bb621`）。LegoFS 根仓库
+只更新平台指针和审计/性能说明；上述提交没有被压扁到 LegoFS 本体，后续仍可按组件单独
+审阅与回退。
 
 ## 我们引入并已回退的回归
 
@@ -72,8 +76,8 @@ git -C platform/CXLMemSim-riscv show \
 | O-5 | Linux/RISC-V | 同一提交在每个 `arch_wb_cache_pmem()` 末尾额外 flush 最后一条 line | 这个指令不是持久化域完成协议，只重复 flush 最后一行，不能代表 device drain | 已回退；改为标准 range clean 后的 `pmem_wmb()` |
 | O-6 | runner | tiny 阶段隐式打开 read-exclusive、shared cache file 等隐藏规则 | 同一个 binary 因 benchmark 阶段改变 coherence 策略，破坏可比较性 | 已删除；read-exclusive 只允许显式选择，证明 harness 单独注明 |
 
-这些提交中的测试和性能文档没有删除，保留用于解释“为什么曾经变快”和定位模拟器开销；
-但它们不再具有当前基线资格。
+相关代码测试继续保留。围绕这些非标准优化产生的 11 份旧 perf 文档已经从 `main` 的全部
+可达历史移除，只在本地 ignore 列表下保留，用于排障但不得提交或引用为当前性能证据。
 
 ## 作者基线已有、现已修复的问题
 
@@ -167,6 +171,59 @@ devdax 的 2 MiB 公开 alignment。
 - flush 失败返回协议 `IoError`，QEMU 不能继续报告持久成功；
 - trace 分开记录 request Fence 与 persistence completion，避免把请求数当成功数。
 
+### A-9：SSD durability flush 会把并发 cache miss 变成错误
+
+作者 SSD backend 的旧 `flush()` 会遍历并 pin 全部 resident pages。A-8 把标准 Fence 真正接入
+该接口后，完整 IO500 中一个 flush 会让已满的 512 MiB cache 暂时没有可驱逐页；并发 miss 因而
+返回 `IoError`。这不是 NAND 错误，也不能靠增大 cache 或修改 workload 掩盖。
+
+`e1b487a` 改为在 mutex 下截取 dirty-page 集合，`PagePtr` 保证对象生命周期，原有 page state
+负责与同页 eviction/write 串行；clean page 保持可驱逐。flush 仍对边界时刻的全部 dirty pages
+完成 writeback 和 backing-file `fsync()`，没有削弱 Fence durability。对应单元测试覆盖满 cache、
+并发 flush/miss、再次写脏和失败传播。
+
+### A-10：clean eviction 与更高 epoch BI 竞争被误判为协议错误
+
+IOR-hard 中 QEMU 可能先截取 clean cacheline 准备 `PUTS`，同时更高 epoch snoop 已把该 line
+invalidate。旧 adapter 随后把 server 对迟到 `PUTS` 的 `InvalidState` 直接当成 fatal，造成 partial
+write 和 guest fault。两次失败请求都与模拟器的两个 invalid-owner 终态精确对应，新增 snoop
+证据确认本地 line 已被更高 epoch 取代。
+
+`046947f` 只在本地保留了同地址、更高 epoch 的 snoop marker 时接受这类迟到 release；无该证据
+的 ownership/status 错误仍 fail closed。修复没有改变 64B coherence unit、grant 权限或持久化
+顺序，并通过固定规模、官方 300 s hard-only、QEMU unit/cache 和完整 readback 门禁。
+
+### A-11：holder commit 与 grant publication 缺少同一串行边界
+
+原 server 在进入 per-line transaction serialization 之前预留 holder transition，并可能在 grant
+已经 commit、但 response 尚未完成 publication 时让同 endpoint 的后续请求越过该 grant。这会让
+directory、session holder 记录和 client 可见权限短暂采用不同顺序；增加重试或放宽错误只会掩盖
+协议缺口。
+
+`f3574f2` 把 holder reservation 移入 MESI per-line critical section，并为每个 connection 串行化
+grant publication；只有 holder reconcile 与 publication barrier 都成功才返回 grant。失败仍为
+`IoError`，没有假成功。测试显式阻塞第一个 grant delivery，证明第二个 holder-changing 请求不能
+越过，并检查 duplicate/replay、backpressure、timeout 和最终 holder/directory 一致性。
+
+### A-12：cacheline grant 与实际访存之间存在撤权竞争
+
+QEMU 私有 MESI 客户端的最初导入 `2ae7a5a` 已经把以下情况作为 guest memory failure：
+`GETS/GETM` 成功安装 line 后、1/2/4/8-byte load/store 真正取得 cache lock 前，更高 epoch 的
+合法 snoop 撤销或降级了该 line。10C1S IOR-hard-read 实际触发
+`CXLMemSim v2 load grant was invalidated`，随后 guest access fault 和 MPI rc=11。该缺陷不是
+LegoFS delete 改动或后来 direct-map 回退引入的。
+
+CXL 3.1 §3.3.3 将 HDM-DB host caching 按 cacheline 跟踪，并要求同地址的冲突请求等待对应
+BISnp/BIRsp 完成；竞争应由 coherence ordering 解决，不能变成普通 coherent memory load 的
+访问 fault。当前修复让 grant 状态检查与实际小粒度访存共用 `state_lock → cache_lock` 串行边界：
+snoop 先完成时重新走既有 GETS/GETM，访存先取得 lock 时 snoop 在该次访存后完成。它没有新增
+opcode、权限、cacheline 粒度、持久化完成点或 workload 规则。
+
+QEMU cache/协议/Type-3 单测分别为 14/14、10/10、5/5；cache race 套件连续 100 轮通过。
+10C1S 官方规模 hard-only 门禁为 write 0.000879 GiB/s（330.349 s）、read 0.001633 GiB/s
+（177.942 s），IOR readback、MPI 和物理 CXL 证据通过，121,717 次 `SNP_INV` 下 timeout、
+protocol、delivery、server-copy failure 均为 0。
+
 ## 当前标准可见的功能链
 
 当前 guest 可见路径为：
@@ -224,6 +281,24 @@ LegoFS payload write
 `coherence-v2-read-exclusive=on`。这是证明策略，不是 IO500 默认策略，也不是 CXL 标准要求；
 IO500 runner 默认关闭，除非命令行明确请求。
 
+## 不能掩盖的 recovery authority 边界
+
+当前 runner 把 payload 放在共享 CXL Type 3 region，却把每个 LegoFS server 的 lifecycle WAL
+与 recovery base 放在该 guest 的 `/state/badfs-data`。`/state` 是每个 server 独立的 4 GiB ext2
+virtio image；所以 metadata `fsync` 的 durable endpoint 是 server-local state disk，不是共享 CXL
+persistence domain。
+
+这可以验证单次运行中的 syscall、coherence、persist-before-publish 和同一 server 的 recovery
+代码路径，但**不能**证明 server 故障后由另一 server 接管，也不能把当前多 server 拓扑称为共享
+metadata authority。来源也必须区分：本地 state image 是平台 workflow `234fc5d` 引入的集成
+选择；lifecycle WAL/delta 从 LegoFS `3fd00e8` 开始演进，都不是作者已经提供的共享 CXL recovery
+authority。
+
+write-set、group commit 或 checkpoint 优化只能减少这条路径的 CPU 和写放大，不能修复该边界。
+在声明 multi-server failover 或真实介质 durability 前，必须把每个 server 的权威 log 放进共享
+持久区域并遵守标准 Fence/commit ordering，或提供等价的持久副本；不得用 QEMU 私有规则、
+volatile host cache 或 benchmark 特判替代。
+
 ## 当前实测基线及分层归因
 
 最新通过结果：
@@ -266,7 +341,7 @@ extent 数、mapping envelope 浪费和不必要的 durability boundary；模拟
 本轮代码已经通过：
 
 - 平台 Python：88/88；
-- QEMU Type 3/MESI unit tests：5/5、10/10、11/11；
+- QEMU Type 3/MESI unit tests：5/5、10/10、14/14；cache race 套件另连续运行 100 轮；
 - QEMU SiFive U CXL qtest：2/2，包含 CFMWS `0x29`、root/endpoint 256B 和 RHCT CMO；
 - CXLMemSim coherence tests：23/23；
 - Linux `drivers/dax/device.o` 构建；

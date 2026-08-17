@@ -2781,8 +2781,15 @@ impl BadfsServerInner {
                 });
         }
         let grouped_attributes = grouped_attributes.into_iter().collect::<Vec<_>>();
-        let grouped = lifecycle
-            .commit_direct_write_arena_batch_with_attributes(&flat_items, &grouped_attributes);
+        let grouped = if flat_items.len() <= LIFECYCLE_DIRECT_ARENA_MAX_SLOTS as usize {
+            lifecycle
+                .commit_direct_write_arena_batch_with_attributes(&flat_items, &grouped_attributes)
+        } else {
+            // The lifecycle cut has a correctness-bounded maximum. Do not
+            // invoke a transaction shape that is known to be invalid merely
+            // to discover that limit and then retry every request.
+            Err(Error::Invalid)
+        };
         match grouped {
             Ok(results) if results.len() == flat_items.len() => {
                 let mut cursor = 0usize;
@@ -2865,6 +2872,11 @@ impl BadfsServerInner {
                     self.bump_and_maybe_snapshot();
                 }
                 Err(error) => {
+                    eprintln!(
+                        "badfs: direct-write group failed stage=metadata_projection error={:?} files={}",
+                        error,
+                        successful.len(),
+                    );
                     for index in successful {
                         outcomes[index] = Some(Err(error));
                     }
@@ -3013,6 +3025,37 @@ impl BadfsServerInner {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             self.repair_all_layout_tails_locked()?;
+            // Every alias of one inode shares the same `Metadata` wrapper, so
+            // its pre-remove nlink is already the exact authority needed to
+            // decide whether this group removes the final namespace link.
+            // Build that decision once for the whole group.  Looking up every
+            // inode again after removal used to scan and sort the complete
+            // namespace for each path, making F deletes over N entries
+            // O(F * N).
+            let mut removed_regular_links = BTreeMap::<u64, (usize, u32, String)>::new();
+            for (_, path, metadata) in &valid {
+                if metadata.is_dir() || metadata.is_symlink() {
+                    continue;
+                }
+                match removed_regular_links.entry(metadata.ino) {
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        if metadata.nlink == 0 {
+                            return Err(Error::Io);
+                        }
+                        entry.insert((1, metadata.nlink, path.clone()));
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut entry) => {
+                        let (removed, nlink, _) = entry.get_mut();
+                        if *nlink != metadata.nlink {
+                            return Err(Error::Io);
+                        }
+                        *removed = removed.checked_add(1).ok_or(Error::NoSpace)?;
+                        if *removed > *nlink as usize {
+                            return Err(Error::Io);
+                        }
+                    }
+                }
+            }
             let paths = valid
                 .iter()
                 .map(|(_, path, _)| path.clone())
@@ -3020,29 +3063,17 @@ impl BadfsServerInner {
             let records = self.metadata_storage.remove_logged_batch(&paths)?;
             let lifecycle = self.lifecycle()?.clone();
             let mut immediate = BTreeMap::<u64, String>::new();
-            for (_, path, metadata) in &valid {
-                if metadata.is_dir()
-                    || metadata.is_symlink()
-                    || self.metadata_storage.read_by_inode(metadata.ino).is_some()
-                    || immediate.contains_key(&metadata.ino)
-                {
-                    continue;
-                }
-                if self.opens.unlink_file(path, metadata.ino) {
-                    immediate.insert(metadata.ino, path.clone());
+            for (file_id, (removed, nlink, path)) in removed_regular_links {
+                if removed == nlink as usize && self.opens.unlink_file(&path, file_id) {
+                    immediate.insert(file_id, path);
                 }
             }
             let file_ids = immediate.keys().copied().collect::<Vec<_>>();
             if let Some(last) = records.last() {
-                let has_data = file_ids.iter().try_fold(false, |has_data, file_id| {
-                    lifecycle
-                        .file_info(*file_id)
-                        .map(|info| has_data || info.range_length != 0)
-                })?;
-                if has_data {
-                    lifecycle.unlink_files_at_metadata_lsn(&file_ids, last.lsn)?;
-                } else {
+                if lifecycle.files_are_namespace_only(&file_ids)? {
                     lifecycle.unlink_empty_files_at_metadata_lsn_deferred(&file_ids, last.lsn)?;
+                } else {
+                    lifecycle.unlink_files_at_metadata_lsn(&file_ids, last.lsn)?;
                 }
             } else {
                 lifecycle.unlink_files(&file_ids)?;
@@ -4716,16 +4747,43 @@ impl BadfsService for BadfsServer {
     ) -> RPCResult<Vec<LifecycleOperationResult>> {
         let owner = self.lifecycle_connection_owner()?;
         self.require_lifecycle_direct(owner)?;
-        if file_id == 0
-            || new_file_size == Some(0)
-            || items.is_empty()
-            || items.len() > LIFECYCLE_DIRECT_ARENA_MAX_SLOTS as usize
-            || items.iter().any(|item| {
-                item.request.owner != owner
-                    || item.request.file_id != file_id
-                    || item.arena_lease.owner != owner
-            })
-        {
+        let invalid_header = if file_id == 0 {
+            Some("file_id")
+        } else if new_file_size == Some(0) {
+            Some("zero_size")
+        } else if items.is_empty() {
+            Some("empty_items")
+        } else if items.len() > LIFECYCLE_DIRECT_ARENA_MAX_SLOTS as usize {
+            Some("item_count")
+        } else {
+            None
+        };
+        if let Some(reason) = invalid_header {
+            eprintln!(
+                "badfs: direct-write rpc rejected reason={} owner={} file={} size={:?} items={}",
+                reason,
+                owner,
+                file_id,
+                new_file_size,
+                items.len(),
+            );
+            return Err(Error::Invalid);
+        }
+        if let Some((index, item)) = items.iter().enumerate().find(|(_, item)| {
+            item.request.owner != owner
+                || item.request.file_id != file_id
+                || item.arena_lease.owner != owner
+        }) {
+            eprintln!(
+                "badfs: direct-write rpc rejected reason=item_identity owner={} file={} index={} request_owner={} request_file={} arena_owner={} arena_file={}",
+                owner,
+                file_id,
+                index,
+                item.request.owner,
+                item.request.file_id,
+                item.arena_lease.owner,
+                item.arena_lease.file_id,
+            );
             return Err(Error::Invalid);
         }
 
@@ -7750,6 +7808,96 @@ mod tests {
                 .exists
         );
         drop(final_recovery);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[tokio::test]
+    async fn grouped_final_hard_links_retire_lifecycle_once() {
+        let path = test_file();
+        std::fs::create_dir_all(&path).unwrap();
+        let mut config = lifecycle_config(&path);
+        config.backend_kind = BackendKind::Mmap;
+        let server = BadfsServer::new(&config);
+        server
+            .clone()
+            .create_metadata(
+                Context::current(),
+                Cred::root(),
+                "/file".to_owned(),
+                Metadata::new_file(0o644, 0, 0, 1),
+            )
+            .await
+            .unwrap();
+        let file_id = server.data.metadata_storage.read("/file").unwrap().ino;
+        let range = LogicalRange::new(0, BLOCK_SIZE as u32).unwrap();
+        let lifecycle = server.data.lifecycle().unwrap();
+        let mut data = vec![0; BLOCK_SIZE];
+        data[..4].copy_from_slice(b"data");
+        assert_eq!(
+            lifecycle
+                .write_blob(
+                    LifecycleReserveRequest {
+                        op_id: 100,
+                        owner: 77,
+                        file_id,
+                        range,
+                        precondition:
+                            badfs_common::lifecycle::LifecycleWritePrecondition::RangeGeneration(
+                                0,
+                            ),
+                        failpoint: None,
+                    },
+                    &data,
+                )
+                .unwrap()
+                .status,
+            LifecycleOperationStatus::Success
+        );
+        server
+            .clone()
+            .link(
+                Context::current(),
+                Cred::root(),
+                "/file".to_owned(),
+                "/alias".to_owned(),
+            )
+            .await
+            .unwrap();
+
+        let outcomes = server.data.commit_lifecycle_remove_group(&[
+            LifecycleRemoveGroupRequest {
+                cred: Cred::root(),
+                path: "/file".to_owned(),
+            },
+            LifecycleRemoveGroupRequest {
+                cred: Cred::root(),
+                path: "/alias".to_owned(),
+            },
+        ]);
+        assert_eq!(outcomes.len(), 2);
+        assert!(outcomes.iter().all(Result::is_ok));
+        assert!(server.data.metadata_storage.read("/file").is_none());
+        assert!(server.data.metadata_storage.read("/alias").is_none());
+        assert!(!lifecycle.file_info(file_id).unwrap().exists);
+        assert!(matches!(
+            lifecycle.read(file_id, range),
+            Err(Error::NotFound)
+        ));
+
+        drop(server);
+        let recovered = BadfsServer::new(&config);
+        assert!(recovered.data.metadata_storage.read("/file").is_none());
+        assert!(recovered.data.metadata_storage.read("/alias").is_none());
+        assert!(
+            !recovered
+                .data
+                .lifecycle()
+                .unwrap()
+                .file_info(file_id)
+                .unwrap()
+                .exists
+        );
+        drop(recovered);
         let _ = std::fs::remove_dir_all(path);
     }
 

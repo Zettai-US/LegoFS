@@ -348,44 +348,52 @@ direct read/write counters to be non-zero and Blob/staging/legacy payload
 counters to be zero. File-backed and simulator results are not physical-CXL
 performance evidence.
 
-### Current audited multi-QEMU CXL baseline
+### Current multi-QEMU IO500 measurement
 
-The hardware-model path was reset on 2026-08-17. Three local optimizations were
-reverted because they changed the modeled interface: QEMU host-direct RAM
-mapping, CXLMemSim private range/residency grants, and Linux page-granular
-devdax plus a synthetic flush rule. The current guest instead sees a persistent,
-device-coherent, BI-capable CFMWS (`0x29`), 256-byte-flit root/endpoint links,
-an HDM-DB Type 3 endpoint, and a 64-byte Zicbom CMO description.
+The current complete measurement is the 2026-08-18 `standard` run
+`standard-10c1s-delete-final-validation-20260818-r10` on giga2: 10 MPI ranks
+in 10 client QEMU guests, one LegoFS server guest, a shared 64 GiB CXL Type 3
+region backed by CXLMemSim `ssd-stream`, and the official 300-second workload
+settings. IO500 completed every phase, wrote a non-invalid result, and its
+RISC-V verifier returned `rc=0` with `[OK]`.
 
-The newest accepted result is a 1-client/1-server functional baseline, not an
-IO500 score:
+| phase | result | elapsed |
+|---|---:|---:|
+| `ior-easy-write` | 0.000904 GiB/s | 367.418 s |
+| `mdtest-easy-write` | 0.795022 kIOPS | 308.767 s |
+| `ior-hard-write` | 0.000544 GiB/s | 362.030 s |
+| `mdtest-hard-write` | 0.004680 kIOPS | 306.234 s |
+| `find` | 63.402385 kIOPS | 4.333 s |
+| `ior-easy-read` | 0.002932 GiB/s | 114.815 s |
+| `mdtest-easy-stat` | 3.597166 kIOPS | 70.294 s |
+| `ior-hard-read` | 0.001548 GiB/s | 127.843 s |
+| `mdtest-hard-stat` | 3.480162 kIOPS | 6.216 s |
+| `mdtest-easy-delete` | 0.850850 kIOPS | 289.567 s |
+| `mdtest-hard-read` | 0.098273 kIOPS | 15.847 s |
+| `mdtest-hard-delete` | 0.813487 kIOPS | 3.055 s |
+| `ior-rnd4K-easy-read` | 0.004021 GiB/s | 301.855 s |
 
-| item | result |
-|---|---:|
-| payload | 65,536 B write + 65,536 B read |
-| write | 2.387201 s, 0.026 MiB/s |
-| read | 0.632482 s, 0.099 MiB/s |
-| GETS / GETM / PUTM | 1,024 / 2,188 / 1,164 |
-| dirty BI snoop / model ACK / completion | 1,024 / 1,024 / 1,024 |
-| request Fence / persistence completion | 690 / 690 |
-| timeout / protocol / delivery / copy failure | 0 / 0 / 0 / 0 |
+The resulting IO500 values are `MD=0.818220 kIOPS`, `BW=0.001222 GiB/s`, and
+`TOTAL=0.031622` (`score-hash=DAFFC608`). The official-scale easy delete removed
+the roughly 245,000-file namespace in 289.567 seconds; the earlier implementation
+had produced no result after more than 22 minutes. The hard-file read/delete
+then completed, and final lifecycle inspection reported zero pending operations,
+zero quarantined extents, 16,194 reusable extents, and only the 30 surviving IOR
+easy ranges published.
 
-The result is under
-`platform/CXLMemSim-riscv/out/legofs-type3/runs/20260817T052858.048477Z-1864103`.
-It also exposes two immediate bottlenecks: one 64-byte synchronous simulator
-request per read cacheline, and four 16 KiB LegoFS extents each consuming a
-2 MiB devdax mapping envelope (8 MiB for 64 KiB of payload). These measurements
-are suitable only for A/B tests within the same QEMU/TCG + TCP functional model.
+The host bundle is nevertheless marked `status=failed` by a newly discovered
+runner-only parser bug: the serial console returned `[OK]\r\r\n`, while the
+classifier accepts at most one carriage return. This does not change the saved
+IO500 result or its verifier `rc=0`, but the bundle must not be described as a
+runner-passed result until that classifier is fixed. Coherence counters report
+zero timeout, protocol, delivery, and server-copy failures. Blob/staging/legacy
+payload counters are zero and direct read/write counters are non-zero.
 
-The earlier 10-client/2-server IO500 numbers are retained in `docs/perf` as
-forensic history, but are withdrawn as current baselines because they used the
-now-reverted custom paths or predated the standards audit. There is no accepted
-full 300-second IO500 run on the audited binary yet, and this repository makes
-no aggregate or leaderboard claim.
-
-The exact provenance, defects, fixes, model boundaries, validation evidence,
-and component-level attribution are in
-[`docs/perf/cxl-platform-provenance-and-standards-audit.md`](docs/perf/cxl-platform-provenance-and-standards-audit.md).
+This remains functional-model evidence for the measured LegoFS path, not
+physical-CXL performance evidence or an IO500 leaderboard claim. Root-cause
+counts, the delete design, component-cost boundaries, and the verifier anomaly
+are recorded in
+[`docs/perf/io500-giga2-standard.md`](docs/perf/io500-giga2-standard.md).
 
 ## Known Limitations
 
