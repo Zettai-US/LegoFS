@@ -3042,6 +3042,27 @@ impl LifecycleStore {
             && operation.lease_epoch == lease.lease_epoch
     }
 
+    fn operation_matches_request(
+        operation: &LifecycleOperationResult,
+        request: &LifecycleReserveRequest,
+    ) -> bool {
+        operation.op_id == request.op_id
+            && operation.owner == request.owner
+            && operation.file_id == request.file_id
+            && operation.range == request.range
+    }
+
+    fn operation_is_pending_arena_identity(
+        operation: &LifecycleOperationResult,
+        arena_lease: LifecycleLease,
+        request: &LifecycleReserveRequest,
+    ) -> bool {
+        request.op_id == arena_lease.op_id
+            && arena_lease.file_id == LIFECYCLE_DIRECT_ARENA_FILE_ID
+            && operation.status == LifecycleOperationStatus::Pending
+            && Self::operation_matches_lease(operation, arena_lease)
+    }
+
     fn direct_grant_key(lease: LifecycleLease) -> (u64, u64, u64, u64, u64) {
         (
             lease.owner,
@@ -4119,17 +4140,24 @@ impl LifecycleStore {
         }
         request.range.validate()?;
 
-        let actual_lease = {
+        let (actual_lease, reuses_arena_identity) = {
             let mut state = self.lock_state()?;
-            if let Some(operation) = state.operations.get(&request.op_id) {
-                if operation.owner != request.owner
-                    || operation.file_id != request.file_id
-                    || operation.range != request.range
-                {
-                    return Err(Error::Invalid);
+            let reuses_arena_identity = match state.operations.get(&request.op_id) {
+                Some(operation) if Self::operation_matches_request(operation, &request) => {
+                    return Ok(operation.clone());
                 }
-                return Ok(operation.clone());
-            }
+                Some(operation)
+                    if Self::operation_is_pending_arena_identity(
+                        operation,
+                        arena_lease,
+                        &request,
+                    ) =>
+                {
+                    true
+                }
+                Some(_) => return Err(Error::Invalid),
+                None => false,
+            };
             if !state
                 .files
                 .get(&request.file_id)
@@ -4203,12 +4231,14 @@ impl LifecycleStore {
                 .map_err(|_| Error::Io)?
                 .insert(Self::direct_grant_key(actual_lease), mapping);
 
-            let old_result = state
-                .operations
-                .get_mut(&arena_lease.op_id)
-                .ok_or(Error::Io)?;
-            old_result.status = LifecycleOperationStatus::Stale;
-            old_result.error = "arena_slot_consumed".to_owned();
+            if !reuses_arena_identity {
+                let old_result = state
+                    .operations
+                    .get_mut(&arena_lease.op_id)
+                    .ok_or(Error::Io)?;
+                old_result.status = LifecycleOperationStatus::Stale;
+                old_result.error = "arena_slot_consumed".to_owned();
+            }
             let mut rebound = old;
             rebound.op_id = request.op_id;
             rebound.file_id = request.file_id;
@@ -4231,13 +4261,9 @@ impl LifecycleStore {
                     error: String::new(),
                 },
             );
-            actual_lease
+            (actual_lease, reuses_arena_identity)
         };
 
-        let trace_free = ExtentRecord::free(
-            actual_lease.extent_generation.saturating_sub(1),
-            actual_lease.lease_epoch.saturating_sub(1),
-        );
         let trace_reserved = ExtentRecord {
             state: ExtentLifecycleState::Reserved,
             generation: actual_lease.extent_generation,
@@ -4258,36 +4284,42 @@ impl LifecycleStore {
         trace_prepared.state = ExtentLifecycleState::Prepared;
         let mut trace_granted = trace_prepared.clone();
         trace_granted.direct_mapped = true;
-        self.emit_transition(
-            "reserve",
-            &trace_free,
-            &trace_reserved,
-            actual_lease.extent_id,
-            "",
-            LifecycleOperationStatus::Pending,
-            "",
-            None,
-        )?;
-        self.emit_transition(
-            "prepare",
-            &trace_reserved,
-            &trace_prepared,
-            actual_lease.extent_id,
-            "",
-            LifecycleOperationStatus::Pending,
-            "",
-            None,
-        )?;
-        self.emit_transition(
-            "grant_direct",
-            &trace_prepared,
-            &trace_granted,
-            actual_lease.extent_id,
-            "",
-            LifecycleOperationStatus::Pending,
-            "",
-            None,
-        )?;
+        if !reuses_arena_identity {
+            let trace_free = ExtentRecord::free(
+                actual_lease.extent_generation.saturating_sub(1),
+                actual_lease.lease_epoch.saturating_sub(1),
+            );
+            self.emit_transition(
+                "reserve",
+                &trace_free,
+                &trace_reserved,
+                actual_lease.extent_id,
+                "",
+                LifecycleOperationStatus::Pending,
+                "",
+                None,
+            )?;
+            self.emit_transition(
+                "prepare",
+                &trace_reserved,
+                &trace_prepared,
+                actual_lease.extent_id,
+                "",
+                LifecycleOperationStatus::Pending,
+                "",
+                None,
+            )?;
+            self.emit_transition(
+                "grant_direct",
+                &trace_prepared,
+                &trace_granted,
+                actual_lease.extent_id,
+                "",
+                LifecycleOperationStatus::Pending,
+                "",
+                None,
+            )?;
+        }
         self.finish_direct_write(
             actual_lease,
             0,
@@ -4399,28 +4431,36 @@ impl LifecycleStore {
         let mut state = self.lock_state()?;
         drop(destructive_files);
 
-        let existing = items
-            .iter()
-            .map(|item| state.operations.get(&item.request.op_id).cloned())
-            .collect::<Vec<_>>();
-        if existing.iter().all(Option::is_some) {
-            return existing
-                .into_iter()
-                .zip(items)
-                .map(|(operation, item)| {
-                    let operation = operation.ok_or(Error::Io)?;
-                    if operation.owner != item.request.owner
-                        || operation.file_id != item.request.file_id
-                        || operation.range != item.request.range
-                        || operation.status != LifecycleOperationStatus::Success
-                    {
-                        return Err(Error::Invalid);
-                    }
-                    Ok(operation)
-                })
-                .collect();
+        let mut replayed = Vec::with_capacity(items.len());
+        let mut final_operations = 0usize;
+        for item in items {
+            match state.operations.get(&item.request.op_id) {
+                Some(operation)
+                    if Self::operation_matches_request(operation, &item.request)
+                        && operation.status == LifecycleOperationStatus::Success =>
+                {
+                    final_operations += 1;
+                    replayed.push(operation.clone());
+                }
+                Some(operation)
+                    if Self::operation_is_pending_arena_identity(
+                        operation,
+                        item.arena_lease,
+                        &item.request,
+                    ) => {}
+                // Separate final IDs from older clients have no operation
+                // record until this atomic commit installs their result.
+                None if item.request.op_id != item.arena_lease.op_id => {}
+                _ => return Err(Error::Invalid),
+            }
         }
-        if existing.iter().any(Option::is_some) {
+        if final_operations == items.len() {
+            return Ok(replayed);
+        }
+        if final_operations != 0 {
+            // Group dispatch can combine an idempotent replay with a fresh fd
+            // window. Reject that mixed shape so the RPC layer retries each
+            // independent window without weakening atomic per-window replay.
             return Err(Error::Invalid);
         }
         let mut requested_range_lengths = BTreeMap::<u64, u32>::new();
@@ -4772,6 +4812,7 @@ impl LifecycleStore {
 
         struct BatchTrace {
             actual_lease: LifecycleLease,
+            reuses_arena_identity: bool,
             prepared: ExtentRecord,
             published: ExtentRecord,
             retired: Option<(u64, ExtentRecord, ExtentRecord)>,
@@ -4790,12 +4831,14 @@ impl LifecycleStore {
             let primary_prepared = &prepared_items[primary_index];
             for index in indices {
                 let item = &items[*index];
-                let arena_result = state
-                    .operations
-                    .get_mut(&item.arena_lease.op_id)
-                    .ok_or(Error::Io)?;
-                arena_result.status = LifecycleOperationStatus::Stale;
-                arena_result.error = "arena_slot_consumed".to_owned();
+                if item.request.op_id != item.arena_lease.op_id {
+                    let arena_result = state
+                        .operations
+                        .get_mut(&item.arena_lease.op_id)
+                        .ok_or(Error::Io)?;
+                    arena_result.status = LifecycleOperationStatus::Stale;
+                    arena_result.error = "arena_slot_consumed".to_owned();
+                }
                 state.next_operation_id = state
                     .next_operation_id
                     .max(item.request.op_id.checked_add(1).ok_or(Error::NoSpace)?);
@@ -4881,6 +4924,7 @@ impl LifecycleStore {
             }
             traces.push(BatchTrace {
                 actual_lease: primary_prepared.actual_lease,
+                reuses_arena_identity: primary_item.request.op_id == primary_item.arena_lease.op_id,
                 prepared: primary_prepared.prepared.clone(),
                 published,
                 retired: retired_trace,
@@ -4942,49 +4986,51 @@ impl LifecycleStore {
         let trace_started = Instant::now();
         for trace in traces {
             // Rebinding an already prepared owner-private arena extent is the
-            // reserve/prepare/grant sequence of the final file operation. The
-            // arena operation remains a separate allocation-lifetime record;
-            // emit the file operation's logical sequence only after its batch
-            // state is durable.
-            let trace_free = ExtentRecord::free(
-                trace.actual_lease.extent_generation.saturating_sub(1),
-                trace.actual_lease.lease_epoch.saturating_sub(1),
-            );
+            // reserve/prepare/grant sequence of the final file operation.
+            // Current clients retain the arena identity through commit; older
+            // clients may still supply a separate final ID. Emit the logical
+            // file sequence only after the atomic batch state is durable.
             let mut reserved = trace.prepared.clone();
             reserved.state = ExtentLifecycleState::Reserved;
             reserved.direct_mapped = false;
             let mut prepared = reserved.clone();
             prepared.state = ExtentLifecycleState::Prepared;
-            self.emit_transition(
-                "reserve",
-                &trace_free,
-                &reserved,
-                trace.actual_lease.extent_id,
-                "arena_rebind",
-                LifecycleOperationStatus::Pending,
-                "",
-                None,
-            )?;
-            self.emit_transition(
-                "prepare",
-                &reserved,
-                &prepared,
-                trace.actual_lease.extent_id,
-                "arena_rebind",
-                LifecycleOperationStatus::Pending,
-                "",
-                None,
-            )?;
-            self.emit_transition(
-                "grant_direct",
-                &prepared,
-                &trace.prepared,
-                trace.actual_lease.extent_id,
-                "arena_rebind",
-                LifecycleOperationStatus::Pending,
-                "",
-                None,
-            )?;
+            if !trace.reuses_arena_identity {
+                let trace_free = ExtentRecord::free(
+                    trace.actual_lease.extent_generation.saturating_sub(1),
+                    trace.actual_lease.lease_epoch.saturating_sub(1),
+                );
+                self.emit_transition(
+                    "reserve",
+                    &trace_free,
+                    &reserved,
+                    trace.actual_lease.extent_id,
+                    "arena_rebind",
+                    LifecycleOperationStatus::Pending,
+                    "",
+                    None,
+                )?;
+                self.emit_transition(
+                    "prepare",
+                    &reserved,
+                    &prepared,
+                    trace.actual_lease.extent_id,
+                    "arena_rebind",
+                    LifecycleOperationStatus::Pending,
+                    "",
+                    None,
+                )?;
+                self.emit_transition(
+                    "grant_direct",
+                    &prepared,
+                    &trace.prepared,
+                    trace.actual_lease.extent_id,
+                    "arena_rebind",
+                    LifecycleOperationStatus::Pending,
+                    "",
+                    None,
+                )?;
+            }
             let mut writing = trace.prepared.clone();
             writing.state = ExtentLifecycleState::Writing;
             writing.live_lease = false;
@@ -9299,8 +9345,9 @@ mod tests {
         let mut first_slot = vec![0u8; LIFECYCLE_DIRECT_ARENA_SLOT_BYTES as usize];
         first_slot[..3_901].fill(b'n');
         mapped_write(&pool, grants[0], 0, &first_slot);
+        let arena_op_id = grants[0].lease.op_id;
         let existing_request = LifecycleReserveRequest {
-            op_id: 100,
+            op_id: arena_op_id,
             owner: 22,
             file_id: 1,
             range,
@@ -9315,7 +9362,7 @@ mod tests {
         // slot. Re-zeroing and publishing it elsewhere needs no new grant.
         mapped_write(&pool, grants[0], 0, &first_slot);
         let request = LifecycleReserveRequest {
-            op_id: 101,
+            op_id: arena_op_id,
             owner: 22,
             file_id: 2,
             range,
@@ -9365,7 +9412,7 @@ mod tests {
 
         let (recovered, _pool) = fixture.open_direct("owner-direct-arena-recovered");
         assert_eq!(recovered.read(2, range).unwrap().data, first_slot);
-        assert_eq!(recovered.status(101).unwrap(), published);
+        assert_eq!(recovered.status(arena_op_id).unwrap(), published);
         assert_eq!(recovered.audit().unwrap().pending_operations, 0);
     }
 
@@ -9472,7 +9519,7 @@ mod tests {
             LifecycleDirectWriteBatchItem {
                 arena_lease: grants[0].lease,
                 request: LifecycleReserveRequest {
-                    op_id: 100,
+                    op_id: grants[0].lease.op_id,
                     owner: 22,
                     file_id: 1,
                     range: first,
@@ -9489,7 +9536,7 @@ mod tests {
             LifecycleDirectWriteBatchItem {
                 arena_lease: grants[1].lease,
                 request: LifecycleReserveRequest {
-                    op_id: 101,
+                    op_id: grants[1].lease.op_id,
                     owner: 22,
                     file_id: 1,
                     range: second,
@@ -9526,7 +9573,7 @@ mod tests {
         drop(store);
 
         let events = read_lifecycle_trace(&fixture.root.join("direct-trace.jsonl"));
-        for op_id in [100, 101] {
+        for op_id in [grants[0].lease.op_id, grants[1].lease.op_id] {
             let sequence = events
                 .iter()
                 .filter(|event| event.op_id == op_id)

@@ -458,7 +458,7 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
         self.assertNotIn("BADFS_LIFECYCLE_DEVICE", environment)
 
     def test_measured_arena_and_cache_defaults(self):
-        self.assertEqual(MODULE.DEFAULT_WRITE_ARENA_SLOTS, 32)
+        self.assertEqual(MODULE.DEFAULT_WRITE_ARENA_SLOTS, 64)
         self.assertEqual(MODULE.DEFAULT_READ_CACHE_ENTRIES, 2048)
         self.assertEqual(MODULE.DEFAULT_RUNNER_WATCHDOG_SECONDS, 12 * 60 * 60)
 

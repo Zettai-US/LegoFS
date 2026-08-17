@@ -348,6 +348,60 @@ direct read/write counters to be non-zero and Blob/staging/legacy payload
 counters to be zero. File-backed and simulator results are not physical-CXL
 performance evidence.
 
+### Current multi-QEMU IO500 measurements
+
+The current measured topology is 10 client QEMUs and 2 LegoFS server QEMUs,
+with 5 vCPUs and 2 GiB guest DRAM per VM, 10 MPI ranks, one shared 64 GiB CXL
+Type-3 region, CXLMemSim `ssd-stream`, 64 KiB coherence ranges, 4 KiB residency
+pages, a 512 MiB device-DRAM cache, and a 32 MiB residency budget per endpoint.
+These are full-system emulation measurements, not physical-CXL results.
+
+The newest permission/residency-split binary was measured three times in the
+30-second, official-shaped random-4K diagnostic. Medians compare I83--I85 with
+the otherwise identical I78--I80 runs:
+
+| phase or counter | I78--I80 median | I83--I85 median | change |
+|---|---:|---:|---:|
+| IOR easy write, GiB/s | 0.278366 | 0.305509 | +9.75% |
+| IOR random-4K read, GiB/s | 0.086815 | 0.092365 | +6.39% |
+| random-4K read, approximate 4 KiB IOPS | 22,758 | 24,213 | +6.39% |
+| GETS | 674,762 | 376,428 | -44.21% |
+| PUTS | 669,414 | 294,291 | -56.04% |
+
+All three candidate runs completed MPI with rc=0, passed the IO500 integrity
+verifier, produced all 10 intercept summaries, and had no timeout, protocol,
+delivery, server-copy, cache-pressure, or residual-process failures. The other
+phases were deliberately disabled, so the overall IO500 `INVALID` marker is
+expected for this diagnostic.
+
+The most recent accepted 10-client/2-server phase baselines for easy, hard, and
+metadata use the preceding binary and therefore still need to be rerun after
+the permission/residency split. Easy and hard are fixed-work smoke tests;
+metadata creates exactly 128 easy and 128 hard objects per rank:
+
+| phase | median throughput | median time |
+|---|---:|---:|
+| IOR easy write | 0.318040 GiB/s | 2.1187 s |
+| IOR easy read | 0.895517 GiB/s | 0.8749 s |
+| IOR hard write | 0.014225 GiB/s | 0.6445 s |
+| IOR hard read | 0.038910 GiB/s | 0.3703 s |
+| MDTest easy create | 0.715854 kIOPS | 3.0879 s |
+| MDTest hard create | 0.174762 kIOPS | 8.5808 s |
+| Find | 12.934911 kIOPS | 0.3030 s |
+| MDTest easy stat | 2.581290 kIOPS | 1.7840 s |
+| MDTest hard stat | 3.122370 kIOPS | 1.6129 s |
+| MDTest easy delete | 0.468251 kIOPS | 3.9942 s |
+| MDTest hard read | 0.680751 kIOPS | 3.0738 s |
+| MDTest hard delete | 0.429740 kIOPS | 4.1286 s |
+
+There is not yet an accepted full 300-second IO500 run for the current binary,
+so this repository does not claim a valid aggregate or leaderboard score. The
+complete measurements, run IDs, correctness evidence, and component-level
+attribution are in
+[`docs/perf/qemu-permission-residency-split.md`](docs/perf/qemu-permission-residency-split.md)
+and
+[`docs/perf/qemu-bi-nodelay-two-phase-revoke.md`](docs/perf/qemu-bi-nodelay-two-phase-revoke.md).
+
 ## Known Limitations
 
 - Configuration is environment-only; no config file format yet.

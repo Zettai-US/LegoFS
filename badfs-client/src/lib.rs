@@ -59,7 +59,11 @@ const DIRECT_TRACE_SCHEMA: &str = "badfs.direct-map-trace.v1";
 const LIFECYCLE_SMALL_RANGE: usize = 4 * 1024;
 const LIFECYCLE_MEDIUM_IO_MAX: usize = 64 * 1024;
 const LIFECYCLE_MEDIUM_RANGE: usize = 16 * 1024;
-const LIFECYCLE_WRITE_WINDOW_MAX_BYTES: usize = 64 * BLOCK_SIZE;
+// Bound each endpoint's owner-private dirty DAX residency. A full window is
+// persisted and unmapped as one batch, providing storage flow control without
+// falling back to a TCP payload path.
+const LIFECYCLE_WRITE_WINDOW_MAX_BYTES: usize = 32 * BLOCK_SIZE;
+const LIFECYCLE_WRITE_ARENA_REFILL_MAX_BYTES: usize = 16 * BLOCK_SIZE;
 const DEFAULT_LIFECYCLE_READ_CACHE_ENTRIES: usize = 2048;
 static RPC_CONTEXT_TEMPLATE: OnceLock<tarpc::context::Context> = OnceLock::new();
 
@@ -93,7 +97,6 @@ struct LifecycleWriteArenaSlot {
 }
 
 struct PendingLifecycleWrite {
-    op_id: u64,
     grant: LifecycleDirectGrant,
     mapping: FabricRegionMapping,
     facts: DirectDeviceFacts,
@@ -155,7 +158,7 @@ impl LifecycleReadCache {
                 break;
             };
             if victim != key {
-                if let Some(entry) = self.entries.remove(&victim) {
+                if let Some(entry) = self.remove(&victim) {
                     return Some((victim, entry));
                 }
             }
@@ -1965,9 +1968,9 @@ impl BadfsClient {
     fn open_lifecycle_direct_mapping(
         &self,
         path: &str,
-        op_id: u64,
         grant: LifecycleDirectGrant,
     ) -> Result<(FabricRegionMapping, DirectDeviceFacts)> {
+        let op_id = grant.lease.op_id;
         let mut options = OpenOptions::new();
         options.read(true).write(true);
         let file = match options.open(path) {
@@ -2054,10 +2057,10 @@ impl BadfsClient {
     fn drop_lifecycle_direct_mapping(
         &self,
         mapping: FabricRegionMapping,
-        op_id: u64,
         grant: LifecycleDirectGrant,
         facts: DirectDeviceFacts,
     ) -> Result<()> {
+        let op_id = grant.lease.op_id;
         let result = mapping.unmap();
         self.trace_direct_map_event("drop", op_id, grant, Some(facts), &result)?;
         result.map_err(|_| Error::Io)
@@ -2300,34 +2303,20 @@ impl BadfsClient {
         Ok((true, None))
     }
 
-    async fn retire_cached_lifecycle_read(
-        &self,
-        server_id: usize,
-        entry: CachedLifecycleRead,
-    ) -> Result<()> {
-        let grant = entry.grant;
-        let unmap = self.drop_lifecycle_direct_read_mapping(entry.mapping, grant, entry.facts);
-        if entry.owns_range_lease {
-            let release = self
-                .release_lifecycle_direct_read(server_id, grant, true)
-                .await;
-            unmap.and(release)
-        } else {
-            unmap
-        }
-    }
-
+    /// Retire logical read leases after their userspace mappings are gone.
+    /// Clean hardware permissions are independently bounded and evicted by
+    /// QEMU's coherence cache; a later conflicting writer is still protected
+    /// by BI, so read retirement needs no endpoint-wide persistence fence.
     async fn retire_cached_lifecycle_reads(
         &self,
-        server_id: usize,
-        entries: Vec<CachedLifecycleRead>,
+        entries: Vec<(LifecycleReadCacheKey, CachedLifecycleRead)>,
     ) -> Result<()> {
         if entries.is_empty() {
             return Ok(());
         }
-        let mut grants = Vec::with_capacity(entries.len());
         let mut first_error = None;
-        for entry in entries {
+        let mut grants_by_server = BTreeMap::<usize, Vec<LifecycleReadGrant>>::new();
+        for ((server_id, _, _), entry) in entries {
             let grant = entry.grant;
             if let Err(error) =
                 self.drop_lifecycle_direct_read_mapping(entry.mapping, grant, entry.facts)
@@ -2335,12 +2324,12 @@ impl BadfsClient {
                 first_error.get_or_insert(error);
             }
             if entry.owns_range_lease {
-                grants.push(grant);
+                grants_by_server.entry(server_id).or_default().push(grant);
             }
         }
 
-        if !grants.is_empty() {
-            let completed = first_error.is_none();
+        let completed = first_error.is_none();
+        for (server_id, grants) in grants_by_server {
             if let Err(error) = self
                 .release_lifecycle_direct_read_grants(server_id, &grants, completed)
                 .await
@@ -2534,7 +2523,7 @@ impl BadfsClient {
                         {
                             return Err(Error::Io);
                         }
-                        match self.open_lifecycle_direct_mapping(path, op_id, grant) {
+                        match self.open_lifecycle_direct_mapping(path, grant) {
                             Ok((mapping, facts)) => {
                                 let write_offset = grant
                                     .mapping_offset
@@ -2544,7 +2533,7 @@ impl BadfsClient {
                                 // Drop is the trusted software fence required by
                                 // the direct-final contract. No writable mapping
                                 // is held across the seal RPC.
-                                self.drop_lifecycle_direct_mapping(mapping, op_id, grant, facts)?;
+                                self.drop_lifecycle_direct_mapping(mapping, grant, facts)?;
                                 let direct = if prepared_by_two_barrier_protocol {
                                     let started = Instant::now();
                                     let finish = client
@@ -2812,13 +2801,16 @@ impl BadfsClient {
         let mut arena = arena.lock().await;
         let slots = arena.entry(slot_length).or_default();
         if slots.is_empty() {
+            // Slot count amortizes control RTT for small/medium ranges, while
+            // the byte cap prevents one speculative refill from reserving an
+            // entire fd window of large extents before demand is known.
+            let refill_slots = Self::lifecycle_write_arena_refill_slots(
+                self.lifecycle_write_arena_slots,
+                slot_length,
+            )?;
             let started = Instant::now();
             let acquired = client
-                .lifecycle_acquire_direct_write_arena(
-                    self.context(),
-                    self.lifecycle_write_arena_slots,
-                    slot_length,
-                )
+                .lifecycle_acquire_direct_write_arena(self.context(), refill_slots, slot_length)
                 .await;
             self.posix_counters
                 .record_lifecycle_write_arena_acquire_rpc(started);
@@ -2841,7 +2833,7 @@ impl BadfsClient {
                     );
                     error
                 })?;
-            if acquired.len() != self.lifecycle_write_arena_slots as usize {
+            if acquired.len() != refill_slots as usize {
                 return Err(Error::Io);
             }
             for grant in &acquired {
@@ -2914,6 +2906,17 @@ impl BadfsClient {
         initialize_zero && (dirty_offset != 0 || dirty_length != range_length)
     }
 
+    fn lifecycle_write_arena_refill_slots(configured_slots: u32, slot_length: u32) -> Result<u32> {
+        if configured_slots == 0 || !lifecycle_direct_arena_slot_length_valid(slot_length) {
+            return Err(Error::Invalid);
+        }
+        let byte_limited =
+            u32::try_from(LIFECYCLE_WRITE_ARENA_REFILL_MAX_BYTES / slot_length as usize)
+                .map_err(|_| Error::Invalid)?
+                .max(1);
+        Ok(configured_slots.min(byte_limited))
+    }
+
     /// Keep fd writes in an owner-private DAX extent until fsync/close. The
     /// syscall copies payload exactly once and performs no per-write control
     /// RPC; an established range is merged with its immutable COW base by the
@@ -2922,7 +2925,6 @@ impl BadfsClient {
     async fn lifecycle_stage_write_window(
         &self,
         server_id: usize,
-        op_id: u64,
         file_id: u64,
         range: LogicalRange,
         dirty_offset: u32,
@@ -2968,10 +2970,12 @@ impl BadfsClient {
                 return Ok(Some(()));
             }
 
+            let logical_file = Self::lifecycle_logical_identity(server_id, file_id);
             let (pending_count, pending_bytes) = windows
                 .keys()
                 .filter(|(candidate_server, candidate_file, _)| {
-                    *candidate_server == server_id && *candidate_file == file_id
+                    Self::lifecycle_logical_identity(*candidate_server, *candidate_file)
+                        == logical_file
                 })
                 .fold((0usize, 0usize), |(count, bytes), (_, _, range)| {
                     (count + 1, bytes.saturating_add(range.length as usize))
@@ -2981,7 +2985,7 @@ impl BadfsClient {
                     > LIFECYCLE_WRITE_WINDOW_MAX_BYTES;
             if window_full {
                 drop(windows);
-                self.flush_lifecycle_write_window(server_id, file_id, None)
+                self.flush_lifecycle_logical_file(logical_file.0, logical_file.1, None)
                     .await?;
                 continue;
             }
@@ -3000,7 +3004,7 @@ impl BadfsClient {
                 .get(server_id)
                 .and_then(Option::as_deref)
                 .ok_or(Error::NotSupported)?;
-            let (mapping, facts) = match self.open_lifecycle_direct_mapping(path, op_id, grant) {
+            let (mapping, facts) = match self.open_lifecycle_direct_mapping(path, grant) {
                 Ok(opened) => opened,
                 Err(error) => {
                     let _ = self
@@ -3028,7 +3032,7 @@ impl BadfsClient {
                     .zero(grant.mapping_offset, range.length as usize)
                     .is_err()
             {
-                let unmapped = self.drop_lifecycle_direct_mapping(mapping, op_id, grant, facts);
+                let unmapped = self.drop_lifecycle_direct_mapping(mapping, grant, facts);
                 if unmapped.is_ok() {
                     let _ = self
                         .return_lifecycle_write_arena_slot(server_id, grant)
@@ -3038,7 +3042,7 @@ impl BadfsClient {
             }
             let initialized = mapping.write(write_offset, data);
             if initialized.is_err() {
-                let unmapped = self.drop_lifecycle_direct_mapping(mapping, op_id, grant, facts);
+                let unmapped = self.drop_lifecycle_direct_mapping(mapping, grant, facts);
                 if unmapped.is_ok() {
                     let _ = self
                         .return_lifecycle_write_arena_slot(server_id, grant)
@@ -3049,7 +3053,6 @@ impl BadfsClient {
             windows.insert(
                 key,
                 PendingLifecycleWrite {
-                    op_id,
                     grant,
                     mapping,
                     facts,
@@ -3144,7 +3147,7 @@ impl BadfsClient {
         for (_, item) in &pending {
             self.trace_direct_map_event(
                 "persisted",
-                item.op_id,
+                item.grant.lease.op_id,
                 item.grant,
                 Some(item.facts),
                 &Ok(()),
@@ -3165,16 +3168,11 @@ impl BadfsClient {
                     *size = (*size).max(end);
                 }
             }
-            self.drop_lifecycle_direct_mapping(
-                pending.mapping,
-                pending.op_id,
-                pending.grant,
-                pending.facts,
-            )?;
+            self.drop_lifecycle_direct_mapping(pending.mapping, pending.grant, pending.facts)?;
             items.push(LifecycleDirectWriteBatchItem {
                 arena_lease: pending.grant.lease,
                 request: LifecycleReserveRequest {
-                    op_id: pending.op_id,
+                    op_id: pending.grant.lease.op_id,
                     owner: self.owner,
                     file_id,
                     range,
@@ -3328,7 +3326,6 @@ impl BadfsClient {
     async fn lifecycle_write_unused_range_from_arena(
         &self,
         server_id: usize,
-        op_id: u64,
         file_id: u64,
         range: LogicalRange,
         dirty_offset: u32,
@@ -3358,7 +3355,7 @@ impl BadfsClient {
             .get(server_id)
             .and_then(Option::as_deref)
             .ok_or(Error::NotSupported)?;
-        let (mapping, facts) = match self.open_lifecycle_direct_mapping(path, op_id, grant) {
+        let (mapping, facts) = match self.open_lifecycle_direct_mapping(path, grant) {
             Ok(opened) => opened,
             Err(error) => {
                 let _ = self
@@ -3377,7 +3374,7 @@ impl BadfsClient {
             &padded
         };
         if let Err(error) = mapping.write(grant.mapping_offset, payload) {
-            let unmapped = self.drop_lifecycle_direct_mapping(mapping, op_id, grant, facts);
+            let unmapped = self.drop_lifecycle_direct_mapping(mapping, grant, facts);
             if unmapped.is_ok() {
                 let _ = self
                     .return_lifecycle_write_arena_slot(server_id, grant)
@@ -3385,9 +3382,10 @@ impl BadfsClient {
             }
             return Err(Error::Errno(error.raw_os_error().unwrap_or(libc::EIO)));
         }
-        self.drop_lifecycle_direct_mapping(mapping, op_id, grant, facts)?;
+        self.drop_lifecycle_direct_mapping(mapping, grant, facts)?;
 
         let client = self.clients.get(server_id).ok_or(Error::Invalid)?;
+        let op_id = grant.lease.op_id;
         let request = LifecycleReserveRequest {
             op_id,
             owner: self.owner,
@@ -3460,19 +3458,13 @@ impl BadfsClient {
                 Vec::new()
             }
         };
-        let mut reads_by_server = BTreeMap::<usize, Vec<CachedLifecycleRead>>::new();
-        for ((server_id, _, _), entry) in cached_reads {
-            reads_by_server.entry(server_id).or_default().push(entry);
-        }
-        for (server_id, entries) in reads_by_server {
-            if self
-                .retire_cached_lifecycle_reads(server_id, entries)
-                .await
-                .is_err()
-            {
-                graceful = false;
-                read_unmaps_complete = false;
-            }
+        if self
+            .retire_cached_lifecycle_reads(cached_reads)
+            .await
+            .is_err()
+        {
+            graceful = false;
+            read_unmaps_complete = false;
         }
         let snapshots = match self.lifecycle_read_snapshots.lock() {
             Ok(snapshots) => snapshots.keys().copied().collect::<Vec<_>>(),
@@ -3533,12 +3525,10 @@ impl BadfsClient {
                 })
                 .collect();
             keys.into_iter()
-                .filter_map(|key| cache.remove(&key))
+                .filter_map(|key| cache.remove(&key).map(|entry| (key, entry)))
                 .collect::<Vec<_>>()
         };
-        let unmap = self
-            .retire_cached_lifecycle_reads(server_id, cached_reads)
-            .await;
+        let unmap = self.retire_cached_lifecycle_reads(cached_reads).await;
         let snapshot = self
             .release_lifecycle_read_snapshot(server_id, file_id, unmap.is_ok())
             .await;
@@ -3564,13 +3554,48 @@ impl BadfsClient {
                 Ok((server_id, file_id))
             })
             .collect::<Result<Vec<_>>>()?;
-        let results =
-            futures::future::join_all(targets.into_iter().map(|(server_id, file_id)| {
-                self.release_cached_reads_for_file(server_id, file_id)
-            }))
-            .await;
-        for result in results {
-            result?;
+
+        // All server shards use this guest's single CXL endpoint. Retire their
+        // mappings with one hardware fence, then release independent server
+        // snapshots concurrently. Per-server fences would repeat the same
+        // endpoint-wide operation without strengthening correctness.
+        let target_set = targets.iter().copied().collect::<HashSet<_>>();
+        let cached_reads = {
+            let mut cache = self.lifecycle_read_cache.lock().map_err(|_| Error::Io)?;
+            let keys = cache
+                .entries
+                .keys()
+                .copied()
+                .filter(|(server_id, file_id, _)| target_set.contains(&(*server_id, *file_id)))
+                .collect::<Vec<_>>();
+            keys.into_iter()
+                .filter_map(|key| cache.remove(&key).map(|entry| (key, entry)))
+                .collect::<Vec<_>>()
+        };
+        let unmap = self.retire_cached_lifecycle_reads(cached_reads).await;
+        let completed = unmap.is_ok();
+        let snapshots = futures::future::join_all(targets.iter().map(|&(server_id, file_id)| {
+            self.release_lifecycle_read_snapshot(server_id, file_id, completed)
+        }))
+        .await;
+        {
+            let mut bypass = self
+                .lifecycle_read_snapshot_bypass
+                .lock()
+                .map_err(|_| Error::Io)?;
+            for target in &targets {
+                bypass.remove(target);
+            }
+        }
+
+        let mut first_error = unmap.err();
+        for snapshot in snapshots {
+            if let Err(error) = snapshot {
+                first_error.get_or_insert(error);
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
         }
         Ok(())
     }
@@ -6100,7 +6125,8 @@ impl BadfsClient {
         }
         if let Some(entry) = invalidated {
             let snapshot_backed = !entry.owns_range_lease;
-            self.retire_cached_lifecycle_read(server_id, entry).await?;
+            self.retire_cached_lifecycle_reads(vec![(key, entry)])
+                .await?;
             if snapshot_backed {
                 // The mapping remains lifetime-safe, but this immutable file
                 // view is no longer current. Drop all borrowed mappings and
@@ -6199,9 +6225,8 @@ impl BadfsClient {
                 let mut cache = self.lifecycle_read_cache.lock().map_err(|_| Error::Io)?;
                 cache.insert(key, entry, self.lifecycle_read_cache_entries)
             };
-            if let Some((victim_key, victim)) = victim {
-                self.retire_cached_lifecycle_read(victim_key.0, victim)
-                    .await?;
+            if let Some(victim) = victim {
+                self.retire_cached_lifecycle_reads(vec![victim]).await?;
             }
             self.fabric_counters.record_data(
                 FabricDataPath::TrustedDirect,
@@ -6582,14 +6607,11 @@ impl BadfsClient {
             built
                 .into_iter()
                 .filter_map(|(key, entry)| {
-                    cache
-                        .insert(key, entry, self.lifecycle_read_cache_entries)
-                        .map(|(_, victim)| victim)
+                    cache.insert(key, entry, self.lifecycle_read_cache_entries)
                 })
                 .collect::<Vec<_>>()
         };
-        self.retire_cached_lifecycle_reads(server_id, victims)
-            .await?;
+        self.retire_cached_lifecycle_reads(victims).await?;
         Ok(true)
     }
 
@@ -6734,14 +6756,11 @@ impl BadfsClient {
                 entries
                     .into_iter()
                     .filter_map(|(key, entry)| {
-                        cache
-                            .insert(key, entry, self.lifecycle_read_cache_entries)
-                            .map(|(_, victim)| victim)
+                        cache.insert(key, entry, self.lifecycle_read_cache_entries)
                     })
                     .collect::<Vec<_>>()
             };
-            self.retire_cached_lifecycle_reads(server_id, victims)
-                .await?;
+            self.retire_cached_lifecycle_reads(victims).await?;
         }
         Ok(())
     }
@@ -7007,14 +7026,12 @@ impl BadfsClient {
             let piece = &buf[written..written + piece_length];
             let dirty_offset = u32::try_from(range_offset).map_err(|_| Error::Invalid)?;
             let piece_result: Result<()> = async {
-                let operation_id = self.next_lifecycle_operation_id(data_server_id).await?;
                 let unused_range = lifecycle_direct_arena_slot_length_valid(range.length)
                     && range.start >= u64::try_from(*visible_size).map_err(|_| Error::Invalid)?;
                 if defer_arena_publish
                     && self
                         .lifecycle_stage_write_window(
                             data_server_id,
-                            operation_id,
                             data_file_id,
                             range,
                             dirty_offset,
@@ -7029,7 +7046,6 @@ impl BadfsClient {
                 let arena_result = if unused_range {
                     self.lifecycle_write_unused_range_from_arena(
                         data_server_id,
-                        operation_id,
                         data_file_id,
                         range,
                         dirty_offset,
@@ -7041,32 +7057,38 @@ impl BadfsClient {
                 };
                 let result = if let Some(result) = arena_result {
                     result
-                } else if range_length <= LIFECYCLE_SMALL_RANGE
-                    && !self.lifecycle_direct_required
-                    && !self.lifecycle_direct_write_available(data_server_id)
-                {
-                    self.lifecycle_write_blob_atomic(
-                        data_server_id,
-                        operation_id,
-                        data_file_id,
-                        range,
-                        LifecycleWritePrecondition::CurrentRange,
-                        dirty_offset,
-                        piece,
-                    )
-                    .await?
                 } else {
-                    self.lifecycle_write_direct(
-                        data_server_id,
-                        operation_id,
-                        data_file_id,
-                        range,
-                        LifecycleWritePrecondition::CurrentRange,
-                        dirty_offset,
-                        piece,
-                        None,
-                    )
-                    .await?
+                    // Arena grants already carry a durable operation identity.
+                    // Only paths that did not consume an arena slot need a
+                    // separate ID grant from the server.
+                    let operation_id = self.next_lifecycle_operation_id(data_server_id).await?;
+                    if range_length <= LIFECYCLE_SMALL_RANGE
+                        && !self.lifecycle_direct_required
+                        && !self.lifecycle_direct_write_available(data_server_id)
+                    {
+                        self.lifecycle_write_blob_atomic(
+                            data_server_id,
+                            operation_id,
+                            data_file_id,
+                            range,
+                            LifecycleWritePrecondition::CurrentRange,
+                            dirty_offset,
+                            piece,
+                        )
+                        .await?
+                    } else {
+                        self.lifecycle_write_direct(
+                            data_server_id,
+                            operation_id,
+                            data_file_id,
+                            range,
+                            LifecycleWritePrecondition::CurrentRange,
+                            dirty_offset,
+                            piece,
+                            None,
+                        )
+                        .await?
+                    }
                 };
                 match result.status {
                     LifecycleOperationStatus::Success => Ok(()),
@@ -7996,6 +8018,27 @@ mod test {
         assert!(!BadfsClient::initial_write_needs_zero_base(
             false, 65_536, 0, 4_096
         ));
+    }
+
+    #[test]
+    fn lifecycle_write_arena_refill_bounds_slots_and_private_bytes() {
+        assert_eq!(
+            BadfsClient::lifecycle_write_arena_refill_slots(64, 4 * 1024).unwrap(),
+            64
+        );
+        assert_eq!(
+            BadfsClient::lifecycle_write_arena_refill_slots(64, 16 * 1024).unwrap(),
+            64
+        );
+        assert_eq!(
+            BadfsClient::lifecycle_write_arena_refill_slots(64, BLOCK_SIZE as u32).unwrap(),
+            16
+        );
+        assert_eq!(
+            BadfsClient::lifecycle_write_arena_refill_slots(64, (2 * BLOCK_SIZE) as u32).unwrap(),
+            8
+        );
+        assert!(BadfsClient::lifecycle_write_arena_refill_slots(0, 16 * 1024).is_err());
     }
 
     #[cfg(target_os = "linux")]
@@ -9372,6 +9415,7 @@ mod test {
         let posix = client.posix_path_stats();
         assert_eq!(posix.lifecycle_write_arena_acquire_rpcs, 2);
         assert_eq!(posix.lifecycle_write_arena_commit_rpcs, 3);
+        assert_eq!(posix.lifecycle_operation_id_grant_rpcs, 0);
         assert_eq!(posix.lifecycle_blob_write_rpcs, 0);
         assert_eq!(posix.lifecycle_direct_write_prepare_rpcs, 0);
         assert_eq!(posix.lifecycle_direct_write_finish_rpcs, 0);
@@ -9463,6 +9507,7 @@ mod test {
         let stats = client.posix_path_stats();
         assert_eq!(stats.lifecycle_write_arena_acquire_rpcs, 1);
         assert_eq!(stats.lifecycle_write_arena_commit_rpcs, 1);
+        assert_eq!(stats.lifecycle_operation_id_grant_rpcs, 0);
         assert_eq!(stats.lifecycle_blob_write_rpcs, 0);
         assert_eq!(stats.lifecycle_direct_write_prepare_rpcs, 0);
         assert_eq!(stats.lifecycle_direct_write_finish_rpcs, 0);
@@ -9546,6 +9591,14 @@ mod test {
         assert_eq!(after.direct_write_merged_ranges, 1);
         assert_eq!(after.direct_write_merged_items, 2);
         assert_eq!(after.direct_write_merged_dirty_bytes, 9);
+        assert_eq!(
+            first.posix_path_stats().lifecycle_operation_id_grant_rpcs,
+            0
+        );
+        assert_eq!(
+            second.posix_path_stats().lifecycle_operation_id_grant_rpcs,
+            0
+        );
 
         let view = first
             .read_lifecycle_metadata_rpc(0, "/shared".to_owned())

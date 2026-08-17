@@ -36,7 +36,7 @@ DEFAULT_POOL_DATA_GIB = 2
 # default descriptor bound still covers every 4 KiB page in the 2 GiB
 # development pool, while larger performance pools need not grow the header.
 DEFAULT_LIFECYCLE_MAX_EXTENTS = 524_288
-DEFAULT_WRITE_ARENA_SLOTS = 32
+DEFAULT_WRITE_ARENA_SLOTS = 64
 DEFAULT_READ_CACHE_ENTRIES = 2048
 DEFAULT_RUNNER_WATCHDOG_SECONDS = 12 * 60 * 60
 MAX_MPI_RANKS = 256
