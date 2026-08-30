@@ -133,12 +133,35 @@ impl std::error::Error for RangePersistError {}
 pub trait RangePersistProvider: Send + Sync {
     fn kind(&self) -> &'static str;
 
+    /// Alignment used to form persistence requests. This is deliberately
+    /// independent of the device-DAX mmap base/length alignment. Providers
+    /// that can accept exact byte ranges may retain the default of one.
+    fn request_alignment(&self) -> u64 {
+        1
+    }
+
     fn persist(
         &self,
         request: &RangePersistRequest,
         mapping: MappedPersistRegion,
     ) -> Result<RangePersistReceipt, RangePersistError>;
 }
+
+/// Filesystem-owned admission around a physical persistence operation.
+///
+/// The provider still defines how an exact range becomes durable.  This hook
+/// only lets the serving layer establish a quiescent software boundary before
+/// the provider enters that operation.  In particular, a CXL SQ/CQ server can
+/// stop publishing new completions and wait for older response cachelines to
+/// be consumed before a device-wide persistence handoff starts.
+pub trait RangePersistAdmission: Send + Sync {
+    fn enter(&self) -> std::io::Result<Box<dyn RangePersistAdmissionGuard>>;
+}
+
+/// Dropping the guard re-opens the serving publication boundary.
+pub trait RangePersistAdmissionGuard: Send {}
+
+impl<T: Send> RangePersistAdmissionGuard for T {}
 
 pub struct RangePersistTrace {
     path: PathBuf,
@@ -338,6 +361,19 @@ impl MsyncRangePersistProvider {
             minimum_alignment,
         }
     }
+
+    pub fn for_system_pages(
+        trace: Option<Arc<RangePersistTrace>>,
+    ) -> Result<Self, RangePersistError> {
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page <= 0 {
+            return Err(RangePersistError::new(
+                "page-size",
+                "unable to determine system page size",
+            ));
+        }
+        Ok(Self::new(trace, page as u64))
+    }
 }
 
 fn effective_msync_range(
@@ -369,6 +405,10 @@ fn effective_msync_range(
 impl RangePersistProvider for MsyncRangePersistProvider {
     fn kind(&self) -> &'static str {
         "msync"
+    }
+
+    fn request_alignment(&self) -> u64 {
+        self.minimum_alignment
     }
 
     fn persist(

@@ -21,6 +21,9 @@ pub struct OpenFileIdentity {
     /// server independently, so `file_id` is only unique inside this scope.
     pub server_id: usize,
     pub file_id: u64,
+    /// Process-local open-file-description token. Every dup/fork alias shares
+    /// this token; it is intentionally independent of the numeric FD.
+    pub ofd_id: u64,
     pub visible_size: usize,
     /// Fixed lifecycle range granularity for this file. Zero means that no
     /// range has been created yet or that the descriptor has not resolved it.
@@ -506,6 +509,7 @@ mod tests {
             Some(OpenFileIdentity {
                 server_id: 0,
                 file_id: 7,
+                ofd_id: 9,
                 visible_size: 4096,
                 range_length: 0,
             }),

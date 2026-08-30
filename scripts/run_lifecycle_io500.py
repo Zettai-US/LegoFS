@@ -802,7 +802,7 @@ def client_environment(
             "BADFS_BASE_PATH": str(base_path),
             "BADFS_DISTRIBUTOR": "consistent",
             "BADFS_FSYNC_ON_CLOSE": "1",
-            "BADFS_TRACK_OPEN_SET": "0",
+            "BADFS_TRACK_OPEN_SET": "1",
             "BADFS_POSIX_DATA_PATH": "lifecycle",
             "BADFS_FABRIC_STAGED_IO": "0",
             "BADFS_DISABLE_FABRIC_MMAP": "0",
@@ -1434,7 +1434,11 @@ def parse_posix_summaries(directory: Path, mpi_ranks: int = 2) -> dict[str, Any]
     }
     for path in files:
         record = read_json(path)
-        if record.get("schema_version") != "badfs.posix.path-summary.v2":
+        if record.get("schema_version") not in {
+            "badfs.posix.path-summary.v2",
+            "badfs.posix.path-summary.v3",
+            "badfs.posix.path-summary.v4",
+        }:
             raise RunnerError(f"unexpected POSIX summary schema: {path}")
         pid = record.get("pid")
         tid = record.get("tid")

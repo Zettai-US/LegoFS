@@ -582,6 +582,15 @@ pub struct FabricPathStats {
     pub owner_teardowns: u64,
     pub active_leases: u64,
     pub quarantined_slots: u64,
+    pub authority_internal_submitted: u64,
+    pub authority_internal_completed: u64,
+    pub authority_prepare_receipts: u64,
+    pub authority_committed_transactions: u64,
+    pub authority_aborted_transactions: u64,
+    pub authority_marker_publications: u64,
+    pub authority_durable_prefix: u64,
+    pub authority_journal_record_persists: u64,
+    pub authority_journal_anchor_persists: u64,
 }
 
 impl FabricPathStats {
@@ -632,6 +641,15 @@ impl FabricPathStats {
             owner_teardowns: add!(owner_teardowns),
             active_leases: add!(active_leases),
             quarantined_slots: add!(quarantined_slots),
+            authority_internal_submitted: add!(authority_internal_submitted),
+            authority_internal_completed: add!(authority_internal_completed),
+            authority_prepare_receipts: add!(authority_prepare_receipts),
+            authority_committed_transactions: add!(authority_committed_transactions),
+            authority_aborted_transactions: add!(authority_aborted_transactions),
+            authority_marker_publications: add!(authority_marker_publications),
+            authority_durable_prefix: add!(authority_durable_prefix),
+            authority_journal_record_persists: add!(authority_journal_record_persists),
+            authority_journal_anchor_persists: add!(authority_journal_anchor_persists),
         }
     }
 }
@@ -839,6 +857,15 @@ impl FabricPathCounters {
             owner_teardowns: load(&self.owner_teardowns),
             active_leases: u64::try_from(active_leases).unwrap_or(u64::MAX),
             quarantined_slots: u64::try_from(quarantined_slots).unwrap_or(u64::MAX),
+            authority_internal_submitted: 0,
+            authority_internal_completed: 0,
+            authority_prepare_receipts: 0,
+            authority_committed_transactions: 0,
+            authority_aborted_transactions: 0,
+            authority_marker_publications: 0,
+            authority_durable_prefix: 0,
+            authority_journal_record_persists: 0,
+            authority_journal_anchor_persists: 0,
         }
     }
 }

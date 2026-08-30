@@ -1,0 +1,274 @@
+use badfs_common::cred::Cred;
+use badfs_common::fs_ops::{decode_response, encode_op, FsOp, FsResponse};
+use badfs_common::locks::{LockKind, LockScope};
+use badfs_common::metadata::metadata::Metadata;
+use badfs_common::rpc::BadfsService;
+use badfs_server::dispatcher::{CxlFsDispatcher, DispatchError};
+use badfs_server::{BadfsServer, ServerConfig};
+use tarpc::context::Context;
+
+async fn dispatch(dispatcher: &CxlFsDispatcher, op: FsOp) -> FsResponse {
+    let opcode = op.opcode();
+    let body = encode_op(&op).unwrap();
+    let response = dispatcher.dispatch(opcode, &body).await.unwrap();
+    decode_response(&response).unwrap()
+}
+
+fn metadata_json(metadata: &Metadata) -> serde_json::Value {
+    serde_json::to_value(metadata).unwrap()
+}
+
+#[tokio::test]
+async fn namespace_results_match_direct_handler_without_a_socket() {
+    let direct = BadfsServer::new(&ServerConfig::memory_for_test());
+    let candidate_server = BadfsServer::new(&ServerConfig::memory_for_test());
+    let dispatcher = CxlFsDispatcher::new(candidate_server.clone());
+    let cred = Cred::root();
+    let directory = Metadata::new_dir(0o755, 0, 0, 1);
+    let file = Metadata::new_file(0o644, 0, 0, 1);
+
+    let direct_dir = BadfsService::create_metadata(
+        direct.clone(),
+        Context::current(),
+        cred.clone(),
+        "/d".to_owned(),
+        directory.clone(),
+    )
+    .await
+    .unwrap();
+    let cxl_dir = dispatch(
+        &dispatcher,
+        FsOp::CreateMetadata {
+            cred: cred.clone(),
+            path: "/d".to_owned(),
+            metadata: directory,
+        },
+    )
+    .await;
+    let cxl_dir = match cxl_dir {
+        FsResponse::MetadataResult(result) => result.unwrap(),
+        other => panic!("unexpected response: {:?}", other),
+    };
+    assert_eq!(metadata_json(&direct_dir), metadata_json(&cxl_dir));
+
+    let direct_file = BadfsService::create_metadata(
+        direct.clone(),
+        Context::current(),
+        cred.clone(),
+        "/d/f".to_owned(),
+        file.clone(),
+    )
+    .await
+    .unwrap();
+    let cxl_file = match dispatch(
+        &dispatcher,
+        FsOp::CreateMetadata {
+            cred: cred.clone(),
+            path: "/d/f".to_owned(),
+            metadata: file,
+        },
+    )
+    .await
+    {
+        FsResponse::MetadataResult(result) => result.unwrap(),
+        other => panic!("unexpected response: {:?}", other),
+    };
+    assert_eq!(metadata_json(&direct_file), metadata_json(&cxl_file));
+
+    let direct_read =
+        BadfsService::read_metadata(direct.clone(), Context::current(), "/d/f".to_owned()).await;
+    let cxl_read = match dispatch(
+        &dispatcher,
+        FsOp::ReadMetadata {
+            path: "/d/f".to_owned(),
+        },
+    )
+    .await
+    {
+        FsResponse::MetadataOption(value) => value,
+        other => panic!("unexpected response: {:?}", other),
+    };
+    assert_eq!(
+        direct_read.as_ref().map(metadata_json),
+        cxl_read.as_ref().map(metadata_json)
+    );
+
+    let direct_rename = BadfsService::rename(
+        direct.clone(),
+        Context::current(),
+        cred.clone(),
+        "/d/f".to_owned(),
+        "/d/g".to_owned(),
+        0,
+    )
+    .await;
+    let cxl_rename = match dispatch(
+        &dispatcher,
+        FsOp::Rename {
+            cred: cred.clone(),
+            from: "/d/f".to_owned(),
+            to: "/d/g".to_owned(),
+            flags: 0,
+            source_authority: 0,
+            destination_authority: 0,
+        },
+    )
+    .await
+    {
+        FsResponse::Unit(value) => value,
+        other => panic!("unexpected response: {:?}", other),
+    };
+    assert_eq!(format!("{:?}", direct_rename), format!("{:?}", cxl_rename));
+
+    let direct_dirents =
+        BadfsService::read_dirents(direct.clone(), Context::current(), "/d".to_owned()).await;
+    let cxl_dirents = match dispatch(
+        &dispatcher,
+        FsOp::ReadDirents {
+            father_path: "/d".to_owned(),
+        },
+    )
+    .await
+    {
+        FsResponse::Blob(value) => value,
+        other => panic!("unexpected response: {:?}", other),
+    };
+    assert_eq!(direct_dirents.data, cxl_dirents.data);
+
+    let direct_remove =
+        BadfsService::remove_metadata(direct, Context::current(), cred.clone(), "/d/g".to_owned())
+            .await;
+    let cxl_remove = match dispatch(
+        &dispatcher,
+        FsOp::RemoveMetadata {
+            cred,
+            path: "/d/g".to_owned(),
+        },
+    )
+    .await
+    {
+        FsResponse::Unit(value) => value,
+        other => panic!("unexpected response: {:?}", other),
+    };
+    assert_eq!(format!("{:?}", direct_remove), format!("{:?}", cxl_remove));
+}
+
+#[tokio::test]
+async fn malformed_trailing_and_opcode_mismatch_fail_before_execution() {
+    let server = BadfsServer::new(&ServerConfig::memory_for_test());
+    let dispatcher = CxlFsDispatcher::new(server.clone());
+    let op = FsOp::CreateMetadata {
+        cred: Cred::root(),
+        path: "/must-not-exist".to_owned(),
+        metadata: Metadata::new_file(0o600, 0, 0, 1),
+    };
+    let mut trailing = encode_op(&op).unwrap();
+    trailing.push(0);
+    assert_eq!(
+        dispatcher
+            .dispatch(op.opcode(), &trailing)
+            .await
+            .unwrap_err(),
+        DispatchError::MalformedBody
+    );
+    assert_eq!(
+        dispatcher
+            .dispatch(op.opcode() + 1, &encode_op(&op).unwrap())
+            .await
+            .unwrap_err(),
+        DispatchError::OpcodeMismatch
+    );
+    assert!(
+        BadfsService::read_metadata(server, Context::current(), "/must-not-exist".to_owned(),)
+            .await
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn product_namespace_and_lock_extensions_dispatch_without_a_socket() {
+    let server = BadfsServer::new(&ServerConfig::memory_for_test());
+    let dispatcher = CxlFsDispatcher::new(server);
+    let cred = Cred::root();
+
+    assert!(matches!(
+        dispatch(
+            &dispatcher,
+            FsOp::CreateMetadata {
+                cred: cred.clone(),
+                path: "/file".into(),
+                metadata: Metadata::new_file(0o600, 0, 0, 1),
+            },
+        )
+        .await,
+        FsResponse::MetadataResult(Ok(_))
+    ));
+    for operation in [
+        FsOp::Chmod {
+            cred: cred.clone(),
+            path: "/file".into(),
+            mode: 0o640,
+        },
+        FsOp::Chown {
+            cred: cred.clone(),
+            path: "/file".into(),
+            uid: 11,
+            gid: 12,
+        },
+        FsOp::Utimens {
+            cred: cred.clone(),
+            path: "/file".into(),
+            atime: 13,
+            mtime: 14,
+        },
+        FsOp::Link {
+            cred: cred.clone(),
+            existing: "/file".into(),
+            new_path: "/hard".into(),
+            source_authority: 0,
+            destination_authority: 0,
+        },
+        FsOp::Symlink {
+            cred: cred.clone(),
+            target: "/file".into(),
+            path: "/sym".into(),
+        },
+        FsOp::LockAcquire {
+            cred: cred.clone(),
+            owner: 21,
+            path: "/file".into(),
+            kind: LockKind::Exclusive,
+            scope: LockScope::Whole,
+            nonblock: true,
+        },
+    ] {
+        assert!(matches!(
+            dispatch(&dispatcher, operation).await,
+            FsResponse::Unit(Ok(()))
+        ));
+    }
+    assert!(matches!(
+        dispatch(
+            &dispatcher,
+            FsOp::Readlink {
+                path: "/sym".into(),
+            },
+        )
+        .await,
+        FsResponse::StringResult(Ok(target)) if target == "/file"
+    ));
+    assert!(matches!(
+        dispatch(
+            &dispatcher,
+            FsOp::LockProbe {
+                cred,
+                owner: 22,
+                path: "/file".into(),
+                kind: LockKind::Shared,
+                scope: LockScope::Whole,
+            },
+        )
+        .await,
+        FsResponse::LockProbeResult(Ok(Some((LockKind::Exclusive, LockScope::Whole, 21))))
+    ));
+}

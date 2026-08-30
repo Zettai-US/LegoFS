@@ -1,15 +1,23 @@
 use badfs_client::BadfsClient;
+use badfs_common::distributor::{ConsistentHashDistributor, Distributor};
+use badfs_common::fs_ops::opcode;
+use badfs_common::metadata::metadata::LinuxStatx;
 use std::env;
 use std::ffi::CString;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::time::{Duration, Instant};
 
+const LINUX_STATX_BASIC_STATS: libc::c_long = 0x0000_07ff;
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum BenchMode {
     Workload,
     Inspect,
     TwoClient,
+    SyscallMatrix,
+    CleanRestartControl,
+    CleanRestartCohort,
 }
 
 impl BenchMode {
@@ -18,8 +26,11 @@ impl BenchMode {
             "workload" => Ok(Self::Workload),
             "inspect" => Ok(Self::Inspect),
             "2c1s" => Ok(Self::TwoClient),
+            "syscall-matrix" => Ok(Self::SyscallMatrix),
+            "clean-restart-control" => Ok(Self::CleanRestartControl),
+            "clean-restart-cohort" => Ok(Self::CleanRestartCohort),
             value => Err(format!(
-                "invalid BADFS_BENCH_MODE {value:?}; expected workload, inspect, or 2c1s"
+                "invalid BADFS_BENCH_MODE {value:?}; expected workload, inspect, 2c1s, syscall-matrix, clean-restart-control, or clean-restart-cohort"
             )),
         }
     }
@@ -87,9 +98,28 @@ impl Config {
 async fn main() {
     let mode = BenchMode::from_env().expect("invalid BadFS benchmark mode");
     let config = Config::from_env();
+    if mode == BenchMode::CleanRestartControl {
+        for evidence in BadfsClient::prepare_clean_restart_from_env()
+            .await
+            .expect("failed to prepare clean restart over RECOVERY_CONTROL CXL lanes")
+        {
+            println!(
+                "badfs_clean_restart_control {}",
+                serde_json::to_string(&evidence)
+                    .expect("failed to encode clean-restart control evidence")
+            );
+        }
+        return;
+    }
     let client = BadfsClient::new()
         .await
         .expect("failed to connect to BadFS server");
+
+    if mode == BenchMode::CleanRestartCohort {
+        run_clean_restart_cohort(&client).await;
+        client.shutdown().await;
+        return;
+    }
 
     if mode == BenchMode::Inspect {
         let server_stats = client
@@ -114,13 +144,107 @@ async fn main() {
             });
             println!("badfs_lifecycle_inspection {summary}");
         }
+        // Publish and consume the inspector's own clean RELEASE_OWNER before
+        // returning.  The minimal single-authority serving profile deliberately
+        // has no recovery controller; advanced profiles retain the existing
+        // checkpoint/retirement proof below.
         client.shutdown().await;
+        let single_authority_minimal = env::var("BADFS_SERVING_TRANSPORT")
+            .map(|value| value.trim().eq_ignore_ascii_case("cxl"))
+            .unwrap_or(false)
+            && env::var("BADFS_SERVER_COUNT")
+                .ok()
+                .and_then(|value| value.parse::<u32>().ok())
+                == Some(1);
+        if !single_authority_minimal {
+            for checkpoint in BadfsClient::recovery_checkpoints_from_env()
+                .await
+                .expect("failed to checkpoint authorities over RECOVERY_CONTROL CXL lanes")
+            {
+                let summary = serde_json::to_string(&checkpoint)
+                    .expect("failed to encode recovery-control checkpoint evidence");
+                println!("badfs_recovery_control_checkpoint {summary}");
+            }
+        }
         return;
     }
 
     if mode == BenchMode::TwoClient {
         run_two_client_case(&client, &config).await;
         client.shutdown().await;
+        return;
+    }
+
+    if mode == BenchMode::SyscallMatrix {
+        run_syscall_matrix(&client).await;
+        let syscall_summary = client.syscall_disposition_summary();
+        assert_eq!(
+            syscall_summary.totals.forbidden_badfs_forward, 0,
+            "BadFS-owned syscall escaped toward the guest kernel: {:?}",
+            syscall_summary.syscalls
+        );
+        assert_eq!(
+            syscall_summary.totals.non_badfs_forward, 0,
+            "syscall matrix unexpectedly exercised a non-BadFS object"
+        );
+        client.shutdown().await;
+        let evidence = client
+            .cxl_serving_evidence()
+            .expect("failed to capture syscall-matrix CXL evidence");
+        assert!(
+            !evidence.is_empty(),
+            "syscall matrix did not use CXL serving"
+        );
+        for record in &evidence {
+            assert_eq!(record.filesystem_tcp_requests_after_cxl_ready, 0);
+            assert_eq!(record.legacy_tarpc_calls_after_cxl_ready, 0);
+            assert_eq!(record.blob_tcp_bytes_after_cxl_ready, 0);
+            assert_eq!(record.transport_fallbacks_after_cxl_ready, 0);
+            assert_eq!(record.unsupported_serving_calls_after_cxl_ready, 0);
+        }
+        for required in [
+            opcode::CREATE_METADATA,
+            opcode::READ_METADATA,
+            opcode::READ_LIFECYCLE_METADATA,
+            opcode::REMOVE_METADATA,
+            opcode::RENAME,
+            // Descriptor operations are deliberately FileId/OFD-routed.  A
+            // rename or final unlink must not send them back through the
+            // cached path/name authority.
+            opcode::TRUNCATE_BY_INODE,
+            opcode::STATFS,
+            opcode::READ_DIRENTS,
+            opcode::READLINK,
+            opcode::CHMOD,
+            opcode::CHOWN,
+            opcode::CHMOD_BY_INODE,
+            opcode::CHOWN_BY_INODE,
+            opcode::UTIMENS,
+            opcode::LINK,
+            opcode::SYMLINK,
+            opcode::LOCK_ACQUIRE_BY_INODE,
+            opcode::LOCK_PROBE_BY_INODE,
+            opcode::OPEN_PATH,
+            opcode::CLOSE_PATH,
+        ] {
+            assert!(
+                evidence.iter().any(|record| record
+                    .dispatches_by_opcode
+                    .get(&required)
+                    .copied()
+                    .unwrap_or(0)
+                    > 0),
+                "required CXL opcode {required} was not dispatched"
+            );
+        }
+        let calls: u64 = evidence.iter().map(|record| record.sqe_submitted).sum();
+        println!(
+            "LEGOFS_SYSCALL_MATRIX_CXL_PASS endpoint={} calls={} handled={} rejected={} forbidden=0",
+            env::var("BADFS_CLIENT_ENDPOINT_ID").unwrap_or_else(|_| "unset".into()),
+            calls,
+            syscall_summary.totals.handled,
+            syscall_summary.totals.rejected,
+        );
         return;
     }
 
@@ -212,6 +336,1106 @@ async fn main() {
     }
 }
 
+async fn checked_syscall(
+    client: &BadfsClient,
+    name: &str,
+    num: libc::c_long,
+    args: [libc::c_long; 6],
+) -> libc::c_long {
+    client
+        .syscall(num, args[0], args[1], args[2], args[3], args[4], args[5])
+        .await
+        .unwrap_or_else(|error| panic!("syscall matrix {name} failed: {error:?}"))
+}
+
+async fn rejected_syscall(
+    client: &BadfsClient,
+    name: &str,
+    expected_errno: i32,
+    num: libc::c_long,
+    args: [libc::c_long; 6],
+) {
+    let error = client
+        .syscall(num, args[0], args[1], args[2], args[3], args[4], args[5])
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_errno(),
+        expected_errno,
+        "syscall matrix {name} returned {error:?}"
+    );
+}
+
+async fn run_syscall_matrix(client: &BadfsClient) {
+    let base_path =
+        env::var("BADFS_BASE_PATH").unwrap_or_else(|_| "/storage/io500-test".to_owned());
+    let endpoint = env::var("BADFS_CLIENT_ENDPOINT_ID").unwrap_or_else(|_| "0".to_owned());
+    let stem = format!("/syscall-matrix-{endpoint}");
+    let file_path = format!("{stem}-file");
+    let server_count = env::var("BADFS_SERVERS")
+        .map(|servers| {
+            servers
+                .split(',')
+                .filter(|server| !server.trim().is_empty())
+                .count()
+        })
+        .unwrap_or(1)
+        .max(1);
+    let distributor = ConsistentHashDistributor::with_default_replication(server_count);
+    let file_authority = distributor.locate_data(&file_path);
+    let hard_path = (0..4096)
+        .map(|suffix| format!("{stem}-hard-{suffix}"))
+        .find(|candidate| distributor.locate_data(candidate) == file_authority)
+        .expect("failed to choose an authority-local hardlink name");
+    let renamed_path = (0..4096)
+        .map(|suffix| format!("{stem}-renamed-{suffix}"))
+        .find(|candidate| {
+            candidate != &hard_path && distributor.locate_data(candidate) == file_authority
+        })
+        .expect("failed to choose an authority-local rename name");
+    let cross_source_path = format!("{stem}-cross-source");
+    let cross_source_authority = distributor.locate_data(&cross_source_path);
+    let cross_renamed_path = (0..4096)
+        .map(|suffix| format!("{stem}-cross-renamed-{suffix}"))
+        .find(|candidate| distributor.locate_data(candidate) != cross_source_authority);
+    let cross_hard_path = cross_renamed_path.as_ref().and_then(|renamed| {
+        let renamed_authority = distributor.locate_data(renamed);
+        (0..4096)
+            .map(|suffix| format!("{stem}-cross-hard-{suffix}"))
+            .find(|candidate| distributor.locate_data(candidate) != renamed_authority)
+    });
+    let file = CString::new(intercept_path(&base_path, &file_path)).unwrap();
+    let hard = CString::new(intercept_path(&base_path, &hard_path)).unwrap();
+    let renamed = CString::new(intercept_path(&base_path, &renamed_path)).unwrap();
+    let directory = CString::new(intercept_path(&base_path, &format!("{stem}-directory"))).unwrap();
+    let device_node = CString::new(intercept_path(&base_path, &format!("{stem}-device"))).unwrap();
+    let symlink = CString::new(intercept_path(&base_path, &format!("{stem}-symlink"))).unwrap();
+    let target = CString::new(format!("syscall-matrix-{endpoint}-target")).unwrap();
+
+    let fd = checked_syscall(
+        client,
+        "openat",
+        libc::SYS_openat as libc::c_long,
+        [
+            libc::AT_FDCWD as libc::c_long,
+            file.as_ptr() as libc::c_long,
+            (libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC) as libc::c_long,
+            0o600,
+            0,
+            0,
+        ],
+    )
+    .await;
+
+    let first = b"cxl-control";
+    assert_eq!(
+        checked_syscall(
+            client,
+            "pwrite64",
+            libc::SYS_pwrite64 as libc::c_long,
+            [
+                fd,
+                first.as_ptr() as libc::c_long,
+                first.len() as libc::c_long,
+                0,
+                0,
+                0,
+            ],
+        )
+        .await as usize,
+        first.len()
+    );
+    let mut first_read = [0_u8; 11];
+    assert_eq!(
+        checked_syscall(
+            client,
+            "pread64",
+            libc::SYS_pread64 as libc::c_long,
+            [
+                fd,
+                first_read.as_mut_ptr() as libc::c_long,
+                first_read.len() as libc::c_long,
+                0,
+                0,
+                0,
+            ],
+        )
+        .await as usize,
+        first_read.len()
+    );
+    assert_eq!(&first_read, first);
+
+    checked_syscall(
+        client,
+        "lseek-start",
+        libc::SYS_lseek as libc::c_long,
+        [fd, 0, libc::SEEK_SET as libc::c_long, 0, 0, 0],
+    )
+    .await;
+    let prefix = b"CX";
+    assert_eq!(
+        checked_syscall(
+            client,
+            "write",
+            libc::SYS_write as libc::c_long,
+            [
+                fd,
+                prefix.as_ptr() as libc::c_long,
+                prefix.len() as libc::c_long,
+                0,
+                0,
+                0,
+            ],
+        )
+        .await as usize,
+        prefix.len()
+    );
+    checked_syscall(
+        client,
+        "lseek-start-read",
+        libc::SYS_lseek as libc::c_long,
+        [fd, 0, libc::SEEK_SET as libc::c_long, 0, 0, 0],
+    )
+    .await;
+    let mut prefix_read = [0_u8; 2];
+    assert_eq!(
+        checked_syscall(
+            client,
+            "read",
+            libc::SYS_read as libc::c_long,
+            [
+                fd,
+                prefix_read.as_mut_ptr() as libc::c_long,
+                prefix_read.len() as libc::c_long,
+                0,
+                0,
+                0,
+            ],
+        )
+        .await as usize,
+        prefix_read.len()
+    );
+    assert_eq!(&prefix_read, prefix);
+
+    checked_syscall(
+        client,
+        "lseek-end",
+        libc::SYS_lseek as libc::c_long,
+        [fd, 0, libc::SEEK_END as libc::c_long, 0, 0, 0],
+    )
+    .await;
+    checked_syscall(
+        client,
+        "lseek-vector-write",
+        libc::SYS_lseek as libc::c_long,
+        [
+            fd,
+            first.len() as libc::c_long,
+            libc::SEEK_SET as libc::c_long,
+            0,
+            0,
+            0,
+        ],
+    )
+    .await;
+    let vector_a = b"-cxl";
+    let vector_b = b"-abi";
+    let write_iov = [
+        libc::iovec {
+            iov_base: vector_a.as_ptr() as *mut libc::c_void,
+            iov_len: vector_a.len(),
+        },
+        libc::iovec {
+            iov_base: vector_b.as_ptr() as *mut libc::c_void,
+            iov_len: vector_b.len(),
+        },
+    ];
+    assert_eq!(
+        checked_syscall(
+            client,
+            "writev",
+            libc::SYS_writev as libc::c_long,
+            [
+                fd,
+                write_iov.as_ptr() as libc::c_long,
+                write_iov.len() as libc::c_long,
+                0,
+                0,
+                0,
+            ],
+        )
+        .await as usize,
+        vector_a.len() + vector_b.len()
+    );
+    checked_syscall(
+        client,
+        "lseek-vector",
+        libc::SYS_lseek as libc::c_long,
+        [
+            fd,
+            first.len() as libc::c_long,
+            libc::SEEK_SET as libc::c_long,
+            0,
+            0,
+            0,
+        ],
+    )
+    .await;
+    let mut vector_read_a = [0_u8; 4];
+    let mut vector_read_b = [0_u8; 4];
+    let mut read_iov = [
+        libc::iovec {
+            iov_base: vector_read_a.as_mut_ptr() as *mut libc::c_void,
+            iov_len: vector_read_a.len(),
+        },
+        libc::iovec {
+            iov_base: vector_read_b.as_mut_ptr() as *mut libc::c_void,
+            iov_len: vector_read_b.len(),
+        },
+    ];
+    assert_eq!(
+        checked_syscall(
+            client,
+            "readv",
+            libc::SYS_readv as libc::c_long,
+            [
+                fd,
+                read_iov.as_mut_ptr() as libc::c_long,
+                read_iov.len() as libc::c_long,
+                0,
+                0,
+                0,
+            ],
+        )
+        .await as usize,
+        vector_read_a.len() + vector_read_b.len()
+    );
+    assert_eq!(&vector_read_a, vector_a);
+    assert_eq!(&vector_read_b, vector_b);
+
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    checked_syscall(
+        client,
+        "fstat",
+        libc::SYS_fstat as libc::c_long,
+        [
+            fd,
+            (&mut stat as *mut libc::stat) as libc::c_long,
+            0,
+            0,
+            0,
+            0,
+        ],
+    )
+    .await;
+    checked_syscall(
+        client,
+        "newfstatat",
+        libc::SYS_newfstatat as libc::c_long,
+        [
+            libc::AT_FDCWD as libc::c_long,
+            file.as_ptr() as libc::c_long,
+            (&mut stat as *mut libc::stat) as libc::c_long,
+            0,
+            0,
+            0,
+        ],
+    )
+    .await;
+    let mut statx: LinuxStatx = unsafe { std::mem::zeroed() };
+    checked_syscall(
+        client,
+        "statx",
+        libc::SYS_statx as libc::c_long,
+        [
+            libc::AT_FDCWD as libc::c_long,
+            file.as_ptr() as libc::c_long,
+            0,
+            LINUX_STATX_BASIC_STATS,
+            (&mut statx as *mut LinuxStatx) as libc::c_long,
+            0,
+        ],
+    )
+    .await;
+    checked_syscall(
+        client,
+        "faccessat",
+        libc::SYS_faccessat as libc::c_long,
+        [
+            libc::AT_FDCWD as libc::c_long,
+            file.as_ptr() as libc::c_long,
+            libc::F_OK as libc::c_long,
+            0,
+            0,
+            0,
+        ],
+    )
+    .await;
+    checked_syscall(
+        client,
+        "ftruncate",
+        libc::SYS_ftruncate as libc::c_long,
+        [fd, first.len() as libc::c_long, 0, 0, 0, 0],
+    )
+    .await;
+    checked_syscall(
+        client,
+        "fsync",
+        libc::SYS_fsync as libc::c_long,
+        [fd, 0, 0, 0, 0, 0],
+    )
+    .await;
+    checked_syscall(
+        client,
+        "fdatasync",
+        libc::SYS_fdatasync as libc::c_long,
+        [fd, 0, 0, 0, 0, 0],
+    )
+    .await;
+    let mut statfs: libc::statfs = unsafe { std::mem::zeroed() };
+    checked_syscall(
+        client,
+        "fstatfs",
+        libc::SYS_fstatfs as libc::c_long,
+        [
+            fd,
+            (&mut statfs as *mut libc::statfs) as libc::c_long,
+            0,
+            0,
+            0,
+            0,
+        ],
+    )
+    .await;
+    checked_syscall(
+        client,
+        "statfs",
+        libc::SYS_statfs as libc::c_long,
+        [
+            file.as_ptr() as libc::c_long,
+            (&mut statfs as *mut libc::statfs) as libc::c_long,
+            0,
+            0,
+            0,
+            0,
+        ],
+    )
+    .await;
+    checked_syscall(
+        client,
+        "syncfs",
+        libc::SYS_syncfs as libc::c_long,
+        [fd, 0, 0, 0, 0, 0],
+    )
+    .await;
+    checked_syscall(
+        client,
+        "sync",
+        libc::SYS_sync as libc::c_long,
+        [0, 0, 0, 0, 0, 0],
+    )
+    .await;
+
+    let duplicate = checked_syscall(
+        client,
+        "dup",
+        libc::SYS_dup as libc::c_long,
+        [fd, 0, 0, 0, 0, 0],
+    )
+    .await;
+    checked_syscall(
+        client,
+        "close-dup",
+        libc::SYS_close as libc::c_long,
+        [duplicate, 0, 0, 0, 0, 0],
+    )
+    .await;
+    let duplicate_target = 900_000;
+    assert_eq!(
+        checked_syscall(
+            client,
+            "dup3",
+            libc::SYS_dup3 as libc::c_long,
+            [fd, duplicate_target, 0, 0, 0, 0],
+        )
+        .await,
+        duplicate_target
+    );
+    checked_syscall(
+        client,
+        "close-dup3",
+        libc::SYS_close as libc::c_long,
+        [duplicate_target, 0, 0, 0, 0, 0],
+    )
+    .await;
+
+    rejected_syscall(
+        client,
+        "ioctl",
+        libc::ENOTTY,
+        libc::SYS_ioctl as libc::c_long,
+        [fd, 0, 0, 0, 0, 0],
+    )
+    .await;
+    for (name, number, args) in [
+        (
+            "fallocate",
+            libc::SYS_fallocate as libc::c_long,
+            [fd, 0, 0, 1, 0, 0],
+        ),
+        (
+            "fadvise64",
+            libc::SYS_fadvise64 as libc::c_long,
+            [fd, 0, 1, libc::POSIX_FADV_NORMAL as libc::c_long, 0, 0],
+        ),
+        (
+            "readahead",
+            libc::SYS_readahead as libc::c_long,
+            [fd, 0, 1, 0, 0, 0],
+        ),
+        (
+            "sendfile",
+            libc::SYS_sendfile as libc::c_long,
+            [fd, fd, 0, 1, 0, 0],
+        ),
+        (
+            "splice",
+            libc::SYS_splice as libc::c_long,
+            [fd, 0, fd, 0, 1, 0],
+        ),
+        ("tee", libc::SYS_tee as libc::c_long, [fd, fd, 1, 0, 0, 0]),
+        (
+            "copy_file_range",
+            libc::SYS_copy_file_range as libc::c_long,
+            [fd, 0, fd, 0, 1, 0],
+        ),
+        (
+            "mmap",
+            libc::SYS_mmap as libc::c_long,
+            [
+                0,
+                4096,
+                libc::PROT_READ as libc::c_long,
+                libc::MAP_PRIVATE as libc::c_long,
+                fd,
+                0,
+            ],
+        ),
+    ] {
+        rejected_syscall(client, name, libc::ENOTSUP, number, args).await;
+    }
+    rejected_syscall(
+        client,
+        "mknodat",
+        libc::ENOTSUP,
+        libc::SYS_mknodat as libc::c_long,
+        [
+            libc::AT_FDCWD as libc::c_long,
+            device_node.as_ptr() as libc::c_long,
+            0o600,
+            0,
+            0,
+            0,
+        ],
+    )
+    .await;
+    checked_syscall(
+        client,
+        "fchmod",
+        libc::SYS_fchmod as libc::c_long,
+        [fd, 0o640, 0, 0, 0, 0],
+    )
+    .await;
+    checked_syscall(
+        client,
+        "fchown",
+        libc::SYS_fchown as libc::c_long,
+        [fd, 0, 0, 0, 0, 0],
+    )
+    .await;
+    checked_syscall(
+        client,
+        "fcntl-getfl",
+        libc::SYS_fcntl as libc::c_long,
+        [fd, libc::F_GETFL as libc::c_long, 0, 0, 0, 0],
+    )
+    .await;
+    checked_syscall(
+        client,
+        "flock-exclusive",
+        libc::SYS_flock as libc::c_long,
+        [
+            fd,
+            (libc::LOCK_EX | libc::LOCK_NB) as libc::c_long,
+            0,
+            0,
+            0,
+            0,
+        ],
+    )
+    .await;
+    let mut probe: libc::flock = unsafe { std::mem::zeroed() };
+    probe.l_type = libc::F_WRLCK as libc::c_short;
+    probe.l_whence = libc::SEEK_SET as libc::c_short;
+    probe.l_start = 0;
+    probe.l_len = 1;
+    checked_syscall(
+        client,
+        "fcntl-getlk",
+        libc::SYS_fcntl as libc::c_long,
+        [
+            fd,
+            libc::F_GETLK as libc::c_long,
+            (&mut probe as *mut libc::flock) as libc::c_long,
+            0,
+            0,
+            0,
+        ],
+    )
+    .await;
+    checked_syscall(
+        client,
+        "flock-unlock",
+        libc::SYS_flock as libc::c_long,
+        [fd, libc::LOCK_UN as libc::c_long, 0, 0, 0, 0],
+    )
+    .await;
+    checked_syscall(
+        client,
+        "close",
+        libc::SYS_close as libc::c_long,
+        [fd, 0, 0, 0, 0, 0],
+    )
+    .await;
+    checked_syscall(
+        client,
+        "fchmodat",
+        libc::SYS_fchmodat as libc::c_long,
+        [
+            libc::AT_FDCWD as libc::c_long,
+            file.as_ptr() as libc::c_long,
+            0o640,
+            0,
+            0,
+            0,
+        ],
+    )
+    .await;
+    checked_syscall(
+        client,
+        "fchownat",
+        libc::SYS_fchownat as libc::c_long,
+        [
+            libc::AT_FDCWD as libc::c_long,
+            file.as_ptr() as libc::c_long,
+            0,
+            0,
+            0,
+            0,
+        ],
+    )
+    .await;
+    let times = [
+        libc::timespec {
+            tv_sec: 17,
+            tv_nsec: 0,
+        },
+        libc::timespec {
+            tv_sec: 19,
+            tv_nsec: 0,
+        },
+    ];
+    checked_syscall(
+        client,
+        "utimensat",
+        libc::SYS_utimensat as libc::c_long,
+        [
+            libc::AT_FDCWD as libc::c_long,
+            file.as_ptr() as libc::c_long,
+            times.as_ptr() as libc::c_long,
+            0,
+            0,
+            0,
+        ],
+    )
+    .await;
+    checked_syscall(
+        client,
+        "renameat2",
+        libc::SYS_renameat2 as libc::c_long,
+        [
+            libc::AT_FDCWD as libc::c_long,
+            file.as_ptr() as libc::c_long,
+            libc::AT_FDCWD as libc::c_long,
+            renamed.as_ptr() as libc::c_long,
+            0,
+            0,
+        ],
+    )
+    .await;
+    checked_syscall(
+        client,
+        "linkat",
+        libc::SYS_linkat as libc::c_long,
+        [
+            libc::AT_FDCWD as libc::c_long,
+            renamed.as_ptr() as libc::c_long,
+            libc::AT_FDCWD as libc::c_long,
+            hard.as_ptr() as libc::c_long,
+            0,
+            0,
+        ],
+    )
+    .await;
+    checked_syscall(
+        client,
+        "symlinkat",
+        libc::SYS_symlinkat as libc::c_long,
+        [
+            target.as_ptr() as libc::c_long,
+            libc::AT_FDCWD as libc::c_long,
+            symlink.as_ptr() as libc::c_long,
+            0,
+            0,
+            0,
+        ],
+    )
+    .await;
+    let mut observed = [0_u8; 128];
+    let read = checked_syscall(
+        client,
+        "readlinkat",
+        libc::SYS_readlinkat as libc::c_long,
+        [
+            libc::AT_FDCWD as libc::c_long,
+            symlink.as_ptr() as libc::c_long,
+            observed.as_mut_ptr() as libc::c_long,
+            observed.len() as libc::c_long,
+            0,
+            0,
+        ],
+    )
+    .await;
+    assert_eq!(&observed[..read as usize], target.as_bytes());
+
+    checked_syscall(
+        client,
+        "mkdirat",
+        libc::SYS_mkdirat as libc::c_long,
+        [
+            libc::AT_FDCWD as libc::c_long,
+            directory.as_ptr() as libc::c_long,
+            0o755,
+            0,
+            0,
+            0,
+        ],
+    )
+    .await;
+    let dirfd = checked_syscall(
+        client,
+        "openat-directory",
+        libc::SYS_openat as libc::c_long,
+        [
+            libc::AT_FDCWD as libc::c_long,
+            directory.as_ptr() as libc::c_long,
+            (libc::O_RDONLY | libc::O_DIRECTORY) as libc::c_long,
+            0,
+            0,
+            0,
+        ],
+    )
+    .await;
+    let mut dirents = [0_u8; 512];
+    checked_syscall(
+        client,
+        "getdents64",
+        libc::SYS_getdents64 as libc::c_long,
+        [
+            dirfd,
+            dirents.as_mut_ptr() as libc::c_long,
+            dirents.len() as libc::c_long,
+            0,
+            0,
+            0,
+        ],
+    )
+    .await;
+    checked_syscall(
+        client,
+        "close-directory",
+        libc::SYS_close as libc::c_long,
+        [dirfd, 0, 0, 0, 0, 0],
+    )
+    .await;
+    checked_syscall(
+        client,
+        "unlinkat-directory",
+        libc::SYS_unlinkat as libc::c_long,
+        [
+            libc::AT_FDCWD as libc::c_long,
+            directory.as_ptr() as libc::c_long,
+            libc::AT_REMOVEDIR as libc::c_long,
+            0,
+            0,
+            0,
+        ],
+    )
+    .await;
+
+    for (name, path) in [
+        ("symlink", &symlink),
+        ("hardlink", &hard),
+        ("file", &renamed),
+    ] {
+        checked_syscall(
+            client,
+            &format!("unlink-{name}"),
+            libc::SYS_unlinkat as libc::c_long,
+            [
+                libc::AT_FDCWD as libc::c_long,
+                path.as_ptr() as libc::c_long,
+                0,
+                0,
+                0,
+                0,
+            ],
+        )
+        .await;
+    }
+    if let (Some(cross_renamed_path), Some(cross_hard_path)) = (cross_renamed_path, cross_hard_path)
+    {
+        let cross_source = CString::new(intercept_path(&base_path, &cross_source_path)).unwrap();
+        let cross_renamed = CString::new(intercept_path(&base_path, &cross_renamed_path)).unwrap();
+        let cross_hard = CString::new(intercept_path(&base_path, &cross_hard_path)).unwrap();
+        let cross_fd = checked_syscall(
+            client,
+            "cross-openat",
+            libc::SYS_openat as libc::c_long,
+            [
+                libc::AT_FDCWD as libc::c_long,
+                cross_source.as_ptr() as libc::c_long,
+                (libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC) as libc::c_long,
+                0o600,
+                0,
+                0,
+            ],
+        )
+        .await;
+        let payload = b"cross-authority-cxl";
+        assert_eq!(
+            checked_syscall(
+                client,
+                "cross-write",
+                libc::SYS_write as libc::c_long,
+                [
+                    cross_fd,
+                    payload.as_ptr() as libc::c_long,
+                    payload.len() as libc::c_long,
+                    0,
+                    0,
+                    0,
+                ],
+            )
+            .await,
+            payload.len() as libc::c_long
+        );
+        checked_syscall(
+            client,
+            "cross-close",
+            libc::SYS_close as libc::c_long,
+            [cross_fd, 0, 0, 0, 0, 0],
+        )
+        .await;
+        checked_syscall(
+            client,
+            "cross-renameat2",
+            libc::SYS_renameat2 as libc::c_long,
+            [
+                libc::AT_FDCWD as libc::c_long,
+                cross_source.as_ptr() as libc::c_long,
+                libc::AT_FDCWD as libc::c_long,
+                cross_renamed.as_ptr() as libc::c_long,
+                0,
+                0,
+            ],
+        )
+        .await;
+        checked_syscall(
+            client,
+            "cross-linkat",
+            libc::SYS_linkat as libc::c_long,
+            [
+                libc::AT_FDCWD as libc::c_long,
+                cross_renamed.as_ptr() as libc::c_long,
+                libc::AT_FDCWD as libc::c_long,
+                cross_hard.as_ptr() as libc::c_long,
+                0,
+                0,
+            ],
+        )
+        .await;
+        let mut linked_stat: libc::stat = unsafe { std::mem::zeroed() };
+        checked_syscall(
+            client,
+            "cross-linked-stat",
+            libc::SYS_newfstatat as libc::c_long,
+            [
+                libc::AT_FDCWD as libc::c_long,
+                cross_renamed.as_ptr() as libc::c_long,
+                (&mut linked_stat as *mut libc::stat) as libc::c_long,
+                0,
+                0,
+                0,
+            ],
+        )
+        .await;
+        assert_eq!(linked_stat.st_nlink, 2, "cross-authority nlink after link");
+        let read_fd = checked_syscall(
+            client,
+            "cross-read-openat",
+            libc::SYS_openat as libc::c_long,
+            [
+                libc::AT_FDCWD as libc::c_long,
+                cross_hard.as_ptr() as libc::c_long,
+                libc::O_RDWR as libc::c_long,
+                0,
+                0,
+                0,
+            ],
+        )
+        .await;
+        let mut observed = [0_u8; 64];
+        let bytes = checked_syscall(
+            client,
+            "cross-read",
+            libc::SYS_read as libc::c_long,
+            [
+                read_fd,
+                observed.as_mut_ptr() as libc::c_long,
+                observed.len() as libc::c_long,
+                0,
+                0,
+                0,
+            ],
+        )
+        .await;
+        assert_eq!(&observed[..bytes as usize], payload);
+        checked_syscall(
+            client,
+            "cross-unlink-hard",
+            libc::SYS_unlinkat as libc::c_long,
+            [
+                libc::AT_FDCWD as libc::c_long,
+                cross_hard.as_ptr() as libc::c_long,
+                0,
+                0,
+                0,
+                0,
+            ],
+        )
+        .await;
+        let mut remaining_stat: libc::stat = unsafe { std::mem::zeroed() };
+        checked_syscall(
+            client,
+            "cross-remaining-stat",
+            libc::SYS_newfstatat as libc::c_long,
+            [
+                libc::AT_FDCWD as libc::c_long,
+                cross_renamed.as_ptr() as libc::c_long,
+                (&mut remaining_stat as *mut libc::stat) as libc::c_long,
+                0,
+                0,
+                0,
+            ],
+        )
+        .await;
+        assert_eq!(
+            remaining_stat.st_nlink, 1,
+            "cross-authority nlink after first unlink"
+        );
+        let read_alias = checked_syscall(
+            client,
+            "cross-open-dup",
+            libc::SYS_dup as libc::c_long,
+            [read_fd, 0, 0, 0, 0, 0],
+        )
+        .await;
+        checked_syscall(
+            client,
+            "cross-unlink-final",
+            libc::SYS_unlinkat as libc::c_long,
+            [
+                libc::AT_FDCWD as libc::c_long,
+                cross_renamed.as_ptr() as libc::c_long,
+                0,
+                0,
+                0,
+                0,
+            ],
+        )
+        .await;
+        let empty = CString::new("").unwrap();
+        let mut unlinked_stat: libc::stat = unsafe { std::mem::zeroed() };
+        checked_syscall(
+            client,
+            "cross-open-unlinked-fstat",
+            libc::SYS_newfstatat as libc::c_long,
+            [
+                read_alias,
+                empty.as_ptr() as libc::c_long,
+                (&mut unlinked_stat as *mut libc::stat) as libc::c_long,
+                libc::AT_EMPTY_PATH as libc::c_long,
+                0,
+                0,
+            ],
+        )
+        .await;
+        assert_eq!(unlinked_stat.st_nlink, 0, "open-unlinked nlink");
+        assert_eq!(unlinked_stat.st_ino, remaining_stat.st_ino, "stable FileId");
+        assert_eq!(unlinked_stat.st_size, payload.len() as i64, "stable EOF");
+        checked_syscall(
+            client,
+            "cross-open-unlinked-fchmod",
+            libc::SYS_fchmod as libc::c_long,
+            [read_alias, 0o640, 0, 0, 0, 0],
+        )
+        .await;
+        checked_syscall(
+            client,
+            "cross-open-unlinked-fchown",
+            libc::SYS_fchown as libc::c_long,
+            [read_alias, 0, 0, 0, 0, 0],
+        )
+        .await;
+        let mut open_record_lock: libc::flock = unsafe { std::mem::zeroed() };
+        open_record_lock.l_type = libc::F_WRLCK as libc::c_short;
+        open_record_lock.l_whence = libc::SEEK_SET as libc::c_short;
+        open_record_lock.l_start = 0;
+        open_record_lock.l_len = 8;
+        checked_syscall(
+            client,
+            "cross-open-unlinked-fcntl-lock",
+            libc::SYS_fcntl as libc::c_long,
+            [
+                read_alias,
+                libc::F_SETLK as libc::c_long,
+                (&mut open_record_lock as *mut libc::flock) as libc::c_long,
+                0,
+                0,
+                0,
+            ],
+        )
+        .await;
+        open_record_lock.l_type = libc::F_UNLCK as libc::c_short;
+        checked_syscall(
+            client,
+            "cross-open-unlinked-fcntl-unlock",
+            libc::SYS_fcntl as libc::c_long,
+            [
+                read_alias,
+                libc::F_SETLK as libc::c_long,
+                (&mut open_record_lock as *mut libc::flock) as libc::c_long,
+                0,
+                0,
+                0,
+            ],
+        )
+        .await;
+        checked_syscall(
+            client,
+            "cross-open-unlinked-flock",
+            libc::SYS_flock as libc::c_long,
+            [
+                read_alias,
+                (libc::LOCK_EX | libc::LOCK_NB) as libc::c_long,
+                0,
+                0,
+                0,
+                0,
+            ],
+        )
+        .await;
+        checked_syscall(
+            client,
+            "cross-open-unlinked-flock-release",
+            libc::SYS_flock as libc::c_long,
+            [read_alias, libc::LOCK_UN as libc::c_long, 0, 0, 0, 0],
+        )
+        .await;
+        checked_syscall(
+            client,
+            "cross-open-unlinked-ftruncate",
+            libc::SYS_ftruncate as libc::c_long,
+            [read_alias, 8, 0, 0, 0, 0],
+        )
+        .await;
+        let mut changed_stat: libc::stat = unsafe { std::mem::zeroed() };
+        checked_syscall(
+            client,
+            "cross-open-unlinked-changed-fstat",
+            libc::SYS_newfstatat as libc::c_long,
+            [
+                read_alias,
+                empty.as_ptr() as libc::c_long,
+                (&mut changed_stat as *mut libc::stat) as libc::c_long,
+                libc::AT_EMPTY_PATH as libc::c_long,
+                0,
+                0,
+            ],
+        )
+        .await;
+        assert_eq!(changed_stat.st_nlink, 0, "changed open-unlinked nlink");
+        assert_eq!(changed_stat.st_ino, remaining_stat.st_ino, "changed FileId");
+        assert_eq!(changed_stat.st_size, 8, "fd truncate size");
+        assert_eq!(changed_stat.st_mode & 0o7777, 0o640, "fd chmod mode");
+        checked_syscall(
+            client,
+            "cross-read-original-close",
+            libc::SYS_close as libc::c_long,
+            [read_fd, 0, 0, 0, 0, 0],
+        )
+        .await;
+        checked_syscall(
+            client,
+            "cross-open-unlinked-seek",
+            libc::SYS_lseek as libc::c_long,
+            [read_alias, 0, libc::SEEK_SET as libc::c_long, 0, 0, 0],
+        )
+        .await;
+        observed.fill(0);
+        let bytes = checked_syscall(
+            client,
+            "cross-open-unlinked-read",
+            libc::SYS_read as libc::c_long,
+            [
+                read_alias,
+                observed.as_mut_ptr() as libc::c_long,
+                observed.len() as libc::c_long,
+                0,
+                0,
+                0,
+            ],
+        )
+        .await;
+        assert_eq!(bytes, 8, "fd truncate read length");
+        assert_eq!(&observed[..bytes as usize], &payload[..8]);
+        checked_syscall(
+            client,
+            "cross-read-close",
+            libc::SYS_close as libc::c_long,
+            [read_alias, 0, 0, 0, 0, 0],
+        )
+        .await;
+        println!(
+            "LEGOFS_CROSS_AUTHORITY_SYSCALL_PASS endpoint={endpoint} source={} destination={}",
+            cross_source_authority,
+            distributor.locate_data(&cross_renamed_path),
+        );
+    }
+    println!("LEGOFS_SYSCALL_MATRIX_PASS endpoint={endpoint}");
+}
+
 const TWO_CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
 const CRASH_EXIT_CODE: i32 = 86;
 
@@ -284,6 +1508,119 @@ fn pattern(length: usize, client_id: usize, salt: usize) -> Vec<u8> {
     (0..length)
         .map(|index| ((index + salt + client_id * 97) % 251) as u8)
         .collect()
+}
+
+const CLEAN_RESTART_PATH: &str = "/clean-restart-cohort.bin";
+const CLEAN_RESTART_BYTES: usize = 64 * 1024;
+
+async fn clean_restart_open(client: &BadfsClient, flags: i32) -> libc::c_long {
+    let base_path =
+        env::var("BADFS_BASE_PATH").unwrap_or_else(|_| "/storage/io500-test".to_owned());
+    let path = CString::new(intercept_path(&base_path, CLEAN_RESTART_PATH)).unwrap();
+    client
+        .syscall(
+            libc::SYS_openat as libc::c_long,
+            libc::AT_FDCWD as libc::c_long,
+            path.as_ptr() as libc::c_long,
+            flags as libc::c_long,
+            0o644,
+            0,
+            0,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("clean-restart open failed: {error:?}"))
+}
+
+async fn clean_restart_read_and_verify(client: &BadfsClient) {
+    let fd = clean_restart_open(client, libc::O_RDONLY).await;
+    let expected = pattern(CLEAN_RESTART_BYTES, 0, 109);
+    let mut observed = vec![0_u8; expected.len()];
+    let bytes = client
+        .syscall(
+            libc::SYS_read as libc::c_long,
+            fd,
+            observed.as_mut_ptr() as libc::c_long,
+            observed.len() as libc::c_long,
+            0,
+            0,
+            0,
+        )
+        .await
+        .expect("clean-restart read failed");
+    assert_eq!(bytes as usize, expected.len(), "clean-restart short read");
+    assert_eq!(observed, expected, "clean-restart payload mismatch");
+    client
+        .syscall(libc::SYS_close as libc::c_long, fd, 0, 0, 0, 0, 0)
+        .await
+        .expect("clean-restart close failed");
+}
+
+async fn run_clean_restart_cohort(client: &BadfsClient) {
+    let action = env::var("BADFS_CLEAN_RESTART_COHORT_ACTION")
+        .expect("BADFS_CLEAN_RESTART_COHORT_ACTION is required");
+    match action.as_str() {
+        "produce" => {
+            let fd = clean_restart_open(client, libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC).await;
+            let payload = pattern(CLEAN_RESTART_BYTES, 0, 109);
+            let bytes = client
+                .syscall(
+                    libc::SYS_write as libc::c_long,
+                    fd,
+                    payload.as_ptr() as libc::c_long,
+                    payload.len() as libc::c_long,
+                    0,
+                    0,
+                    0,
+                )
+                .await
+                .expect("clean-restart write failed");
+            assert_eq!(bytes as usize, payload.len(), "clean-restart short write");
+            client
+                .syscall(libc::SYS_fsync as libc::c_long, fd, 0, 0, 0, 0, 0)
+                .await
+                .expect("clean-restart fsync failed");
+            client
+                .syscall(libc::SYS_close as libc::c_long, fd, 0, 0, 0, 0, 0)
+                .await
+                .expect("clean-restart producer close failed");
+        }
+        "observe" | "recover" => clean_restart_read_and_verify(client).await,
+        "hold" => {
+            let hold_ms = env::var("BADFS_CLEAN_RESTART_HOLD_MS")
+                .ok()
+                .map(|value| value.parse::<u64>().expect("invalid hold duration"))
+                .unwrap_or(30_000);
+            assert!(
+                (1..=120_000).contains(&hold_ms),
+                "hold duration is out of range"
+            );
+            println!("badfs_clean_restart_hold_ready hold_ms={hold_ms}");
+            tokio::time::sleep(Duration::from_millis(hold_ms)).await;
+        }
+        "delete" => {
+            clean_restart_read_and_verify(client).await;
+            let base_path =
+                env::var("BADFS_BASE_PATH").unwrap_or_else(|_| "/storage/io500-test".to_owned());
+            let path = CString::new(intercept_path(&base_path, CLEAN_RESTART_PATH)).unwrap();
+            client
+                .syscall(
+                    libc::SYS_unlinkat as libc::c_long,
+                    libc::AT_FDCWD as libc::c_long,
+                    path.as_ptr() as libc::c_long,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+                .await
+                .expect("clean-restart unlink failed");
+        }
+        value => panic!("unsupported clean-restart cohort action {value:?}"),
+    }
+    println!(
+        "BADFS_CLEAN_RESTART_COHORT_PASS action={} bytes={} path={}",
+        action, CLEAN_RESTART_BYTES, CLEAN_RESTART_PATH
+    );
 }
 
 fn barrier(client_id: usize, name: &str) {
@@ -438,6 +1775,14 @@ mod tests {
         assert_eq!(BenchMode::parse(Some("workload")), Ok(BenchMode::Workload));
         assert_eq!(BenchMode::parse(Some("inspect")), Ok(BenchMode::Inspect));
         assert_eq!(BenchMode::parse(Some("2c1s")), Ok(BenchMode::TwoClient));
+        assert_eq!(
+            BenchMode::parse(Some("clean-restart-control")),
+            Ok(BenchMode::CleanRestartControl)
+        );
+        assert_eq!(
+            BenchMode::parse(Some("clean-restart-cohort")),
+            Ok(BenchMode::CleanRestartCohort)
+        );
         assert!(BenchMode::parse(Some("other")).is_err());
     }
 

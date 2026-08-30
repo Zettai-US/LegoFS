@@ -186,6 +186,9 @@ fn write_posix_path_summary(client: &BadfsClient) -> std::io::Result<()> {
     let Some(directory) = std::env::var_os("BADFS_POSIX_TRACE_DIR").map(PathBuf::from) else {
         return Ok(());
     };
+    let cxl_serving_evidence = client
+        .cxl_serving_evidence()
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::Other, error))?;
     write_posix_path_summary_record(
         &directory,
         std::process::id(),
@@ -194,6 +197,8 @@ fn write_posix_path_summary(client: &BadfsClient) -> std::io::Result<()> {
         mpi_rank_from_env(),
         client.posix_path_stats(),
         client.syscall_disposition_summary(),
+        serde_json::to_value(cxl_serving_evidence)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::Other, error))?,
     )
 }
 
@@ -220,6 +225,7 @@ fn write_posix_path_summary_record(
     mpi_rank: Option<u32>,
     stats: PosixPathStats,
     syscall_classification: SyscallDispositionSummary,
+    cxl_serving_evidence: serde_json::Value,
 ) -> std::io::Result<()> {
     if !std::fs::symlink_metadata(&directory)?.file_type().is_dir() {
         return Err(std::io::Error::new(
@@ -229,7 +235,7 @@ fn write_posix_path_summary_record(
     }
     let path = directory.join(format!("posix-path-{pid}-{tid}-{owner:016x}.json"));
     let summary = serde_json::json!({
-        "schema_version": "badfs.posix.path-summary.v2",
+        "schema_version": "badfs.posix.path-summary.v4",
         "pid": pid,
         "tid": tid,
         "owner": owner,
@@ -237,6 +243,7 @@ fn write_posix_path_summary_record(
         "intercept_enabled": true,
         "stats": stats,
         "syscall_classification": syscall_classification,
+        "cxl_serving_evidence": cxl_serving_evidence,
     });
     let mut output = OpenOptions::new().write(true).create_new(true).open(path)?;
     serde_json::to_writer(&mut output, &summary)
@@ -473,12 +480,51 @@ mod tests {
             None,
             stats,
             classification.clone(),
+            serde_json::json!([{
+                "authority_id": 0,
+                "lane_id": 0,
+                "format_generation": 1,
+                "session_generation": 2,
+                "lane_generation": 3,
+                "bootstrap_tcp_connections": 1,
+                "bootstrap_tcp_exchanges": 1,
+                "bootstrap_tcp_bytes": 128,
+                "sqe_submitted": 1,
+                "cqe_consumed": 1,
+                "shared_sequences": {
+                    "sq_produced": 1,
+                    "sq_consumed": 1,
+                    "cq_produced": 1,
+                    "cq_consumed": 1
+                },
+                "authority_timing": {
+                    "sqe_consumed": 1,
+                    "cqe_published": 1,
+                    "authority_queue_wait_ns": 1,
+                    "dispatcher_backend_ns": 1,
+                    "cqe_publish_ns": 1
+                },
+                "client_timing": {
+                    "calls": 1,
+                    "call_gate_wait_ns": 1,
+                    "syscall_prepare_ns": 1,
+                    "sq_credit_wait_ns": 0,
+                    "sq_publish_ns": 1,
+                    "cq_wait_ns": 1
+                },
+                "dispatches_by_opcode": {"35": 1},
+                "unsupported_serving_calls_after_cxl_ready": 0,
+                "filesystem_tcp_requests_after_cxl_ready": 0,
+                "legacy_tarpc_calls_after_cxl_ready": 0,
+                "blob_tcp_bytes_after_cxl_ready": 0,
+                "transport_fallbacks_after_cxl_ready": 0
+            }]),
         )
         .unwrap();
         let path = directory.join("posix-path-17-19-000000000000001d.json");
         let record: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(record["schema_version"], "badfs.posix.path-summary.v2");
+        assert_eq!(record["schema_version"], "badfs.posix.path-summary.v4");
         assert_eq!(record["pid"], 17);
         assert_eq!(record["tid"], 19);
         assert_eq!(record["owner"], 29);
@@ -493,7 +539,8 @@ mod tests {
             29,
             None,
             stats,
-            classification
+            classification,
+            serde_json::json!([]),
         )
         .is_err());
         std::fs::remove_file(path).unwrap();

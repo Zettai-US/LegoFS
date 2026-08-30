@@ -2,7 +2,10 @@ use super::metadata::Metadata;
 use super::metadata_wrapper::MetadataWrapper as MetadataWrapperTrait;
 use crate::file::FileType;
 use crate::metadata::metadata_wrapper::RWLockMetadataWrapper;
-use crate::persistence::{MetaOp, MetadataSnapshot, SnapshotEntry, WalRecord, WalWriter};
+use crate::persistence::{
+    MetaOp, MetadataSnapshot, SnapshotEntry, WalRecord, WalTimingSnapshot, WalWriter,
+};
+use crate::serving_transport::internal::FileId;
 
 use bytes::BufMut;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -84,6 +87,7 @@ use std::time::SystemTime;
 #[derive(Debug)]
 pub struct DashMapMetadataStorage<MetadataWrapper> {
     metadata_storage: DashMap<String, MetadataWrapper>,
+    inode_storage: DashMap<u64, MetadataWrapper>,
     wal: Option<Arc<WalWriter>>,
     mutation: Mutex<()>,
     last_applied_lsn: AtomicU64,
@@ -135,6 +139,252 @@ mod tests {
         assert_eq!(m.uid, 100);
         assert_eq!(m.size, 17);
         assert_eq!(m.mode & 0o777, 0o755);
+    }
+
+    #[test]
+    fn authority_local_inode_lookup_ignores_colliding_remote_alias() {
+        let storage = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
+        storage
+            .create_logged("/local", Metadata::new_file(0o644, 0, 0, 1))
+            .unwrap();
+        let local = storage.read("/local").unwrap();
+
+        let mut remote = Metadata::new_file(0o600, 1, 1, 2);
+        remote.ino = local.ino;
+        assert!(remote.bind_remote_home(7, 3));
+        storage.create_logged("/remote", remote.clone()).unwrap();
+
+        assert_eq!(storage.read_by_inode(local.ino).unwrap().0, "/local");
+        storage
+            .update_size_by_inode_logged(local.ino, 4096)
+            .unwrap();
+        assert_eq!(storage.read("/local").unwrap().size, 4096);
+        assert_eq!(storage.read("/remote").unwrap().size, 0);
+
+        let snapshot = storage.snapshot();
+        let recovered = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
+        recovered.restore_snapshot(&snapshot);
+        recovered
+            .update_metadata_logged("/local", |metadata| metadata.nlink = 3)
+            .unwrap();
+        assert_eq!(recovered.read("/local").unwrap().nlink, 3);
+        assert_eq!(recovered.read("/remote").unwrap().nlink, 1);
+    }
+
+    #[test]
+    fn remote_home_identity_is_forward_only_and_survives_wal_replay() {
+        let dir = tempdir();
+        let wal_path = dir.join("metadata.wal");
+        let mut storage = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
+        storage.attach_wal(Arc::new(WalWriter::open(&wal_path).unwrap()));
+        storage
+            .create_logged("/alias", Metadata::new_file(0o644, 1, 2, 3))
+            .unwrap();
+
+        assert!(storage
+            .bind_home_identity_logged("/alias", 7, 11)
+            .unwrap()
+            .is_some());
+        assert!(storage
+            .bind_home_identity_logged("/alias", 7, 11)
+            .unwrap()
+            .is_none());
+        assert!(matches!(
+            storage.bind_home_identity_logged("/alias", 8, 11),
+            Err(Error::Invalid)
+        ));
+        assert!(matches!(
+            storage.bind_home_identity_logged("/alias", 7, 12),
+            Err(Error::Invalid)
+        ));
+        drop(storage);
+
+        let recovered = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
+        for record in read_wal(&wal_path).unwrap() {
+            recovered.replay_record(&record);
+        }
+        let alias = recovered.read("/alias").unwrap();
+        assert_eq!(alias.home_authority, Some(7));
+        assert_eq!(alias.home_generation, 11);
+        assert!(alias.has_complete_remote_home());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn detached_namespace_keeps_path_independent_inode_state_across_recovery() {
+        let dir = tempdir();
+        let wal_path = dir.join("metadata.wal");
+        let snap_path = dir.join("metadata.snap");
+        let mut storage = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
+        storage.attach_wal(Arc::new(WalWriter::open(&wal_path).unwrap()));
+        storage
+            .create_logged("/old", Metadata::new_file(0o644, 1, 2, 3))
+            .unwrap();
+        let ino = storage.read("/old").unwrap().ino;
+        storage.detach_namespace_logged("/old").unwrap();
+        assert!(storage.read("/old").is_none());
+        assert_eq!(storage.read_by_inode(ino).unwrap().0, "");
+        storage.update_size_by_inode_logged(ino, 3901).unwrap();
+        storage.set_nlink_by_inode_logged(ino, 2).unwrap();
+        storage.checkpoint(&snap_path).unwrap();
+        drop(storage);
+
+        let recovered = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
+        recovered.restore_snapshot(&read_snapshot(&snap_path).unwrap().unwrap());
+        for record in read_wal(&wal_path).unwrap() {
+            recovered.replay_record(&record);
+        }
+        let (path, metadata) = recovered.read_by_inode(ino).unwrap();
+        assert_eq!(path, "");
+        assert_eq!(metadata.size, 3901);
+        assert_eq!(metadata.nlink, 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn zero_link_inode_state_remains_addressable_until_open_reclaim() {
+        let dir = tempdir();
+        let wal_path = dir.join("metadata.wal");
+        let mut storage = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
+        storage.attach_wal(Arc::new(WalWriter::open(&wal_path).unwrap()));
+        storage
+            .create_logged("/old", Metadata::new_file(0o644, 1, 2, 3))
+            .unwrap();
+        let ino = storage.read("/old").unwrap().ino;
+        let mut detached = storage.read("/old").unwrap();
+        detached.nlink = 0;
+        storage
+            .detach_namespace_with_metadata_logged("/old", detached)
+            .unwrap();
+        assert_eq!(storage.read_by_inode(ino).unwrap().1.nlink, 0);
+        drop(storage);
+
+        let mut recovered = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
+        for record in read_wal(&wal_path).unwrap() {
+            recovered.replay_record(&record);
+        }
+        let (path, metadata) = recovered.read_by_inode(ino).unwrap();
+        assert_eq!(path, "");
+        assert_eq!(metadata.nlink, 0);
+
+        recovered.attach_wal(Arc::new(WalWriter::open(&wal_path).unwrap()));
+        recovered.remove_inode_logged(ino).unwrap();
+        assert!(recovered.read_by_inode(ino).is_none());
+        drop(recovered);
+        let reclaimed = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
+        for record in read_wal(&wal_path).unwrap() {
+            reclaimed.replay_record(&record);
+        }
+        assert!(reclaimed.read_by_inode(ino).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn retained_final_link_batch_is_prefix_safe_and_keeps_inode() {
+        let dir = tempdir();
+        let wal_path = dir.join("metadata.wal");
+        let mut storage = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
+        storage.attach_wal(Arc::new(WalWriter::open(&wal_path).unwrap()));
+        storage
+            .create_logged("/first", Metadata::new_file(0o644, 1, 2, 3))
+            .unwrap();
+        storage.link_logged("/first", "/last").unwrap();
+        let ino = storage.read("/first").unwrap().ino;
+        let retained = BTreeMap::from([(ino, "/last".to_owned())]);
+        storage
+            .remove_logged_batch_retaining(&["/first".to_owned(), "/last".to_owned()], &retained)
+            .unwrap();
+        assert!(storage.read("/first").is_none());
+        assert!(storage.read("/last").is_none());
+        assert_eq!(storage.read_by_inode(ino).unwrap().1.nlink, 0);
+
+        let records = read_wal(&wal_path).unwrap();
+        let prefix = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
+        for record in records.iter().take(records.len() - 1) {
+            prefix.replay_record(record);
+        }
+        let remaining = prefix.read("/last").unwrap();
+        assert_eq!(remaining.nlink, 1);
+
+        let recovered = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
+        for record in &records {
+            recovered.replay_record(record);
+        }
+        assert_eq!(recovered.read_by_inode(ino).unwrap().1.nlink, 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn detached_inode_attributes_and_truncate_replay_without_a_path() {
+        let dir = tempdir();
+        let wal_path = dir.join("metadata.wal");
+        let mut storage = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
+        storage.attach_wal(Arc::new(WalWriter::open(&wal_path).unwrap()));
+        storage
+            .create_logged("/open", Metadata::new_file(0o644, 11, 12, 1))
+            .unwrap();
+        let ino = storage.read("/open").unwrap().ino;
+        let mut detached = storage.read("/open").unwrap();
+        detached.nlink = 0;
+        storage
+            .detach_namespace_with_metadata_logged("/open", detached)
+            .unwrap();
+
+        storage.chmod_by_inode_logged(ino, 0o600).unwrap();
+        storage.chown_by_inode_logged(ino, 21, 22).unwrap();
+        storage.truncate_by_inode_logged(ino, 3901).unwrap();
+        let (_, live) = storage.read_by_inode(ino).unwrap();
+        assert_eq!(live.mode & 0o7777, 0o600);
+        assert_eq!(
+            (live.uid, live.gid, live.size, live.nlink),
+            (21, 22, 3901, 0)
+        );
+        drop(storage);
+
+        let recovered = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
+        for record in read_wal(&wal_path).unwrap() {
+            recovered.replay_record(&record);
+        }
+        let (path, recovered) = recovered.read_by_inode(ino).unwrap();
+        assert_eq!(path, "");
+        assert_eq!(recovered.mode & 0o7777, 0o600);
+        assert_eq!(
+            (
+                recovered.uid,
+                recovered.gid,
+                recovered.size,
+                recovered.nlink
+            ),
+            (21, 22, 3901, 0)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn size_publication_does_not_regress_inode_time_under_clock_skew() {
+        let storage = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
+        let future = DashMapMetadataStorage::<RWLockMetadataWrapper>::now() + 10_000;
+        storage
+            .create_logged("/single", Metadata::new_file(0o644, 0, 0, future))
+            .unwrap();
+        storage
+            .create_logged("/batch", Metadata::new_file(0o644, 0, 0, future + 1))
+            .unwrap();
+        let single = storage.read("/single").unwrap().ino;
+        let batch = storage.read("/batch").unwrap().ino;
+
+        storage.update_size_by_inode_logged(single, 3901).unwrap();
+        storage
+            .update_sizes_by_inode_logged_batch(&[(batch, 3901)])
+            .unwrap();
+        storage
+            .project_file_attributes_by_inode(&[(single, 3901, future - 5, future - 5)])
+            .unwrap();
+
+        let single = storage.read("/single").unwrap();
+        assert_eq!((single.mtime, single.ctime), (future, future));
+        let batch = storage.read("/batch").unwrap();
+        assert_eq!((batch.mtime, batch.ctime), (future + 1, future + 1));
     }
 
     #[test]
@@ -553,6 +803,7 @@ impl MetadataStorage for DashMapMetadataStorage<RWLockMetadataWrapper> {
     fn new() -> Self {
         let result: Self = DashMapMetadataStorage {
             metadata_storage: DashMap::new(),
+            inode_storage: DashMap::new(),
             wal: None,
             mutation: Mutex::new(()),
             last_applied_lsn: AtomicU64::new(0),
@@ -575,8 +826,19 @@ impl MetadataStorage for DashMapMetadataStorage<RWLockMetadataWrapper> {
             self.next_inode
                 .fetch_max(value.ino.saturating_add(1), Ordering::SeqCst);
         }
-        self.metadata_storage
-            .insert(key.into(), RWLockMetadataWrapper::new(value));
+        let wrapper = if value.home_authority.is_none() {
+            self.inode_storage
+                .get(&value.ino)
+                .map(|existing| existing.value().clone())
+                .unwrap_or_else(|| {
+                    let wrapper = RWLockMetadataWrapper::new(value.clone());
+                    self.inode_storage.insert(value.ino, wrapper.clone());
+                    wrapper
+                })
+        } else {
+            RWLockMetadataWrapper::new(value)
+        };
+        self.metadata_storage.insert(key.into(), wrapper);
     }
 
     fn inner_read(&self, key: &str) -> Option<Self::MetadataWrapper> {
@@ -645,6 +907,13 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
         self.wal.as_ref()
     }
 
+    pub fn wal_timing_snapshot(&self) -> WalTimingSnapshot {
+        self.wal
+            .as_ref()
+            .map(|wal| wal.timing_snapshot())
+            .unwrap_or_default()
+    }
+
     fn log(&self, op: &MetaOp) -> Result<Option<WalRecord>, crate::error::Error> {
         self.wal
             .as_ref()
@@ -670,12 +939,62 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
     }
 
     pub fn read_by_inode(&self, ino: u64) -> Option<(String, Metadata)> {
+        let metadata = self
+            .inode_storage
+            .get(&ino)?
+            .value()
+            .access_ref(|metadata| metadata.clone());
+        let mut matches = self
+            .metadata_storage
+            .iter()
+            .filter_map(|entry| {
+                let matches = entry.value().access_ref(|metadata| {
+                    metadata.ino == ino && metadata.home_authority.is_none()
+                });
+                matches.then(|| entry.key().clone())
+            })
+            .collect::<Vec<_>>();
+        matches.sort();
+        Some((matches.into_iter().next().unwrap_or_default(), metadata))
+    }
+
+    /// Recovery-only enumeration. Live unlink uses the O(1) FileId index;
+    /// scanning all inode states is reserved for authority startup, when no
+    /// pre-restart OFD pin remains valid.
+    pub fn zero_link_inode_ids(&self) -> Vec<u64> {
+        let mut ids = self
+            .inode_storage
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .value()
+                    .access_ref(|metadata| (metadata.nlink == 0).then_some(metadata.ino))
+            })
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids
+    }
+
+    pub fn read_by_file_id(
+        &self,
+        file: FileId,
+        local_authority: u32,
+        local_generation: u32,
+    ) -> Option<(String, Metadata)> {
         let mut matches = self
             .metadata_storage
             .iter()
             .filter_map(|entry| {
                 let metadata = entry.value().access_ref(|metadata| metadata.clone());
-                (metadata.ino == ino).then(|| (entry.key().clone(), metadata))
+                let candidate = FileId {
+                    home_authority: metadata.home_authority.unwrap_or(local_authority),
+                    home_generation: metadata
+                        .home_authority
+                        .map(|_| metadata.home_generation)
+                        .unwrap_or(local_generation),
+                    local_ino: metadata.ino,
+                };
+                (candidate == file).then(|| (entry.key().clone(), metadata))
             })
             .collect::<Vec<_>>();
         matches.sort_by(|left, right| left.0.cmp(&right.0));
@@ -789,6 +1108,46 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
         Ok(record)
     }
 
+    pub fn detach_namespace_logged(
+        &self,
+        path: &str,
+    ) -> Result<Option<WalRecord>, crate::error::Error> {
+        let metadata = self
+            .inner_read(path)
+            .ok_or(crate::error::Error::NotFound)?
+            .access_ref(|metadata| metadata.clone());
+        self.detach_namespace_with_metadata_logged(path, metadata)
+    }
+
+    pub fn detach_namespace_with_metadata_logged(
+        &self,
+        path: &str,
+        metadata: Metadata,
+    ) -> Result<Option<WalRecord>, crate::error::Error> {
+        let _mutation = self.mutation.lock().map_err(|_| crate::error::Error::Io)?;
+        if path == "/" {
+            return Err(crate::error::Error::Invalid);
+        }
+        let current = self
+            .inner_read(path)
+            .ok_or(crate::error::Error::NotFound)?
+            .access_ref(|metadata| metadata.clone());
+        if current.ino != metadata.ino
+            || current.home_authority != metadata.home_authority
+            || current.home_generation != metadata.home_generation
+            || current.get_file_type() != metadata.get_file_type()
+        {
+            return Err(crate::error::Error::Invalid);
+        }
+        let record = self.log(&MetaOp::DetachNamespace {
+            path: path.to_owned(),
+            metadata: metadata.clone(),
+        })?;
+        self.apply_detach(path, &metadata);
+        self.finish_record(record.as_ref());
+        Ok(record)
+    }
+
     /// Persist independent namespace removals with one WAL barrier. Each path
     /// remains a standalone replay record, so a torn unacknowledged group is
     /// prefix-safe. Callers must validate permissions and directory emptiness
@@ -796,6 +1155,18 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
     pub fn remove_logged_batch(
         &self,
         paths: &[String],
+    ) -> Result<Vec<WalRecord>, crate::error::Error> {
+        self.remove_logged_batch_retaining(paths, &BTreeMap::new())
+    }
+
+    /// Persist independent namespace removals with one WAL barrier while
+    /// retaining selected final-link local inodes for open OFDs. The retained
+    /// path is encoded as one DetachNamespace after-image with nlink=0; all
+    /// earlier aliases remain ordinary prefix-safe RemoveWithMetadata records.
+    pub fn remove_logged_batch_retaining(
+        &self,
+        paths: &[String],
+        retained_final_paths: &BTreeMap<u64, String>,
     ) -> Result<Vec<WalRecord>, crate::error::Error> {
         if paths.is_empty() {
             return Ok(Vec::new());
@@ -811,10 +1182,22 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
                 .inner_read(path)
                 .ok_or(crate::error::Error::NotFound)?
                 .access_ref(|metadata| metadata.clone());
-            operations.push(MetaOp::RemoveWithMetadata {
-                path: path.clone(),
-                metadata,
-            });
+            if retained_final_paths.get(&metadata.ino) == Some(path) {
+                if metadata.home_authority.is_some() || metadata.is_dir() || metadata.is_symlink() {
+                    return Err(crate::error::Error::Invalid);
+                }
+                let mut after = metadata;
+                after.nlink = 0;
+                operations.push(MetaOp::DetachNamespace {
+                    path: path.clone(),
+                    metadata: after,
+                });
+            } else {
+                operations.push(MetaOp::RemoveWithMetadata {
+                    path: path.clone(),
+                    metadata,
+                });
+            }
         }
         let records = match self.wal.as_ref() {
             Some(wal) => wal.append_batch(&operations).map_err(|error| {
@@ -823,13 +1206,39 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
             })?,
             None => Vec::new(),
         };
-        for path in paths {
-            self.apply_remove(path);
+        for operation in &operations {
+            match operation {
+                MetaOp::RemoveWithMetadata { path, .. } => self.apply_remove(path),
+                MetaOp::DetachNamespace { path, metadata } => self.apply_detach(path, metadata),
+                _ => unreachable!("remove batch emitted unexpected metadata operation"),
+            }
         }
         if let Some(record) = records.last() {
             self.finish_record(Some(record));
         }
         Ok(records)
+    }
+
+    pub fn remove_inode_logged(&self, ino: u64) -> Result<Option<WalRecord>, crate::error::Error> {
+        if ino == 0 {
+            return Err(crate::error::Error::Invalid);
+        }
+        let _mutation = self.mutation.lock().map_err(|_| crate::error::Error::Io)?;
+        let metadata = self
+            .inode_storage
+            .get(&ino)
+            .map(|entry| entry.value().access_ref(|metadata| metadata.clone()))
+            .ok_or(crate::error::Error::NotFound)?;
+        if metadata.home_authority.is_some() || metadata.nlink != 0 {
+            return Err(crate::error::Error::Invalid);
+        }
+        let record = self.log(&MetaOp::RemoveInode {
+            ino,
+            metadata: metadata.clone(),
+        })?;
+        self.apply_remove_inode(ino);
+        self.finish_record(record.as_ref());
+        Ok(record)
     }
 
     pub fn update_size_logged(
@@ -840,8 +1249,13 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
         let now = Self::now();
         self.update_metadata_logged(path, |metadata| {
             metadata.size = metadata.size.max(new_size);
-            metadata.mtime = now;
-            metadata.ctime = now;
+            // An inode can be created with a client-observed realtime that is
+            // slightly ahead of this authority's clock.  A later write must
+            // not make the inode timeline run backwards merely because the
+            // distributed clocks have bounded skew.
+            let write_time = now.max(metadata.mtime).max(metadata.ctime);
+            metadata.mtime = write_time;
+            metadata.ctime = write_time;
         })
     }
 
@@ -851,29 +1265,21 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
         new_size: usize,
     ) -> Result<Option<WalRecord>, crate::error::Error> {
         let _mutation = self.mutation.lock().map_err(|_| crate::error::Error::Io)?;
-        let mut matches = self
-            .metadata_storage
-            .iter()
-            .filter_map(|entry| {
-                let metadata = entry.value().access_ref(|metadata| metadata.clone());
-                (metadata.ino == ino)
-                    .then(|| (entry.key().clone(), entry.value().clone(), metadata))
-            })
-            .collect::<Vec<_>>();
-        matches.sort_by(|left, right| left.0.cmp(&right.0));
-        let (path, wrapper, mut metadata) = matches
-            .into_iter()
-            .next()
+        let wrapper = self
+            .inode_storage
+            .get(&ino)
+            .map(|entry| entry.value().clone())
             .ok_or(crate::error::Error::NotFound)?;
+        let mut metadata = wrapper.access_ref(|metadata| metadata.clone());
         if metadata.size >= new_size {
             return Ok(None);
         }
-        let now = Self::now();
+        let now = Self::now().max(metadata.mtime).max(metadata.ctime);
         metadata.size = new_size;
         metadata.mtime = now;
         metadata.ctime = now;
-        let op = MetaOp::SetMetadata {
-            path,
+        let op = MetaOp::SetInodeMetadata {
+            ino,
             metadata: metadata.clone(),
         };
         let record = self.log(&op)?;
@@ -905,38 +1311,25 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
                 .or_insert(*size);
         }
 
-        let mut selected = BTreeMap::<u64, (String, RWLockMetadataWrapper, Metadata)>::new();
-        for entry in self.metadata_storage.iter() {
-            let metadata = entry.value().access_ref(|metadata| metadata.clone());
-            if !desired.contains_key(&metadata.ino) {
-                continue;
-            }
-            let path = entry.key().clone();
-            match selected.entry(metadata.ino) {
-                std::collections::btree_map::Entry::Vacant(slot) => {
-                    slot.insert((path, entry.value().clone(), metadata));
-                }
-                std::collections::btree_map::Entry::Occupied(mut slot) if path < slot.get().0 => {
-                    slot.insert((path, entry.value().clone(), metadata));
-                }
-                std::collections::btree_map::Entry::Occupied(_) => {}
-            }
-        }
-
         let now = Self::now();
         let mut changes = Vec::new();
         let mut operations = Vec::new();
         for (ino, new_size) in desired {
-            let (path, wrapper, mut metadata) =
-                selected.remove(&ino).ok_or(crate::error::Error::NotFound)?;
+            let wrapper = self
+                .inode_storage
+                .get(&ino)
+                .map(|entry| entry.value().clone())
+                .ok_or(crate::error::Error::NotFound)?;
+            let mut metadata = wrapper.access_ref(|metadata| metadata.clone());
             if metadata.size >= new_size {
                 continue;
             }
+            let write_time = now.max(metadata.mtime).max(metadata.ctime);
             metadata.size = new_size;
-            metadata.mtime = now;
-            metadata.ctime = now;
-            operations.push(MetaOp::SetMetadata {
-                path,
+            metadata.mtime = write_time;
+            metadata.ctime = write_time;
+            operations.push(MetaOp::SetInodeMetadata {
+                ino,
                 metadata: metadata.clone(),
             });
             changes.push((wrapper, metadata));
@@ -982,8 +1375,10 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
         }
         let mut wrappers = BTreeMap::<u64, Vec<RWLockMetadataWrapper>>::new();
         for entry in self.metadata_storage.iter() {
-            let ino = entry.value().access_ref(|metadata| metadata.ino);
-            if desired.contains_key(&ino) {
+            let (ino, local) = entry
+                .value()
+                .access_ref(|metadata| (metadata.ino, metadata.home_authority.is_none()));
+            if local && desired.contains_key(&ino) {
                 wrappers.entry(ino).or_default().push(entry.value().clone());
             }
         }
@@ -994,8 +1389,8 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
             for wrapper in wrappers.remove(&ino).unwrap_or_default() {
                 wrapper.access_mut(|metadata| {
                     metadata.size = size;
-                    metadata.mtime = mtime;
-                    metadata.ctime = ctime;
+                    metadata.mtime = metadata.mtime.max(mtime);
+                    metadata.ctime = metadata.ctime.max(ctime);
                 });
             }
         }
@@ -1024,6 +1419,35 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
         Ok(record)
     }
 
+    pub fn truncate_by_inode_logged(
+        &self,
+        ino: u64,
+        new_size: usize,
+    ) -> Result<Option<WalRecord>, crate::error::Error> {
+        let _mutation = self.mutation.lock().map_err(|_| crate::error::Error::Io)?;
+        let wrapper = self
+            .inode_storage
+            .get(&ino)
+            .map(|entry| entry.value().clone())
+            .ok_or(crate::error::Error::NotFound)?;
+        let mut metadata = wrapper.access_ref(|current| current.clone());
+        if metadata.home_authority.is_some() || metadata.ino != ino {
+            return Err(crate::error::Error::Invalid);
+        }
+        let now = Self::now().max(metadata.mtime).max(metadata.ctime);
+        metadata.size = new_size;
+        metadata.mtime = now;
+        metadata.ctime = now;
+        let op = MetaOp::TruncateInodeWithMetadata {
+            ino,
+            metadata: metadata.clone(),
+        };
+        let record = self.log(&op)?;
+        wrapper.access_mut(|current| *current = metadata.clone());
+        self.finish_record(record.as_ref());
+        Ok(record)
+    }
+
     pub fn chmod_logged(
         &self,
         path: &str,
@@ -1033,6 +1457,17 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
         self.update_metadata_logged(path, |metadata| {
             metadata.mode = (metadata.mode & !0o7777) | (mode & 0o7777);
             metadata.ctime = now;
+        })
+    }
+
+    pub fn chmod_by_inode_logged(
+        &self,
+        ino: u64,
+        mode: u32,
+    ) -> Result<Option<WalRecord>, crate::error::Error> {
+        self.update_inode_metadata_logged(ino, |metadata| {
+            metadata.mode = (metadata.mode & !0o7777) | (mode & 0o7777);
+            metadata.ctime = Self::now().max(metadata.ctime);
         })
     }
 
@@ -1052,6 +1487,49 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
             }
             metadata.ctime = now;
         })
+    }
+
+    pub fn chown_by_inode_logged(
+        &self,
+        ino: u64,
+        uid: u32,
+        gid: u32,
+    ) -> Result<Option<WalRecord>, crate::error::Error> {
+        self.update_inode_metadata_logged(ino, |metadata| {
+            if uid != u32::MAX {
+                metadata.uid = uid;
+            }
+            if gid != u32::MAX {
+                metadata.gid = gid;
+            }
+            metadata.ctime = Self::now().max(metadata.ctime);
+        })
+    }
+
+    fn update_inode_metadata_logged(
+        &self,
+        ino: u64,
+        update: impl FnOnce(&mut Metadata),
+    ) -> Result<Option<WalRecord>, crate::error::Error> {
+        let _mutation = self.mutation.lock().map_err(|_| crate::error::Error::Io)?;
+        let wrapper = self
+            .inode_storage
+            .get(&ino)
+            .map(|entry| entry.value().clone())
+            .ok_or(crate::error::Error::NotFound)?;
+        let mut metadata = wrapper.access_ref(|current| current.clone());
+        if metadata.home_authority.is_some() || metadata.ino != ino {
+            return Err(crate::error::Error::Invalid);
+        }
+        update(&mut metadata);
+        let op = MetaOp::SetInodeMetadata {
+            ino,
+            metadata: metadata.clone(),
+        };
+        let record = self.log(&op)?;
+        wrapper.access_mut(|current| *current = metadata.clone());
+        self.finish_record(record.as_ref());
+        Ok(record)
     }
 
     pub fn touch_logged(
@@ -1115,6 +1593,65 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
         self.apply_link(existing, new_path);
         self.finish_record(record.as_ref());
         Ok(record)
+    }
+
+    pub fn set_nlink_by_inode_logged(
+        &self,
+        ino: u64,
+        nlink: u32,
+    ) -> Result<Option<WalRecord>, crate::error::Error> {
+        if ino == 0 {
+            return Err(crate::error::Error::Invalid);
+        }
+        let _mutation = self.mutation.lock().map_err(|_| crate::error::Error::Io)?;
+        let wrapper = self
+            .inode_storage
+            .get(&ino)
+            .map(|entry| entry.value().clone())
+            .ok_or(crate::error::Error::NotFound)?;
+        let mut metadata = wrapper.access_ref(|metadata| metadata.clone());
+        metadata.nlink = nlink;
+        let record = self.log(&MetaOp::SetInodeMetadata {
+            ino,
+            metadata: metadata.clone(),
+        })?;
+        wrapper.access_mut(|current| *current = metadata.clone());
+        self.finish_record(record.as_ref());
+        Ok(record)
+    }
+
+    pub fn set_nlink_logged(
+        &self,
+        path: &str,
+        nlink: u32,
+    ) -> Result<Option<WalRecord>, crate::error::Error> {
+        if nlink == 0 {
+            return Err(crate::error::Error::Invalid);
+        }
+        self.update_metadata_logged(path, |metadata| metadata.nlink = nlink)
+    }
+
+    pub fn bind_home_identity_logged(
+        &self,
+        path: &str,
+        authority: u32,
+        generation: u32,
+    ) -> Result<Option<WalRecord>, crate::error::Error> {
+        if generation == 0 {
+            return Err(crate::error::Error::Invalid);
+        }
+        let current = self.read(path).ok_or(crate::error::Error::NotFound)?;
+        if let Some(existing) = current.home_authority {
+            return if existing == authority && current.home_generation == generation {
+                Ok(None)
+            } else {
+                Err(crate::error::Error::Invalid)
+            };
+        }
+        self.update_metadata_logged(path, |metadata| {
+            let bound = metadata.bind_remote_home(authority, generation);
+            debug_assert!(bound);
+        })
     }
 
     pub fn symlink_logged(
@@ -1223,9 +1760,16 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
             });
         }
         entries.sort_by(|left, right| left.path.cmp(&right.path));
+        let mut inode_states = self
+            .inode_storage
+            .iter()
+            .map(|entry| entry.value().access_ref(|metadata| metadata.clone()))
+            .collect::<Vec<_>>();
+        inode_states.sort_by_key(|metadata| metadata.ino);
         MetadataSnapshot {
             covered_lsn: self.last_applied_lsn(),
             entries,
+            inode_states,
         }
     }
 
@@ -1256,22 +1800,38 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
     pub fn restore_snapshot(&self, snap: &MetadataSnapshot) {
         let _mutation = self.mutation.lock().unwrap();
         self.metadata_storage.clear();
-        let mut by_inode = HashMap::<u64, RWLockMetadataWrapper>::new();
+        self.inode_storage.clear();
+        let mut by_inode = HashMap::<(Option<u32>, u64), RWLockMetadataWrapper>::new();
         let mut max_inode = 1u64;
+        for metadata in &snap.inode_states {
+            if metadata.home_authority.is_some() || metadata.ino == 0 {
+                continue;
+            }
+            let wrapper = RWLockMetadataWrapper::new(metadata.clone());
+            self.inode_storage.insert(metadata.ino, wrapper.clone());
+            by_inode.insert((None, metadata.ino), wrapper);
+            max_inode = max_inode.max(metadata.ino);
+        }
         for e in &snap.entries {
-            let wrapper = if let Some(wrapper) = by_inode.get(&e.metadata.ino) {
+            let identity = (e.metadata.home_authority, e.metadata.ino);
+            let wrapper = if let Some(wrapper) = by_inode.get(&identity) {
                 wrapper.clone()
             } else {
                 let wrapper = RWLockMetadataWrapper::new(e.metadata.clone());
-                wrapper.access_dirent_mut(|map| {
-                    for (name, file_type) in &e.dirents {
-                        map.insert(name.clone(), *file_type);
-                    }
-                });
-                by_inode.insert(e.metadata.ino, wrapper.clone());
+                by_inode.insert(identity, wrapper.clone());
+                if e.metadata.home_authority.is_none() {
+                    self.inode_storage.insert(e.metadata.ino, wrapper.clone());
+                }
                 wrapper
             };
-            max_inode = max_inode.max(e.metadata.ino);
+            wrapper.access_dirent_mut(|map| {
+                for (name, file_type) in &e.dirents {
+                    map.insert(name.clone(), *file_type);
+                }
+            });
+            if e.metadata.home_authority.is_none() {
+                max_inode = max_inode.max(e.metadata.ino);
+            }
             self.metadata_storage.insert(e.path.clone(), wrapper);
         }
         self.next_inode
@@ -1374,6 +1934,24 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
                     wrapper.access_mut(|current| *current = metadata.clone());
                 }
             }
+            MetaOp::TruncateInodeWithMetadata { ino, metadata } => {
+                if let Some(wrapper) = self.inode_storage.get(ino) {
+                    wrapper.access_mut(|current| *current = metadata.clone());
+                } else if metadata.home_authority.is_none() && metadata.ino == *ino {
+                    self.inode_storage
+                        .insert(*ino, RWLockMetadataWrapper::new(metadata.clone()));
+                }
+            }
+            MetaOp::DetachNamespace { path, metadata } => self.apply_detach(path, metadata),
+            MetaOp::SetInodeMetadata { ino, metadata } => {
+                if let Some(wrapper) = self.inode_storage.get(ino) {
+                    wrapper.access_mut(|current| *current = metadata.clone());
+                } else if metadata.home_authority.is_none() && metadata.ino == *ino {
+                    self.inode_storage
+                        .insert(*ino, RWLockMetadataWrapper::new(metadata.clone()));
+                }
+            }
+            MetaOp::RemoveInode { ino, .. } => self.apply_remove_inode(*ino),
         }
     }
 
@@ -1382,11 +1960,41 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
             if let Some((parent, name)) = Self::get_parent_path(path) {
                 self.inner_dirent_remove(parent, name);
             }
-            wrapper.access_mut(|metadata| {
+            let (ino, remaining) = wrapper.access_mut(|metadata| {
                 if !metadata.is_dir() {
                     metadata.nlink = metadata.nlink.saturating_sub(1);
                 }
+                (metadata.ino, metadata.nlink)
             });
+            if remaining == 0 {
+                self.inode_storage.remove(&ino);
+            }
+        }
+    }
+
+    fn apply_detach(&self, path: &str, metadata: &Metadata) {
+        if let Some(wrapper) = self.inner_read(path) {
+            wrapper.access_mut(|current| *current = metadata.clone());
+            if metadata.home_authority.is_none() && metadata.ino != 0 {
+                self.inode_storage.insert(metadata.ino, wrapper);
+            }
+        } else if let Some(wrapper) = self.inode_storage.get(&metadata.ino) {
+            wrapper.access_mut(|current| *current = metadata.clone());
+        }
+        if self.metadata_storage.remove(path).is_some() {
+            if let Some((parent, name)) = Self::get_parent_path(path) {
+                self.inner_dirent_remove(parent, name);
+            }
+        }
+    }
+
+    fn apply_remove_inode(&self, ino: u64) {
+        let removable = self
+            .inode_storage
+            .get(&ino)
+            .is_some_and(|wrapper| wrapper.access_ref(|metadata| metadata.nlink == 0));
+        if removable {
+            self.inode_storage.remove(&ino);
         }
     }
 

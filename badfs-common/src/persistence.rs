@@ -14,7 +14,9 @@ use std::convert::TryFrom;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -95,6 +97,13 @@ pub enum MetaOp {
         path: String,
         metadata: Metadata,
     },
+    /// Path-independent truncate after-image for an open file description.
+    /// The namespace name may have moved or disappeared after open; recovery
+    /// must still replay the destructive extent transition at the inode home.
+    TruncateInodeWithMetadata {
+        ino: u64,
+        metadata: Metadata,
+    },
     /// Remove one namespace name with the pre-remove inode state. Keeping the
     /// stable inode and link count in the WAL lets data-layout recovery decide
     /// whether this was the final name without reconstructing stale paths.
@@ -112,6 +121,29 @@ pub enum MetaOp {
         source: Metadata,
         replaced: Option<Metadata>,
     },
+    /// Remove only a namespace binding while retaining the local inode-home
+    /// state at the supplied after-image. Cross-authority rename supplies an
+    /// unchanged after-image; final unlink of an open inode supplies nlink=0.
+    /// Keeping detach and its inode after-image in one framed record makes
+    /// every accepted WAL prefix self-consistent.
+    DetachNamespace {
+        path: String,
+        metadata: Metadata,
+    },
+    /// Path-independent inode-home after-image. This remains replayable after
+    /// the last local name has moved to another namespace authority.
+    SetInodeMetadata {
+        ino: u64,
+        metadata: Metadata,
+    },
+    /// Reclaim a path-independent zero-link inode after the final open file
+    /// description closes. The pre-remove image lets lifecycle recovery finish
+    /// payload reclamation if the authority crashes between the metadata and
+    /// lifecycle durability steps.
+    RemoveInode {
+        ino: u64,
+        metadata: Metadata,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -119,6 +151,7 @@ pub struct MetadataSnapshot {
     /// Highest WAL LSN fully represented by `entries`.
     pub covered_lsn: u64,
     pub entries: Vec<SnapshotEntry>,
+    pub inode_states: Vec<Metadata>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -138,9 +171,9 @@ pub struct WalRecord {
 }
 
 const WAL_MAGIC: [u8; 8] = *b"BDFSWAL2";
-const WAL_VERSION: u16 = 2;
+const WAL_VERSION: u16 = 3;
 const SNAPSHOT_MAGIC: [u8; 8] = *b"BDFSSNP2";
-const SNAPSHOT_VERSION: u16 = 2;
+const SNAPSHOT_VERSION: u16 = 3;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct WalEnvelope {
@@ -208,6 +241,18 @@ pub struct WalWriter {
     state: Mutex<WalState>,
     path: PathBuf,
     faults: Option<Arc<PersistenceFaults>>,
+    persist_barriers: AtomicU64,
+    persist_records: AtomicU64,
+    persist_bytes: AtomicU64,
+    persist_ns: AtomicU64,
+}
+
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
+pub struct WalTimingSnapshot {
+    pub persist_barriers: u64,
+    pub persist_records: u64,
+    pub persist_bytes: u64,
+    pub persist_ns: u64,
 }
 
 impl WalWriter {
@@ -266,6 +311,10 @@ impl WalWriter {
             }),
             path,
             faults,
+            persist_barriers: AtomicU64::new(0),
+            persist_records: AtomicU64::new(0),
+            persist_bytes: AtomicU64::new(0),
+            persist_ns: AtomicU64::new(0),
         })
     }
 
@@ -318,13 +367,32 @@ impl WalWriter {
                 return Err(error);
             }
         }
+        let persist_started = Instant::now();
         if let Err(error) = crate::backend::fsync_file(&state.file) {
             let _ = state.file.set_len(start);
             let _ = crate::backend::fsync_file(&state.file);
             return Err(error);
         }
+        self.persist_barriers.fetch_add(1, Ordering::Relaxed);
+        self.persist_records
+            .fetch_add(ops.len() as u64, Ordering::Relaxed);
+        self.persist_bytes
+            .fetch_add(frames.len() as u64, Ordering::Relaxed);
+        self.persist_ns.fetch_add(
+            u64::try_from(persist_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
         state.next_lsn = next_lsn;
         Ok(records)
+    }
+
+    pub fn timing_snapshot(&self) -> WalTimingSnapshot {
+        WalTimingSnapshot {
+            persist_barriers: self.persist_barriers.load(Ordering::Relaxed),
+            persist_records: self.persist_records.load(Ordering::Relaxed),
+            persist_bytes: self.persist_bytes.load(Ordering::Relaxed),
+            persist_ns: self.persist_ns.load(Ordering::Relaxed),
+        }
     }
 
     /// Remove records covered by a durable snapshot while retaining any later
@@ -493,6 +561,8 @@ impl LegacyMetadata {
     fn into_current(self, ino: u64) -> Metadata {
         Metadata {
             ino,
+            home_authority: None,
+            home_generation: 0,
             mode: self.mode,
             uid: self.uid,
             gid: self.gid,
@@ -611,7 +681,7 @@ struct LegacySnapshotEntry {
 impl LegacyMetadataSnapshot {
     fn into_current(self) -> MetadataSnapshot {
         let mut next_ino = 2u64;
-        let entries = self
+        let entries: Vec<SnapshotEntry> = self
             .entries
             .into_iter()
             .map(|entry| {
@@ -631,6 +701,11 @@ impl LegacyMetadataSnapshot {
             .collect();
         MetadataSnapshot {
             covered_lsn: 0,
+            inode_states: entries
+                .iter()
+                .filter(|entry| entry.metadata.home_authority.is_none())
+                .map(|entry| entry.metadata.clone())
+                .collect(),
             entries,
         }
     }
@@ -673,11 +748,34 @@ mod tests {
     }
 
     #[test]
+    fn wal_timing_counts_the_actual_batch_barrier_once() {
+        let dir = tempdir();
+        let wal = WalWriter::open(dir.join("timed-wal")).unwrap();
+        wal.append_batch(&[
+            MetaOp::Create {
+                path: "/a".into(),
+                metadata: Metadata::new_file(0o644, 0, 0, 1),
+            },
+            MetaOp::Create {
+                path: "/b".into(),
+                metadata: Metadata::new_file(0o644, 0, 0, 2),
+            },
+        ])
+        .unwrap();
+        let timing = wal.timing_snapshot();
+        assert_eq!(timing.persist_barriers, 1);
+        assert_eq!(timing.persist_records, 2);
+        assert!(timing.persist_bytes > 0);
+        assert!(timing.persist_ns > 0);
+    }
+
+    #[test]
     fn snapshot_roundtrip() {
         let dir = tempdir();
         let path = dir.join("snap.bin");
         let snap = MetadataSnapshot {
             covered_lsn: 7,
+            inode_states: vec![],
             entries: vec![SnapshotEntry {
                 path: "/".into(),
                 metadata: Metadata::new_dir(0o755, 0, 0, 7),

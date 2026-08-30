@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 /// Caller credentials forwarded with every mutating RPC.
 ///
 /// `uid == 0` bypasses permission checks, matching Linux behaviour.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Eq, PartialEq, Deserialize, Serialize)]
 pub struct Cred {
     pub uid: u32,
     pub gid: u32,

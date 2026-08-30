@@ -1,5 +1,6 @@
 //! Server-side advisory lock manager for `flock(2)` and POSIX `fcntl`
-//! byte-range locks. Both lock kinds live in the same table keyed by path.
+//! byte-range locks. Lifecycle locks are keyed by stable FileId; the path key
+//! remains only for the legacy data path.
 //!
 //! Semantics, in brief:
 //!
@@ -36,9 +37,29 @@ pub enum LockError {
     NotFound,
 }
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum LockOwner {
+    Process(u64),
+    OpenFileDescription { process: u64, ofd_id: u64 },
+}
+
+impl LockOwner {
+    fn process(self) -> u64 {
+        match self {
+            Self::Process(process) | Self::OpenFileDescription { process, .. } => process,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, Hash)]
+enum LockKey {
+    Path(String),
+    File(u64),
+}
+
 #[derive(Debug, Clone, Copy)]
 struct OwnedLock {
-    owner: u64,
+    owner: LockOwner,
     kind: LockKind,
     scope: LockScope,
 }
@@ -50,13 +71,13 @@ struct PathLocks {
 
 #[derive(Debug, Default)]
 pub struct LockManager {
-    by_path: Mutex<HashMap<String, PathLocks>>,
+    by_file: Mutex<HashMap<LockKey, PathLocks>>,
 }
 
 impl LockManager {
     pub fn new() -> Self {
         Self {
-            by_path: Mutex::new(HashMap::new()),
+            by_file: Mutex::new(HashMap::new()),
         }
     }
 
@@ -68,8 +89,41 @@ impl LockManager {
         scope: LockScope,
         nonblock: bool,
     ) -> Result<(), LockError> {
-        let mut map = self.by_path.lock().unwrap();
-        let entry = map.entry(path.to_owned()).or_default();
+        self.acquire_key(
+            LockKey::Path(path.to_owned()),
+            LockOwner::Process(owner),
+            kind,
+            scope,
+            nonblock,
+        )
+    }
+
+    pub fn acquire_inode(
+        &self,
+        file_id: u64,
+        process: u64,
+        ofd_id: u64,
+        kind: LockKind,
+        scope: LockScope,
+        nonblock: bool,
+    ) -> Result<(), LockError> {
+        let owner = match scope {
+            LockScope::Whole => LockOwner::OpenFileDescription { process, ofd_id },
+            LockScope::Range { .. } => LockOwner::Process(process),
+        };
+        self.acquire_key(LockKey::File(file_id), owner, kind, scope, nonblock)
+    }
+
+    fn acquire_key(
+        &self,
+        key: LockKey,
+        owner: LockOwner,
+        kind: LockKind,
+        scope: LockScope,
+        nonblock: bool,
+    ) -> Result<(), LockError> {
+        let mut map = self.by_file.lock().unwrap();
+        let entry = map.entry(key).or_default();
         match kind {
             LockKind::Unlock => {
                 entry
@@ -114,8 +168,38 @@ impl LockManager {
         kind: LockKind,
         scope: LockScope,
     ) -> Option<(LockKind, LockScope, u64)> {
-        let map = self.by_path.lock().unwrap();
-        let entry = match map.get(path) {
+        self.probe_key(
+            &LockKey::Path(path.to_owned()),
+            LockOwner::Process(owner),
+            kind,
+            scope,
+        )
+    }
+
+    pub fn probe_inode(
+        &self,
+        file_id: u64,
+        process: u64,
+        ofd_id: u64,
+        kind: LockKind,
+        scope: LockScope,
+    ) -> Option<(LockKind, LockScope, u64)> {
+        let owner = match scope {
+            LockScope::Whole => LockOwner::OpenFileDescription { process, ofd_id },
+            LockScope::Range { .. } => LockOwner::Process(process),
+        };
+        self.probe_key(&LockKey::File(file_id), owner, kind, scope)
+    }
+
+    fn probe_key(
+        &self,
+        key: &LockKey,
+        owner: LockOwner,
+        kind: LockKind,
+        scope: LockScope,
+    ) -> Option<(LockKind, LockScope, u64)> {
+        let map = self.by_file.lock().unwrap();
+        let entry = match map.get(key) {
             None => return None,
             Some(e) => e,
         };
@@ -129,7 +213,7 @@ impl LockManager {
             let conflicts =
                 matches!(kind, LockKind::Exclusive) || matches!(l.kind, LockKind::Exclusive);
             if conflicts {
-                return Some((l.kind, l.scope, l.owner));
+                return Some((l.kind, l.scope, l.owner.process()));
             }
         }
         None
@@ -137,9 +221,28 @@ impl LockManager {
 
     /// Drop every lock held by `owner` across every path. Called on close.
     pub fn release_owner(&self, owner: u64) {
-        let mut map = self.by_path.lock().unwrap();
+        let mut map = self.by_file.lock().unwrap();
         for path_locks in map.values_mut() {
-            path_locks.locks.retain(|l| l.owner != owner);
+            path_locks.locks.retain(|l| l.owner.process() != owner);
+        }
+    }
+
+    /// Closing the final alias of an OFD releases its flock ownership. POSIX
+    /// record locks are process-owned and are also released for this file.
+    pub fn release_inode_close(&self, file_id: u64, process: u64, ofd_id: u64) {
+        let mut map = self.by_file.lock().unwrap();
+        let key = LockKey::File(file_id);
+        if let Some(locks) = map.get_mut(&key) {
+            locks.locks.retain(|lock| match lock.owner {
+                LockOwner::Process(owner) => owner != process,
+                LockOwner::OpenFileDescription {
+                    process: owner,
+                    ofd_id: owner_ofd,
+                } => owner != process || owner_ofd != ofd_id,
+            });
+            if locks.locks.is_empty() {
+                map.remove(&key);
+            }
         }
     }
 
@@ -222,5 +325,35 @@ mod tests {
         assert!(m
             .acquire("/z", 2, LockKind::Exclusive, LockScope::Whole, true)
             .is_ok());
+    }
+
+    #[test]
+    fn inode_flock_is_ofd_owned_and_close_releases_it() {
+        let m = LockManager::new();
+        m.acquire_inode(7, 1, 11, LockKind::Exclusive, LockScope::Whole, true)
+            .unwrap();
+        assert_eq!(
+            m.acquire_inode(7, 1, 12, LockKind::Exclusive, LockScope::Whole, true),
+            Err(LockError::WouldBlock)
+        );
+        m.release_inode_close(7, 1, 11);
+        assert!(m
+            .acquire_inode(7, 1, 12, LockKind::Exclusive, LockScope::Whole, true)
+            .is_ok());
+    }
+
+    #[test]
+    fn inode_record_locks_are_process_owned_across_ofds() {
+        let m = LockManager::new();
+        let range = LockScope::Range { start: 0, end: 8 };
+        m.acquire_inode(9, 1, 11, LockKind::Exclusive, range, true)
+            .unwrap();
+        assert!(m
+            .acquire_inode(9, 1, 12, LockKind::Exclusive, range, true)
+            .is_ok());
+        assert_eq!(
+            m.acquire_inode(9, 2, 21, LockKind::Shared, range, true),
+            Err(LockError::WouldBlock)
+        );
     }
 }

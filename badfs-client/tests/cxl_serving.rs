@@ -1,0 +1,147 @@
+use std::fs::OpenOptions;
+use std::sync::Arc;
+
+use badfs_client::cxl_serving::{CxlServingClient, ServingCallError, ServingClient};
+use badfs_common::cred::Cred;
+use badfs_common::fabric_mapping::{FabricMapAccess, FabricRegionMapping};
+use badfs_common::fs_ops::{FsOp, FsResponse};
+use badfs_common::metadata::metadata::Metadata;
+use badfs_common::serving_transport::abi::CompletionDisposition;
+use badfs_common::serving_transport::bootstrap::ServingLaneRole;
+use badfs_common::serving_transport::lane::{AuthorityLane, ClientLane, ServingRegionOwner};
+use badfs_common::serving_transport::layout::{ServingRegionLayout, DEFAULT_LANE_DEPTH};
+use badfs_server::dispatcher::CxlFsDispatcher;
+use badfs_server::{BadfsServer, ServerConfig};
+
+#[tokio::test]
+async fn client_call_crosses_shared_lane_and_legacy_only_call_fails_closed_without_tcp() {
+    let path = std::env::temp_dir().join(format!(
+        "legofs-cxl-client-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let layout =
+        ServingRegionLayout::new(0, 128 * 1024 * 1024, 2, DEFAULT_LANE_DEPTH, 4096).unwrap();
+    let file = OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    file.set_len(layout.region_length).unwrap();
+    drop(file);
+    let owner_mapping = Arc::new(
+        FabricRegionMapping::open(&path, 0, layout.region_length, FabricMapAccess::ReadWrite)
+            .unwrap(),
+    );
+    let owner = ServingRegionOwner::initialize(
+        Arc::clone(&owner_mapping),
+        layout,
+        1,
+        layout.layout_digest(),
+    )
+    .unwrap();
+    owner
+        .initialize_lane(0, ServingLaneRole::CLIENT_FS, 7, 9)
+        .unwrap();
+    let client_lane = ClientLane::open(
+        Arc::new(
+            FabricRegionMapping::open(&path, 0, layout.region_length, FabricMapAccess::ReadWrite)
+                .unwrap(),
+        ),
+        layout,
+        0,
+        ServingLaneRole::CLIENT_FS,
+        1,
+        layout.layout_digest(),
+        7,
+        9,
+    )
+    .unwrap();
+    let authority_lane = AuthorityLane::open(
+        owner_mapping,
+        layout,
+        0,
+        ServingLaneRole::CLIENT_FS,
+        1,
+        layout.layout_digest(),
+        7,
+        9,
+    )
+    .unwrap();
+    let dispatcher = CxlFsDispatcher::new(BadfsServer::new(&ServerConfig::memory_for_test()));
+    let progress = tokio::spawn(async move {
+        for _ in 0..2 {
+            let pending = loop {
+                if let Some(pending) = authority_lane.poll_request().unwrap() {
+                    break pending;
+                }
+                tokio::task::yield_now().await;
+            };
+            let response = dispatcher
+                .dispatch(pending.sqe.opcode, &pending.body)
+                .await
+                .unwrap();
+            authority_lane
+                .complete(&pending, CompletionDisposition::Completed, 0, 0, &response)
+                .unwrap();
+        }
+    });
+    let client = Arc::new(CxlServingClient::from_lane(client_lane));
+    let created = client
+        .call(FsOp::CreateMetadata {
+            cred: Cred::root(),
+            path: "/file".to_owned(),
+            metadata: Metadata::new_file(0o644, 0, 0, 1),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(created, FsResponse::MetadataResult(Ok(_))));
+    let read = client
+        .call(FsOp::ReadMetadata {
+            path: "/file".to_owned(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(read, FsResponse::MetadataOption(Some(_))));
+    progress.await.unwrap();
+    let counters = client.counters();
+    assert_eq!(counters.sqe_submitted, 2);
+    assert_eq!(counters.cqe_consumed, 2);
+    let evidence = client.evidence(0).unwrap();
+    assert_eq!(evidence.authority_id, 0);
+    assert_eq!(evidence.lane_id, 0);
+    assert_eq!(evidence.sqe_submitted, 2);
+    assert_eq!(evidence.cqe_consumed, 2);
+    assert_eq!(evidence.shared_sequences.sq_produced, 2);
+    assert_eq!(evidence.shared_sequences.sq_consumed, 2);
+    assert_eq!(evidence.shared_sequences.cq_produced, 2);
+    assert_eq!(evidence.shared_sequences.cq_consumed, 2);
+    assert_eq!(evidence.dispatches_by_opcode.get(&1), Some(&1));
+    assert_eq!(evidence.dispatches_by_opcode.get(&2), Some(&1));
+    assert_eq!(evidence.transport_fallbacks_after_cxl_ready, 0);
+
+    // Historical layout/block/staging methods are deliberately absent from
+    // the CXL product vocabulary.  Accidentally reaching one must fail before
+    // publishing another SQE; it must never select the legacy tarpc adapter.
+    let serving = ServingClient::Cxl(Arc::clone(&client));
+    assert_eq!(
+        serving
+            .ensure_file_layout(tarpc::context::Context::current(), "/file".to_owned())
+            .await
+            .unwrap_err(),
+        ServingCallError::Unsupported
+    );
+    let rejected = client.evidence(0).unwrap();
+    assert_eq!(rejected.sqe_submitted, 2);
+    assert_eq!(rejected.cqe_consumed, 2);
+    assert_eq!(rejected.unsupported_serving_calls_after_cxl_ready, 1);
+    assert_eq!(rejected.filesystem_tcp_requests_after_cxl_ready, 0);
+    assert_eq!(rejected.legacy_tarpc_calls_after_cxl_ready, 0);
+    assert_eq!(rejected.blob_tcp_bytes_after_cxl_ready, 0);
+    assert_eq!(rejected.transport_fallbacks_after_cxl_ready, 0);
+    std::fs::remove_file(path).unwrap();
+}

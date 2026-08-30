@@ -17,8 +17,9 @@ use badfs_common::lifecycle::{
     LifecycleOperationIdGrant, LifecycleOperationResult, LifecycleOperationStatus,
     LifecycleReadGrant, LifecycleReadLease, LifecycleReadRelease, LifecycleReadResult,
     LifecycleReadSnapshotGrant, LifecycleReadSnapshotLease, LifecycleReadSnapshotRelease,
-    LifecycleReadValidation, LifecycleReserveRequest, LifecycleStore, LifecycleWritePrecondition,
-    LogicalRange, LIFECYCLE_DIRECT_ARENA_MAX_SLOTS, LIFECYCLE_RECOVERY_OWNER,
+    LifecycleReadValidation, LifecycleReserveRequest, LifecycleStore,
+    LifecycleVisibilityDurabilityAudit, LifecycleWritePrecondition, LogicalRange,
+    LIFECYCLE_DIRECT_ARENA_MAX_SLOTS, LIFECYCLE_RECOVERY_OWNER,
 };
 use badfs_common::locks::{LockError, LockKind, LockManager, LockScope};
 use badfs_common::metadata::metadata_storage::{DashMapMetadataStorage, MetadataStorage};
@@ -28,8 +29,8 @@ use badfs_common::persistence::{
     read_snapshot, read_wal, MetaOp, PersistenceFaults, WalRecord, WalWriter,
 };
 use badfs_common::range_persist::{
-    ExternalCommandRangePersistProvider, MsyncRangePersistProvider, RangePersistProvider,
-    RangePersistTrace, DEFAULT_EXTERNAL_TIMEOUT_MS, MAX_EXTERNAL_TIMEOUT_MS,
+    ExternalCommandRangePersistProvider, MsyncRangePersistProvider, RangePersistAdmission,
+    RangePersistProvider, RangePersistTrace, DEFAULT_EXTERNAL_TIMEOUT_MS, MAX_EXTERNAL_TIMEOUT_MS,
     MIN_EXTERNAL_TIMEOUT_MS,
 };
 
@@ -37,18 +38,29 @@ use badfs_common::data::data::BLOCK_SIZE;
 use badfs_common::data::data_storage::{DashMapDataStorage, DataStorage};
 use badfs_common::metadata::metadata::Metadata;
 use badfs_common::rpc::*;
+use badfs_common::serving_transport::internal::{
+    AuthorityInternalOp, AuthorityInternalResponse, DentryKey, DentryPublication, FileId,
+    NamespaceMutationIntent, NamespaceMutationKind, NamespaceParticipantPublication,
+    ParticipantPrepareReceipt, PreparedParticipant, TxId, TxnMarker, TxnMarkerState, TxnRef,
+};
+use badfs_common::serving_transport::recovery::{
+    RecoveryCheckpoint, RecoveryControlIdentity, RecoveryDataDomain,
+};
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::convert::TryFrom;
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::{Duration, Instant, SystemTime};
 use tarpc::context::Context;
 
 use log::{info, trace, warn};
 use serde::{Deserialize, Serialize};
+
+use crate::authority_mesh::AuthorityMesh;
+use crate::authority_transaction::{AuthorityTransactionError, AuthorityTransactionStore};
 
 static SESSION_ID: AtomicU64 = AtomicU64::new(1);
 static SERVER_EPOCH_NONCE: AtomicU64 = AtomicU64::new(1);
@@ -230,6 +242,52 @@ pub enum BackendKind {
 }
 
 impl ServerConfig {
+    #[doc(hidden)]
+    pub fn memory_for_test() -> Self {
+        Self {
+            backend_kind: BackendKind::Memory,
+            data_dir: None,
+            cxl_device: None,
+            cxl_pool_size: 0,
+            cxl_window_size_blocks: 1,
+            cxl_max_windows: 1,
+            cxl_map_alignment: 4096,
+            cxl_persist_mode: CxlPersistMode::Msync,
+            cxl_persist_helper: None,
+            cxl_persist_timeout_ms: DEFAULT_EXTERNAL_TIMEOUT_MS,
+            cxl_persist_trace_path: None,
+            fabric_region_id: None,
+            fabric_region_size: 0,
+            fabric_device: None,
+            fabric_slot_size: 4096,
+            staged_io: false,
+            batched_io: false,
+            lifecycle_blob: false,
+            lifecycle_direct_final: false,
+            lifecycle_direct_read: false,
+            lifecycle_coherent_read_cache: false,
+            lifecycle_device: None,
+            lifecycle_region_size: 0,
+            lifecycle_pool_offset: 0,
+            lifecycle_pool_size: 0,
+            lifecycle_max_extents: 0,
+            lifecycle_clean_free_pool: false,
+            lifecycle_failpoints: false,
+            lifecycle_trace_path: None,
+            lifecycle_run_id: "test".to_owned(),
+            lifecycle_device_required: false,
+            lifecycle_direct_required: false,
+            lifecycle_direct_read_required: false,
+            persistent_cxl_g3_required: false,
+            persistent_cxl_g3_contract: None,
+            root_uid: 0,
+            root_gid: 0,
+            root_mode: 0o755,
+            snapshot_after: usize::MAX,
+            wal_enabled: false,
+        }
+    }
+
     pub fn from_env() -> Self {
         reject_retired_trusted_direct_final_from_env().unwrap_or_else(|error| panic!("{error}"));
         let backend_kind = match std::env::var("BADFS_BACKEND")
@@ -481,10 +539,9 @@ pub fn build_range_persist_provider(
         .transpose()
         .map_err(|error| format!("range persistence trace initialization failed: {error}"))?;
     match cfg.cxl_persist_mode {
-        CxlPersistMode::Msync => Ok(Arc::new(MsyncRangePersistProvider::new(
-            trace,
-            cfg.cxl_map_alignment as u64,
-        ))),
+        CxlPersistMode::Msync => MsyncRangePersistProvider::for_system_pages(trace)
+            .map(|provider| Arc::new(provider) as Arc<dyn RangePersistProvider>)
+            .map_err(|error| format!("msync persistence provider initialization failed: {error}")),
         CxlPersistMode::External => {
             let helper = cfg.cxl_persist_helper.as_ref().ok_or_else(|| {
                 "BADFS_CXL_PERSIST_MODE=external requires BADFS_CXL_PERSIST_HELPER".to_owned()
@@ -1007,7 +1064,11 @@ fn lifecycle_namespace_entries_from_storage(
         .snapshot()
         .entries
         .into_iter()
-        .filter(|entry| !entry.metadata.is_dir() && !entry.metadata.is_symlink())
+        .filter(|entry| {
+            entry.metadata.home_authority.is_none()
+                && !entry.metadata.is_dir()
+                && !entry.metadata.is_symlink()
+        })
         .map(|entry| {
             Ok(LifecycleNamespaceEntry {
                 file_id: entry.metadata.ino,
@@ -1043,12 +1104,17 @@ fn apply_recovered_lifecycle_record(
     }
     let mut watermark_committed = false;
     match &record.op {
-        MetaOp::Create { path, metadata } if !metadata.is_dir() && !metadata.is_symlink() => {
+        MetaOp::Create { path, metadata }
+            if metadata.home_authority.is_none()
+                && !metadata.is_dir()
+                && !metadata.is_symlink() =>
+        {
             lifecycle.ensure_file_at_metadata_lsn(metadata.ino, path.clone(), record.lsn)?;
             watermark_committed = true;
         }
-        MetaOp::SetMetadata { metadata, .. }
-            if !metadata.is_dir()
+        MetaOp::SetMetadata { metadata, .. } | MetaOp::SetInodeMetadata { metadata, .. }
+            if metadata.home_authority.is_none()
+                && !metadata.is_dir()
                 && !metadata.is_symlink()
                 && lifecycle_file_exists_for_recovery(lifecycle, metadata.ino)? =>
         {
@@ -1064,7 +1130,9 @@ fn apply_recovered_lifecycle_record(
             watermark_committed = true;
         }
         MetaOp::TruncateWithMetadata { metadata, .. }
-            if !metadata.is_dir()
+        | MetaOp::TruncateInodeWithMetadata { metadata, .. }
+            if metadata.home_authority.is_none()
+                && !metadata.is_dir()
                 && !metadata.is_symlink()
                 && lifecycle_file_exists_for_recovery(lifecycle, metadata.ino)? =>
         {
@@ -1080,9 +1148,20 @@ fn apply_recovered_lifecycle_record(
             watermark_committed = true;
         }
         MetaOp::RemoveWithMetadata { metadata, .. }
-            if !metadata.is_dir()
+            if metadata.home_authority.is_none()
+                && !metadata.is_dir()
                 && !metadata.is_symlink()
                 && metadata.nlink <= 1
+                && lifecycle_file_exists_for_recovery(lifecycle, metadata.ino)? =>
+        {
+            lifecycle.unlink_file_at_metadata_lsn(metadata.ino, record.lsn)?;
+            watermark_committed = true;
+        }
+        MetaOp::DetachNamespace { metadata, .. } | MetaOp::RemoveInode { metadata, .. }
+            if metadata.home_authority.is_none()
+                && !metadata.is_dir()
+                && !metadata.is_symlink()
+                && metadata.nlink == 0
                 && lifecycle_file_exists_for_recovery(lifecycle, metadata.ino)? =>
         {
             lifecycle.unlink_file_at_metadata_lsn(metadata.ino, record.lsn)?;
@@ -1096,7 +1175,8 @@ fn apply_recovered_lifecycle_record(
             replaced,
         } => {
             const RENAME_EXCHANGE: u32 = 2;
-            if !source.is_dir()
+            if source.home_authority.is_none()
+                && !source.is_dir()
                 && !source.is_symlink()
                 && lifecycle_file_exists_for_recovery(lifecycle, source.ino)?
             {
@@ -1104,7 +1184,8 @@ fn apply_recovered_lifecycle_record(
             }
             if flags & RENAME_EXCHANGE != 0 {
                 if let Some(peer) = replaced {
-                    if !peer.is_dir()
+                    if peer.home_authority.is_none()
+                        && !peer.is_dir()
                         && !peer.is_symlink()
                         && lifecycle_file_exists_for_recovery(lifecycle, peer.ino)?
                     {
@@ -1112,7 +1193,8 @@ fn apply_recovered_lifecycle_record(
                     }
                 }
             } else if let Some(old_destination) = replaced {
-                if old_destination.ino != source.ino
+                if old_destination.home_authority.is_none()
+                    && old_destination.ino != source.ino
                     && !old_destination.is_dir()
                     && !old_destination.is_symlink()
                     && old_destination.nlink <= 1
@@ -1330,8 +1412,113 @@ struct BadfsServerInner {
     lifecycle_write_group: tokio::sync::Mutex<LifecycleWriteGroupState>,
     lifecycle_create_group: tokio::sync::Mutex<LifecycleCreateGroupState>,
     lifecycle_remove_group: tokio::sync::Mutex<LifecycleRemoveGroupState>,
+    visibility_durability: VisibilityDurabilityCounters,
     locks: LockManager,
     opens: OpenSet,
+    authority_control: Mutex<Option<AuthorityControl>>,
+}
+
+#[derive(Clone)]
+struct AuthorityControl {
+    authority_id: u32,
+    mesh: Option<Arc<AuthorityMesh>>,
+    transactions: Arc<AuthorityTransactionStore>,
+    next_transaction: Arc<AtomicU64>,
+    namespace_publications: Arc<RwLock<NamespacePublicationIndex>>,
+}
+
+#[derive(Clone)]
+struct IndexedDentryPublication {
+    txid: TxId,
+    mutation_digest: [u8; 32],
+    coordinator_marker: TxnRef,
+    publication: DentryPublication,
+}
+
+#[derive(Clone)]
+struct IndexedInodePublication {
+    txid: TxId,
+    mutation_digest: [u8; 32],
+    coordinator_marker: TxnRef,
+    publication: badfs_common::serving_transport::internal::InodePublication,
+}
+
+#[derive(Default)]
+struct NamespacePublicationIndex {
+    dentries: HashMap<String, IndexedDentryPublication>,
+    inodes: HashMap<FileId, IndexedInodePublication>,
+    directory_members: HashMap<String, HashSet<String>>,
+}
+
+impl NamespacePublicationIndex {
+    fn insert(
+        &mut self,
+        txid: TxId,
+        mutation_digest: [u8; 32],
+        coordinator_marker: TxnRef,
+        dentries: &[(String, DentryPublication)],
+        inodes: &[badfs_common::serving_transport::internal::InodePublication],
+    ) -> Result<(), Error> {
+        if dentries.iter().any(|(path, _)| {
+            self.dentries
+                .get(path)
+                .is_some_and(|existing| existing.txid != txid)
+        }) || inodes.iter().any(|entry| {
+            self.inodes
+                .get(&entry.file)
+                .is_some_and(|existing| existing.txid != txid)
+        }) {
+            return Err(Error::Invalid);
+        }
+        for (path, entry) in dentries {
+            let (parent, _) = parent_path_and_name(path)?;
+            self.directory_members
+                .entry(parent.to_owned())
+                .or_default()
+                .insert(path.clone());
+            self.dentries.insert(
+                path.clone(),
+                IndexedDentryPublication {
+                    txid,
+                    mutation_digest,
+                    coordinator_marker,
+                    publication: entry.clone(),
+                },
+            );
+        }
+        for entry in inodes {
+            self.inodes.insert(
+                entry.file,
+                IndexedInodePublication {
+                    txid,
+                    mutation_digest,
+                    coordinator_marker,
+                    publication: *entry,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn remove_transaction(&mut self, txid: TxId) {
+        let removed = self
+            .dentries
+            .iter()
+            .filter_map(|(path, entry)| (entry.txid == txid).then_some(path.clone()))
+            .collect::<Vec<_>>();
+        self.dentries.retain(|_, entry| entry.txid != txid);
+        for path in removed {
+            if let Ok((parent, _)) = parent_path_and_name(&path) {
+                if let Some(members) = self.directory_members.get_mut(parent) {
+                    members.remove(&path);
+                    if members.is_empty() {
+                        self.directory_members.remove(parent);
+                    }
+                }
+            }
+        }
+        self.inodes.retain(|_, entry| entry.txid != txid);
+    }
 }
 
 struct LifecycleWriteGroupRequest {
@@ -1345,6 +1532,7 @@ struct LifecycleWriteGroupRequest {
 struct LifecycleWriteGroupEntry {
     request: LifecycleWriteGroupRequest,
     reply: tokio::sync::oneshot::Sender<RPCResult<Vec<LifecycleOperationResult>>>,
+    enqueued_at: Instant,
 }
 
 #[derive(Default)]
@@ -1362,6 +1550,7 @@ struct LifecycleCreateGroupRequest {
 struct LifecycleCreateGroupEntry {
     request: LifecycleCreateGroupRequest,
     reply: tokio::sync::oneshot::Sender<RPCResult<Metadata>>,
+    enqueued_at: Instant,
 }
 
 #[derive(Default)]
@@ -1378,12 +1567,90 @@ struct LifecycleRemoveGroupRequest {
 struct LifecycleRemoveGroupEntry {
     request: LifecycleRemoveGroupRequest,
     reply: tokio::sync::oneshot::Sender<RPCResult<()>>,
+    enqueued_at: Instant,
 }
 
 #[derive(Default)]
 struct LifecycleRemoveGroupState {
     leader_active: bool,
     pending: VecDeque<LifecycleRemoveGroupEntry>,
+}
+
+#[derive(Default)]
+struct VisibilityDurabilityCounters {
+    logical_mutations: AtomicU64,
+    published_v: AtomicU64,
+    durable_d: AtomicU64,
+    visible_sequence: AtomicU64,
+    durable_sequence: AtomicU64,
+    foreground_d_waits: AtomicU64,
+    foreground_d_wait_ns: AtomicU64,
+    semantic_batches: AtomicU64,
+    semantic_batch_operations: AtomicU64,
+    semantic_batch_bytes: AtomicU64,
+    dependency_closure_waits: AtomicU64,
+    dependency_closure_wait_ns: AtomicU64,
+}
+
+impl VisibilityDurabilityCounters {
+    fn record_d_before_v_batch(&self, operations: usize, bytes: usize) {
+        if operations == 0 {
+            return;
+        }
+        let operations = operations as u64;
+        self.logical_mutations
+            .fetch_add(operations, Ordering::Relaxed);
+        // This increment intentionally records D before V. A later provider-
+        // gated profile will use separate seal, publish and durable-worker
+        // transitions instead of calling this compatibility helper.
+        self.durable_d.fetch_add(operations, Ordering::Release);
+        self.durable_sequence
+            .fetch_add(operations, Ordering::Release);
+        self.published_v.fetch_add(operations, Ordering::Release);
+        self.visible_sequence
+            .fetch_add(operations, Ordering::Release);
+        self.semantic_batches.fetch_add(1, Ordering::Relaxed);
+        self.semantic_batch_operations
+            .fetch_add(operations, Ordering::Relaxed);
+        self.semantic_batch_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    fn record_foreground_d_wait(&self, elapsed: Duration) {
+        let elapsed_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+        self.foreground_d_waits.fetch_add(1, Ordering::Relaxed);
+        self.foreground_d_wait_ns
+            .fetch_add(elapsed_ns, Ordering::Relaxed);
+        // In the compatibility profile each successful syscall waits for its
+        // complete local durability dependency closure before V is returned.
+        self.dependency_closure_waits
+            .fetch_add(1, Ordering::Relaxed);
+        self.dependency_closure_wait_ns
+            .fetch_add(elapsed_ns, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> LifecycleVisibilityDurabilityAudit {
+        let visible_sequence = self.visible_sequence.load(Ordering::Acquire);
+        let durable_sequence = self.durable_sequence.load(Ordering::Acquire);
+        LifecycleVisibilityDurabilityAudit {
+            logical_mutations: self.logical_mutations.load(Ordering::Relaxed),
+            published_v: self.published_v.load(Ordering::Acquire),
+            durable_d: self.durable_d.load(Ordering::Acquire),
+            visible_sequence,
+            durable_sequence,
+            v_to_d_lag: visible_sequence.saturating_sub(durable_sequence),
+            // D-before-V cannot accumulate a visible volatile suffix.
+            max_v_to_d_lag: 0,
+            foreground_d_waits: self.foreground_d_waits.load(Ordering::Relaxed),
+            foreground_d_wait_ns: self.foreground_d_wait_ns.load(Ordering::Relaxed),
+            semantic_batches: self.semantic_batches.load(Ordering::Relaxed),
+            semantic_batch_operations: self.semantic_batch_operations.load(Ordering::Relaxed),
+            semantic_batch_bytes: self.semantic_batch_bytes.load(Ordering::Relaxed),
+            dependency_closure_waits: self.dependency_closure_waits.load(Ordering::Relaxed),
+            dependency_closure_wait_ns: self.dependency_closure_wait_ns.load(Ordering::Relaxed),
+            ..LifecycleVisibilityDurabilityAudit::default()
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1910,6 +2177,21 @@ impl BadfsServerInner {
                 apply_recovered_lifecycle_record(lifecycle, record)
                     .expect("replay metadata WAL into lifecycle state");
             }
+            // A restart invalidates every old runtime OFD pin. Finish durable
+            // reclamation of zero-link inode homes before reopening serving;
+            // this O(number of inodes) scan is recovery-only, never a syscall
+            // hot-path operation.
+            for file_id in metadata_storage.zero_link_inode_ids() {
+                if let Some(record) = metadata_storage
+                    .remove_inode_logged(file_id)
+                    .expect("record recovered zero-link inode reclamation")
+                {
+                    apply_recovered_lifecycle_record(lifecycle, &record)
+                        .expect("reclaim recovered zero-link lifecycle file");
+                }
+            }
+            entries = lifecycle_namespace_entries_from_storage(&metadata_storage)
+                .expect("refresh namespace after zero-link recovery");
             lifecycle
                 .reconcile_namespace(&entries, metadata_storage.last_applied_lsn())
                 .expect("reconcile lifecycle namespace with recovered metadata");
@@ -2098,6 +2380,8 @@ impl BadfsServerInner {
             lifecycle_write_group: tokio::sync::Mutex::new(LifecycleWriteGroupState::default()),
             lifecycle_create_group: tokio::sync::Mutex::new(LifecycleCreateGroupState::default()),
             lifecycle_remove_group: tokio::sync::Mutex::new(LifecycleRemoveGroupState::default()),
+            visibility_durability: VisibilityDurabilityCounters::default(),
+            authority_control: Mutex::new(None),
             locks: LockManager::new(),
             opens: OpenSet::new(),
         }
@@ -2195,6 +2479,29 @@ impl BadfsServerInner {
         Ok(())
     }
 
+    fn release_owner_state_by_op_ids(
+        &self,
+        owner: u64,
+        never_mapped_arena_op_ids: &[u64],
+    ) -> Result<(), Error> {
+        let staged_session_id = self
+            .fabric_staging_session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .filter(|session| session.client_owner == owner)
+            .map(|session| session.session_id);
+        if let Some(session_id) = staged_session_id {
+            self.disconnect_staging_session(session_id, owner);
+        }
+        if let Some(lifecycle) = &self.lifecycle_store {
+            lifecycle
+                .release_owner_gracefully_with_unmapped_op_ids(owner, never_mapped_arena_op_ids)?;
+        }
+        self.release_owner_non_lifecycle_resources(owner);
+        Ok(())
+    }
+
     fn release_owner_resources(&self, owner: u64) {
         if let Some(lifecycle) = &self.lifecycle_store {
             if let Err(error) = lifecycle.owner_died(owner) {
@@ -2250,7 +2557,29 @@ impl BadfsServerInner {
             .as_ref()
             .map(|session| session.transport.stats())
             .unwrap_or_default();
-        base.merged(staged)
+        let mut stats = base.merged(staged);
+        if let Some(control) = self
+            .authority_control
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+        {
+            if let Some(mesh) = &control.mesh {
+                (
+                    stats.authority_internal_submitted,
+                    stats.authority_internal_completed,
+                ) = mesh.counters();
+            }
+            let transactions = control.transactions.stats();
+            stats.authority_prepare_receipts = transactions.prepare_receipts;
+            stats.authority_committed_transactions = transactions.committed_transactions;
+            stats.authority_aborted_transactions = transactions.aborted_transactions;
+            stats.authority_marker_publications = transactions.marker_publications;
+            stats.authority_durable_prefix = transactions.durable_prefix;
+            stats.authority_journal_record_persists = transactions.journal_record_persists;
+            stats.authority_journal_anchor_persists = transactions.journal_anchor_persists;
+        }
+        stats
     }
 
     fn lifecycle(&self) -> Result<&Arc<LifecycleStore>, Error> {
@@ -2435,8 +2764,418 @@ impl BadfsServerInner {
             .map(|session| session.transport.active_leases())
     }
 
+    fn authority_control_snapshot(&self) -> Result<AuthorityControl, Error> {
+        self.authority_control
+            .lock()
+            .map_err(|_| Error::Io)?
+            .clone()
+            .ok_or(Error::NotSupported)
+    }
+
+    fn read_publication_marker(
+        &self,
+        control: &AuthorityControl,
+        reference: TxnRef,
+    ) -> Result<TxnMarker, Error> {
+        let marker = if reference.authority == control.authority_id {
+            control
+                .transactions
+                .read_marker(reference)
+                .map_err(|_| Error::Io)?
+        } else {
+            control
+                .mesh
+                .as_ref()
+                .ok_or(Error::NotSupported)?
+                .read_marker(reference)
+                .map_err(|_| Error::Io)?
+        };
+        if marker.txid != reference.txid || marker.digest != reference.digest {
+            return Err(Error::Io);
+        }
+        Ok(marker)
+    }
+
+    fn publication_is_committed(
+        &self,
+        control: &AuthorityControl,
+        txid: TxId,
+        mutation_digest: [u8; 32],
+        marker: TxnRef,
+    ) -> Result<bool, Error> {
+        if marker.txid != txid || marker.digest != mutation_digest {
+            return Err(Error::Io);
+        }
+        match self.read_publication_marker(control, marker)?.state {
+            state if state == TxnMarkerState::COMMITTED => Ok(true),
+            state if state == TxnMarkerState::PREPARED || state == TxnMarkerState::ABORTED => {
+                Ok(false)
+            }
+            _ => Err(Error::Io),
+        }
+    }
+
+    /// Resolve the short-lived conditional publication index.  Once a
+    /// transaction is materialized this is exactly one ordinary DashMap read;
+    /// no marker access remains on the steady-state path.
+    fn read_metadata_checked(&self, path: &str) -> Result<Option<Metadata>, Error> {
+        let base = self.metadata_storage.read(path);
+        let Ok(control) = self.authority_control_snapshot() else {
+            return Ok(base);
+        };
+        let dentry = control
+            .namespace_publications
+            .read()
+            .map_err(|_| Error::Io)?
+            .dentries
+            .get(path)
+            .cloned();
+        let mut visible = match dentry {
+            Some(entry)
+                if self.publication_is_committed(
+                    &control,
+                    entry.txid,
+                    entry.mutation_digest,
+                    entry.coordinator_marker,
+                )? =>
+            {
+                entry.publication.after_metadata
+            }
+            _ => base,
+        };
+        let Some(metadata) = visible.as_mut() else {
+            return Ok(None);
+        };
+        let file = complete_file_id(
+            metadata,
+            control.authority_id,
+            control.transactions.format_generation(),
+        )?;
+        let inode = control
+            .namespace_publications
+            .read()
+            .map_err(|_| Error::Io)?
+            .inodes
+            .get(&file)
+            .cloned();
+        if let Some(entry) = inode {
+            if self.publication_is_committed(
+                &control,
+                entry.txid,
+                entry.mutation_digest,
+                entry.coordinator_marker,
+            )? {
+                metadata.nlink = entry.publication.after_nlink;
+            }
+        }
+        Ok(visible)
+    }
+
+    fn read_dirents_checked(&self, path: &str) -> Result<Vec<u8>, Error> {
+        let mut entries = self
+            .metadata_storage
+            .inner_dirent_read(path)
+            .into_iter()
+            .collect::<BTreeMap<_, _>>();
+        let Ok(control) = self.authority_control_snapshot() else {
+            return Ok(encode_dirents(entries));
+        };
+        let candidates = {
+            let index = control
+                .namespace_publications
+                .read()
+                .map_err(|_| Error::Io)?;
+            index
+                .directory_members
+                .get(path)
+                .into_iter()
+                .flatten()
+                .filter_map(|member| index.dentries.get(member).cloned())
+                .collect::<Vec<_>>()
+        };
+        for candidate in candidates {
+            if !self.publication_is_committed(
+                &control,
+                candidate.txid,
+                candidate.mutation_digest,
+                candidate.coordinator_marker,
+            )? {
+                continue;
+            }
+            let name = String::from_utf8(candidate.publication.dentry.name.clone())
+                .map_err(|_| Error::Invalid)?;
+            match candidate.publication.after_metadata {
+                Some(metadata) => {
+                    entries.insert(name, metadata.get_file_type());
+                }
+                None => {
+                    entries.remove(&name);
+                }
+            }
+        }
+        Ok(encode_dirents(entries))
+    }
+
+    fn ensure_namespace_mutable(&self, paths: &[&str]) -> Result<(), Error> {
+        let Ok(control) = self.authority_control_snapshot() else {
+            return Ok(());
+        };
+        let index = control
+            .namespace_publications
+            .read()
+            .map_err(|_| Error::Io)?;
+        if paths.iter().any(|path| index.dentries.contains_key(*path)) {
+            Err(Error::Io)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn validate_namespace_publication_locked(
+        &self,
+        control: &AuthorityControl,
+        cred: &Cred,
+        intent: &NamespaceMutationIntent,
+        publication: &NamespaceParticipantPublication,
+    ) -> Result<(), Error> {
+        publication.validate(intent).map_err(|_| Error::Invalid)?;
+        if publication.participant_authority != control.authority_id {
+            return Err(Error::Invalid);
+        }
+        let generation = control.transactions.format_generation();
+        for entry in &publication.dentries {
+            let path = self.resolve_dentry_path(control, &entry.dentry)?;
+            let (parent_path, _) = parent_path_and_name(&path)?;
+            let parent = self
+                .metadata_storage
+                .read(parent_path)
+                .ok_or(Error::NotFound)?;
+            if complete_file_id(&parent, control.authority_id, generation)? != entry.dentry.parent
+                || !cred.check_access(
+                    parent.mode,
+                    parent.uid,
+                    parent.gid,
+                    (libc::W_OK | libc::X_OK) as u32,
+                )
+            {
+                return Err(Error::PermissionDenied);
+            }
+            let current = self.metadata_storage.read(&path);
+            let current_file = current
+                .as_ref()
+                .map(|metadata| complete_file_id(metadata, control.authority_id, generation))
+                .transpose()?;
+            if current_file != entry.before_file {
+                return Err(if entry.before_file.is_none() {
+                    Error::Exists
+                } else {
+                    Error::NotFound
+                });
+            }
+        }
+        for entry in &publication.inodes {
+            if entry.file.home_authority != control.authority_id
+                || entry.file.home_generation != generation
+            {
+                return Err(Error::Invalid);
+            }
+            let (_, metadata) = self
+                .metadata_storage
+                .read_by_inode(entry.file.local_ino)
+                .ok_or(Error::NotFound)?;
+            if metadata.nlink != entry.before_nlink {
+                return Err(Error::Invalid);
+            }
+        }
+        Ok(())
+    }
+
+    fn register_namespace_publication(
+        &self,
+        control: &AuthorityControl,
+        txid: TxId,
+        mutation_digest: [u8; 32],
+        coordinator_marker: TxnRef,
+        publication: &NamespaceParticipantPublication,
+    ) -> Result<(), Error> {
+        let dentries = publication
+            .dentries
+            .iter()
+            .map(|entry| {
+                self.resolve_dentry_path(control, &entry.dentry)
+                    .map(|path| (path, entry.clone()))
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        control
+            .namespace_publications
+            .write()
+            .map_err(|_| Error::Io)?
+            .insert(
+                txid,
+                mutation_digest,
+                coordinator_marker,
+                &dentries,
+                &publication.inodes,
+            )
+    }
+
+    fn resolve_dentry_path(
+        &self,
+        control: &AuthorityControl,
+        dentry: &DentryKey,
+    ) -> Result<String, Error> {
+        dentry.validate().map_err(|_| Error::Invalid)?;
+        let (parent, _) = self
+            .metadata_storage
+            .read_by_file_id(
+                dentry.parent,
+                control.authority_id,
+                control.transactions.format_generation(),
+            )
+            .ok_or(Error::NotFound)?;
+        let name = std::str::from_utf8(&dentry.name).map_err(|_| Error::Invalid)?;
+        Ok(if parent == "/" {
+            format!("/{name}")
+        } else {
+            format!("{parent}/{name}")
+        })
+    }
+
+    fn materialize_namespace_publication_locked(
+        &self,
+        control: &AuthorityControl,
+        txid: TxId,
+    ) -> Result<(), Error> {
+        let Some(prepared) = control
+            .transactions
+            .namespace_publication(txid)
+            .map_err(|_| Error::Io)?
+        else {
+            return Ok(());
+        };
+        if !self.publication_is_committed(
+            control,
+            prepared.txid,
+            prepared.mutation_digest,
+            prepared.coordinator_marker,
+        )? {
+            return Err(Error::Io);
+        }
+        let generation = control.transactions.format_generation();
+        for entry in &prepared.publication.dentries {
+            let path = self.resolve_dentry_path(control, &entry.dentry)?;
+            let current = self.metadata_storage.read(&path);
+            let current_file = current
+                .as_ref()
+                .map(|metadata| complete_file_id(metadata, control.authority_id, generation))
+                .transpose()?;
+            if current_file == entry.after_file {
+                if entry.before_file == entry.after_file {
+                    if let (Some(current), Some(after)) =
+                        (current.as_ref(), entry.after_metadata.as_ref())
+                    {
+                        if current.nlink != after.nlink {
+                            if let Some(record) =
+                                self.metadata_storage.set_nlink_logged(&path, after.nlink)?
+                            {
+                                self.apply_layout_record_locked(&record)?;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if current_file != entry.before_file {
+                return Err(Error::Io);
+            }
+            if current.is_some() {
+                if entry.after_file.is_none() {
+                    if let Some(record) = self.metadata_storage.detach_namespace_logged(&path)? {
+                        self.apply_layout_record_locked(&record)?;
+                    }
+                } else {
+                    if let Some(record) = self.metadata_storage.remove_logged(&path)? {
+                        self.apply_layout_record_locked(&record)?;
+                    }
+                }
+            }
+            if let Some(metadata) = &entry.after_metadata {
+                if let Some(record) = self
+                    .metadata_storage
+                    .create_logged(&path, metadata.clone())?
+                {
+                    self.apply_layout_record_locked(&record)?;
+                }
+            }
+        }
+        for entry in &prepared.publication.inodes {
+            let (_, metadata) = self
+                .metadata_storage
+                .read_by_inode(entry.file.local_ino)
+                .ok_or(Error::NotFound)?;
+            if metadata.nlink == entry.after_nlink {
+                continue;
+            }
+            if metadata.nlink != entry.before_nlink {
+                return Err(Error::Io);
+            }
+            if let Some(record) = self
+                .metadata_storage
+                .set_nlink_by_inode_logged(entry.file.local_ino, entry.after_nlink)?
+            {
+                self.apply_layout_record_locked(&record)?;
+            }
+        }
+        control
+            .namespace_publications
+            .write()
+            .map_err(|_| Error::Io)?
+            .remove_transaction(txid);
+        Ok(())
+    }
+
+    fn reconcile_namespace_publications(&self) -> Result<(), Error> {
+        let control = self.authority_control_snapshot()?;
+        let publications = control.transactions.namespace_publications();
+        for prepared in &publications {
+            self.register_namespace_publication(
+                &control,
+                prepared.txid,
+                prepared.mutation_digest,
+                prepared.coordinator_marker,
+                &prepared.publication,
+            )?;
+        }
+        for prepared in publications {
+            let marker = self.read_publication_marker(&control, prepared.coordinator_marker)?;
+            match marker.state {
+                state if state == TxnMarkerState::COMMITTED => {
+                    control
+                        .transactions
+                        .commit_from_coordinator_marker(prepared.coordinator_marker, marker)
+                        .map_err(map_authority_transaction_error)?;
+                    let _namespace_layout = self
+                        .namespace_layout
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    self.materialize_namespace_publication_locked(&control, prepared.txid)?;
+                }
+                state if state == TxnMarkerState::ABORTED => {
+                    control
+                        .namespace_publications
+                        .write()
+                        .map_err(|_| Error::Io)?
+                        .remove_transaction(prepared.txid);
+                }
+                state if state == TxnMarkerState::PREPARED => {}
+                _ => return Err(Error::Io),
+            }
+        }
+        Ok(())
+    }
+
     fn check(&self, path: &str, cred: &Cred, want: u32) -> Result<Metadata, Error> {
-        let meta = self.metadata_storage.read(path).ok_or(Error::NotFound)?;
+        let meta = self.read_metadata_checked(path)?.ok_or(Error::NotFound)?;
         if !cred.check_access(meta.mode, meta.uid, meta.gid, want) {
             return Err(Error::PermissionDenied);
         }
@@ -2448,7 +3187,7 @@ impl BadfsServerInner {
             DashMapMetadataStorage::<RWLockMetadataWrapper>::get_parent_path(path)
         {
             let parent = if parent.is_empty() { "/" } else { parent };
-            let meta = self.metadata_storage.read(parent).ok_or(Error::NotFound)?;
+            let meta = self.read_metadata_checked(parent)?.ok_or(Error::NotFound)?;
             if !cred.check_access(
                 meta.mode,
                 meta.uid,
@@ -2475,31 +3214,55 @@ impl BadfsServerInner {
     }
 
     fn do_snapshot(&self) {
+        if let Err(error) = self.checkpoint_now() {
+            log::error!("checkpoint failed: {}", error);
+        }
+    }
+
+    fn checkpoint_now(&self) -> Result<(RecoveryDataDomain, u64, u64, u64), Error> {
         let _namespace_layout = self
             .namespace_layout
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Err(error) = self.repair_layout_tail_locked() {
-            log::error!(
-                "checkpoint deferred because durable layout is behind WAL: {}",
-                error
-            );
-            return;
-        }
-        if let Err(error) = self.repair_lifecycle_tail_locked() {
-            log::error!(
-                "checkpoint deferred because lifecycle layout is behind metadata: {}",
-                error
-            );
-            return;
-        }
-        let dir = match &self.data_dir {
-            None => return,
-            Some(d) => d,
-        };
+        self.repair_layout_tail_locked()?;
+        self.repair_lifecycle_tail_locked()?;
+        let dir = self.data_dir.as_ref().ok_or(Error::NotSupported)?;
         let snap_path = dir.join("metadata.snap");
-        if let Err(e) = self.metadata_storage.checkpoint(&snap_path) {
-            log::error!("checkpoint failed: {}", e);
+        let snapshot = self
+            .metadata_storage
+            .checkpoint(&snap_path)
+            .map_err(|_| Error::Io)?;
+        match self.data_domain {
+            DataDomainOwner::Legacy => {
+                let data_lsn = self.data_storage.last_applied_lsn();
+                if data_lsn < snapshot.covered_lsn {
+                    return Err(Error::Io);
+                }
+                Ok((
+                    RecoveryDataDomain::Legacy,
+                    snapshot.covered_lsn,
+                    data_lsn,
+                    0,
+                ))
+            }
+            DataDomainOwner::Lifecycle => {
+                let lifecycle_lsn = self
+                    .lifecycle_store
+                    .as_ref()
+                    .ok_or(Error::Io)?
+                    .metadata_lsn();
+                if lifecycle_lsn < snapshot.covered_lsn {
+                    return Err(Error::Io);
+                }
+                Ok((
+                    RecoveryDataDomain::Lifecycle,
+                    snapshot.covered_lsn,
+                    0,
+                    lifecycle_lsn,
+                ))
+            }
+            // A migration marker means neither layout is authoritative yet.
+            DataDomainOwner::Migrating => Err(Error::Io),
         }
     }
 
@@ -2573,9 +3336,25 @@ impl BadfsServerInner {
 
     fn release_open_storage(&self, release: OpenRelease) -> Result<(), Error> {
         if let (Some(lifecycle), Some(file_id)) = (&self.lifecycle_store, release.file_id) {
-            if Self::lifecycle_file_exists(lifecycle, file_id)? {
-                return lifecycle.unlink_file(file_id);
+            let _namespace_layout = self
+                .namespace_layout
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.repair_all_layout_tails_locked()?;
+            if let Some((_, metadata)) = self.metadata_storage.read_by_inode(file_id) {
+                if metadata.nlink != 0 {
+                    return Err(Error::Io);
+                }
+                if let Some(record) = self.metadata_storage.remove_inode_logged(file_id)? {
+                    self.apply_lifecycle_record_locked(&record)?;
+                } else if Self::lifecycle_file_exists(lifecycle, file_id)? {
+                    lifecycle.unlink_file(file_id)?;
+                }
+            } else if Self::lifecycle_file_exists(lifecycle, file_id)? {
+                lifecycle.unlink_file(file_id)?;
             }
+            self.lifecycle_write_admission.release_file(file_id);
+            return Ok(());
         }
         self.data_storage.remove(&release.path)
     }
@@ -2589,12 +3368,29 @@ impl BadfsServerInner {
         }
         let mut watermark_committed = false;
         match &record.op {
-            MetaOp::Create { path, metadata } if !metadata.is_dir() && !metadata.is_symlink() => {
+            MetaOp::Create { path, metadata }
+                if metadata.home_authority.is_none()
+                    && !metadata.is_dir()
+                    && !metadata.is_symlink() =>
+            {
                 lifecycle.ensure_file_at_metadata_lsn(metadata.ino, path.clone(), record.lsn)?;
                 watermark_committed = true;
             }
-            MetaOp::SetMetadata { metadata, .. }
-                if !metadata.is_dir()
+            MetaOp::SetInodeMetadata { metadata, .. }
+                if metadata.home_authority.is_none()
+                    && !metadata.is_dir()
+                    && !metadata.is_symlink()
+                    && metadata.nlink == 0
+                    && Self::lifecycle_file_exists(lifecycle, metadata.ino)? =>
+            {
+                if self.opens.unlink_file("", metadata.ino) {
+                    lifecycle.unlink_file_at_metadata_lsn(metadata.ino, record.lsn)?;
+                    watermark_committed = true;
+                }
+            }
+            MetaOp::SetMetadata { metadata, .. } | MetaOp::SetInodeMetadata { metadata, .. }
+                if metadata.home_authority.is_none()
+                    && !metadata.is_dir()
                     && !metadata.is_symlink()
                     && Self::lifecycle_file_exists(lifecycle, metadata.ino)? =>
             {
@@ -2610,7 +3406,9 @@ impl BadfsServerInner {
                 watermark_committed = true;
             }
             MetaOp::TruncateWithMetadata { metadata, .. }
-                if !metadata.is_dir()
+            | MetaOp::TruncateInodeWithMetadata { metadata, .. }
+                if metadata.home_authority.is_none()
+                    && !metadata.is_dir()
                     && !metadata.is_symlink()
                     && Self::lifecycle_file_exists(lifecycle, metadata.ino)? =>
             {
@@ -2626,7 +3424,8 @@ impl BadfsServerInner {
                 watermark_committed = true;
             }
             MetaOp::RemoveWithMetadata { path, metadata }
-                if !metadata.is_dir()
+                if metadata.home_authority.is_none()
+                    && !metadata.is_dir()
                     && !metadata.is_symlink()
                     && metadata.nlink <= 1
                     && Self::lifecycle_file_exists(lifecycle, metadata.ino)? =>
@@ -2636,6 +3435,28 @@ impl BadfsServerInner {
                     watermark_committed = true;
                 }
             }
+            MetaOp::DetachNamespace { path, metadata }
+                if metadata.home_authority.is_none()
+                    && !metadata.is_dir()
+                    && !metadata.is_symlink()
+                    && metadata.nlink == 0
+                    && Self::lifecycle_file_exists(lifecycle, metadata.ino)? =>
+            {
+                if self.opens.unlink_file(path, metadata.ino) {
+                    lifecycle.unlink_file_at_metadata_lsn(metadata.ino, record.lsn)?;
+                    watermark_committed = true;
+                }
+            }
+            MetaOp::RemoveInode { metadata, .. }
+                if metadata.home_authority.is_none()
+                    && !metadata.is_dir()
+                    && !metadata.is_symlink()
+                    && metadata.nlink == 0
+                    && Self::lifecycle_file_exists(lifecycle, metadata.ino)? =>
+            {
+                lifecycle.unlink_file_at_metadata_lsn(metadata.ino, record.lsn)?;
+                watermark_committed = true;
+            }
             MetaOp::RenameWithMetadata {
                 from,
                 to,
@@ -2644,7 +3465,8 @@ impl BadfsServerInner {
                 replaced,
             } => {
                 const RENAME_EXCHANGE: u32 = 2;
-                if !source.is_dir()
+                if source.home_authority.is_none()
+                    && !source.is_dir()
                     && !source.is_symlink()
                     && Self::lifecycle_file_exists(lifecycle, source.ino)?
                 {
@@ -2652,7 +3474,8 @@ impl BadfsServerInner {
                 }
                 if flags & RENAME_EXCHANGE != 0 {
                     if let Some(peer) = replaced {
-                        if !peer.is_dir()
+                        if peer.home_authority.is_none()
+                            && !peer.is_dir()
                             && !peer.is_symlink()
                             && Self::lifecycle_file_exists(lifecycle, peer.ino)?
                         {
@@ -2660,7 +3483,8 @@ impl BadfsServerInner {
                         }
                     }
                 } else if let Some(old_destination) = replaced {
-                    if old_destination.ino != source.ino
+                    if old_destination.home_authority.is_none()
+                        && old_destination.ino != source.ino
                         && !old_destination.is_dir()
                         && !old_destination.is_symlink()
                         && old_destination.nlink <= 1
@@ -2758,6 +3582,16 @@ impl BadfsServerInner {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_secs() as i64)
             .unwrap_or(0);
+        let mut attribute_time_floors = BTreeMap::<u64, i64>::new();
+        for index in &valid {
+            let file_id = requests[*index].file_id;
+            if let Some((_, metadata)) = self.metadata_storage.read_by_inode(file_id) {
+                attribute_time_floors
+                    .entry(file_id)
+                    .and_modify(|floor| *floor = (*floor).max(metadata.mtime).max(metadata.ctime))
+                    .or_insert_with(|| metadata.mtime.max(metadata.ctime));
+            }
+        }
         let mut grouped_attributes = BTreeMap::<u64, LifecycleFileAttributes>::new();
         for index in &valid {
             let request = &requests[*index];
@@ -2771,13 +3605,18 @@ impl BadfsServerInner {
                     continue;
                 }
             };
+            let write_time = attribute_time_floors
+                .get(&request.file_id)
+                .copied()
+                .unwrap_or(0)
+                .max(now);
             grouped_attributes
                 .entry(request.file_id)
                 .and_modify(|attributes| attributes.size = attributes.size.max(size))
                 .or_insert(LifecycleFileAttributes {
                     size,
-                    mtime: now,
-                    ctime: now,
+                    mtime: write_time,
+                    ctime: write_time,
                 });
         }
         let grouped_attributes = grouped_attributes.into_iter().collect::<Vec<_>>();
@@ -2809,12 +3648,17 @@ impl BadfsServerInner {
                         .new_file_size
                         .and_then(|size| u64::try_from(size).ok())
                         .map(|size| {
+                            let write_time = attribute_time_floors
+                                .get(&requests[*index].file_id)
+                                .copied()
+                                .unwrap_or(0)
+                                .max(now);
                             vec![(
                                 requests[*index].file_id,
                                 LifecycleFileAttributes {
                                     size,
-                                    mtime: now,
-                                    ctime: now,
+                                    mtime: write_time,
+                                    ctime: write_time,
                                 },
                             )]
                         })
@@ -3034,7 +3878,7 @@ impl BadfsServerInner {
             // O(F * N).
             let mut removed_regular_links = BTreeMap::<u64, (usize, u32, String)>::new();
             for (_, path, metadata) in &valid {
-                if metadata.is_dir() || metadata.is_symlink() {
+                if metadata.home_authority.is_some() || metadata.is_dir() || metadata.is_symlink() {
                     continue;
                 }
                 match removed_regular_links.entry(metadata.ino) {
@@ -3045,7 +3889,7 @@ impl BadfsServerInner {
                         entry.insert((1, metadata.nlink, path.clone()));
                     }
                     std::collections::btree_map::Entry::Occupied(mut entry) => {
-                        let (removed, nlink, _) = entry.get_mut();
+                        let (removed, nlink, last_path) = entry.get_mut();
                         if *nlink != metadata.nlink {
                             return Err(Error::Io);
                         }
@@ -3053,6 +3897,18 @@ impl BadfsServerInner {
                         if *removed > *nlink as usize {
                             return Err(Error::Io);
                         }
+                        *last_path = path.clone();
+                    }
+                }
+            }
+            let mut retained_final_paths = BTreeMap::<u64, String>::new();
+            let mut immediate = BTreeMap::<u64, String>::new();
+            for (file_id, (removed, nlink, path)) in &removed_regular_links {
+                if *removed == *nlink as usize {
+                    if self.opens.has_open_file(*file_id) {
+                        retained_final_paths.insert(*file_id, path.clone());
+                    } else {
+                        immediate.insert(*file_id, path.clone());
                     }
                 }
             }
@@ -3060,12 +3916,13 @@ impl BadfsServerInner {
                 .iter()
                 .map(|(_, path, _)| path.clone())
                 .collect::<Vec<_>>();
-            let records = self.metadata_storage.remove_logged_batch(&paths)?;
+            let records = self
+                .metadata_storage
+                .remove_logged_batch_retaining(&paths, &retained_final_paths)?;
             let lifecycle = self.lifecycle()?.clone();
-            let mut immediate = BTreeMap::<u64, String>::new();
-            for (file_id, (removed, nlink, path)) in removed_regular_links {
-                if removed == nlink as usize && self.opens.unlink_file(&path, file_id) {
-                    immediate.insert(file_id, path);
+            for (file_id, path) in &retained_final_paths {
+                if self.opens.unlink_file(path, *file_id) {
+                    return Err(Error::Io);
                 }
             }
             let file_ids = immediate.keys().copied().collect::<Vec<_>>();
@@ -3109,12 +3966,856 @@ pub struct BadfsServer {
     connection: Option<Arc<ServerConnectionState>>,
 }
 
+fn complete_file_id(
+    metadata: &Metadata,
+    local_authority: u32,
+    local_generation: u32,
+) -> Result<FileId, Error> {
+    let (home_authority, home_generation) = match metadata.home_authority {
+        Some(authority) => (authority, metadata.home_generation),
+        None => (local_authority, local_generation),
+    };
+    let identity = FileId {
+        home_authority,
+        home_generation,
+        local_ino: metadata.ino,
+    };
+    identity.validate().map_err(|_| Error::Invalid)?;
+    Ok(identity)
+}
+
+fn metadata_for_name_authority(
+    mut metadata: Metadata,
+    file: FileId,
+    name_authority: u32,
+) -> Result<Metadata, Error> {
+    file.validate().map_err(|_| Error::Invalid)?;
+    metadata.ino = file.local_ino;
+    if name_authority == file.home_authority {
+        metadata.home_authority = None;
+        metadata.home_generation = 0;
+    } else {
+        metadata.home_authority = Some(file.home_authority);
+        metadata.home_generation = file.home_generation;
+    }
+    if complete_file_id(&metadata, name_authority, file.home_generation)? != file {
+        return Err(Error::Invalid);
+    }
+    Ok(metadata)
+}
+
+fn parent_path_and_name(path: &str) -> Result<(&str, &[u8]), Error> {
+    let normalized = path.trim_end_matches('/');
+    if normalized.is_empty() || normalized == "/" {
+        return Err(Error::Invalid);
+    }
+    let split = normalized.rfind('/').ok_or(Error::Invalid)?;
+    let parent = if split == 0 {
+        "/"
+    } else {
+        &normalized[..split]
+    };
+    let name = &normalized.as_bytes()[split + 1..];
+    if name.is_empty() {
+        return Err(Error::Invalid);
+    }
+    Ok((parent, name))
+}
+
+fn dentry_key(
+    path: &str,
+    parent_metadata: &Metadata,
+    local_authority: u32,
+    local_generation: u32,
+) -> Result<DentryKey, Error> {
+    let (_, name) = parent_path_and_name(path)?;
+    DentryKey::new(
+        complete_file_id(parent_metadata, local_authority, local_generation)?,
+        name,
+    )
+    .map_err(|_| Error::Invalid)
+}
+
 impl BadfsServer {
     pub fn new(cfg: &ServerConfig) -> Self {
         BadfsServer {
             data: Arc::new(BadfsServerInner::new(cfg)),
             connection: None,
         }
+    }
+
+    pub(crate) fn install_range_persist_admission(
+        &self,
+        admission: Arc<dyn RangePersistAdmission>,
+    ) -> Result<(), Error> {
+        self.data
+            .lifecycle_store
+            .as_ref()
+            .ok_or(Error::NotSupported)?
+            .install_range_persist_admission(admission)
+    }
+
+    pub(crate) fn install_authority_control(
+        &self,
+        authority_id: u32,
+        mesh: Option<Arc<AuthorityMesh>>,
+        transactions: Arc<AuthorityTransactionStore>,
+    ) -> Result<(), Error> {
+        {
+            let mut control = self.data.authority_control.lock().map_err(|_| Error::Io)?;
+            if control.is_some() {
+                return Err(Error::Exists);
+            }
+            *control = Some(AuthorityControl {
+                authority_id,
+                mesh,
+                transactions,
+                next_transaction: Arc::new(AtomicU64::new(1)),
+                namespace_publications: Arc::new(RwLock::new(NamespacePublicationIndex::default())),
+            });
+        }
+        self.data.reconcile_namespace_publications()
+    }
+
+    fn authority_control(&self) -> Result<AuthorityControl, Error> {
+        self.data
+            .authority_control
+            .lock()
+            .map_err(|_| Error::Io)?
+            .clone()
+            .ok_or(Error::NotSupported)
+    }
+
+    pub(crate) async fn recovery_checkpoint(
+        &self,
+        identity: RecoveryControlIdentity,
+    ) -> Result<RecoveryCheckpoint, Error> {
+        if self.authority_control()?.authority_id != identity.authority {
+            return Err(Error::Invalid);
+        }
+        self.run_storage_blocking(move |data| {
+            let (data_domain, metadata_lsn, data_lsn, lifecycle_lsn) = data.checkpoint_now()?;
+            Ok(RecoveryCheckpoint {
+                identity,
+                data_domain,
+                metadata_lsn,
+                data_lsn,
+                lifecycle_lsn,
+            })
+        })
+        .await
+    }
+
+    pub(crate) async fn internal_read_namespace(
+        &self,
+        path: String,
+    ) -> RPCResult<Option<Metadata>> {
+        self.data.read_metadata_checked(&path)
+    }
+
+    pub(crate) async fn internal_read_inode(&self, file: FileId) -> RPCResult<Option<Metadata>> {
+        let control = self.authority_control()?;
+        file.validate().map_err(|_| Error::Invalid)?;
+        if file.home_authority != control.authority_id
+            || file.home_generation != control.transactions.format_generation()
+        {
+            return Err(Error::Invalid);
+        }
+        let metadata = self
+            .data
+            .metadata_storage
+            .read_by_inode(file.local_ino)
+            .map(|(_, metadata)| metadata);
+        if metadata.as_ref().is_some_and(|metadata| {
+            complete_file_id(
+                metadata,
+                control.authority_id,
+                control.transactions.format_generation(),
+            )
+            .ok()
+                != Some(file)
+        }) {
+            return Err(Error::Io);
+        }
+        Ok(metadata)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn internal_prepare_namespace(
+        &self,
+        txid: TxId,
+        participant_authority: u32,
+        participants: Vec<u32>,
+        origin_serving_incarnation: u64,
+        mutation_digest: [u8; 32],
+        namespace_intent: NamespaceMutationIntent,
+        coordinator_marker: Option<TxnRef>,
+        namespace_publication: NamespaceParticipantPublication,
+        cred: Cred,
+    ) -> RPCResult<PreparedParticipant> {
+        let control = self.authority_control()?;
+        if participant_authority != control.authority_id {
+            return Err(Error::Invalid);
+        }
+        self.run_storage_blocking(move |data| {
+            let _namespace_layout = data
+                .namespace_layout
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            data.validate_namespace_publication_locked(
+                &control,
+                &cred,
+                &namespace_intent,
+                &namespace_publication,
+            )?;
+            let prepared = control
+                .transactions
+                .prepare_namespace_publication(
+                    txid,
+                    participant_authority,
+                    participants,
+                    origin_serving_incarnation,
+                    mutation_digest,
+                    namespace_intent,
+                    coordinator_marker,
+                    namespace_publication.clone(),
+                )
+                .map_err(map_authority_transaction_error)?;
+            let publication = control
+                .transactions
+                .namespace_publication(txid)
+                .map_err(map_authority_transaction_error)?
+                .ok_or(Error::Io)?;
+            data.register_namespace_publication(
+                &control,
+                txid,
+                mutation_digest,
+                publication.coordinator_marker,
+                &namespace_publication,
+            )?;
+            Ok(prepared)
+        })
+        .await
+    }
+
+    pub(crate) async fn internal_commit_transaction(
+        &self,
+        txid: TxId,
+        mutation_digest: [u8; 32],
+        dependencies: Vec<ParticipantPrepareReceipt>,
+    ) -> RPCResult<()> {
+        let control = self.authority_control()?;
+        self.run_storage_blocking(move |data| {
+            {
+                let _namespace_layout = data
+                    .namespace_layout
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                control
+                    .transactions
+                    .commit(txid, mutation_digest, dependencies)
+                    .map_err(map_authority_transaction_error)?;
+                data.materialize_namespace_publication_locked(&control, txid)?;
+            }
+            data.bump_and_maybe_snapshot();
+            Ok(())
+        })
+        .await
+    }
+
+    pub(crate) async fn internal_abort_transaction(
+        &self,
+        txid: TxId,
+        mutation_digest: [u8; 32],
+    ) -> RPCResult<()> {
+        let control = self.authority_control()?;
+        self.run_storage_blocking(move |data| {
+            let _namespace_layout = data
+                .namespace_layout
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            control
+                .transactions
+                .abort(txid, mutation_digest)
+                .map_err(map_authority_transaction_error)?;
+            control
+                .namespace_publications
+                .write()
+                .map_err(|_| Error::Io)?
+                .remove_transaction(txid);
+            Ok(())
+        })
+        .await
+    }
+
+    async fn prepare_cross_authority_transaction(
+        &self,
+        mut participants: Vec<u32>,
+        mutation_digest: [u8; 32],
+        namespace_intent: NamespaceMutationIntent,
+        publications: BTreeMap<u32, NamespaceParticipantPublication>,
+        cred: Cred,
+    ) -> RPCResult<(TxId, Vec<ParticipantPrepareReceipt>, TxnRef)> {
+        let control = self.authority_control()?;
+        participants.sort_unstable();
+        participants.dedup();
+        if participants.len() < 2 || !participants.contains(&control.authority_id) {
+            return Err(Error::Invalid);
+        }
+        if namespace_intent.digest().map_err(|_| Error::Invalid)? != mutation_digest {
+            return Err(Error::Invalid);
+        }
+        if publications.len() != participants.len()
+            || participants.iter().any(|authority| {
+                publications
+                    .get(authority)
+                    .is_none_or(|publication| publication.participant_authority != *authority)
+            })
+        {
+            return Err(Error::Invalid);
+        }
+        for publication in publications.values() {
+            publication
+                .validate(&namespace_intent)
+                .map_err(|_| Error::Invalid)?;
+        }
+        let mesh = control.mesh.clone().ok_or(Error::NotSupported)?;
+        let sequence = control.next_transaction.fetch_add(1, Ordering::Relaxed);
+        if sequence == 0 {
+            return Err(Error::Io);
+        }
+        let coordinator_generation =
+            u32::try_from(control.transactions.serving_incarnation() >> 32)
+                .map_err(|_| Error::Invalid)?;
+        let txid = TxId {
+            coordinator_authority: control.authority_id,
+            coordinator_generation,
+            sequence,
+        };
+        let local_publication = publications
+            .get(&control.authority_id)
+            .cloned()
+            .ok_or(Error::Invalid)?;
+        let local = self
+            .internal_prepare_namespace(
+                txid,
+                control.authority_id,
+                participants.clone(),
+                control.transactions.serving_incarnation(),
+                mutation_digest,
+                namespace_intent.clone(),
+                None,
+                local_publication,
+                cred.clone(),
+            )
+            .await?;
+        let coordinator_marker = local.marker;
+        let mut receipts = vec![local.receipt];
+        let mut prepared_authorities = vec![control.authority_id];
+        for participant in participants
+            .iter()
+            .copied()
+            .filter(|authority| *authority != control.authority_id)
+        {
+            let remote_incarnation = mesh
+                .serving_incarnation(participant)
+                .map_err(|_| Error::Invalid)?;
+            let remote = mesh
+                .call(
+                    participant,
+                    &AuthorityInternalOp::Prepare {
+                        txid,
+                        participant_authority: participant,
+                        participants: participants.clone(),
+                        origin_serving_incarnation: remote_incarnation,
+                        mutation_digest,
+                        namespace_intent: Some(namespace_intent.clone()),
+                        coordinator_marker: Some(coordinator_marker),
+                        namespace_publication: publications.get(&participant).cloned(),
+                        cred: Some(cred.clone()),
+                    },
+                )
+                .await;
+            match remote {
+                Ok(AuthorityInternalResponse::Prepared(Ok(prepared))) => {
+                    let expected = publications
+                        .get(&participant)
+                        .ok_or(Error::Invalid)?
+                        .digest(&namespace_intent)
+                        .map_err(|_| Error::Invalid)?;
+                    if prepared.receipt.publication_digest != expected {
+                        self.abort_prepared_participants(
+                            &mesh,
+                            txid,
+                            mutation_digest,
+                            &prepared_authorities,
+                        )
+                        .await;
+                        return Err(Error::Io);
+                    }
+                    receipts.push(prepared.receipt);
+                    prepared_authorities.push(participant);
+                }
+                _ => {
+                    self.abort_prepared_participants(
+                        &mesh,
+                        txid,
+                        mutation_digest,
+                        &prepared_authorities,
+                    )
+                    .await;
+                    return Err(Error::Io);
+                }
+            }
+        }
+        receipts.sort_by_key(|receipt| receipt.authority);
+        self.internal_commit_transaction(txid, mutation_digest, receipts.clone())
+            .await?;
+        for participant in participants
+            .iter()
+            .copied()
+            .filter(|authority| *authority != control.authority_id)
+        {
+            let response = mesh
+                .call(
+                    participant,
+                    &AuthorityInternalOp::Commit {
+                        txid,
+                        mutation_digest,
+                        dependencies: receipts.clone(),
+                    },
+                )
+                .await;
+            if !matches!(response, Ok(AuthorityInternalResponse::Unit(Ok(())))) {
+                // COMMIT is already dependency-closed and every participant's
+                // conditional publication is durable.  The coordinator marker
+                // therefore defines the POSIX result even if this eager
+                // materialization hint is interrupted; recovery or a later
+                // retry can finish the local base-state fold.
+                warn!(
+                    "authority {} deferred namespace materialization for transaction {:?}",
+                    participant, txid
+                );
+            }
+        }
+        Ok((txid, receipts, coordinator_marker))
+    }
+
+    async fn abort_prepared_participants(
+        &self,
+        mesh: &AuthorityMesh,
+        txid: TxId,
+        mutation_digest: [u8; 32],
+        participants: &[u32],
+    ) {
+        let local_authority = self
+            .authority_control()
+            .map(|control| control.authority_id)
+            .unwrap_or(u32::MAX);
+        for participant in participants.iter().rev().copied() {
+            if participant == local_authority {
+                let _ = self.internal_abort_transaction(txid, mutation_digest).await;
+            } else {
+                let _ = mesh
+                    .call(
+                        participant,
+                        &AuthorityInternalOp::Abort {
+                            txid,
+                            mutation_digest,
+                        },
+                    )
+                    .await;
+            }
+        }
+    }
+
+    pub(crate) async fn routed_remove_metadata(
+        self,
+        context: Context,
+        cred: Cred,
+        path: String,
+    ) -> RPCResult<()> {
+        let control = match self.authority_control() {
+            Ok(control) => control,
+            Err(Error::NotSupported) => {
+                return BadfsService::remove_metadata(self, context, cred, path).await;
+            }
+            Err(error) => return Err(error),
+        };
+        let metadata = self
+            .data
+            .read_metadata_checked(&path)?
+            .ok_or(Error::NotFound)?;
+        let generation = control.transactions.format_generation();
+        let source_file = complete_file_id(&metadata, control.authority_id, generation)?;
+        if source_file.home_authority == control.authority_id || metadata.is_dir() {
+            return BadfsService::remove_metadata(self, context, cred, path).await;
+        }
+        let mesh = control.mesh.clone().ok_or(Error::NotSupported)?;
+        let home_metadata = match mesh
+            .call(
+                source_file.home_authority,
+                &AuthorityInternalOp::ReadInode { file: source_file },
+            )
+            .await
+            .map_err(|_| Error::Io)?
+        {
+            AuthorityInternalResponse::Metadata(Ok(Some(metadata))) => metadata,
+            AuthorityInternalResponse::Metadata(Ok(None)) => return Err(Error::NotFound),
+            _ => return Err(Error::Io),
+        };
+        if complete_file_id(
+            &home_metadata,
+            source_file.home_authority,
+            source_file.home_generation,
+        )? != source_file
+            || home_metadata.nlink == 0
+        {
+            return Err(Error::Io);
+        }
+        let (parent_path, _) = parent_path_and_name(&path)?;
+        let parent = self
+            .data
+            .metadata_storage
+            .read(parent_path)
+            .ok_or(Error::NotFound)?;
+        let intent = NamespaceMutationIntent {
+            kind: NamespaceMutationKind::Unlink,
+            source: dentry_key(&path, &parent, control.authority_id, generation)?,
+            destination: None,
+            source_file,
+            destination_file: None,
+            rename_flags: 0,
+        };
+        let mutation_digest = intent.digest().map_err(|_| Error::Invalid)?;
+        let participants = vec![control.authority_id, source_file.home_authority];
+        let publications = BTreeMap::from([
+            (
+                control.authority_id,
+                NamespaceParticipantPublication {
+                    participant_authority: control.authority_id,
+                    dentries: vec![DentryPublication {
+                        dentry: intent.source.clone(),
+                        before_file: Some(source_file),
+                        after_file: None,
+                        after_metadata: None,
+                    }],
+                    inodes: vec![],
+                },
+            ),
+            (
+                source_file.home_authority,
+                NamespaceParticipantPublication {
+                    participant_authority: source_file.home_authority,
+                    dentries: vec![],
+                    inodes: vec![
+                        badfs_common::serving_transport::internal::InodePublication {
+                            file: source_file,
+                            before_nlink: home_metadata.nlink,
+                            after_nlink: home_metadata.nlink - 1,
+                        },
+                    ],
+                },
+            ),
+        ]);
+        let _ = self
+            .prepare_cross_authority_transaction(
+                participants,
+                mutation_digest,
+                intent,
+                publications,
+                cred,
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn routed_rename(
+        self,
+        context: Context,
+        cred: Cred,
+        from: String,
+        to: String,
+        flags: u32,
+        source_authority: u32,
+        destination_authority: u32,
+    ) -> RPCResult<()> {
+        if source_authority == destination_authority {
+            return BadfsService::rename(self, context, cred, from, to, flags).await;
+        }
+        let control = self.authority_control()?;
+        if source_authority != control.authority_id {
+            return Err(Error::Invalid);
+        }
+        if flags & !1 != 0 {
+            return Err(Error::NotSupported);
+        }
+        let metadata = self
+            .data
+            .read_metadata_checked(&from)?
+            .ok_or(Error::NotFound)?;
+        // Directory descendants are still represented by authority-local
+        // path keys. Moving only the directory dentry would strand that
+        // subtree on the source authority, so fail closed until directory
+        // identity and child-root migration are transaction participants.
+        if metadata.is_dir() {
+            return Err(Error::NotSupported);
+        }
+        let mesh = control.mesh.clone().ok_or(Error::NotSupported)?;
+        let destination_metadata = match mesh
+            .call(
+                destination_authority,
+                &AuthorityInternalOp::ReadNamespace { path: to.clone() },
+            )
+            .await
+            .map_err(|_| Error::Io)?
+        {
+            AuthorityInternalResponse::Metadata(Ok(metadata)) => metadata,
+            _ => return Err(Error::Io),
+        };
+        if destination_metadata.is_some() {
+            return if flags & 1 != 0 {
+                Err(Error::Exists)
+            } else {
+                Err(Error::NotSupported)
+            };
+        }
+        let generation = control.transactions.format_generation();
+        let (source_parent_path, _) = parent_path_and_name(&from)?;
+        let source_parent = self
+            .data
+            .metadata_storage
+            .read(source_parent_path)
+            .ok_or(Error::NotFound)?;
+        let (destination_parent_path, _) = parent_path_and_name(&to)?;
+        let destination_parent = match mesh
+            .call(
+                destination_authority,
+                &AuthorityInternalOp::ReadNamespace {
+                    path: destination_parent_path.to_owned(),
+                },
+            )
+            .await
+            .map_err(|_| Error::Io)?
+        {
+            AuthorityInternalResponse::Metadata(Ok(Some(metadata))) => metadata,
+            AuthorityInternalResponse::Metadata(Ok(None)) => return Err(Error::NotFound),
+            _ => return Err(Error::Io),
+        };
+        let source_file = complete_file_id(&metadata, source_authority, generation)?;
+        let intent = NamespaceMutationIntent {
+            kind: NamespaceMutationKind::Rename,
+            source: dentry_key(&from, &source_parent, source_authority, generation)?,
+            destination: Some(dentry_key(
+                &to,
+                &destination_parent,
+                destination_authority,
+                generation,
+            )?),
+            source_file,
+            destination_file: None,
+            rename_flags: flags,
+        };
+        let mutation_digest = intent.digest().map_err(|_| Error::Invalid)?;
+        let mut participants = vec![
+            source_authority,
+            destination_authority,
+            source_file.home_authority,
+        ];
+        participants.sort_unstable();
+        participants.dedup();
+        let mut publications = participants
+            .iter()
+            .map(|authority| {
+                (
+                    *authority,
+                    NamespaceParticipantPublication {
+                        participant_authority: *authority,
+                        dentries: Vec::new(),
+                        inodes: Vec::new(),
+                    },
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        publications
+            .get_mut(&source_authority)
+            .ok_or(Error::Invalid)?
+            .dentries
+            .push(DentryPublication {
+                dentry: intent.source.clone(),
+                before_file: Some(source_file),
+                after_file: None,
+                after_metadata: None,
+            });
+        let destination_alias =
+            metadata_for_name_authority(metadata, source_file, destination_authority)?;
+        publications
+            .get_mut(&destination_authority)
+            .ok_or(Error::Invalid)?
+            .dentries
+            .push(DentryPublication {
+                dentry: intent.destination.clone().ok_or(Error::Invalid)?,
+                before_file: None,
+                after_file: Some(source_file),
+                after_metadata: Some(destination_alias),
+            });
+        let _ = self
+            .prepare_cross_authority_transaction(
+                participants,
+                mutation_digest,
+                intent,
+                publications,
+                cred,
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn routed_link(
+        self,
+        context: Context,
+        cred: Cred,
+        existing: String,
+        new_path: String,
+        source_authority: u32,
+        destination_authority: u32,
+    ) -> RPCResult<()> {
+        if source_authority == destination_authority {
+            return BadfsService::link(self, context, cred, existing, new_path).await;
+        }
+        let control = self.authority_control()?;
+        if source_authority != control.authority_id {
+            return Err(Error::Invalid);
+        }
+        let metadata = self
+            .data
+            .read_metadata_checked(&existing)?
+            .ok_or(Error::NotFound)?;
+        if metadata.is_dir() {
+            return Err(Error::PermissionDenied);
+        }
+        let mesh = control.mesh.clone().ok_or(Error::NotSupported)?;
+        let destination_metadata = match mesh
+            .call(
+                destination_authority,
+                &AuthorityInternalOp::ReadNamespace {
+                    path: new_path.clone(),
+                },
+            )
+            .await
+            .map_err(|_| Error::Io)?
+        {
+            AuthorityInternalResponse::Metadata(Ok(metadata)) => metadata,
+            _ => return Err(Error::Io),
+        };
+        if destination_metadata.is_some() {
+            return Err(Error::Exists);
+        }
+        let generation = control.transactions.format_generation();
+        let (source_parent_path, _) = parent_path_and_name(&existing)?;
+        let source_parent = self
+            .data
+            .metadata_storage
+            .read(source_parent_path)
+            .ok_or(Error::NotFound)?;
+        let (destination_parent_path, _) = parent_path_and_name(&new_path)?;
+        let destination_parent = match mesh
+            .call(
+                destination_authority,
+                &AuthorityInternalOp::ReadNamespace {
+                    path: destination_parent_path.to_owned(),
+                },
+            )
+            .await
+            .map_err(|_| Error::Io)?
+        {
+            AuthorityInternalResponse::Metadata(Ok(Some(metadata))) => metadata,
+            AuthorityInternalResponse::Metadata(Ok(None)) => return Err(Error::NotFound),
+            _ => return Err(Error::Io),
+        };
+        let source_file = complete_file_id(&metadata, source_authority, generation)?;
+        let intent = NamespaceMutationIntent {
+            kind: NamespaceMutationKind::Hardlink,
+            source: dentry_key(&existing, &source_parent, source_authority, generation)?,
+            destination: Some(dentry_key(
+                &new_path,
+                &destination_parent,
+                destination_authority,
+                generation,
+            )?),
+            source_file,
+            destination_file: None,
+            rename_flags: 0,
+        };
+        let mutation_digest = intent.digest().map_err(|_| Error::Invalid)?;
+        let next_nlink = metadata.nlink.checked_add(1).ok_or(Error::NoSpace)?;
+        let mut participants = vec![
+            source_authority,
+            destination_authority,
+            source_file.home_authority,
+        ];
+        participants.sort_unstable();
+        participants.dedup();
+        let mut publications = participants
+            .iter()
+            .map(|authority| {
+                (
+                    *authority,
+                    NamespaceParticipantPublication {
+                        participant_authority: *authority,
+                        dentries: Vec::new(),
+                        inodes: Vec::new(),
+                    },
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut destination_alias =
+            metadata_for_name_authority(metadata.clone(), source_file, destination_authority)?;
+        destination_alias.nlink = next_nlink;
+        let mut source_alias =
+            metadata_for_name_authority(metadata.clone(), source_file, source_authority)?;
+        source_alias.nlink = next_nlink;
+        publications
+            .get_mut(&source_authority)
+            .ok_or(Error::Invalid)?
+            .dentries
+            .push(DentryPublication {
+                dentry: intent.source.clone(),
+                before_file: Some(source_file),
+                after_file: Some(source_file),
+                after_metadata: Some(source_alias),
+            });
+        publications
+            .get_mut(&destination_authority)
+            .ok_or(Error::Invalid)?
+            .dentries
+            .push(DentryPublication {
+                dentry: intent.destination.clone().ok_or(Error::Invalid)?,
+                before_file: None,
+                after_file: Some(source_file),
+                after_metadata: Some(destination_alias),
+            });
+        publications
+            .get_mut(&source_file.home_authority)
+            .ok_or(Error::Invalid)?
+            .inodes
+            .push(
+                badfs_common::serving_transport::internal::InodePublication {
+                    file: source_file,
+                    before_nlink: metadata.nlink,
+                    after_nlink: next_nlink,
+                },
+            );
+        let _ = self
+            .prepare_cross_authority_transaction(
+                participants,
+                mutation_digest,
+                intent,
+                publications,
+                cred,
+            )
+            .await?;
+        Ok(())
     }
 
     /// Deterministic persistence-failure constructor used by cross-crate
@@ -3177,7 +4878,36 @@ impl BadfsServer {
         .await
     }
 
-    fn connect_fabric_for_connection(&self, endpoint: FabricEndpoint) -> FabricSession {
+    pub(crate) async fn release_owner_by_op_ids(
+        self,
+        owner: u64,
+        never_mapped_arena_op_ids: Vec<u64>,
+    ) -> RPCResult<()> {
+        self.data.fabric_counters.record_control(
+            logical_metadata_bytes(&owner) + logical_metadata_bytes(&never_mapped_arena_op_ids),
+        );
+        if self
+            .connection
+            .as_ref()
+            .and_then(|connection| connection.owner())
+            .is_some_and(|registered_owner| registered_owner != owner)
+        {
+            return Err(Error::Invalid);
+        }
+        let result = self
+            .run_storage_blocking(move |data| {
+                data.release_owner_state_by_op_ids(owner, &never_mapped_arena_op_ids)
+            })
+            .await;
+        if result.is_ok() {
+            if let Some(connection) = &self.connection {
+                connection.finish_owner_release(owner);
+            }
+        }
+        result
+    }
+
+    pub(crate) fn connect_fabric_for_connection(&self, endpoint: FabricEndpoint) -> FabricSession {
         let request_bytes = logical_metadata_bytes(&endpoint);
         let session = self.data.connect_fabric(endpoint);
         info!("BADFS_FABRIC_SESSION={}", fabric_session_evidence(&session));
@@ -3300,9 +5030,11 @@ impl BadfsServer {
         let (reply, result) = tokio::sync::oneshot::channel();
         let start_leader = {
             let mut group = self.data.lifecycle_write_group.lock().await;
-            group
-                .pending
-                .push_back(LifecycleWriteGroupEntry { request, reply });
+            group.pending.push_back(LifecycleWriteGroupEntry {
+                request,
+                reply,
+                enqueued_at: Instant::now(),
+            });
             if group.leader_active {
                 false
             } else {
@@ -3350,12 +5082,14 @@ impl BadfsServer {
             let mut requests = Vec::with_capacity(entries.len());
             let mut replies = Vec::with_capacity(entries.len());
             let mut dirty_bytes = Vec::with_capacity(entries.len());
+            let mut enqueued_at = Vec::with_capacity(entries.len());
             let total_items = entries
                 .iter()
                 .map(|entry| entry.request.items.len())
                 .sum::<usize>();
             for entry in entries {
                 dirty_bytes.push(entry.request.dirty_bytes);
+                enqueued_at.push(entry.enqueued_at);
                 requests.push(entry.request);
                 replies.push(entry.reply);
             }
@@ -3370,20 +5104,60 @@ impl BadfsServer {
                 Ok(outcomes) if outcomes.len() == expected => outcomes,
                 _ => (0..expected).map(|_| Err(Error::Io)).collect(),
             };
-            for ((reply, outcome), bytes) in replies.into_iter().zip(outcomes).zip(dirty_bytes) {
-                if matches!(
+            let successful_operations = outcomes
+                .iter()
+                .filter(|outcome| {
+                    matches!(
+                        outcome,
+                        Ok(results)
+                            if !results.is_empty()
+                                && results.iter().all(|result| {
+                                    result.status == LifecycleOperationStatus::Success
+                                })
+                    )
+                })
+                .count();
+            let successful_bytes = outcomes
+                .iter()
+                .zip(&dirty_bytes)
+                .filter_map(|(outcome, bytes)| {
+                    matches!(
+                        outcome,
+                        Ok(results)
+                            if !results.is_empty()
+                                && results.iter().all(|result| {
+                                    result.status == LifecycleOperationStatus::Success
+                                })
+                    )
+                    .then_some(*bytes)
+                })
+                .sum::<usize>();
+            self.data
+                .visibility_durability
+                .record_d_before_v_batch(successful_operations, successful_bytes);
+            for (((reply, outcome), bytes), enqueued_at) in replies
+                .into_iter()
+                .zip(outcomes)
+                .zip(dirty_bytes)
+                .zip(enqueued_at)
+            {
+                let success = matches!(
                     &outcome,
                     Ok(results)
                         if !results.is_empty()
                             && results.iter().all(|result| {
                                 result.status == LifecycleOperationStatus::Success
                             })
-                ) {
+                );
+                if success {
                     self.data.fabric_counters.record_data(
                         FabricDataPath::TrustedDirect,
                         FabricIoDirection::Write,
                         bytes,
                     );
+                    self.data
+                        .visibility_durability
+                        .record_foreground_d_wait(enqueued_at.elapsed());
                 }
                 let _ = reply.send(outcome);
             }
@@ -3397,9 +5171,11 @@ impl BadfsServer {
         let (reply, result) = tokio::sync::oneshot::channel();
         let start_leader = {
             let mut group = self.data.lifecycle_create_group.lock().await;
-            group
-                .pending
-                .push_back(LifecycleCreateGroupEntry { request, reply });
+            group.pending.push_back(LifecycleCreateGroupEntry {
+                request,
+                reply,
+                enqueued_at: Instant::now(),
+            });
             if group.leader_active {
                 false
             } else {
@@ -3433,7 +5209,17 @@ impl BadfsServer {
             };
             let mut requests = Vec::with_capacity(entries.len());
             let mut replies = Vec::with_capacity(entries.len());
+            let mut logical_bytes = Vec::with_capacity(entries.len());
+            let mut enqueued_at = Vec::with_capacity(entries.len());
             for entry in entries {
+                logical_bytes.push(
+                    entry
+                        .request
+                        .path
+                        .len()
+                        .saturating_add(logical_metadata_bytes(&entry.request.metadata) as usize),
+                );
+                enqueued_at.push(entry.enqueued_at);
                 requests.push(entry.request);
                 replies.push(entry.reply);
             }
@@ -3448,7 +5234,26 @@ impl BadfsServer {
                 Ok(outcomes) if outcomes.len() == expected => outcomes,
                 _ => (0..expected).map(|_| Err(Error::Io)).collect(),
             };
-            for (reply, outcome) in replies.into_iter().zip(outcomes) {
+            let successful_operations = outcomes.iter().filter(|outcome| outcome.is_ok()).count();
+            let successful_bytes = outcomes
+                .iter()
+                .zip(&logical_bytes)
+                .filter_map(|(outcome, bytes)| outcome.is_ok().then_some(*bytes))
+                .sum::<usize>();
+            self.data
+                .visibility_durability
+                .record_d_before_v_batch(successful_operations, successful_bytes);
+            for (((reply, outcome), _), enqueued_at) in replies
+                .into_iter()
+                .zip(outcomes)
+                .zip(logical_bytes)
+                .zip(enqueued_at)
+            {
+                if outcome.is_ok() {
+                    self.data
+                        .visibility_durability
+                        .record_foreground_d_wait(enqueued_at.elapsed());
+                }
                 let _ = reply.send(outcome);
             }
         }
@@ -3461,9 +5266,11 @@ impl BadfsServer {
         let (reply, result) = tokio::sync::oneshot::channel();
         let start_leader = {
             let mut group = self.data.lifecycle_remove_group.lock().await;
-            group
-                .pending
-                .push_back(LifecycleRemoveGroupEntry { request, reply });
+            group.pending.push_back(LifecycleRemoveGroupEntry {
+                request,
+                reply,
+                enqueued_at: Instant::now(),
+            });
             if group.leader_active {
                 false
             } else {
@@ -3497,7 +5304,11 @@ impl BadfsServer {
             };
             let mut requests = Vec::with_capacity(entries.len());
             let mut replies = Vec::with_capacity(entries.len());
+            let mut logical_bytes = Vec::with_capacity(entries.len());
+            let mut enqueued_at = Vec::with_capacity(entries.len());
             for entry in entries {
+                logical_bytes.push(entry.request.path.len());
+                enqueued_at.push(entry.enqueued_at);
                 requests.push(entry.request);
                 replies.push(entry.reply);
             }
@@ -3512,7 +5323,26 @@ impl BadfsServer {
                 Ok(outcomes) if outcomes.len() == expected => outcomes,
                 _ => (0..expected).map(|_| Err(Error::Io)).collect(),
             };
-            for (reply, outcome) in replies.into_iter().zip(outcomes) {
+            let successful_operations = outcomes.iter().filter(|outcome| outcome.is_ok()).count();
+            let successful_bytes = outcomes
+                .iter()
+                .zip(&logical_bytes)
+                .filter_map(|(outcome, bytes)| outcome.is_ok().then_some(*bytes))
+                .sum::<usize>();
+            self.data
+                .visibility_durability
+                .record_d_before_v_batch(successful_operations, successful_bytes);
+            for (((reply, outcome), _), enqueued_at) in replies
+                .into_iter()
+                .zip(outcomes)
+                .zip(logical_bytes)
+                .zip(enqueued_at)
+            {
+                if outcome.is_ok() {
+                    self.data
+                        .visibility_durability
+                        .record_foreground_d_wait(enqueued_at.elapsed());
+                }
                 let _ = reply.send(outcome);
             }
         }
@@ -3603,6 +5433,97 @@ fn logical_metadata_bytes<T: serde::Serialize>(value: &T) -> u64 {
     bincode::serialized_size(value).unwrap_or(0)
 }
 
+fn map_authority_transaction_error(error: AuthorityTransactionError) -> Error {
+    match error {
+        AuthorityTransactionError::Invalid => Error::Invalid,
+        AuthorityTransactionError::Conflict => Error::Exists,
+        AuthorityTransactionError::NotFound => Error::NotFound,
+        AuthorityTransactionError::NotDurable
+        | AuthorityTransactionError::DependencyOpen
+        | AuthorityTransactionError::Io => Error::Io,
+    }
+}
+
+fn encode_dirents(entries: BTreeMap<String, badfs_common::file::FileType>) -> Vec<u8> {
+    let mut encoded = Vec::with_capacity(entries.len() * 16);
+    for (name, file_type) in entries {
+        if name.len() > u8::MAX as usize {
+            continue;
+        }
+        encoded.push(file_type as u8);
+        encoded.push(name.len() as u8);
+        encoded.extend_from_slice(name.as_bytes());
+    }
+    encoded
+}
+
+impl BadfsServer {
+    pub(crate) async fn open_path_identity(
+        &self,
+        _cred: Cred,
+        owner: u64,
+        ofd_id: u64,
+        path: String,
+        file_id: Option<u64>,
+    ) -> RPCResult<()> {
+        if ofd_id == 0 {
+            return Err(Error::Invalid);
+        }
+        let _namespace_layout = self
+            .data
+            .namespace_layout
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let file_id = match file_id {
+            Some(file_id) => {
+                let Some((_, metadata)) = self.data.metadata_storage.read_by_inode(file_id) else {
+                    return Err(Error::NotFound);
+                };
+                if file_id == 0 || metadata.nlink == 0 {
+                    return Err(Error::NotFound);
+                }
+                Some(file_id)
+            }
+            None => self
+                .data
+                .read_metadata_checked(&path)?
+                .map(|metadata| metadata.ino),
+        };
+        self.data.opens.open(&path, owner, ofd_id, file_id);
+        Ok(())
+    }
+
+    pub(crate) async fn close_path_identity(
+        &self,
+        _cred: Cred,
+        owner: u64,
+        ofd_id: u64,
+        path: String,
+        file_id: Option<u64>,
+    ) -> RPCResult<()> {
+        if ofd_id == 0 {
+            return Err(Error::Invalid);
+        }
+        self.run_storage_blocking(move |data| {
+            let release = {
+                let _namespace_layout = data
+                    .namespace_layout
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(file_id) = file_id {
+                    data.locks.release_inode_close(file_id, owner, ofd_id);
+                }
+                data.opens.close(&path, owner, ofd_id, file_id)
+            };
+            if let Some(release) = release {
+                data.release_open_storage(release)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+}
+
 #[tarpc::server]
 impl BadfsService for BadfsServer {
     async fn create_metadata(
@@ -3629,7 +5550,8 @@ impl BadfsService for BadfsServer {
                 metadata.gid = cred.gid;
             }
             data.parent_writable(&path, &cred)?;
-            if data.metadata_storage.read(&path).is_some() {
+            data.ensure_namespace_mutable(&[&path])?;
+            if data.read_metadata_checked(&path)?.is_some() {
                 return Err(Error::Exists);
             }
             {
@@ -3654,7 +5576,7 @@ impl BadfsService for BadfsServer {
 
     async fn read_metadata(self, _: Context, path: String) -> Option<Metadata> {
         trace!("read_metadata {}", path);
-        self.data.metadata_storage.read(&path)
+        self.data.read_metadata_checked(&path).unwrap_or(None)
     }
 
     async fn read_lifecycle_metadata(
@@ -3665,9 +5587,16 @@ impl BadfsService for BadfsServer {
     ) -> RPCResult<Option<LifecycleMetadataView>> {
         trace!("read_lifecycle_metadata {}", path);
         let owner = self.lifecycle_connection_owner()?;
-        let Some(metadata) = self.data.metadata_storage.read(&path) else {
+        let Some(metadata) = self.data.read_metadata_checked(&path)? else {
             return Ok(None);
         };
+        if metadata.home_authority.is_some() {
+            return Ok(Some(LifecycleMetadataView {
+                metadata,
+                range_length: 0,
+                read_snapshot: None,
+            }));
+        }
         let mut read_snapshot = None;
         let range_length = if !metadata.is_dir() && !metadata.is_symlink() {
             let file_id = metadata.ino;
@@ -3842,8 +5771,9 @@ impl BadfsService for BadfsServer {
                 .await;
         }
         self.run_storage_blocking(move |data| {
-            let meta = data.metadata_storage.read(&path).ok_or(Error::NotFound)?;
+            let meta = data.read_metadata_checked(&path)?.ok_or(Error::NotFound)?;
             data.parent_writable(&path, &cred)?;
+            data.ensure_namespace_mutable(&[&path])?;
             {
                 let _namespace_layout = data
                     .namespace_layout
@@ -3896,6 +5826,7 @@ impl BadfsService for BadfsServer {
         self.run_storage_blocking(move |data| {
             data.parent_writable(&from, &cred)?;
             data.parent_writable(&to, &cred)?;
+            data.ensure_namespace_mutable(&[&from, &to])?;
             {
                 let _namespace_layout = data
                     .namespace_layout
@@ -3924,6 +5855,7 @@ impl BadfsService for BadfsServer {
     ) -> RPCResult<()> {
         self.run_storage_blocking(move |data| {
             data.parent_writable(&new_path, &cred)?;
+            data.ensure_namespace_mutable(&[&existing, &new_path])?;
             {
                 let _namespace_layout = data
                     .namespace_layout
@@ -3946,6 +5878,7 @@ impl BadfsService for BadfsServer {
     async fn symlink(self, _: Context, cred: Cred, target: String, path: String) -> RPCResult<()> {
         self.run_storage_blocking(move |data| {
             data.parent_writable(&path, &cred)?;
+            data.ensure_namespace_mutable(&[&path])?;
             let now = SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|duration| duration.as_secs() as i64)
@@ -3970,7 +5903,11 @@ impl BadfsService for BadfsServer {
     }
 
     async fn readlink(self, _: Context, path: String) -> RPCResult<String> {
-        self.data.metadata_storage.readlink(&path)
+        self.data
+            .read_metadata_checked(&path)?
+            .filter(|metadata| metadata.is_symlink())
+            .and_then(|metadata| metadata.symlink_target)
+            .ok_or(Error::Invalid)
     }
 
     async fn chmod(self, _: Context, cred: Cred, path: String, mode: u32) -> RPCResult<()> {
@@ -3989,6 +5926,40 @@ impl BadfsService for BadfsServer {
                 if let Some(record) = data.metadata_storage.chmod_logged(&path, mode)? {
                     data.apply_layout_record_locked(&record)?;
                 }
+            }
+            data.bump_and_maybe_snapshot();
+            Ok(())
+        })
+        .await
+    }
+
+    async fn chmod_by_inode(
+        self,
+        _: Context,
+        cred: Cred,
+        owner: u64,
+        ofd_id: u64,
+        file_id: u64,
+        mode: u32,
+    ) -> RPCResult<()> {
+        self.run_storage_blocking(move |data| {
+            let _namespace_layout = data
+                .namespace_layout
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !data.opens.has_holder(file_id, owner, ofd_id) {
+                return Err(Error::Errno(libc::EBADF));
+            }
+            let (_, metadata) = data
+                .metadata_storage
+                .read_by_inode(file_id)
+                .ok_or(Error::NotFound)?;
+            if !cred.is_root() && cred.uid != metadata.uid {
+                return Err(Error::PermissionDenied);
+            }
+            data.repair_all_layout_tails_locked()?;
+            if let Some(record) = data.metadata_storage.chmod_by_inode_logged(file_id, mode)? {
+                data.apply_lifecycle_record_locked(&record)?;
             }
             data.bump_and_maybe_snapshot();
             Ok(())
@@ -4026,6 +5997,49 @@ impl BadfsService for BadfsServer {
                 if let Some(record) = data.metadata_storage.chown_logged(&path, uid, gid)? {
                     data.apply_layout_record_locked(&record)?;
                 }
+            }
+            data.bump_and_maybe_snapshot();
+            Ok(())
+        })
+        .await
+    }
+
+    async fn chown_by_inode(
+        self,
+        _: Context,
+        cred: Cred,
+        owner: u64,
+        ofd_id: u64,
+        file_id: u64,
+        uid: u32,
+        gid: u32,
+    ) -> RPCResult<()> {
+        self.run_storage_blocking(move |data| {
+            let _namespace_layout = data
+                .namespace_layout
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !data.opens.has_holder(file_id, owner, ofd_id) {
+                return Err(Error::Errno(libc::EBADF));
+            }
+            let (_, metadata) = data
+                .metadata_storage
+                .read_by_inode(file_id)
+                .ok_or(Error::NotFound)?;
+            if !cred.is_root() {
+                if uid != u32::MAX && uid != metadata.uid {
+                    return Err(Error::PermissionDenied);
+                }
+                if gid != u32::MAX && !cred.in_group(gid) {
+                    return Err(Error::PermissionDenied);
+                }
+            }
+            data.repair_all_layout_tails_locked()?;
+            if let Some(record) = data
+                .metadata_storage
+                .chown_by_inode_logged(file_id, uid, gid)?
+            {
+                data.apply_lifecycle_record_locked(&record)?;
             }
             data.bump_and_maybe_snapshot();
             Ok(())
@@ -4087,6 +6101,46 @@ impl BadfsService for BadfsServer {
                 } else {
                     data.data_storage.truncate(&path, new_size)?;
                 }
+            }
+            data.bump_and_maybe_snapshot();
+            Ok(())
+        })
+        .await
+    }
+
+    async fn truncate_by_inode(
+        self,
+        _: Context,
+        cred: Cred,
+        owner: u64,
+        ofd_id: u64,
+        file_id: u64,
+        new_size: usize,
+    ) -> RPCResult<()> {
+        self.run_storage_blocking(move |data| {
+            let _namespace_layout = data
+                .namespace_layout
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if data.lifecycle_store.is_none() {
+                return Err(Error::NotSupported);
+            }
+            if !data.opens.has_holder(file_id, owner, ofd_id) {
+                return Err(Error::Errno(libc::EBADF));
+            }
+            let (_, metadata) = data
+                .metadata_storage
+                .read_by_inode(file_id)
+                .ok_or(Error::NotFound)?;
+            if !cred.check_access(metadata.mode, metadata.uid, metadata.gid, libc::W_OK as u32) {
+                return Err(Error::PermissionDenied);
+            }
+            data.repair_all_layout_tails_locked()?;
+            if let Some(record) = data
+                .metadata_storage
+                .truncate_by_inode_logged(file_id, new_size)?
+            {
+                data.apply_lifecycle_record_locked(&record)?;
             }
             data.bump_and_maybe_snapshot();
             Ok(())
@@ -5292,49 +7346,53 @@ impl BadfsService for BadfsServer {
 
     async fn lifecycle_audit(self, _: Context) -> RPCResult<LifecycleAudit> {
         self.lifecycle_connection_owner()?;
-        self.run_lifecycle_blocking(move |lifecycle| lifecycle.audit())
-            .await
+        self.run_storage_blocking(move |data| {
+            let mut audit = data.lifecycle()?.audit()?;
+            let wal = data.metadata_storage.wal_timing_snapshot();
+            audit.metadata_wal_persist_barriers = wal.persist_barriers;
+            audit.metadata_wal_persist_records = wal.persist_records;
+            audit.metadata_wal_persist_bytes = wal.persist_bytes;
+            audit.metadata_wal_persist_ns = wal.persist_ns;
+            audit.visibility_durability = data.visibility_durability.snapshot();
+            Ok(audit)
+        })
+        .await
     }
 
     async fn read_dirents(self, _: Context, father_path: String) -> Blob {
         trace!("read_dirents");
-        Blob::new(self.data.metadata_storage.read_dirents(&father_path))
+        Blob::new(
+            self.data
+                .read_dirents_checked(&father_path)
+                .unwrap_or_default(),
+        )
     }
 
     /* ----- open-set tracking ----- */
     async fn open_path(
         self,
         _: Context,
-        _cred: Cred,
+        cred: Cred,
         owner: u64,
-        fd: i64,
+        ofd_id: u64,
         path: String,
+        file_id: Option<u64>,
     ) -> RPCResult<()> {
-        let file_id = self
-            .data
-            .metadata_storage
-            .read(&path)
-            .map(|metadata| metadata.ino);
-        self.data.opens.open(&path, owner, fd, file_id);
-        Ok(())
+        self.open_path_identity(cred, owner, ofd_id, path, file_id)
+            .await
     }
 
     async fn close_path(
         self,
         _: Context,
-        _cred: Cred,
+        cred: Cred,
         owner: u64,
-        fd: i64,
+        ofd_id: u64,
         path: String,
+        file_id: Option<u64>,
     ) -> RPCResult<()> {
-        self.run_storage_blocking(move |data| {
-            if let Some(release) = data.opens.close(&path, owner, fd) {
-                // Last opener of an unlinked file: actually free the data.
-                data.release_open_storage(release)?;
-            }
-            Ok(())
-        })
-        .await
+        self.close_path_identity(cred, owner, ofd_id, path, file_id)
+            .await
     }
 
     async fn release_owner(
@@ -5398,6 +7456,60 @@ impl BadfsService for BadfsServer {
         scope: LockScope,
     ) -> RPCResult<Option<(LockKind, LockScope, u64)>> {
         Ok(self.data.locks.probe(&path, owner, kind, scope))
+    }
+
+    async fn lock_acquire_by_inode(
+        self,
+        _: Context,
+        _cred: Cred,
+        owner: u64,
+        ofd_id: u64,
+        file_id: u64,
+        kind: LockKind,
+        scope: LockScope,
+        nonblock: bool,
+    ) -> RPCResult<()> {
+        let _namespace_layout = self
+            .data
+            .namespace_layout
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !self.data.opens.has_holder(file_id, owner, ofd_id) {
+            return Err(Error::Errno(libc::EBADF));
+        }
+        match self
+            .data
+            .locks
+            .acquire_inode(file_id, owner, ofd_id, kind, scope, nonblock)
+        {
+            Ok(()) => Ok(()),
+            Err(LockError::WouldBlock) => Err(Error::Errno(libc::EWOULDBLOCK)),
+            Err(LockError::NotFound) => Err(Error::NotFound),
+        }
+    }
+
+    async fn lock_probe_by_inode(
+        self,
+        _: Context,
+        _cred: Cred,
+        owner: u64,
+        ofd_id: u64,
+        file_id: u64,
+        kind: LockKind,
+        scope: LockScope,
+    ) -> RPCResult<Option<(LockKind, LockScope, u64)>> {
+        let _namespace_layout = self
+            .data
+            .namespace_layout
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !self.data.opens.has_holder(file_id, owner, ofd_id) {
+            return Err(Error::Errno(libc::EBADF));
+        }
+        Ok(self
+            .data
+            .locks
+            .probe_inode(file_id, owner, ofd_id, kind, scope))
     }
 }
 
@@ -5469,6 +7581,43 @@ mod tests {
     use std::sync::Condvar;
     use tarpc::server::Channel;
     use tokio_serde::formats::Bincode;
+
+    #[test]
+    fn single_server_starts_without_authority_publication_control() {
+        let server = BadfsServer::new(&ServerConfig::memory_for_test());
+        assert!(matches!(
+            server.authority_control(),
+            Err(Error::NotSupported)
+        ));
+        assert!(server.data.read_metadata_checked("/").unwrap().is_some());
+    }
+
+    #[test]
+    fn d_before_v_instrumentation_keeps_v_and_d_equal() {
+        let counters = VisibilityDurabilityCounters::default();
+        counters.record_d_before_v_batch(3, 3901 * 3);
+        counters.record_foreground_d_wait(Duration::from_micros(7));
+        counters.record_foreground_d_wait(Duration::from_micros(11));
+        counters.record_foreground_d_wait(Duration::from_micros(13));
+
+        let audit = counters.snapshot();
+        assert_eq!(
+            audit.provider_profile,
+            badfs_common::lifecycle::LifecycleDurabilityProfile::DBeforeV
+        );
+        assert_eq!(audit.logical_mutations, 3);
+        assert_eq!(audit.published_v, 3);
+        assert_eq!(audit.durable_d, 3);
+        assert_eq!(audit.visible_sequence, audit.durable_sequence);
+        assert_eq!(audit.v_to_d_lag, 0);
+        assert_eq!(audit.max_v_to_d_lag, 0);
+        assert_eq!(audit.foreground_d_waits, 3);
+        assert_eq!(audit.foreground_d_wait_ns, 31_000);
+        assert_eq!(audit.semantic_batches, 1);
+        assert_eq!(audit.semantic_batch_operations, 3);
+        assert_eq!(audit.semantic_batch_bytes, 3901 * 3);
+        assert_eq!(audit.dependency_closure_wait_ns, audit.foreground_d_wait_ns);
+    }
 
     #[cfg(target_os = "linux")]
     #[derive(Default)]
@@ -7808,6 +9957,95 @@ mod tests {
                 .exists
         );
         drop(final_recovery);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[tokio::test]
+    async fn open_final_unlink_retains_zero_link_inode_until_close_or_recovery() {
+        let path = test_file();
+        std::fs::create_dir_all(&path).unwrap();
+        let mut config = lifecycle_config(&path);
+        config.backend_kind = BackendKind::Mmap;
+        let server = BadfsServer::new(&config);
+        server
+            .clone()
+            .create_metadata(
+                Context::current(),
+                Cred::root(),
+                "/open-unlink".to_owned(),
+                Metadata::new_file(0o644, 0, 0, 1),
+            )
+            .await
+            .unwrap();
+        let file_id = server
+            .data
+            .metadata_storage
+            .read("/open-unlink")
+            .unwrap()
+            .ino;
+        server
+            .data
+            .lifecycle()
+            .unwrap()
+            .ensure_file(file_id, "/open-unlink")
+            .unwrap();
+        server
+            .open_path_identity(
+                Cred::root(),
+                7,
+                11,
+                "/open-unlink".to_owned(),
+                Some(file_id),
+            )
+            .await
+            .unwrap();
+        server
+            .clone()
+            .remove_metadata(Context::current(), Cred::root(), "/open-unlink".to_owned())
+            .await
+            .unwrap();
+        assert!(server.data.metadata_storage.read("/open-unlink").is_none());
+        assert_eq!(
+            server
+                .data
+                .metadata_storage
+                .read_by_inode(file_id)
+                .unwrap()
+                .1
+                .nlink,
+            0
+        );
+        assert!(
+            server
+                .data
+                .lifecycle()
+                .unwrap()
+                .file_info(file_id)
+                .unwrap()
+                .exists
+        );
+        drop(server);
+
+        let recovered = BadfsServer::new(&config);
+        assert!(recovered
+            .data
+            .metadata_storage
+            .read_by_inode(file_id)
+            .is_none());
+        assert!(
+            !recovered
+                .data
+                .lifecycle()
+                .unwrap()
+                .file_info(file_id)
+                .unwrap()
+                .exists
+        );
+        assert_eq!(
+            recovered.data.lifecycle().unwrap().metadata_lsn(),
+            recovered.data.metadata_storage.last_applied_lsn()
+        );
+        drop(recovered);
         let _ = std::fs::remove_dir_all(path);
     }
 

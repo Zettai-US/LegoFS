@@ -1,19 +1,90 @@
+pub mod authority_mesh;
+pub mod authority_transaction;
+pub mod cxl_serving;
+pub mod dispatcher;
+pub mod internal_dispatcher;
+pub mod recovery_dispatcher;
 mod rpc;
 
 use tarpc::server;
 use tarpc::server::Channel;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_serde::formats::Bincode;
 
+use badfs_common::fabric_mapping::{FabricMapAccess, FabricRegionMapping};
 use badfs_common::rpc::BadfsService;
+use badfs_common::serving_transport::bootstrap::{
+    decode_bootstrap_request, encode_bootstrap_response, ServingBootstrapResponse, ServingLaneRole,
+    MAX_BOOTSTRAP_BYTES, SERVING_FORMAT_GENERATION,
+};
+use badfs_common::serving_transport::clean_restart::CxlCleanRestartStore;
+use badfs_common::serving_transport::durable_journal::CxlDurableJournal;
+use badfs_common::serving_transport::internal::MarkerSegmentDescriptor;
+use badfs_common::serving_transport::layout::{ServingRegionLayout, DEFAULT_LANE_DEPTH};
+use badfs_common::serving_transport::recovery::RecoveryControlIdentity;
+
+use crate::authority_mesh::{
+    lane_generation, serving_incarnation, serving_session_generation, AuthorityMesh,
+};
+use crate::authority_transaction::AuthorityTransactionStore;
+use crate::cxl_serving::CxlServingAuthority;
+use crate::internal_dispatcher::AuthorityInternalDispatcher;
+use crate::recovery_dispatcher::{BackgroundSnapshotTask, RecoveryControlDispatcher};
 
 pub use rpc::{
     build_range_persist_provider, reject_retired_trusted_direct_final_from_env, snapshot_loop,
     stats_loop, BackendKind, BadfsServer, CxlPersistMode, ServerConfig,
 };
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum CxlServingProfile {
+    SingleAuthorityMinimal,
+    AdvancedAuthority,
+}
+
+impl CxlServingProfile {
+    const fn select(authority_count: u32) -> Self {
+        if authority_count == 1 {
+            Self::SingleAuthorityMinimal
+        } else {
+            Self::AdvancedAuthority
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::SingleAuthorityMinimal => "single_authority_minimal",
+            Self::AdvancedAuthority => "advanced_authority",
+        }
+    }
+
+    const fn accepts_recovery_control(self) -> bool {
+        matches!(self, Self::AdvancedAuthority)
+    }
+}
+
+#[derive(Clone)]
+struct AdvancedCxlRuntime {
+    clean_restart_store: std::sync::Arc<CxlCleanRestartStore>,
+    transaction_store: std::sync::Arc<AuthorityTransactionStore>,
+    background_snapshot: BackgroundSnapshotTask,
+    recovery_identity: RecoveryControlIdentity,
+}
+
 pub async fn start_server(server_address: &str) {
     badfs_common::telemetry::init("badfs-server");
-    let cfg = ServerConfig::from_env();
+    let transport = std::env::var("BADFS_SERVING_TRANSPORT")
+        .unwrap_or_else(|_| "legacy".to_owned())
+        .trim()
+        .to_ascii_lowercase();
+    match transport.as_str() {
+        "legacy" => start_legacy_server(server_address, ServerConfig::from_env()).await,
+        "cxl" => start_cxl_server(server_address, ServerConfig::from_env()).await,
+        _ => panic!("BADFS_SERVING_TRANSPORT must be legacy or cxl"),
+    }
+}
+
+async fn start_legacy_server(server_address: &str, cfg: ServerConfig) {
     let rpc_handler = BadfsServer::new(&cfg);
     log::info!("BADFS_SERVER_INIT_STAGE=rpc_handler_ready");
 
@@ -42,5 +113,462 @@ pub async fn start_server(server_address: &str) {
                 log::error!("connection cleanup failed: {}", error);
             }
         });
+    }
+}
+
+async fn start_cxl_server(server_address: &str, mut cfg: ServerConfig) {
+    let startup_started = std::time::Instant::now();
+    let device = cfg
+        .lifecycle_device
+        .clone()
+        .expect("CXL serving requires BADFS_LIFECYCLE_DEVICE");
+    let max_clients = env_u32("BADFS_SERVING_MAX_CLIENTS", 64);
+    let dispatch_workers = env_u32("BADFS_SERVING_DISPATCH_WORKERS", 4) as usize;
+    let authority_count = env_u32("BADFS_SERVER_COUNT", 1);
+    let authority_id = env_u32("BADFS_SERVER_INDEX", 0);
+    let cluster_generation = env_u64("BADFS_CLUSTER_GENERATION", 1);
+    let log_stream_generation = env_u64("BADFS_LOG_STREAM_GENERATION", 1);
+    if cluster_generation == 0
+        || cluster_generation > u64::from(u32::MAX)
+        || log_stream_generation == 0
+    {
+        panic!("invalid non-wrapping cluster/log-stream generation");
+    }
+    let clean_restart = match std::env::var("BADFS_START_MODE")
+        .unwrap_or_else(|_| "genesis".to_owned())
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "genesis" => false,
+        "clean_restart" => true,
+        _ => panic!("BADFS_START_MODE must be genesis or clean_restart"),
+    };
+    let serving_profile = CxlServingProfile::select(authority_count);
+    if serving_profile == CxlServingProfile::SingleAuthorityMinimal && clean_restart {
+        panic!("single-authority minimal CXL serving does not construct recovery/takeover state");
+    }
+    let region_size = env_u64("BADFS_LIFECYCLE_REGION_SIZE", cfg.lifecycle_pool_size);
+    if authority_id >= authority_count
+        || authority_count > badfs_common::serving_transport::layout::MAX_AUTHORITY_LANES
+    {
+        panic!(
+            "invalid CXL authority identity/count: authority_id={} authority_count={} max={}",
+            authority_id,
+            authority_count,
+            badfs_common::serving_transport::layout::MAX_AUTHORITY_LANES,
+        );
+    }
+    let format_generation = SERVING_FORMAT_GENERATION;
+    let layout = ServingRegionLayout::new(
+        cfg.lifecycle_pool_offset,
+        cfg.lifecycle_pool_size,
+        max_clients,
+        DEFAULT_LANE_DEPTH,
+        cfg.cxl_map_alignment as u64,
+    )
+    .expect("invalid CXL serving region geometry");
+    let mapping = std::sync::Arc::new(
+        FabricRegionMapping::open_aligned(
+            &device,
+            layout.region_offset,
+            layout.region_length,
+            FabricMapAccess::ReadWrite,
+            cfg.cxl_map_alignment as u64,
+        )
+        .expect("cannot map CXL serving region"),
+    );
+    cfg.lifecycle_pool_offset = layout.data_pool_offset;
+    cfg.lifecycle_pool_size = layout.data_pool_length;
+    let current_serving_incarnation = serving_incarnation(cluster_generation, authority_id);
+    let authority = match serving_profile {
+        CxlServingProfile::SingleAuthorityMinimal => {
+            CxlServingAuthority::initialize_transport_only(
+                std::sync::Arc::clone(&mapping),
+                layout,
+                format_generation,
+                dispatch_workers,
+            )
+            .expect("cannot initialize single-authority CXL serving transport")
+        }
+        CxlServingProfile::AdvancedAuthority if clean_restart => {
+            CxlServingAuthority::open_clean_successor(
+                std::sync::Arc::clone(&mapping),
+                layout,
+                format_generation,
+                authority_id,
+                current_serving_incarnation,
+                cluster_generation,
+                current_serving_incarnation,
+                dispatch_workers,
+            )
+            .expect("cannot open authorized clean CXL successor")
+        }
+        CxlServingProfile::AdvancedAuthority => CxlServingAuthority::initialize_genesis(
+            std::sync::Arc::clone(&mapping),
+            layout,
+            format_generation,
+            authority_id,
+            current_serving_incarnation,
+            cluster_generation,
+            current_serving_incarnation,
+            dispatch_workers,
+        )
+        .expect("cannot initialize Genesis CXL serving authority"),
+    };
+    let authority_open_ns = startup_started.elapsed().as_nanos();
+    // BadfsServer remains the sole namespace, metadata and lifecycle
+    // implementation.  CXL is the serving transport, not a replacement
+    // metadata engine.
+    let rpc_handler = BadfsServer::new(&cfg);
+    rpc_handler
+        .install_range_persist_admission(authority.range_persist_admission())
+        .expect("cannot bind CXL persistence to completion quiescence");
+    let namespace_recovery_ns = startup_started.elapsed().as_nanos() - authority_open_ns;
+    let advanced_control_started = startup_started.elapsed().as_nanos();
+    let advanced_runtime = if serving_profile == CxlServingProfile::AdvancedAuthority {
+        let clean_restart_store = std::sync::Arc::new(
+            CxlCleanRestartStore::open(
+                std::sync::Arc::clone(&mapping),
+                layout,
+                authority_id,
+                format_generation,
+            )
+            .expect("cannot open CXL clean-restart records"),
+        );
+        let authority_mesh = AuthorityMesh::map(
+            &device,
+            authority_id,
+            authority_count,
+            region_size,
+            max_clients,
+            cfg.cxl_map_alignment as u64,
+            cluster_generation,
+            format_generation,
+            log_stream_generation,
+        )
+        .expect("cannot map outgoing authority lanes");
+        let transaction_journal = CxlDurableJournal::open(
+            std::sync::Arc::clone(&mapping),
+            layout.txn_journal_offset,
+            layout.txn_journal_length,
+            authority_id,
+            format_generation,
+            log_stream_generation,
+        )
+        .expect("cannot recover CXL authority transaction journal");
+        let mut participant_journals = authority_mesh
+            .durable_journal_readers(format_generation, log_stream_generation)
+            .expect("cannot map participant durable-prefix catalogs");
+        participant_journals.insert(authority_id, transaction_journal.reader());
+        let transaction_store = std::sync::Arc::new(
+            AuthorityTransactionStore::open(
+                authority_id,
+                format_generation,
+                log_stream_generation,
+                current_serving_incarnation,
+                MarkerSegmentDescriptor {
+                    authority: authority_id,
+                    format_generation,
+                    segment_generation: log_stream_generation,
+                    region_offset: layout.marker_segment_offset,
+                    length: layout.marker_segment_length,
+                },
+                Some(std::sync::Arc::clone(&mapping)),
+                transaction_journal,
+                participant_journals,
+            )
+            .expect("cannot recover authority transaction stream"),
+        );
+        for source in 0..authority_count {
+            if source == authority_id {
+                continue;
+            }
+            let lane_id = layout
+                .authority_internal_lane_id(source, authority_id)
+                .expect("invalid incoming authority lane");
+            authority
+                .register_internal_lane(
+                    lane_id,
+                    cluster_generation,
+                    lane_generation(cluster_generation, lane_id),
+                    AuthorityInternalDispatcher::new(
+                        std::sync::Arc::clone(&transaction_store),
+                        rpc_handler.clone(),
+                    ),
+                )
+                .expect("cannot initialize incoming authority lane");
+        }
+        let _mesh_connectors = authority_mesh.spawn_connectors();
+        rpc_handler
+            .install_authority_control(
+                authority_id,
+                Some(authority_mesh),
+                std::sync::Arc::clone(&transaction_store),
+            )
+            .expect("cannot install authority control");
+        let serving_gate = if clean_restart {
+            authority
+                .publish_recovered_successor()
+                .expect("cannot publish recovered clean CXL successor as SERVING")
+        } else {
+            authority
+                .publish_genesis_serving()
+                .expect("cannot publish recovered Genesis CXL authority as SERVING")
+        };
+        log::info!(
+            "BADFS_CXL_SERVING_GATE authority={} state={:?} publication_generation={} serving_incarnation={} controller_term={}",
+            authority_id,
+            serving_gate.state,
+            serving_gate.publication_generation,
+            serving_gate.serving_incarnation,
+            serving_gate.controller_term,
+        );
+        let background_snapshot: BackgroundSnapshotTask = std::sync::Arc::new(
+            tokio::sync::Mutex::new(Some(tokio::spawn(snapshot_loop(rpc_handler.clone())))),
+        );
+        Some(AdvancedCxlRuntime {
+            clean_restart_store,
+            transaction_store,
+            background_snapshot,
+            recovery_identity: RecoveryControlIdentity {
+                authority: authority_id,
+                serving_incarnation: current_serving_incarnation,
+            },
+        })
+    } else {
+        // Preserve the existing single-server background checkpoint behavior,
+        // but do not retain it as recovery-control state.
+        tokio::spawn(snapshot_loop(rpc_handler.clone()));
+        log::info!(
+            "BADFS_CXL_SINGLE_AUTHORITY_MINIMAL authority={} durable_gate=false authority_control=false recovery_control=false",
+            authority_id,
+        );
+        None
+    };
+    let advanced_control_ns = startup_started
+        .elapsed()
+        .as_nanos()
+        .saturating_sub(advanced_control_started);
+    log::info!(
+        "BADFS_CXL_STARTUP_TIMING authority={} profile={} mode={} authority_open_ns={} namespace_recovery_ns={} advanced_control_ns={} total_to_serving_ns={}",
+        authority_id,
+        serving_profile.as_str(),
+        if clean_restart { "clean_restart" } else { "genesis" },
+        authority_open_ns,
+        namespace_recovery_ns,
+        advanced_control_ns,
+        startup_started.elapsed().as_nanos(),
+    );
+    let _progress = authority.spawn_progress();
+    tokio::spawn(stats_loop(rpc_handler.clone()));
+
+    let expected_region = match cfg.fabric_region_id {
+        Some(region) => region,
+        None => badfs_common::fabric::FabricRegionId::derive_from_local_path(&device)
+            .expect("cannot derive CXL serving region identity"),
+    };
+    let listener = tokio::net::TcpListener::bind(server_address)
+        .await
+        .expect("cannot bind CXL bootstrap registrar");
+    log::info!(
+        "BADFS_SERVER_INIT_STAGE=cxl_bootstrap_bound address={} authority={} region={} layout_digest={} data_pool_offset={} data_pool_length={}",
+        server_address,
+        authority_id,
+        expected_region,
+        layout.layout_digest(),
+        layout.data_pool_offset,
+        layout.data_pool_length,
+    );
+    loop {
+        let (mut stream, _) = listener.accept().await.expect("bootstrap accept failed");
+        let authority = std::sync::Arc::clone(&authority);
+        let rpc_handler = rpc_handler.clone();
+        let advanced_runtime = advanced_runtime.clone();
+        tokio::spawn(async move {
+            let Some(frame) = read_bootstrap_frame(&mut stream).await else {
+                return;
+            };
+            let request = match decode_bootstrap_request(&frame) {
+                Ok(request) => request,
+                Err(_) => {
+                    let _ = write_bootstrap_response(
+                        &mut stream,
+                        &ServingBootstrapResponse::rejected(libc::EPROTO),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            if request.requested_authority != authority_id
+                || (request.lane_role != ServingLaneRole::CLIENT_FS
+                    && !(serving_profile.accepts_recovery_control()
+                        && request.lane_role == ServingLaneRole::RECOVERY_CONTROL))
+                || !layout.lane_accepts_role(request.endpoint_id, request.lane_role)
+                || request.format_generation != format_generation
+                || request.layout_digest != layout.layout_digest()
+                || request.region_id != expected_region
+                || !request
+                    .endpoint
+                    .supported_region_ids
+                    .contains(&expected_region)
+            {
+                let _ = write_bootstrap_response(
+                    &mut stream,
+                    &ServingBootstrapResponse::rejected(libc::EINVAL),
+                )
+                .await;
+                return;
+            }
+            let connection = rpc_handler.for_connection();
+            let session = connection.connect_fabric_for_connection(request.endpoint);
+            if session.selected_region != Some(expected_region)
+                || session
+                    .server_partition
+                    .map(|partition| (partition.offset, partition.length))
+                    != Some((layout.data_pool_offset, layout.data_pool_length))
+            {
+                let _ = write_bootstrap_response(
+                    &mut stream,
+                    &ServingBootstrapResponse::rejected(libc::ENOTSUP),
+                )
+                .await;
+                return;
+            }
+            let session_generation =
+                serving_session_generation(cluster_generation, session.session_id)
+                    .expect("fabric session generation overflow");
+            let lane_generation = request.exec_incarnation;
+            let registered = if request.lane_role == ServingLaneRole::CLIENT_FS {
+                authority.register_lane(
+                    request.endpoint_id,
+                    request.lane_role,
+                    session_generation,
+                    lane_generation,
+                    connection,
+                )
+            } else {
+                let runtime = advanced_runtime
+                    .as_ref()
+                    .expect("validated recovery lane without advanced runtime");
+                authority.register_recovery_lane(
+                    request.endpoint_id,
+                    session_generation,
+                    lane_generation,
+                    RecoveryControlDispatcher::new_with_clean_stop(
+                        connection,
+                        runtime.recovery_identity,
+                        std::sync::Arc::downgrade(&authority),
+                        std::sync::Arc::clone(&runtime.clean_restart_store),
+                        std::sync::Arc::clone(&runtime.transaction_store),
+                        std::sync::Arc::clone(&runtime.background_snapshot),
+                    ),
+                )
+            };
+            if let Err(error) = registered {
+                log::warn!(
+                    "BADFS_CXL_BOOTSTRAP_REJECTED authority={} lane={} role={} session_generation={} lane_generation={} error={}",
+                    authority_id,
+                    request.endpoint_id,
+                    request.lane_role.as_str(),
+                    session_generation,
+                    lane_generation,
+                    error,
+                );
+                let _ = write_bootstrap_response(
+                    &mut stream,
+                    &ServingBootstrapResponse::rejected(libc::EBUSY),
+                )
+                .await;
+                return;
+            }
+            let response = ServingBootstrapResponse::accepted(
+                session,
+                layout,
+                request.endpoint_id,
+                request.lane_role,
+                format_generation,
+                session_generation,
+                lane_generation,
+            );
+            let _ = write_bootstrap_response(&mut stream, &response).await;
+            let _ = stream.shutdown().await;
+            log::info!(
+                "BADFS_CXL_BOOTSTRAP_ACCEPTED authority={} lane={} role={} session_generation={} lane_generation={}",
+                authority_id,
+                request.endpoint_id,
+                request.lane_role.as_str(),
+                session_generation,
+                lane_generation,
+            );
+        });
+    }
+}
+
+async fn read_bootstrap_frame(stream: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
+    let length = match stream.read_u32_le().await {
+        Ok(length) => length as usize,
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return None,
+        Err(_) => return None,
+    };
+    if length == 0 || length > MAX_BOOTSTRAP_BYTES {
+        return None;
+    }
+    let mut frame = vec![0; length];
+    stream.read_exact(&mut frame).await.ok()?;
+    Some(frame)
+}
+
+async fn write_bootstrap_response(
+    stream: &mut tokio::net::TcpStream,
+    response: &ServingBootstrapResponse,
+) -> std::io::Result<()> {
+    let frame = encode_bootstrap_response(response).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid bootstrap response",
+        )
+    })?;
+    stream.write_u32_le(frame.len() as u32).await?;
+    stream.write_all(&frame).await?;
+    stream.flush().await
+}
+
+fn env_u32(name: &str, default: u32) -> u32 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|value| *value != 0)
+        .unwrap_or(default)
+}
+
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|value| *value != 0)
+        .unwrap_or(default)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CxlServingProfile;
+
+    #[test]
+    fn one_authority_selects_only_the_minimal_serving_profile() {
+        assert_eq!(
+            CxlServingProfile::select(1),
+            CxlServingProfile::SingleAuthorityMinimal
+        );
+        assert!(!CxlServingProfile::select(1).accepts_recovery_control());
+    }
+
+    #[test]
+    fn multiple_authorities_select_the_explicit_advanced_profile() {
+        assert_eq!(
+            CxlServingProfile::select(2),
+            CxlServingProfile::AdvancedAuthority
+        );
+        assert!(CxlServingProfile::select(2).accepts_recovery_control());
     }
 }

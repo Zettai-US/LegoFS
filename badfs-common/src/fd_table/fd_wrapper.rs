@@ -1,4 +1,5 @@
 use std::ops::Deref;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, RwLock};
 
 use crate::file::SomethingOpen;
@@ -12,22 +13,29 @@ pub trait FileDescriptorWrapper {
     fn clone(&self) -> Self;
     fn access_ref<T>(&self, access: impl FnMut(&SomethingOpen) -> T) -> T;
     fn access_mut<T>(&self, access: impl FnMut(&mut SomethingOpen) -> T) -> T;
+    fn add_fd_ref(&self);
+    /// Drop one numeric-FD reference and return true for the final alias of
+    /// this open file description.
+    fn remove_fd_ref(&self) -> bool;
 }
 
 pub struct RwLockRefCellFileDescriptorWrapper {
     data: Arc<RwLock<SomethingOpen>>,
+    fd_refs: Arc<AtomicUsize>,
 }
 
 impl FileDescriptorWrapper for RwLockRefCellFileDescriptorWrapper {
     fn new(file: SomethingOpen) -> Self {
         return RwLockRefCellFileDescriptorWrapper {
             data: Arc::new(RwLock::new(file)),
+            fd_refs: Arc::new(AtomicUsize::new(1)),
         };
     }
 
     fn clone(&self) -> Self {
         RwLockRefCellFileDescriptorWrapper {
             data: self.data.clone(),
+            fd_refs: self.fd_refs.clone(),
         }
     }
 
@@ -40,6 +48,17 @@ impl FileDescriptorWrapper for RwLockRefCellFileDescriptorWrapper {
         let mut data = self.data.write().unwrap();
         access(&mut *data)
     }
+
+    fn add_fd_ref(&self) {
+        let previous = self.fd_refs.fetch_add(1, AtomicOrdering::Relaxed);
+        assert!(previous != 0 && previous != usize::MAX);
+    }
+
+    fn remove_fd_ref(&self) -> bool {
+        let previous = self.fd_refs.fetch_sub(1, AtomicOrdering::AcqRel);
+        assert!(previous != 0);
+        previous == 1
+    }
 }
 
 pub trait FileDescriptorManager {
@@ -48,7 +67,7 @@ pub trait FileDescriptorManager {
     fn add(&self, file: SomethingOpen) -> c_long;
     fn get(&self, fd: c_long) -> Option<Self::FileDescriptor>;
     fn contains(&self, fd: c_long) -> bool;
-    fn remove(&self, fd: c_long);
+    fn remove(&self, fd: c_long) -> Option<(Self::FileDescriptor, bool)>;
     fn dup(&self, fd: c_long) -> c_long;
     // fn dup2(&self, old_fd: c_long, new_fd: c_long);
 }
@@ -64,7 +83,9 @@ where
 {
     pub fn dup2(&self, old_fd: c_long, new_fd: c_long) {
         let file = self.get(old_fd).unwrap().clone();
-        self.map.write().unwrap().insert(new_fd, file);
+        file.add_fd_ref();
+        let replaced = self.map.write().unwrap().insert(new_fd, file);
+        assert!(replaced.is_none(), "dup2 target must be vacant");
     }
 
     fn allocate_fd(&self) -> c_long {
@@ -132,8 +153,11 @@ where
         self.map.read().unwrap().contains_key(&fd)
     }
 
-    fn remove(&self, fd: c_long) {
-        self.map.write().unwrap().remove(&fd);
+    fn remove(&self, fd: c_long) -> Option<(Self::FileDescriptor, bool)> {
+        self.map.write().unwrap().remove(&fd).map(|file| {
+            let last = file.remove_fd_ref();
+            (file, last)
+        })
     }
 
     fn dup(&self, fd: c_long) -> c_long {
@@ -158,7 +182,9 @@ where
 {
     fn dup2(&self, old_fd: c_long, new_fd: c_long) {
         let file = self.get(old_fd).unwrap().clone();
-        self.map.write().unwrap().insert(new_fd, file);
+        file.add_fd_ref();
+        let replaced = self.map.write().unwrap().insert(new_fd, file);
+        assert!(replaced.is_none(), "dup2 target must be vacant");
     }
 
     fn allocate_fd(&self) -> c_long {
@@ -196,8 +222,11 @@ where
         self.map.read().unwrap().contains_key(&fd)
     }
 
-    fn remove(&self, fd: c_long) {
-        self.map.write().unwrap().remove(&fd);
+    fn remove(&self, fd: c_long) -> Option<(Self::FileDescriptor, bool)> {
+        self.map.write().unwrap().remove(&fd).map(|file| {
+            let last = file.remove_fd_ref();
+            (file, last)
+        })
     }
 
     fn dup(&self, fd: c_long) -> c_long {
@@ -237,12 +266,16 @@ where
         self.slab.contains(fd as _)
     }
 
-    fn remove(&self, fd: c_long) {
-        self.slab.remove(fd as _);
+    fn remove(&self, fd: c_long) -> Option<(Self::FileDescriptor, bool)> {
+        self.slab.take(fd as _).map(|file| {
+            let last = file.remove_fd_ref();
+            (file, last)
+        })
     }
 
     fn dup(&self, fd: c_long) -> c_long {
-        let data = self.slab.take(fd as _);
-        self.slab.insert(data.unwrap().clone()).unwrap() as c_long
+        let data = self.get(fd).unwrap();
+        data.add_fd_ref();
+        self.slab.insert(data).unwrap() as c_long
     }
 }

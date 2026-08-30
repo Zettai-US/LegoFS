@@ -53,11 +53,23 @@ pub struct LinuxStatx {
     pub spare3: [u64; 9],
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Eq, PartialEq, Deserialize, Serialize)]
 pub struct Metadata {
     /// Stable inode/layout identity. Zero is accepted on the wire for a new
     /// object and is replaced by the authoritative metadata server.
     pub ino: u64,
+    /// Namespace authority that owns the stable inode identity when this
+    /// metadata record is a remote dentry alias. `None` means the inode is
+    /// local to the authority serving this name (the common fast path).
+    #[serde(default)]
+    pub home_authority: Option<u32>,
+    /// Durable generation of the inode-home allocation namespace.  Local
+    /// dentries may use zero as an in-memory shorthand for the serving
+    /// authority's current format generation.  A remote alias must carry a
+    /// nonzero value so `(home_authority, home_generation, ino)` remains a
+    /// complete `FileId` after further renames and recovery.
+    #[serde(default)]
+    pub home_generation: u32,
     pub mode: u32,
     pub uid: u32,
     pub gid: u32,
@@ -74,6 +86,8 @@ impl Metadata {
     pub fn new_file(mode: u32, uid: u32, gid: u32, now: i64) -> Self {
         Self {
             ino: 0,
+            home_authority: None,
+            home_generation: 0,
             mode: mode | libc::S_IFREG as u32,
             uid,
             gid,
@@ -89,6 +103,8 @@ impl Metadata {
     pub fn new_dir(mode: u32, uid: u32, gid: u32, now: i64) -> Self {
         Self {
             ino: 0,
+            home_authority: None,
+            home_generation: 0,
             mode: mode | libc::S_IFDIR as u32,
             uid,
             gid,
@@ -104,6 +120,8 @@ impl Metadata {
     pub fn new_symlink(target: String, uid: u32, gid: u32, now: i64) -> Self {
         Self {
             ino: 0,
+            home_authority: None,
+            home_generation: 0,
             mode: libc::S_IFLNK as u32 | 0o777,
             uid,
             gid,
@@ -130,6 +148,24 @@ impl Metadata {
 
     pub fn is_symlink(&self) -> bool {
         self.mode & libc::S_IFMT as u32 == libc::S_IFLNK as u32
+    }
+
+    pub fn bind_remote_home(&mut self, authority: u32, generation: u32) -> bool {
+        if generation == 0 {
+            return false;
+        }
+        match self.home_authority {
+            None => {
+                self.home_authority = Some(authority);
+                self.home_generation = generation;
+                true
+            }
+            Some(existing) => existing == authority && self.home_generation == generation,
+        }
+    }
+
+    pub fn has_complete_remote_home(&self) -> bool {
+        self.home_authority.is_none() || self.home_generation != 0
     }
 
     pub fn set_stat(&self, stat: &mut libc::stat) {

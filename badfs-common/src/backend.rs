@@ -24,8 +24,8 @@ use crate::error::Error;
 use crate::extent_allocator::{ExtentAllocError, ExtentAllocator};
 use crate::fabric::{FabricBlockHandle, FabricKind};
 use crate::range_persist::{
-    MappedPersistRegion, MsyncRangePersistProvider, RangePersistDeviceIdentity,
-    RangePersistProvider, RangePersistPurpose, RangePersistRequest,
+    MappedPersistRegion, MsyncRangePersistProvider, RangePersistAdmission,
+    RangePersistDeviceIdentity, RangePersistProvider, RangePersistPurpose, RangePersistRequest,
 };
 
 pub const CXL_EXTENT_PAGE_SIZE: usize = 4096;
@@ -479,6 +479,18 @@ pub trait BlockBackend: Send + Sync {
     }
     fn persist_provider_kind(&self) -> &'static str {
         "none"
+    }
+    fn persist_stats(&self) -> BackendPersistStats {
+        BackendPersistStats::default()
+    }
+    /// Install the serving-layer quiescence boundary used immediately before
+    /// a physical range-persistence operation. Non-CXL backends do not expose
+    /// such an operation to the shared serving region.
+    fn install_range_persist_admission(
+        &self,
+        _admission: Arc<dyn RangePersistAdmission>,
+    ) -> Result<(), Error> {
+        Err(Error::NotSupported)
     }
     fn allocated_bytes(&self) -> u64 {
         0
@@ -1343,7 +1355,15 @@ pub struct CxlDaxBackend {
     max_windows: usize,
     geometry: CxlPoolGeometry,
     persist_provider: Arc<dyn RangePersistProvider>,
+    persist_admission: RwLock<Option<Arc<dyn RangePersistAdmission>>>,
     next_persist_request_id: AtomicU64,
+    persist_barriers: AtomicU64,
+    persist_bytes: AtomicU64,
+    persist_ns: AtomicU64,
+    persist_payload_barriers: AtomicU64,
+    persist_payload_bytes: AtomicU64,
+    persist_allocator_barriers: AtomicU64,
+    persist_allocator_bytes: AtomicU64,
     failed: AtomicBool,
     state: Mutex<CxlState>,
 }
@@ -1373,6 +1393,20 @@ pub struct CxlSpaceUsage {
     pub logical_used_bytes: u64,
     pub allocation_count: usize,
     pub largest_free_run_bytes: u64,
+}
+
+/// Actual calls admitted to the configured range-persistence provider. These
+/// counters describe LegoFS requests, not lower-level cache-line messages that
+/// a simulator or physical platform may use to implement one request.
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
+pub struct BackendPersistStats {
+    pub barriers: u64,
+    pub bytes: u64,
+    pub persist_ns: u64,
+    pub payload_barriers: u64,
+    pub payload_bytes: u64,
+    pub allocator_barriers: u64,
+    pub allocator_bytes: u64,
 }
 
 const CXL_MAGIC: u32 = 0xBADF_5C01u32;
@@ -1729,7 +1763,15 @@ impl CxlDaxBackend {
             max_windows,
             geometry,
             persist_provider,
+            persist_admission: RwLock::new(None),
             next_persist_request_id: AtomicU64::new(1),
+            persist_barriers: AtomicU64::new(0),
+            persist_bytes: AtomicU64::new(0),
+            persist_ns: AtomicU64::new(0),
+            persist_payload_barriers: AtomicU64::new(0),
+            persist_payload_bytes: AtomicU64::new(0),
+            persist_allocator_barriers: AtomicU64::new(0),
+            persist_allocator_bytes: AtomicU64::new(0),
             failed: AtomicBool::new(false),
             state: Mutex::new(CxlState {
                 allocator,
@@ -2324,6 +2366,14 @@ impl CxlDaxBackend {
         if length == 0 || end > self.map_len {
             return Err(Error::Invalid);
         }
+        let admission = self
+            .persist_admission
+            .read()
+            .map_err(|_| Error::Io)?
+            .clone();
+        let _admission_guard = admission
+            .map(|admission| admission.enter().map_err(|_| Error::Io))
+            .transpose()?;
         let request = RangePersistRequest {
             request_id: self.next_persist_request_id.fetch_add(1, Ordering::Relaxed),
             device_path: PathBuf::from(&self.device_path),
@@ -2333,6 +2383,7 @@ impl CxlDaxBackend {
             region_length: self.map_len as u64,
             purpose,
         };
+        let persist_started = Instant::now();
         let result = self.persist_provider.persist(
             &request,
             MappedPersistRegion {
@@ -2341,7 +2392,35 @@ impl CxlDaxBackend {
             },
         );
         match result {
-            Ok(_) => Ok(()),
+            Ok(receipt) => {
+                let effective_bytes = receipt.effective_length;
+                self.persist_barriers.fetch_add(1, Ordering::Relaxed);
+                self.persist_bytes
+                    .fetch_add(effective_bytes, Ordering::Relaxed);
+                self.persist_ns.fetch_add(
+                    u64::try_from(persist_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    Ordering::Relaxed,
+                );
+                match purpose {
+                    RangePersistPurpose::Payload => {
+                        self.persist_payload_barriers
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.persist_payload_bytes
+                            .fetch_add(effective_bytes, Ordering::Relaxed);
+                    }
+                    RangePersistPurpose::PoolHeader
+                    | RangePersistPurpose::ExtentDescriptor
+                    | RangePersistPurpose::AllocationMetadata
+                    | RangePersistPurpose::Sanitize
+                    | RangePersistPurpose::ReleaseMetadata => {
+                        self.persist_allocator_barriers
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.persist_allocator_bytes
+                            .fetch_add(effective_bytes, Ordering::Relaxed);
+                    }
+                }
+                Ok(())
+            }
             Err(error) => {
                 if latch_on_failure {
                     self.failed.store(true, Ordering::Release);
@@ -2598,14 +2677,16 @@ impl CxlDaxBackend {
                     .ok_or(Error::Invalid)?;
                 let requested_start = extent_start.checked_add(offset).ok_or(Error::Invalid)?;
                 let requested_end = requested_start.checked_add(length).ok_or(Error::Invalid)?;
-                // Range-persistence providers operate at the mapping's
-                // physical alignment. Expand before merging so adjacent
-                // operation-sized extents such as 47,008-byte records do not
-                // become one msync per padded 4 KiB tail. Persisting private
-                // padding (or an adjacent unpublished candidate) early is
-                // harmless: the lifecycle WAL remains the sole publication
-                // authority.
-                let alignment = self.geometry.map_alignment;
+                // mmap geometry and persistence granularity are separate.
+                // Device-DAX may require a 2 MiB mapping envelope while
+                // msync accepts system-page-aligned subranges. Expand by the
+                // provider contract before merging; using map_alignment here
+                // turns each small COW persistence request into a 2 MiB flush.
+                let alignment = usize::try_from(self.persist_provider.request_alignment())
+                    .map_err(|_| Error::Invalid)?;
+                if alignment == 0 || !alignment.is_power_of_two() {
+                    return Err(Error::Invalid);
+                }
                 let effective_start = requested_start / alignment * alignment;
                 let effective_end =
                     align_up_checked(requested_end, alignment).map_err(|_| Error::Invalid)?;
@@ -2901,6 +2982,30 @@ impl BlockBackend for CxlDaxBackend {
 
     fn persist_provider_kind(&self) -> &'static str {
         self.persist_provider.kind()
+    }
+
+    fn persist_stats(&self) -> BackendPersistStats {
+        BackendPersistStats {
+            barriers: self.persist_barriers.load(Ordering::Relaxed),
+            bytes: self.persist_bytes.load(Ordering::Relaxed),
+            persist_ns: self.persist_ns.load(Ordering::Relaxed),
+            payload_barriers: self.persist_payload_barriers.load(Ordering::Relaxed),
+            payload_bytes: self.persist_payload_bytes.load(Ordering::Relaxed),
+            allocator_barriers: self.persist_allocator_barriers.load(Ordering::Relaxed),
+            allocator_bytes: self.persist_allocator_bytes.load(Ordering::Relaxed),
+        }
+    }
+
+    fn install_range_persist_admission(
+        &self,
+        admission: Arc<dyn RangePersistAdmission>,
+    ) -> Result<(), Error> {
+        let mut current = self.persist_admission.write().map_err(|_| Error::Io)?;
+        if current.is_some() {
+            return Err(Error::Exists);
+        }
+        *current = Some(admission);
+        Ok(())
     }
 
     fn allocated_bytes(&self) -> u64 {
@@ -3957,6 +4062,10 @@ mod tests {
             "recording"
         }
 
+        fn request_alignment(&self) -> u64 {
+            CXL_EXTENT_PAGE_SIZE as u64
+        }
+
         fn persist(
             &self,
             request: &RangePersistRequest,
@@ -4401,6 +4510,45 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].0, RangePersistPurpose::Payload);
         assert_eq!(requests[0].2, 4 * 12 * 4096);
+    }
+
+    #[test]
+    fn cxl_v6_payload_persistence_uses_provider_not_mmap_alignment() {
+        let dir = tempdir();
+        let pool = dir.join("pool-persist-vs-map-alignment.bin");
+        let map_alignment = 2 * 1024 * 1024;
+        let geometry =
+            CxlPoolGeometry::new_variable_coherent_publication(1, 2, map_alignment).unwrap();
+        let provider = RecordingPersistProvider::successful();
+        let backend = CxlDaxBackend::open_variable_coherent_publication(
+            pool.to_str().unwrap(),
+            geometry.required_bytes as u64,
+            1,
+            2,
+            map_alignment,
+            Arc::new(provider.clone()),
+        )
+        .unwrap();
+        backend
+            .try_reserve_fresh_windows_batch(&[(1, 47_008)])
+            .unwrap();
+        provider.take_calls();
+        provider.take_requests();
+
+        let backend_trait: &dyn BlockBackend = &backend;
+        let stats_before = backend_trait.persist_stats();
+        backend_trait.persist_ranges(&[(1, 0, 0, 47_008)]).unwrap();
+
+        let requests = provider.take_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].0, RangePersistPurpose::Payload);
+        assert_eq!(requests[0].2, 12 * 4096);
+        assert_ne!(requests[0].2, map_alignment as u64);
+        let stats = backend_trait.persist_stats();
+        assert_eq!(stats.barriers - stats_before.barriers, 1);
+        assert_eq!(stats.payload_barriers - stats_before.payload_barriers, 1);
+        assert_eq!(stats.payload_bytes - stats_before.payload_bytes, 12 * 4096);
+        assert_eq!(stats.allocator_barriers, stats_before.allocator_barriers);
     }
 
     #[cfg(target_os = "linux")]

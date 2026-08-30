@@ -237,6 +237,63 @@ impl FabricRegionMapping {
         Ok(())
     }
 
+    /// Loads one naturally aligned shared-region word. The caller selects the
+    /// ordering required by the software ABI; this operation is transient and
+    /// deliberately does not imply a persistence boundary.
+    pub fn load_u64(&self, absolute_offset: u64, ordering: Ordering) -> io::Result<u64> {
+        let word = self.checked_atomic_u64(absolute_offset, false)?;
+        Ok(word.load(ordering))
+    }
+
+    /// Stores one naturally aligned shared-region word without persisting it.
+    pub fn store_u64(
+        &self,
+        absolute_offset: u64,
+        value: u64,
+        ordering: Ordering,
+    ) -> io::Result<()> {
+        let word = self.checked_atomic_u64(absolute_offset, true)?;
+        word.store(value, ordering);
+        Ok(())
+    }
+
+    /// Performs a naturally aligned compare-exchange in the shared region.
+    /// The nested result preserves the observed value on an ordinary CAS
+    /// miss, while the outer result reports mapping/alignment failures.
+    pub fn compare_exchange_u64(
+        &self,
+        absolute_offset: u64,
+        current: u64,
+        new: u64,
+        success: Ordering,
+        failure: Ordering,
+    ) -> io::Result<Result<u64, u64>> {
+        let word = self.checked_atomic_u64(absolute_offset, true)?;
+        Ok(word.compare_exchange(current, new, success, failure))
+    }
+
+    fn checked_atomic_u64(
+        &self,
+        absolute_offset: u64,
+        require_write: bool,
+    ) -> io::Result<&AtomicU64> {
+        if require_write && self.access != FabricMapAccess::ReadWrite {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "fabric atomic access requires a writable mapping",
+            ));
+        }
+        let local_offset =
+            self.checked_local_range(absolute_offset, std::mem::size_of::<AtomicU64>())?;
+        let pointer = unsafe { self.ptr.add(local_offset) }.cast::<AtomicU64>();
+        if !(pointer as usize).is_multiple_of(std::mem::align_of::<AtomicU64>()) {
+            return Err(invalid_input(
+                "fabric atomic access is not naturally aligned",
+            ));
+        }
+        Ok(unsafe { &*pointer })
+    }
+
     /// Initialize an owner-private direct range without allocating a zero
     /// payload in the caller. Publication remains a separate lifecycle step.
     pub fn zero(&self, absolute_offset: u64, length: usize) -> io::Result<()> {
@@ -268,16 +325,38 @@ impl FabricRegionMapping {
         if self.access != FabricMapAccess::ReadWrite || ranges.is_empty() {
             return Err(invalid_input("invalid fabric persistence ranges"));
         }
+        let absolute = ranges
+            .iter()
+            .map(|&(offset, length)| {
+                self.base_offset
+                    .checked_add(u64::from(offset))
+                    .map(|offset| (offset, u64::from(length)))
+                    .ok_or_else(|| invalid_input("fabric persistence range overflows"))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        self.persist_absolute_ranges(&absolute)
+    }
+
+    /// Persist absolute byte ranges within this statically mapped CXL
+    /// envelope. This is used by control/catalog journals whose offsets are
+    /// fixed by the serving ABI and may not fit the client data-path's u32
+    /// relative-range representation.
+    pub fn persist_absolute_ranges(&self, ranges: &[(u64, u64)]) -> io::Result<()> {
+        if self.access != FabricMapAccess::ReadWrite || ranges.is_empty() {
+            return Err(invalid_input("invalid fabric persistence ranges"));
+        }
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         if page_size <= 0 {
             return Err(invalid_input("unable to determine system page size"));
         }
         let page_size = page_size as usize;
         let mut expanded = Vec::with_capacity(ranges.len());
-        for &(offset, length) in ranges {
-            let start = offset as usize;
+        for &(absolute_offset, length) in ranges {
+            let length = usize::try_from(length)
+                .map_err(|_| invalid_input("fabric persistence length exceeds native size"))?;
+            let start = self.checked_local_range(absolute_offset, length)?;
             let end = start
-                .checked_add(length as usize)
+                .checked_add(length)
                 .filter(|end| length != 0 && *end <= self.len)
                 .ok_or_else(|| invalid_input("fabric persistence range exceeds mapping"))?;
             let page_start = start / page_size * page_size;

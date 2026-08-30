@@ -116,9 +116,31 @@ pub trait BadfsService {
     async fn symlink(cred: Cred, target: String, path: String) -> RPCResult<()>;
     async fn readlink(path: String) -> RPCResult<String>;
     async fn chmod(cred: Cred, path: String, mode: u32) -> RPCResult<()>;
+    async fn chmod_by_inode(
+        cred: Cred,
+        owner: u64,
+        ofd_id: u64,
+        file_id: u64,
+        mode: u32,
+    ) -> RPCResult<()>;
     async fn chown(cred: Cred, path: String, uid: u32, gid: u32) -> RPCResult<()>;
+    async fn chown_by_inode(
+        cred: Cred,
+        owner: u64,
+        ofd_id: u64,
+        file_id: u64,
+        uid: u32,
+        gid: u32,
+    ) -> RPCResult<()>;
     async fn utimens(cred: Cred, path: String, atime: i64, mtime: i64) -> RPCResult<()>;
     async fn truncate(cred: Cred, path: String, new_size: usize) -> RPCResult<()>;
+    async fn truncate_by_inode(
+        cred: Cred,
+        owner: u64,
+        ofd_id: u64,
+        file_id: u64,
+        new_size: usize,
+    ) -> RPCResult<()>;
     async fn fsync(cred: Cred, path: String) -> RPCResult<()>;
     async fn access_check(cred: Cred, path: String, want: u32) -> RPCResult<()>;
     async fn statfs() -> StatFs;
@@ -277,8 +299,20 @@ pub trait BadfsService {
     async fn read_dirents(father_path: String) -> Blob;
 
     /* ----- open-set tracking ----- */
-    async fn open_path(cred: Cred, owner: u64, fd: i64, path: String) -> RPCResult<()>;
-    async fn close_path(cred: Cred, owner: u64, fd: i64, path: String) -> RPCResult<()>;
+    async fn open_path(
+        cred: Cred,
+        owner: u64,
+        ofd_id: u64,
+        path: String,
+        file_id: Option<u64>,
+    ) -> RPCResult<()>;
+    async fn close_path(
+        cred: Cred,
+        owner: u64,
+        ofd_id: u64,
+        path: String,
+        file_id: Option<u64>,
+    ) -> RPCResult<()>;
     /// Drop everything (locks + opens) for an owner. Called when a client
     /// process disappears.
     async fn release_owner(
@@ -299,6 +333,23 @@ pub trait BadfsService {
         cred: Cred,
         owner: u64,
         path: String,
+        kind: LockKind,
+        scope: LockScope,
+    ) -> RPCResult<Option<(LockKind, LockScope, u64)>>;
+    async fn lock_acquire_by_inode(
+        cred: Cred,
+        owner: u64,
+        ofd_id: u64,
+        file_id: u64,
+        kind: LockKind,
+        scope: LockScope,
+        nonblock: bool,
+    ) -> RPCResult<()>;
+    async fn lock_probe_by_inode(
+        cred: Cred,
+        owner: u64,
+        ofd_id: u64,
+        file_id: u64,
         kind: LockKind,
         scope: LockScope,
     ) -> RPCResult<Option<(LockKind, LockScope, u64)>>;
