@@ -1,0 +1,3 @@
+upstream_repository=https://github.com/alpha-unito/syscall_intercept.git
+upstream_commit=7dbdf6ab9c576f96843ef2553b7efc7d15cf66b4
+ownership=LegoFS vendored product source

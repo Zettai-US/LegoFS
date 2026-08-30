@@ -12,7 +12,7 @@ Environment:
   JOBS                           Cargo parallel jobs (default: nproc)
   BADFS_RISCV_INTERCEPT_BACKEND  libc or syscall
                                  (default: syscall on riscv64, libc otherwise)
-  SYSINT_ROOT                    persistent pinned syscall source
+  SYSINT_ROOT                    LegoFS-vendored syscall source
   SYSINT_CAPSTONE_MIRROR         persistent pinned Capstone Git mirror
   SYSINT_JOBS                    syscall-intercept build jobs (default: JOBS)
   SYSINT_BUILD_ROOT              syscall-intercept source and build root
@@ -68,7 +68,7 @@ export CARGO_HOME=${CARGO_HOME:-$WORK_ROOT/cargo-home}
 export TMPDIR=${TMPDIR:-$WORK_ROOT/tmp}
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$REPO/target/riscv64}
 
-readonly SYSINT_ROOT=${SYSINT_ROOT:-$REPO/../syscall_intercept-riscv}
+readonly SYSINT_ROOT=${SYSINT_ROOT:-$REPO/third_party/syscall-intercept-riscv}
 readonly SYSINT_CAPSTONE_MIRROR=${SYSINT_CAPSTONE_MIRROR:-$WORK_ROOT/dependencies/capstone-5.0.6.git}
 readonly SYSINT_BUILD_ROOT=${SYSINT_BUILD_ROOT:-$WORK_ROOT/syscall-intercept-riscv}
 readonly SYSINT_BUILD_DIR=${SYSINT_BUILD_DIR:-$SYSINT_BUILD_ROOT/build}

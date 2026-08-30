@@ -1,0 +1,15 @@
+tags
+/.project
+/.cproject
+/.settings
+/build-deb
+/syscall_intercept-*.tar.gz
+build/
+.idea/
+cmake-build-debug/
+test/*.so
+test/bin/
+test/build/
+test/testdir/
+test/testfile.txt
+test/testfile2.txt

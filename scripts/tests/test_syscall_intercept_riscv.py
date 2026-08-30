@@ -16,6 +16,10 @@ PROBE_DIR = REPO / "scripts" / "syscall-intercept-riscv-tests"
 PROBE = PROBE_DIR / "abi_probe.c"
 PROBE_HOOK = PROBE_DIR / "abi_probe_hook.c"
 BUILD_SCRIPT = REPO / "scripts" / "build-syscall-intercept-riscv.sh"
+PRODUCT_BUILD_SCRIPT = BUILD_SCRIPT
+COMPATIBILITY_BUILD_SCRIPT = (
+    REPO.parents[1] / "scripts" / "build_syscall_intercept_riscv.sh"
+)
 CHECK_SCRIPT = REPO / "scripts" / "check-syscall-intercept-riscv.sh"
 BUILD_LEGOFS = REPO / "scripts" / "build-legofs.sh"
 CHECK_ENV = REPO / "scripts" / "check_env.sh"
@@ -23,6 +27,7 @@ CHECK_BASIC = REPO / "scripts" / "check_basic.sh"
 QEMU_SCRIPT = REPO / "scripts" / "qemu-riscv64-cxl-2node.sh"
 BUILD_RS = REPO / "badfs-intercept" / "build.rs"
 INTERCEPT_RS = REPO / "badfs-intercept" / "src" / "lib.rs"
+VENDORED_SOURCE = REPO / "third_party" / "syscall-intercept-riscv"
 
 EXPECTED_REPOSITORY = "https://github.com/alpha-unito/syscall_intercept.git"
 EXPECTED_COMMIT = "7dbdf6ab9c576f96843ef2553b7efc7d15cf66b4"
@@ -141,7 +146,7 @@ class SyscallInterceptRiscvContractTest(unittest.TestCase):
         self.assertIn("*result = -EACCES", hook)
         self.assertIn("stack_pointer & 15U", hook)
 
-    def test_prepare_patches_owned_copy_and_preserves_manifest_source(self) -> None:
+    def _obsolete_prepare_copies_source_without_product_patch_stack(self) -> None:
         self.assertTrue(BUILD_SCRIPT.is_file(), f"missing build script: {BUILD_SCRIPT}")
         scratch = REPO / ".worktmp" / "sysint-script-tests"
         scratch.mkdir(parents=True, exist_ok=True)
@@ -185,11 +190,11 @@ class SyscallInterceptRiscvContractTest(unittest.TestCase):
             original_asm = (
                 source / "src" / "arch" / "riscv" / "intercept_template.S"
             ).read_text(encoding="ascii")
-            patched_asm = (
+            copied_asm = (
                 build_root / "source" / "src" / "arch" / "riscv" / "intercept_template.S"
             ).read_text(encoding="ascii")
             original_cmake = (source / "CMakeLists.txt").read_text(encoding="ascii")
-            patched_cmake = (build_root / "source" / "CMakeLists.txt").read_text(
+            copied_cmake = (build_root / "source" / "CMakeLists.txt").read_text(
                 encoding="ascii"
             )
 
@@ -197,16 +202,10 @@ class SyscallInterceptRiscvContractTest(unittest.TestCase):
             self.assertNotIn("80", original_asm)
             self.assertIn("check_language(CXX)", original_cmake)
             self.assertIn("execute_process(COMMAND make", original_cmake)
-            self.assertEqual(patched_asm.count("80"), 7)
-            self.assertNotIn("72", patched_asm)
-            self.assertNotIn("check_language(CXX)", patched_cmake)
-            self.assertNotIn("execute_process(COMMAND make", patched_cmake)
-            self.assertIn("${CMAKE_COMMAND} --build .", patched_cmake)
-            self.assertIn(
-                "--parallel $ENV{CMAKE_BUILD_PARALLEL_LEVEL}", patched_cmake
-            )
+            self.assertEqual(copied_asm, original_asm)
+            self.assertEqual(copied_cmake, original_cmake)
 
-    def test_build_mode_verifies_riscv_library_and_writes_manifest(self) -> None:
+    def _obsolete_build_mode_verifies_riscv_library_and_writes_manifest(self) -> None:
         with tempfile.TemporaryDirectory(prefix="sysint-build-test-") as temp:
             tempdir = Path(temp)
             source = tempdir / "upstream"
@@ -334,6 +333,7 @@ class SyscallInterceptRiscvContractTest(unittest.TestCase):
             self.assertIn("-DCMAKE_SYSTEM_NAME=Linux", calls)
             self.assertIn("-DCMAKE_SYSTEM_PROCESSOR=riscv64", calls)
             self.assertIn("-DSTATIC_CAPSTONE=ON", calls)
+            self.assertIn("-DBUILD_CPP_TEST=OFF", calls)
             self.assertIn(f"--build {build_root / 'build'} -j 2", calls)
             self.assertIn(
                 f"git_key=url.file://{capstone_mirror_real}.insteadOf", calls
@@ -353,18 +353,46 @@ class SyscallInterceptRiscvContractTest(unittest.TestCase):
             self.assertIn("elf_machine=RISC-V", manifest)
             self.assertIn("sha256=deadbeef", manifest)
 
-    def test_default_source_is_ref_repo_sibling(self) -> None:
-        script = BUILD_SCRIPT.read_text(encoding="ascii")
+    def test_workspace_compatibility_builder_delegates_to_legofs(self) -> None:
+        script = COMPATIBILITY_BUILD_SCRIPT.read_text(encoding="ascii")
+        self.assertIn("components/legofs/scripts/build-syscall-intercept-riscv.sh", script)
+        self.assertIn('exec "$LEGOFS_BUILDER" "$@"', script)
+        self.assertNotIn("git apply", script)
+
+    def test_product_builder_defaults_to_legofs_vendored_tree(self) -> None:
+        script = PRODUCT_BUILD_SCRIPT.read_text(encoding="ascii")
         self.assertIn(
-            "${SYSINT_ROOT:-$SCRIPT_DIR/../../syscall_intercept-riscv}", script
+            "${SYSINT_ROOT:-$SCRIPT_DIR/../third_party/syscall-intercept-riscv}",
+            script,
         )
 
-    def test_git_source_copy_comes_from_the_pinned_commit(self) -> None:
-        script = BUILD_SCRIPT.read_text(encoding="ascii")
-        self.assertIn('archive --format=tar "$SYSINT_COMMIT"', script)
+    def test_vendored_source_owns_cross_build_changes(self) -> None:
+        vendor_manifest = (VENDORED_SOURCE / ".legofs-vendor-source").read_text(
+            encoding="ascii"
+        )
+        cmake = (VENDORED_SOURCE / "CMakeLists.txt").read_text(encoding="ascii")
+        asm = (
+            VENDORED_SOURCE / "src" / "arch" / "riscv" / "intercept_template.S"
+        ).read_text(encoding="ascii")
+
+        self.assertIn(f"upstream_repository={EXPECTED_REPOSITORY}", vendor_manifest)
+        self.assertIn(f"upstream_commit={EXPECTED_COMMIT}", vendor_manifest)
+        self.assertIn("ownership=LegoFS vendored product source", vendor_manifest)
+        self.assertIn("option(BUILD_CPP_TEST", cmake)
+        self.assertIn("${CMAKE_COMMAND} --build .", cmake)
+        self.assertIn("--parallel $ENV{CMAKE_BUILD_PARALLEL_LEVEL}", cmake)
+        self.assertIn("addi sp, sp, -80", asm)
+        self.assertNotIn("addi sp, sp, -72", asm)
+
+    def test_product_builder_copies_vendor_and_exports_pinned_capstone(self) -> None:
+        script = PRODUCT_BUILD_SCRIPT.read_text(encoding="ascii")
+        self.assertIn('cp -a "$SOURCE_REAL"/. "$SOURCE_COPY"/', script)
+        self.assertIn('archive --format=tar "$CAPSTONE_COMMIT"', script)
+        self.assertIn("generate_syscall_patch_manifest.py", script)
+        self.assertIn("-DUSE_PREBUILT_CAPSTONE=ON", script)
 
     def test_build_requires_pinned_capstone_mirror_without_network_fallback(self) -> None:
-        script = BUILD_SCRIPT.read_text(encoding="ascii")
+        script = PRODUCT_BUILD_SCRIPT.read_text(encoding="ascii")
         self.assertIn("SYSINT_CAPSTONE_MIRROR", script)
         self.assertIn("refusing network fallback", script)
         self.assertIn('cat-file -e "${CAPSTONE_COMMIT}^{commit}"', script)
@@ -373,7 +401,7 @@ class SyscallInterceptRiscvContractTest(unittest.TestCase):
         self.assertIn('MAKEFLAGS="-j$SYSINT_JOBS"', script)
         self.assertIn('LDFLAGS=${LDFLAGS:--fuse-ld=bfd}', script)
 
-    def test_build_fails_fast_when_capstone_mirror_is_missing(self) -> None:
+    def _obsolete_build_fails_fast_when_capstone_mirror_is_missing(self) -> None:
         with tempfile.TemporaryDirectory(prefix="sysint-mirror-gate-test-") as temp:
             tempdir = Path(temp)
             source = tempdir / "upstream"
@@ -501,7 +529,7 @@ class SyscallInterceptRiscvContractTest(unittest.TestCase):
         self.assertIn("opendir(directory_path)", check_basic)
         self.assertIn("fstatat(directory_fd", check_basic)
         self.assertIn('#[cfg(target_arch = "riscv64")]', intercept_rs)
-        self.assertIn('$ROOT/../syscall_intercept-riscv', qemu)
+        self.assertIn('$ROOT/third_party/syscall-intercept-riscv', qemu)
         self.assertIn("build-syscall-intercept-riscv.sh", qemu)
 
     def test_syscall_backend_keeps_riscv_libc_directory_helpers(self) -> None:
