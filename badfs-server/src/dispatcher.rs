@@ -2,6 +2,7 @@ use std::convert::TryFrom;
 
 use badfs_common::fs_ops::{decode_op, encode_response, FsOp, FsResponse};
 use badfs_common::rpc::BadfsService;
+use badfs_common::rpc::CxlMetadataResponse;
 use tarpc::context::Context;
 
 use crate::BadfsServer;
@@ -40,19 +41,82 @@ impl CxlFsDispatcher {
                 cred,
                 path,
                 metadata,
-            } => FsResponse::MetadataResult(
-                BadfsService::create_metadata(server, context, cred, path, metadata).await,
-            ),
+            } => {
+                let result = BadfsService::create_metadata(
+                    server.clone(),
+                    context,
+                    cred,
+                    path.clone(),
+                    metadata,
+                )
+                .await;
+                if server.direct_metadata_enabled_for_connection() {
+                    let direct_metadata_hint = direct_hint(&server, &path, result.as_ref().is_ok());
+                    FsResponse::MetadataResultWithHint(CxlMetadataResponse {
+                        result,
+                        direct_metadata_hint,
+                    })
+                } else {
+                    FsResponse::MetadataResult(result)
+                }
+            }
             FsOp::ReadMetadata { path } => {
-                FsResponse::MetadataOption(BadfsService::read_metadata(server, context, path).await)
+                let result =
+                    BadfsService::read_metadata(server.clone(), context, path.clone()).await;
+                if server.direct_metadata_enabled_for_connection() {
+                    let direct_metadata_hint = direct_hint(&server, &path, result.is_some());
+                    FsResponse::MetadataOptionWithHint(CxlMetadataResponse {
+                        result,
+                        direct_metadata_hint,
+                    })
+                } else {
+                    FsResponse::MetadataOption(result)
+                }
             }
             FsOp::ReadLifecycleMetadata {
                 path,
                 acquire_read_snapshot,
-            } => FsResponse::LifecycleMetadataResult(
-                BadfsService::read_lifecycle_metadata(server, context, path, acquire_read_snapshot)
-                    .await,
-            ),
+            } => {
+                let result = BadfsService::read_lifecycle_metadata(
+                    server.clone(),
+                    context,
+                    path.clone(),
+                    acquire_read_snapshot,
+                )
+                .await;
+                if server.direct_metadata_enabled_for_connection() {
+                    let direct_metadata_hint =
+                        direct_hint(&server, &path, matches!(&result, Ok(Some(_))));
+                    FsResponse::LifecycleMetadataResultWithHint(CxlMetadataResponse {
+                        result,
+                        direct_metadata_hint,
+                    })
+                } else {
+                    FsResponse::LifecycleMetadataResult(result)
+                }
+            }
+            FsOp::OpenLifecyclePath {
+                cred,
+                owner,
+                ofd_id,
+                path,
+                acquire_read_snapshot,
+            } => {
+                let result = server
+                    .clone()
+                    .open_lifecycle_path(cred, owner, ofd_id, path.clone(), acquire_read_snapshot)
+                    .await;
+                if server.direct_metadata_enabled_for_connection() {
+                    let direct_metadata_hint =
+                        direct_hint(&server, &path, matches!(&result, Ok(Some(_))));
+                    FsResponse::LifecycleOpenResultWithHint(CxlMetadataResponse {
+                        result,
+                        direct_metadata_hint,
+                    })
+                } else {
+                    FsResponse::LifecycleOpenResult(result)
+                }
+            }
             FsOp::ReadMetadataByInode { file_id } => FsResponse::MetadataOption(
                 BadfsService::read_metadata_by_inode(server, context, file_id).await,
             ),
@@ -262,6 +326,18 @@ impl CxlFsDispatcher {
                     .close_path_identity(cred, owner, ofd_id, path, file_id)
                     .await,
             ),
+            FsOp::CloseLifecyclePath {
+                cred,
+                owner,
+                ofd_id,
+                path,
+                file_id,
+                read_snapshot,
+            } => FsResponse::LifecycleCloseResult(
+                server
+                    .close_lifecycle_path(cred, owner, ofd_id, path, file_id, read_snapshot)
+                    .await,
+            ),
             FsOp::ReleaseOwner {
                 owner,
                 never_mapped_arena_op_ids,
@@ -455,5 +531,122 @@ impl CxlFsDispatcher {
                 BadfsService::lifecycle_publish(server, context, lease, failpoint).await,
             ),
         })
+    }
+}
+
+fn direct_hint(
+    server: &BadfsServer,
+    path: &str,
+    eligible: bool,
+) -> Option<badfs_common::serving_transport::direct_metadata::DirectMetadataHint> {
+    if !eligible {
+        return None;
+    }
+    match server.direct_metadata_hint(path) {
+        Ok(hint) => hint,
+        Err(error) => {
+            log::warn!(
+                "badfs: direct metadata hint unavailable for {:?}: {:?}",
+                path,
+                error
+            );
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::OpenOptions;
+    use std::sync::Arc;
+
+    use badfs_common::cred::Cred;
+    use badfs_common::fabric_mapping::{FabricMapAccess, FabricRegionMapping};
+    use badfs_common::fs_ops::{FsOp, FsResponse};
+    use badfs_common::metadata::metadata::Metadata;
+    use badfs_common::serving_transport::direct_metadata::CxlDirectMetadataStore;
+    use badfs_common::serving_transport::internal::FileId;
+    use badfs_common::serving_transport::layout::{ServingRegionLayout, DEFAULT_LANE_DEPTH};
+
+    use super::CxlFsDispatcher;
+    use crate::{BadfsServer, ServerConfig};
+
+    #[tokio::test]
+    async fn negotiated_dispatch_responses_carry_a_direct_metadata_hint() {
+        let path = std::env::temp_dir().join(format!(
+            "legofs-cxl-dispatch-direct-metadata-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let layout =
+            ServingRegionLayout::new(0, 128 * 1024 * 1024, 2, DEFAULT_LANE_DEPTH, 4096).unwrap();
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(layout.region_length).unwrap();
+        drop(file);
+        let mapping = Arc::new(
+            FabricRegionMapping::open(&path, 0, layout.region_length, FabricMapAccess::ReadWrite)
+                .unwrap(),
+        );
+        let server = BadfsServer::new(&ServerConfig::memory_for_test());
+        server
+            .install_direct_metadata_store(Arc::new(
+                CxlDirectMetadataStore::initialize(
+                    mapping,
+                    layout,
+                    0,
+                    10,
+                    1,
+                    FileId {
+                        home_authority: 0,
+                        home_generation: 10,
+                        local_ino: 1,
+                    },
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+        let connection = server.for_connection();
+        connection.enable_direct_metadata_for_connection_for_test();
+        let dispatcher = CxlFsDispatcher::new(connection);
+
+        let created = dispatcher
+            .dispatch_owned(FsOp::CreateMetadata {
+                cred: Cred::root(),
+                path: "/file".to_owned(),
+                metadata: Metadata::new_file(0o644, 0, 0, 1),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            created,
+            FsResponse::MetadataResultWithHint(badfs_common::rpc::CxlMetadataResponse {
+                result: Ok(_),
+                direct_metadata_hint: Some(_),
+            })
+        ));
+        let read = dispatcher
+            .dispatch_owned(FsOp::ReadMetadata {
+                path: "/file".to_owned(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            read,
+            FsResponse::MetadataOptionWithHint(badfs_common::rpc::CxlMetadataResponse {
+                result: Some(_),
+                direct_metadata_hint: Some(_),
+            })
+        ));
+
+        drop(dispatcher);
+        std::fs::remove_file(path).unwrap();
     }
 }

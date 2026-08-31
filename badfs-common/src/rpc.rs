@@ -13,9 +13,19 @@ use crate::lifecycle::{
 };
 use crate::locks::{LockKind, LockScope};
 use crate::metadata::metadata::Metadata;
+use crate::serving_transport::direct_metadata::DirectMetadataHint;
 use serde::{Deserialize, Serialize};
 
 pub type RPCResult<T> = std::result::Result<T, Error>;
+
+/// CXL-only response envelope.  The semantic result is unchanged; the
+/// optional hint is merely a location capability for a later validated read.
+/// Legacy tarpc methods deliberately keep their original wire types.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct CxlMetadataResponse<T> {
+    pub result: T,
+    pub direct_metadata_hint: Option<DirectMetadataHint>,
+}
 
 /// Namespace metadata plus the fixed lifecycle data-range granularity, fetched
 /// in the same control RPC used by open/read/write setup.
@@ -27,6 +37,31 @@ pub struct LifecycleMetadataView {
     /// the file's immutable layout lifetime in this same control reply.
     #[serde(default)]
     pub read_snapshot: Option<LifecycleReadSnapshotGrant>,
+}
+
+/// Result of the CXL-only provisional open fast path. `open_pinned` is an
+/// explicit authority proof; clients must never infer a pin from metadata
+/// presence alone.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct LifecycleOpenView {
+    pub view: LifecycleMetadataView,
+    pub open_pinned: bool,
+}
+
+/// Optional read-snapshot retirement carried by the single-authority close
+/// command. The client must remove every local mapping before submitting it.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct LifecycleReadSnapshotClose {
+    pub lease: LifecycleReadSnapshotLease,
+    pub mapped_ranges: Vec<LogicalRange>,
+    pub completed: bool,
+}
+
+/// Result of the CXL-only close fast path. A present release proves that the
+/// authority consumed the snapshot retirement in the same command.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct LifecycleCloseResult {
+    pub read_snapshot_release: Option<LifecycleReadSnapshotRelease>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, Eq, PartialEq)]

@@ -1,6 +1,6 @@
-use std::convert::TryInto;
+use std::convert::{TryFrom, TryInto};
 use std::fmt;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -31,6 +31,8 @@ const LANE_STATE: u64 = 0;
 const LANE_SESSION_GENERATION: u64 = 8;
 const LANE_GENERATION: u64 = 16;
 const LANE_ROLE: u64 = 24;
+const DIRECT_READER_INACTIVE: u64 = 0;
+const DIRECT_READER_ENTERING: u64 = u64::MAX;
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum ServingTransportError {
@@ -43,6 +45,75 @@ pub enum ServingTransportError {
     RequestTooLarge,
     ResponseTooLarge,
     Protocol,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum LaneCursorMode {
+    LegacyShared,
+    Owned,
+}
+
+impl LaneCursorMode {
+    pub fn from_env() -> Result<Self, ServingTransportError> {
+        match std::env::var("BADFS_SERVING_CURSOR_MODE") {
+            Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
+                "legacy_shared" | "legacy" => Ok(Self::LegacyShared),
+                "owned" => Ok(Self::Owned),
+                _ => Err(ServingTransportError::Protocol),
+            },
+            Err(std::env::VarError::NotPresent) => Ok(Self::Owned),
+            Err(std::env::VarError::NotUnicode(_)) => Err(ServingTransportError::Protocol),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LegacyShared => "legacy_shared",
+            Self::Owned => "owned",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LaneLocalAccessSnapshot {
+    pub submit_calls: u64,
+    pub completion_polls: u64,
+    pub request_polls: u64,
+    pub completions: u64,
+    pub ready_loads: u64,
+    pub peer_publication_loads: u64,
+    pub self_cursor_shared_loads: u64,
+    pub capacity_refreshes: u64,
+    pub shared_identity_rereads: u64,
+}
+
+#[derive(Debug, Default)]
+struct LaneLocalAccessCounters {
+    submit_calls: AtomicU64,
+    completion_polls: AtomicU64,
+    request_polls: AtomicU64,
+    completions: AtomicU64,
+    ready_loads: AtomicU64,
+    peer_publication_loads: AtomicU64,
+    self_cursor_shared_loads: AtomicU64,
+    capacity_refreshes: AtomicU64,
+    shared_identity_rereads: AtomicU64,
+}
+
+impl LaneLocalAccessCounters {
+    fn snapshot(&self) -> LaneLocalAccessSnapshot {
+        LaneLocalAccessSnapshot {
+            submit_calls: self.submit_calls.load(Ordering::Relaxed),
+            completion_polls: self.completion_polls.load(Ordering::Relaxed),
+            request_polls: self.request_polls.load(Ordering::Relaxed),
+            completions: self.completions.load(Ordering::Relaxed),
+            ready_loads: self.ready_loads.load(Ordering::Relaxed),
+            peer_publication_loads: self.peer_publication_loads.load(Ordering::Relaxed),
+            self_cursor_shared_loads: self.self_cursor_shared_loads.load(Ordering::Relaxed),
+            capacity_refreshes: self.capacity_refreshes.load(Ordering::Relaxed),
+            shared_identity_rereads: self.shared_identity_rereads.load(Ordering::Relaxed),
+        }
+    }
 }
 
 impl fmt::Display for ServingTransportError {
@@ -216,11 +287,15 @@ impl ServingRegionOwner {
             lane.cq_producer_offset,
             lane.cq_consumer_offset,
             lane.client_ready_offset,
+            lane.direct_reader_active_offset,
+            lane.direct_reader_grace_offset,
             lane.server_ready_offset,
             lane.authority_sqe_consumed_evidence_offset,
             lane.authority_cqe_published_evidence_offset,
             lane.authority_queue_wait_ns_offset,
+            lane.successful_request_poll_ns_offset,
             lane.dispatcher_backend_ns_offset,
+            lane.completion_publication_wait_ns_offset,
             lane.cqe_publish_ns_offset,
         ] {
             self.mapping.store_u64(offset, 0, Ordering::Relaxed)?;
@@ -283,6 +358,13 @@ impl ServingRegionOwner {
         if !lane_sequences_balanced(&self.mapping, lane)? {
             return Ok(false);
         }
+        if self
+            .mapping
+            .load_u64(lane.direct_reader_active_offset, Ordering::Acquire)?
+            != DIRECT_READER_INACTIVE
+        {
+            return Ok(false);
+        }
         self.mapping
             .compare_exchange_u64(
                 lane.descriptor_offset + LANE_STATE,
@@ -293,6 +375,13 @@ impl ServingRegionOwner {
             )?
             .map_err(|_| ServingTransportError::Protocol)?;
         if !lane_sequences_balanced(&self.mapping, lane)? {
+            return Err(ServingTransportError::Protocol);
+        }
+        if self
+            .mapping
+            .load_u64(lane.direct_reader_active_offset, Ordering::Acquire)?
+            != DIRECT_READER_INACTIVE
+        {
             return Err(ServingTransportError::Protocol);
         }
         self.mapping
@@ -322,8 +411,46 @@ pub struct ClientLane {
     session_generation: u64,
     lane_generation: u64,
     lane_role: ServingLaneRole,
-    producer: Mutex<()>,
-    consumer: Mutex<()>,
+    cursor_mode: LaneCursorMode,
+    legacy_producer: Mutex<()>,
+    legacy_consumer: Mutex<()>,
+    owned: Mutex<ClientOwnedCursorState>,
+    local_access: LaneLocalAccessCounters,
+}
+
+/// One lane-local read-side admission.  Entering is published before the
+/// first Gate or metadata-reference load.  The authority may reclaim runtime
+/// publication storage only after every captured lane becomes inactive; a
+/// timeout is never a substitute for that observation.
+#[derive(Debug)]
+pub struct DirectMetadataReadAdmission<'a> {
+    mapping: &'a FabricRegionMapping,
+    active_offset: u64,
+    grace_offset: u64,
+}
+
+impl DirectMetadataReadAdmission<'_> {
+    pub fn capture(&self, grace_sequence: u64) -> Result<(), ServingTransportError> {
+        if grace_sequence == 0 || grace_sequence == DIRECT_READER_ENTERING {
+            return Err(ServingTransportError::GenerationMismatch);
+        }
+        self.mapping
+            .store_u64(self.grace_offset, grace_sequence, Ordering::Release)?;
+        Ok(())
+    }
+}
+
+impl Drop for DirectMetadataReadAdmission<'_> {
+    fn drop(&mut self) {
+        let _ = self
+            .mapping
+            .store_u64(self.grace_offset, 0, Ordering::Relaxed);
+        let _ = self.mapping.store_u64(
+            self.active_offset,
+            DIRECT_READER_INACTIVE,
+            Ordering::Release,
+        );
+    }
 }
 
 #[derive(Debug)]
@@ -334,8 +461,34 @@ pub struct AuthorityLane {
     session_generation: u64,
     lane_generation: u64,
     lane_role: ServingLaneRole,
-    consumer: Mutex<()>,
-    producer: Mutex<()>,
+    cursor_mode: LaneCursorMode,
+    legacy_consumer: Mutex<()>,
+    legacy_producer: Mutex<()>,
+    owned: Mutex<AuthorityOwnedCursorState>,
+    local_access: LaneLocalAccessCounters,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+struct SubmittedIdentity {
+    absolute_sequence: u64,
+    request_id: u64,
+    op_id: u64,
+}
+
+#[derive(Debug)]
+struct ClientOwnedCursorState {
+    next_sq_sequence: u64,
+    next_cq_sequence: u64,
+    submitted: Vec<Option<SubmittedIdentity>>,
+}
+
+#[derive(Debug)]
+struct AuthorityOwnedCursorState {
+    client_ready_seen: bool,
+    next_sq_sequence: u64,
+    next_cq_sequence: u64,
+    cached_cq_consumed: u64,
+    reserved_sequence: Option<u64>,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -366,15 +519,17 @@ pub struct LaneSequenceSnapshot {
     pub cq_consumed: u64,
 }
 
-/// Authority-owned counters published once at the lane's clean owner-release
-/// boundary. Keeping them in distinct cache lines avoids adding diagnostic
-/// traffic to each serving operation.
+/// Authority-owned counters accumulated in process-local atomics and published
+/// once at the lane's clean owner-release boundary. The shared header therefore
+/// receives no diagnostic writes on individual serving operations.
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LaneAuthorityTimingSnapshot {
     pub sqe_consumed: u64,
     pub cqe_published: u64,
     pub authority_queue_wait_ns: u64,
+    pub successful_request_poll_ns: u64,
     pub dispatcher_backend_ns: u64,
+    pub completion_publication_wait_ns: u64,
     pub cqe_publish_ns: u64,
 }
 
@@ -390,6 +545,31 @@ impl ClientLane {
         session_generation: u64,
         lane_generation: u64,
     ) -> Result<Self, ServingTransportError> {
+        Self::open_with_cursor_mode(
+            mapping,
+            region,
+            lane_id,
+            lane_role,
+            format_generation,
+            layout_digest,
+            session_generation,
+            lane_generation,
+            LaneCursorMode::from_env()?,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_cursor_mode(
+        mapping: Arc<FabricRegionMapping>,
+        region: ServingRegionLayout,
+        lane_id: u32,
+        lane_role: ServingLaneRole,
+        format_generation: u32,
+        layout_digest: u64,
+        session_generation: u64,
+        lane_generation: u64,
+        cursor_mode: LaneCursorMode,
+    ) -> Result<Self, ServingTransportError> {
         let layout = validate_open(
             &mapping,
             region,
@@ -400,6 +580,12 @@ impl ClientLane {
             session_generation,
             lane_generation,
         )?;
+        let sequences = load_sequence_snapshot(&mapping, layout)?;
+        if cursor_mode == LaneCursorMode::Owned && !sequences_fully_quiescent(sequences) {
+            return Err(ServingTransportError::Protocol);
+        }
+        let depth =
+            usize::try_from(layout.depth).map_err(|_| ServingTransportError::InvalidLayout)?;
         let result = Self {
             mapping,
             layout,
@@ -407,8 +593,15 @@ impl ClientLane {
             session_generation,
             lane_generation,
             lane_role,
-            producer: Mutex::new(()),
-            consumer: Mutex::new(()),
+            cursor_mode,
+            legacy_producer: Mutex::new(()),
+            legacy_consumer: Mutex::new(()),
+            owned: Mutex::new(ClientOwnedCursorState {
+                next_sq_sequence: sequences.sq_produced,
+                next_cq_sequence: sequences.cq_consumed,
+                submitted: vec![None; depth],
+            }),
+            local_access: LaneLocalAccessCounters::default(),
         };
         if result
             .mapping
@@ -423,8 +616,60 @@ impl ClientLane {
         Ok(result)
     }
 
+    pub const fn cursor_mode(&self) -> LaneCursorMode {
+        self.cursor_mode
+    }
+
+    pub fn local_access_snapshot(&self) -> LaneLocalAccessSnapshot {
+        self.local_access.snapshot()
+    }
+
     pub fn mapping(&self) -> &FabricRegionMapping {
         &self.mapping
+    }
+
+    pub fn mapping_arc(&self) -> Arc<FabricRegionMapping> {
+        Arc::clone(&self.mapping)
+    }
+
+    /// Publish read admission before any Gate or metadata reference is loaded.
+    /// The caller must keep the returned guard alive through the final
+    /// RootAnchor and Gate revalidation.
+    pub fn enter_direct_metadata_read(
+        &self,
+    ) -> Result<DirectMetadataReadAdmission<'_>, ServingTransportError> {
+        self.mapping
+            .compare_exchange_u64(
+                self.layout.direct_reader_active_offset,
+                DIRECT_READER_INACTIVE,
+                DIRECT_READER_ENTERING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )?
+            .map_err(|_| ServingTransportError::Protocol)?;
+        let admission = DirectMetadataReadAdmission {
+            mapping: &self.mapping,
+            active_offset: self.layout.direct_reader_active_offset,
+            grace_offset: self.layout.direct_reader_grace_offset,
+        };
+        if self.mapping.load_u64(
+            self.layout.descriptor_offset + LANE_STATE,
+            Ordering::Acquire,
+        )? != READY
+        {
+            drop(admission);
+            return Err(ServingTransportError::GenerationMismatch);
+        }
+        Ok(admission)
+    }
+
+    pub fn direct_metadata_reader_state(&self) -> Result<(u64, u64), ServingTransportError> {
+        Ok((
+            self.mapping
+                .load_u64(self.layout.direct_reader_active_offset, Ordering::Acquire)?,
+            self.mapping
+                .load_u64(self.layout.direct_reader_grace_offset, Ordering::Acquire)?,
+        ))
     }
 
     pub fn format_generation(&self) -> u32 {
@@ -482,9 +727,17 @@ impl ClientLane {
                 self.layout.authority_queue_wait_ns_offset,
                 Ordering::Acquire,
             )?,
+            successful_request_poll_ns: self.mapping.load_u64(
+                self.layout.successful_request_poll_ns_offset,
+                Ordering::Acquire,
+            )?,
             dispatcher_backend_ns: self
                 .mapping
                 .load_u64(self.layout.dispatcher_backend_ns_offset, Ordering::Acquire)?,
+            completion_publication_wait_ns: self.mapping.load_u64(
+                self.layout.completion_publication_wait_ns_offset,
+                Ordering::Acquire,
+            )?,
             cqe_publish_ns: self
                 .mapping
                 .load_u64(self.layout.cqe_publish_ns_offset, Ordering::Acquire)?,
@@ -492,8 +745,22 @@ impl ClientLane {
     }
 
     pub fn submit(&self, sqe: ServingSqe, body: &[u8]) -> Result<u64, ServingTransportError> {
+        self.local_access
+            .submit_calls
+            .fetch_add(1, Ordering::Relaxed);
+        match self.cursor_mode {
+            LaneCursorMode::LegacyShared => self.submit_legacy_shared(sqe, body),
+            LaneCursorMode::Owned => self.submit_owned(sqe, body),
+        }
+    }
+
+    fn submit_legacy_shared(
+        &self,
+        sqe: ServingSqe,
+        body: &[u8],
+    ) -> Result<u64, ServingTransportError> {
         let _guard = self
-            .producer
+            .legacy_producer
             .lock()
             .map_err(|_| ServingTransportError::Protocol)?;
         if body.len() != sqe.body_len as usize
@@ -502,6 +769,9 @@ impl ClientLane {
             return Err(ServingTransportError::RequestTooLarge);
         }
         self.validate_sqe(&sqe)?;
+        self.local_access
+            .self_cursor_shared_loads
+            .fetch_add(2, Ordering::Relaxed);
         let head = self
             .mapping
             .load_u64(self.layout.sq_producer_offset, Ordering::Relaxed)?;
@@ -526,11 +796,73 @@ impl ClientLane {
         Ok(head)
     }
 
-    pub fn poll_completion(&self) -> Result<Option<CompletionEnvelope>, ServingTransportError> {
-        let _guard = self
-            .consumer
+    fn submit_owned(&self, sqe: ServingSqe, body: &[u8]) -> Result<u64, ServingTransportError> {
+        if body.len() != sqe.body_len as usize
+            || body.len() > crate::serving_transport::layout::REQUEST_CELL_BYTES
+        {
+            return Err(ServingTransportError::RequestTooLarge);
+        }
+        self.validate_sqe(&sqe)?;
+        let mut state = self
+            .owned
             .lock()
             .map_err(|_| ServingTransportError::Protocol)?;
+        let head = state.next_sq_sequence;
+        let outstanding = head
+            .checked_sub(state.next_cq_sequence)
+            .ok_or(ServingTransportError::Protocol)?;
+        if outstanding >= u64::from(self.layout.depth) {
+            return Err(ServingTransportError::SubmissionQueueFull);
+        }
+        let slot = usize::try_from(head % u64::from(self.layout.depth))
+            .map_err(|_| ServingTransportError::Protocol)?;
+        if state.submitted.get(slot).and_then(Option::as_ref).is_some() {
+            return Err(ServingTransportError::Protocol);
+        }
+        let next = head.checked_add(1).ok_or(ServingTransportError::Protocol)?;
+        self.mapping
+            .write(self.layout.request_cell_offset(head)?, body)?;
+        self.mapping
+            .write(self.layout.sqe_offset(head)?, &sqe.encode_le()?)?;
+        state.submitted[slot] = Some(SubmittedIdentity {
+            absolute_sequence: head,
+            request_id: sqe.request_id,
+            op_id: sqe.op_id,
+        });
+        if let Err(error) =
+            self.mapping
+                .store_u64(self.layout.sq_producer_offset, next, Ordering::Release)
+        {
+            state.submitted[slot] = None;
+            return Err(error.into());
+        }
+        state.next_sq_sequence = next;
+        Ok(head)
+    }
+
+    pub fn poll_completion(&self) -> Result<Option<CompletionEnvelope>, ServingTransportError> {
+        self.local_access
+            .completion_polls
+            .fetch_add(1, Ordering::Relaxed);
+        match self.cursor_mode {
+            LaneCursorMode::LegacyShared => self.poll_completion_legacy_shared(),
+            LaneCursorMode::Owned => self.poll_completion_owned(),
+        }
+    }
+
+    fn poll_completion_legacy_shared(
+        &self,
+    ) -> Result<Option<CompletionEnvelope>, ServingTransportError> {
+        let _guard = self
+            .legacy_consumer
+            .lock()
+            .map_err(|_| ServingTransportError::Protocol)?;
+        self.local_access
+            .self_cursor_shared_loads
+            .fetch_add(1, Ordering::Relaxed);
+        self.local_access
+            .peer_publication_loads
+            .fetch_add(1, Ordering::Relaxed);
         let tail = self
             .mapping
             .load_u64(self.layout.cq_consumer_offset, Ordering::Relaxed)?;
@@ -556,6 +888,9 @@ impl ClientLane {
         {
             return Err(ServingTransportError::GenerationMismatch);
         }
+        self.local_access
+            .shared_identity_rereads
+            .fetch_add(1, Ordering::Relaxed);
         let sqe_bytes = self
             .mapping
             .read(self.layout.sqe_offset(tail)?, SERVING_SQE_BYTES)?;
@@ -576,6 +911,66 @@ impl ClientLane {
             tail.checked_add(1).ok_or(ServingTransportError::Protocol)?,
             Ordering::Release,
         )?;
+        Ok(Some(CompletionEnvelope {
+            cqe,
+            absolute_sequence: tail,
+            response,
+        }))
+    }
+
+    fn poll_completion_owned(&self) -> Result<Option<CompletionEnvelope>, ServingTransportError> {
+        let mut state = self
+            .owned
+            .lock()
+            .map_err(|_| ServingTransportError::Protocol)?;
+        let tail = state.next_cq_sequence;
+        self.local_access
+            .peer_publication_loads
+            .fetch_add(1, Ordering::Relaxed);
+        let head = self
+            .mapping
+            .load_u64(self.layout.cq_producer_offset, Ordering::Acquire)?;
+        if tail == head {
+            return Ok(None);
+        }
+        if tail > head || head - tail > u64::from(self.layout.depth) {
+            return Err(ServingTransportError::Protocol);
+        }
+        let slot = usize::try_from(tail % u64::from(self.layout.depth))
+            .map_err(|_| ServingTransportError::Protocol)?;
+        let identity = state
+            .submitted
+            .get(slot)
+            .and_then(|identity| *identity)
+            .ok_or(ServingTransportError::Protocol)?;
+        if identity.absolute_sequence != tail {
+            return Err(ServingTransportError::Protocol);
+        }
+        let cqe_bytes = self
+            .mapping
+            .read(self.layout.cqe_offset(tail)?, SERVING_CQE_BYTES)?;
+        let cqe = ServingCqe::decode_le(
+            &cqe_bytes
+                .try_into()
+                .map_err(|_| ServingTransportError::Protocol)?,
+        )?;
+        if cqe.session_generation != self.session_generation
+            || cqe.lane_generation != self.lane_generation
+        {
+            return Err(ServingTransportError::GenerationMismatch);
+        }
+        if cqe.request_id != identity.request_id || cqe.op_id != identity.op_id {
+            return Err(ServingTransportError::Protocol);
+        }
+        let response = self.mapping.read(
+            self.layout.response_cell_offset(tail)?,
+            cqe.response_len as usize,
+        )?;
+        let next = tail.checked_add(1).ok_or(ServingTransportError::Protocol)?;
+        self.mapping
+            .store_u64(self.layout.cq_consumer_offset, next, Ordering::Release)?;
+        state.submitted[slot] = None;
+        state.next_cq_sequence = next;
         Ok(Some(CompletionEnvelope {
             cqe,
             absolute_sequence: tail,
@@ -607,6 +1002,31 @@ impl AuthorityLane {
         session_generation: u64,
         lane_generation: u64,
     ) -> Result<Self, ServingTransportError> {
+        Self::open_with_cursor_mode(
+            mapping,
+            region,
+            lane_id,
+            lane_role,
+            format_generation,
+            layout_digest,
+            session_generation,
+            lane_generation,
+            LaneCursorMode::from_env()?,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_cursor_mode(
+        mapping: Arc<FabricRegionMapping>,
+        region: ServingRegionLayout,
+        lane_id: u32,
+        lane_role: ServingLaneRole,
+        format_generation: u32,
+        layout_digest: u64,
+        session_generation: u64,
+        lane_generation: u64,
+        cursor_mode: LaneCursorMode,
+    ) -> Result<Self, ServingTransportError> {
         let layout = validate_open(
             &mapping,
             region,
@@ -617,6 +1037,10 @@ impl AuthorityLane {
             session_generation,
             lane_generation,
         )?;
+        let sequences = load_sequence_snapshot(&mapping, layout)?;
+        if cursor_mode == LaneCursorMode::Owned && !sequences_fully_quiescent(sequences) {
+            return Err(ServingTransportError::Protocol);
+        }
         Ok(Self {
             mapping,
             layout,
@@ -624,9 +1048,26 @@ impl AuthorityLane {
             session_generation,
             lane_generation,
             lane_role,
-            consumer: Mutex::new(()),
-            producer: Mutex::new(()),
+            cursor_mode,
+            legacy_consumer: Mutex::new(()),
+            legacy_producer: Mutex::new(()),
+            owned: Mutex::new(AuthorityOwnedCursorState {
+                client_ready_seen: false,
+                next_sq_sequence: sequences.sq_consumed,
+                next_cq_sequence: sequences.cq_produced,
+                cached_cq_consumed: sequences.cq_consumed,
+                reserved_sequence: None,
+            }),
+            local_access: LaneLocalAccessCounters::default(),
         })
+    }
+
+    pub const fn cursor_mode(&self) -> LaneCursorMode {
+        self.cursor_mode
+    }
+
+    pub fn local_access_snapshot(&self) -> LaneLocalAccessSnapshot {
+        self.local_access.snapshot()
     }
 
     pub fn mapping(&self) -> &FabricRegionMapping {
@@ -684,8 +1125,16 @@ impl AuthorityLane {
                 snapshot.authority_queue_wait_ns,
             ),
             (
+                self.layout.successful_request_poll_ns_offset,
+                snapshot.successful_request_poll_ns,
+            ),
+            (
                 self.layout.dispatcher_backend_ns_offset,
                 snapshot.dispatcher_backend_ns,
+            ),
+            (
+                self.layout.completion_publication_wait_ns_offset,
+                snapshot.completion_publication_wait_ns,
             ),
             (self.layout.cqe_publish_ns_offset, snapshot.cqe_publish_ns),
         ] {
@@ -695,10 +1144,23 @@ impl AuthorityLane {
     }
 
     pub fn poll_request(&self) -> Result<Option<PendingRequest>, ServingTransportError> {
+        self.local_access
+            .request_polls
+            .fetch_add(1, Ordering::Relaxed);
+        match self.cursor_mode {
+            LaneCursorMode::LegacyShared => self.poll_request_legacy_shared(),
+            LaneCursorMode::Owned => self.poll_request_owned(),
+        }
+    }
+
+    fn poll_request_legacy_shared(&self) -> Result<Option<PendingRequest>, ServingTransportError> {
         let _guard = self
-            .consumer
+            .legacy_consumer
             .lock()
             .map_err(|_| ServingTransportError::Protocol)?;
+        self.local_access
+            .ready_loads
+            .fetch_add(1, Ordering::Relaxed);
         if self
             .mapping
             .load_u64(self.layout.client_ready_offset, Ordering::Acquire)?
@@ -706,6 +1168,12 @@ impl AuthorityLane {
         {
             return Ok(None);
         }
+        self.local_access
+            .self_cursor_shared_loads
+            .fetch_add(2, Ordering::Relaxed);
+        self.local_access
+            .peer_publication_loads
+            .fetch_add(1, Ordering::Relaxed);
         let tail = self
             .mapping
             .load_u64(self.layout.sq_consumer_offset, Ordering::Relaxed)?;
@@ -718,6 +1186,9 @@ impl AuthorityLane {
         if tail > head || head - tail > u64::from(self.layout.depth) {
             return Err(ServingTransportError::Protocol);
         }
+        self.local_access
+            .peer_publication_loads
+            .fetch_add(1, Ordering::Relaxed);
         let cq_head = self
             .mapping
             .load_u64(self.layout.cq_producer_offset, Ordering::Relaxed)?;
@@ -756,6 +1227,91 @@ impl AuthorityLane {
         }))
     }
 
+    fn poll_request_owned(&self) -> Result<Option<PendingRequest>, ServingTransportError> {
+        let mut state = self
+            .owned
+            .lock()
+            .map_err(|_| ServingTransportError::Protocol)?;
+        if state.reserved_sequence.is_some() {
+            return Ok(None);
+        }
+        if !state.client_ready_seen {
+            self.local_access
+                .ready_loads
+                .fetch_add(1, Ordering::Relaxed);
+            if self
+                .mapping
+                .load_u64(self.layout.client_ready_offset, Ordering::Acquire)?
+                != READY
+            {
+                return Ok(None);
+            }
+            state.client_ready_seen = true;
+        }
+        let tail = state.next_sq_sequence;
+        self.local_access
+            .peer_publication_loads
+            .fetch_add(1, Ordering::Relaxed);
+        let head = self
+            .mapping
+            .load_u64(self.layout.sq_producer_offset, Ordering::Acquire)?;
+        if tail == head {
+            return Ok(None);
+        }
+        if tail > head || head - tail > u64::from(self.layout.depth) {
+            return Err(ServingTransportError::Protocol);
+        }
+        let cq_outstanding = state
+            .next_cq_sequence
+            .checked_sub(state.cached_cq_consumed)
+            .ok_or(ServingTransportError::Protocol)?;
+        if cq_outstanding >= u64::from(self.layout.depth) {
+            self.local_access
+                .capacity_refreshes
+                .fetch_add(1, Ordering::Relaxed);
+            self.local_access
+                .peer_publication_loads
+                .fetch_add(1, Ordering::Relaxed);
+            let consumed = self
+                .mapping
+                .load_u64(self.layout.cq_consumer_offset, Ordering::Acquire)?;
+            if consumed < state.cached_cq_consumed || consumed > state.next_cq_sequence {
+                return Err(ServingTransportError::Protocol);
+            }
+            state.cached_cq_consumed = consumed;
+            if state.next_cq_sequence - consumed >= u64::from(self.layout.depth) {
+                return Err(ServingTransportError::CompletionQueueFull);
+            }
+        }
+        if state.next_cq_sequence != tail {
+            return Err(ServingTransportError::Protocol);
+        }
+        let bytes = self
+            .mapping
+            .read(self.layout.sqe_offset(tail)?, SERVING_SQE_BYTES)?;
+        let sqe = ServingSqe::decode_le(
+            &bytes
+                .try_into()
+                .map_err(|_| ServingTransportError::Protocol)?,
+        )?;
+        if sqe.format_generation != self.format_generation
+            || sqe.session_generation != self.session_generation
+            || sqe.lane_generation != self.lane_generation
+        {
+            return Err(ServingTransportError::GenerationMismatch);
+        }
+        let body = self.mapping.read(
+            self.layout.request_cell_offset(tail)?,
+            sqe.body_len as usize,
+        )?;
+        state.reserved_sequence = Some(tail);
+        Ok(Some(PendingRequest {
+            sqe,
+            absolute_sequence: tail,
+            body,
+        }))
+    }
+
     pub fn complete(
         &self,
         pending: &PendingRequest,
@@ -764,8 +1320,29 @@ impl AuthorityLane {
         result: i64,
         response: &[u8],
     ) -> Result<(), ServingTransportError> {
+        self.local_access
+            .completions
+            .fetch_add(1, Ordering::Relaxed);
+        match self.cursor_mode {
+            LaneCursorMode::LegacyShared => {
+                self.complete_legacy_shared(pending, disposition, errno, result, response)
+            }
+            LaneCursorMode::Owned => {
+                self.complete_owned(pending, disposition, errno, result, response)
+            }
+        }
+    }
+
+    fn complete_legacy_shared(
+        &self,
+        pending: &PendingRequest,
+        disposition: CompletionDisposition,
+        errno: i32,
+        result: i64,
+        response: &[u8],
+    ) -> Result<(), ServingTransportError> {
         let _guard = self
-            .producer
+            .legacy_producer
             .lock()
             .map_err(|_| ServingTransportError::Protocol)?;
         if response.len() > pending.sqe.response_capacity as usize
@@ -773,6 +1350,12 @@ impl AuthorityLane {
         {
             return Err(ServingTransportError::ResponseTooLarge);
         }
+        self.local_access
+            .self_cursor_shared_loads
+            .fetch_add(2, Ordering::Relaxed);
+        self.local_access
+            .peer_publication_loads
+            .fetch_add(1, Ordering::Relaxed);
         let tail = self
             .mapping
             .load_u64(self.layout.sq_consumer_offset, Ordering::Relaxed)?;
@@ -822,6 +1405,58 @@ impl AuthorityLane {
             tail.checked_add(1).ok_or(ServingTransportError::Protocol)?,
             Ordering::Release,
         )?;
+        Ok(())
+    }
+
+    fn complete_owned(
+        &self,
+        pending: &PendingRequest,
+        disposition: CompletionDisposition,
+        errno: i32,
+        result: i64,
+        response: &[u8],
+    ) -> Result<(), ServingTransportError> {
+        if response.len() > pending.sqe.response_capacity as usize
+            || response.len() > crate::serving_transport::layout::RESPONSE_CELL_BYTES
+        {
+            return Err(ServingTransportError::ResponseTooLarge);
+        }
+        let mut state = self
+            .owned
+            .lock()
+            .map_err(|_| ServingTransportError::Protocol)?;
+        if state.reserved_sequence != Some(pending.absolute_sequence)
+            || state.next_sq_sequence != pending.absolute_sequence
+            || state.next_cq_sequence != pending.absolute_sequence
+        {
+            return Err(ServingTransportError::Protocol);
+        }
+        let sequence = pending.absolute_sequence;
+        let next = sequence
+            .checked_add(1)
+            .ok_or(ServingTransportError::Protocol)?;
+        let cqe = ServingCqe {
+            disposition,
+            flags: 0,
+            errno,
+            session_generation: self.session_generation,
+            lane_generation: self.lane_generation,
+            request_id: pending.sqe.request_id,
+            op_id: pending.sqe.op_id,
+            result,
+            response_len: response.len() as u32,
+        };
+        self.mapping
+            .write(self.layout.response_cell_offset(sequence)?, response)?;
+        self.mapping
+            .write(self.layout.cqe_offset(sequence)?, &cqe.encode_le()?)?;
+        self.mapping
+            .store_u64(self.layout.cq_producer_offset, next, Ordering::Release)?;
+        self.mapping
+            .store_u64(self.layout.sq_consumer_offset, next, Ordering::Release)?;
+        state.next_sq_sequence = next;
+        state.next_cq_sequence = next;
+        state.reserved_sequence = None;
         Ok(())
     }
 
@@ -880,6 +1515,24 @@ fn lane_sequences_balanced(
     Ok(sq_produced == sq_consumed && sq_consumed == cq_produced && cq_produced == cq_consumed)
 }
 
+fn load_sequence_snapshot(
+    mapping: &FabricRegionMapping,
+    lane: LaneLayout,
+) -> Result<LaneSequenceSnapshot, ServingTransportError> {
+    Ok(LaneSequenceSnapshot {
+        sq_produced: mapping.load_u64(lane.sq_producer_offset, Ordering::Acquire)?,
+        sq_consumed: mapping.load_u64(lane.sq_consumer_offset, Ordering::Acquire)?,
+        cq_produced: mapping.load_u64(lane.cq_producer_offset, Ordering::Acquire)?,
+        cq_consumed: mapping.load_u64(lane.cq_consumer_offset, Ordering::Acquire)?,
+    })
+}
+
+fn sequences_fully_quiescent(snapshot: LaneSequenceSnapshot) -> bool {
+    snapshot.sq_produced == snapshot.sq_consumed
+        && snapshot.sq_consumed == snapshot.cq_produced
+        && snapshot.cq_produced == snapshot.cq_consumed
+}
+
 fn lane_is_pristine(
     mapping: &FabricRegionMapping,
     lane: LaneLayout,
@@ -893,11 +1546,15 @@ fn lane_is_pristine(
         lane.cq_producer_offset,
         lane.cq_consumer_offset,
         lane.client_ready_offset,
+        lane.direct_reader_active_offset,
+        lane.direct_reader_grace_offset,
         lane.server_ready_offset,
         lane.authority_sqe_consumed_evidence_offset,
         lane.authority_cqe_published_evidence_offset,
         lane.authority_queue_wait_ns_offset,
+        lane.successful_request_poll_ns_offset,
         lane.dispatcher_backend_ns_offset,
+        lane.completion_publication_wait_ns_offset,
         lane.cqe_publish_ns_offset,
     ] {
         if mapping.load_u64(offset, Ordering::Acquire)? != 0 {

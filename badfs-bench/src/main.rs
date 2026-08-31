@@ -202,10 +202,57 @@ async fn main() {
             assert_eq!(record.transport_fallbacks_after_cxl_ready, 0);
             assert_eq!(record.unsupported_serving_calls_after_cxl_ready, 0);
         }
+        assert!(
+            evidence
+                .iter()
+                .all(|record| record.open_mode == "fused_pin"),
+            "the retired split-open selector reappeared"
+        );
+        assert!(
+            evidence
+                .iter()
+                .map(|record| record.fused_open_pins)
+                .sum::<u64>()
+                > 0,
+            "fused open path pinned no existing regular file"
+        );
+        assert!(
+            evidence
+                .iter()
+                .map(|record| record.fused_close_snapshot_releases)
+                .sum::<u64>()
+                > 0,
+            "fused close path retired no read snapshot"
+        );
+        let lifecycle_open_opcode = opcode::OPEN_LIFECYCLE_PATH;
+        let lifecycle_close_opcode = opcode::CLOSE_LIFECYCLE_PATH;
+        let read_metadata_dispatched = evidence.iter().any(|record| {
+            record
+                .dispatches_by_opcode
+                .get(&opcode::READ_METADATA)
+                .copied()
+                .unwrap_or(0)
+                > 0
+        });
+        let read_metadata_directly_proven = evidence.iter().any(|record| {
+            record.direct_metadata_capability
+                && record.direct_metadata_attempts > 0
+                && record.direct_metadata_attempts == record.direct_metadata_commands_elided
+                && record.direct_metadata_fallback_commands == 0
+                && record.direct_metadata_commands_elided
+                    == record.direct_metadata_hits + record.direct_metadata_not_found_hits
+                && record.direct_metadata_gate_loads
+                    >= record.direct_metadata_attempts.saturating_mul(2)
+                && record.direct_metadata_root_loads
+                    >= record.direct_metadata_attempts.saturating_mul(2)
+        });
+        assert!(
+            read_metadata_dispatched || read_metadata_directly_proven,
+            "READ_METADATA was neither dispatched nor elided by a validated direct CXL read"
+        );
         for required in [
             opcode::CREATE_METADATA,
-            opcode::READ_METADATA,
-            opcode::READ_LIFECYCLE_METADATA,
+            lifecycle_open_opcode,
             opcode::REMOVE_METADATA,
             opcode::RENAME,
             // Descriptor operations are deliberately FileId/OFD-routed.  A
@@ -225,7 +272,7 @@ async fn main() {
             opcode::LOCK_ACQUIRE_BY_INODE,
             opcode::LOCK_PROBE_BY_INODE,
             opcode::OPEN_PATH,
-            opcode::CLOSE_PATH,
+            lifecycle_close_opcode,
         ] {
             assert!(
                 evidence.iter().any(|record| record
@@ -933,6 +980,48 @@ async fn run_syscall_matrix(client: &BadfsClient) {
             0,
             0,
         ],
+    )
+    .await;
+    // Exercise the existing-file read-only open contract separately from the
+    // create path. In fused mode this one syscall must acquire both the OFD
+    // pin and the optional immutable read snapshot before returning.
+    let reopened = checked_syscall(
+        client,
+        "openat-existing-read-only",
+        libc::SYS_openat as libc::c_long,
+        [
+            libc::AT_FDCWD as libc::c_long,
+            file.as_ptr() as libc::c_long,
+            libc::O_RDONLY as libc::c_long,
+            0,
+            0,
+            0,
+        ],
+    )
+    .await;
+    let mut reopened_byte = [0_u8; 1];
+    assert_eq!(
+        checked_syscall(
+            client,
+            "pread64-existing-read-only",
+            libc::SYS_pread64 as libc::c_long,
+            [
+                reopened,
+                reopened_byte.as_mut_ptr() as libc::c_long,
+                1,
+                0,
+                0,
+                0,
+            ],
+        )
+        .await,
+        1
+    );
+    checked_syscall(
+        client,
+        "close-existing-read-only",
+        libc::SYS_close as libc::c_long,
+        [reopened, 0, 0, 0, 0, 0],
     )
     .await;
     let times = [

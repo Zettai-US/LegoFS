@@ -12,14 +12,19 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_serde::formats::Bincode;
 
 use badfs_common::fabric_mapping::{FabricMapAccess, FabricRegionMapping};
+use badfs_common::observation::{
+    ComponentId, ObservationKey, ObservationKind, ObservationResult, ObserverHandle,
+    ProcessIdentity, ProcessRole, RootSyscallFamily, StageId,
+};
 use badfs_common::rpc::BadfsService;
 use badfs_common::serving_transport::bootstrap::{
     decode_bootstrap_request, encode_bootstrap_response, ServingBootstrapResponse, ServingLaneRole,
     MAX_BOOTSTRAP_BYTES, SERVING_FORMAT_GENERATION,
 };
 use badfs_common::serving_transport::clean_restart::CxlCleanRestartStore;
+use badfs_common::serving_transport::direct_metadata::CxlDirectMetadataStore;
 use badfs_common::serving_transport::durable_journal::CxlDurableJournal;
-use badfs_common::serving_transport::internal::MarkerSegmentDescriptor;
+use badfs_common::serving_transport::internal::{FileId, MarkerSegmentDescriptor};
 use badfs_common::serving_transport::layout::{ServingRegionLayout, DEFAULT_LANE_DEPTH};
 use badfs_common::serving_transport::recovery::RecoveryControlIdentity;
 
@@ -134,6 +139,23 @@ async fn start_cxl_server(server_address: &str, mut cfg: ServerConfig) {
     {
         panic!("invalid non-wrapping cluster/log-stream generation");
     }
+    let current_serving_incarnation = serving_incarnation(cluster_generation, authority_id);
+    let observer = ObserverHandle::initialize_from_env(ProcessIdentity {
+        role: ProcessRole::Server,
+        endpoint_id: authority_id,
+        pid: std::process::id(),
+        exec_incarnation: current_serving_incarnation,
+        serving_generation: cluster_generation,
+        mpi_rank: None,
+    });
+    let mut startup_context = observer.begin_root(RootSyscallFamily::Other);
+    // Startup is a bounded, once-per-process bank. Preserve exact durations
+    // independently of the workload duration sampling profile.
+    startup_context.duration_sampled = true;
+    let startup_bootstrap = observer.scope(
+        startup_context,
+        startup_observation_key(StageId::StartupBootstrap),
+    );
     let clean_restart = match std::env::var("BADFS_START_MODE")
         .unwrap_or_else(|_| "genesis".to_owned())
         .trim()
@@ -168,6 +190,11 @@ async fn start_cxl_server(server_address: &str, mut cfg: ServerConfig) {
         cfg.cxl_map_alignment as u64,
     )
     .expect("invalid CXL serving region geometry");
+    startup_bootstrap.finish(ObservationResult::Success, 1, 0);
+    let startup_mapping = observer.scope(
+        startup_context,
+        startup_observation_key(StageId::StartupMapping),
+    );
     let mapping = std::sync::Arc::new(
         FabricRegionMapping::open_aligned(
             &device,
@@ -178,15 +205,23 @@ async fn start_cxl_server(server_address: &str, mut cfg: ServerConfig) {
         )
         .expect("cannot map CXL serving region"),
     );
+    startup_mapping.finish(ObservationResult::Success, 1, layout.region_length);
     cfg.lifecycle_pool_offset = layout.data_pool_offset;
     cfg.lifecycle_pool_size = layout.data_pool_length;
-    let current_serving_incarnation = serving_incarnation(cluster_generation, authority_id);
+    let startup_authority = observer.scope(
+        startup_context,
+        startup_observation_key(StageId::StartupAuthorityOpen),
+    );
     let authority = match serving_profile {
         CxlServingProfile::SingleAuthorityMinimal => {
             CxlServingAuthority::initialize_transport_only(
                 std::sync::Arc::clone(&mapping),
                 layout,
                 format_generation,
+                authority_id,
+                current_serving_incarnation,
+                cluster_generation,
+                current_serving_incarnation,
                 dispatch_workers,
             )
             .expect("cannot initialize single-authority CXL serving transport")
@@ -216,16 +251,56 @@ async fn start_cxl_server(server_address: &str, mut cfg: ServerConfig) {
         )
         .expect("cannot initialize Genesis CXL serving authority"),
     };
+    startup_authority.finish(ObservationResult::Success, 1, 0);
     let authority_open_ns = startup_started.elapsed().as_nanos();
     // BadfsServer remains the sole namespace, metadata and lifecycle
     // implementation.  CXL is the serving transport, not a replacement
     // metadata engine.
-    let rpc_handler = BadfsServer::new(&cfg);
+    let startup_namespace = observer.scope(
+        startup_context,
+        startup_observation_key(StageId::StartupNamespaceRecovery),
+    );
+    let rpc_handler = BadfsServer::new_with_observer(&cfg, observer.clone());
+    startup_namespace.finish(ObservationResult::Success, 1, 0);
     rpc_handler
         .install_range_persist_admission(authority.range_persist_admission())
         .expect("cannot bind CXL persistence to completion quiescence");
+    if serving_profile == CxlServingProfile::SingleAuthorityMinimal {
+        let direct_metadata = std::sync::Arc::new(
+            CxlDirectMetadataStore::initialize(
+                std::sync::Arc::clone(&mapping),
+                layout,
+                authority_id,
+                format_generation,
+                current_serving_incarnation,
+                FileId {
+                    home_authority: authority_id,
+                    home_generation: format_generation,
+                    local_ino: 1,
+                },
+            )
+            .expect("cannot initialize direct CXL metadata publication"),
+        );
+        rpc_handler
+            .install_direct_metadata_store(direct_metadata)
+            .expect("cannot bind direct CXL metadata publication");
+        let serving_gate = authority
+            .publish_genesis_serving()
+            .expect("cannot publish single-authority runtime Gate as SERVING");
+        log::info!(
+            "BADFS_CXL_SERVING_GATE authority={} state={:?} publication_generation={} serving_incarnation={} runtime_only=true",
+            authority_id,
+            serving_gate.state,
+            serving_gate.publication_generation,
+            serving_gate.serving_incarnation,
+        );
+    }
     let namespace_recovery_ns = startup_started.elapsed().as_nanos() - authority_open_ns;
     let advanced_control_started = startup_started.elapsed().as_nanos();
+    let startup_control = observer.scope(
+        startup_context,
+        startup_observation_key(StageId::StartupControlOpen),
+    );
     let advanced_runtime = if serving_profile == CxlServingProfile::AdvancedAuthority {
         let clean_restart_store = std::sync::Arc::new(
             CxlCleanRestartStore::open(
@@ -341,11 +416,12 @@ async fn start_cxl_server(server_address: &str, mut cfg: ServerConfig) {
         // but do not retain it as recovery-control state.
         tokio::spawn(snapshot_loop(rpc_handler.clone()));
         log::info!(
-            "BADFS_CXL_SINGLE_AUTHORITY_MINIMAL authority={} durable_gate=false authority_control=false recovery_control=false",
+            "BADFS_CXL_SINGLE_AUTHORITY_MINIMAL authority={} runtime_gate=true direct_metadata=true authority_control=false recovery_control=false",
             authority_id,
         );
         None
     };
+    startup_control.finish(ObservationResult::Success, 1, 0);
     let advanced_control_ns = startup_started
         .elapsed()
         .as_nanos()
@@ -368,9 +444,14 @@ async fn start_cxl_server(server_address: &str, mut cfg: ServerConfig) {
         None => badfs_common::fabric::FabricRegionId::derive_from_local_path(&device)
             .expect("cannot derive CXL serving region identity"),
     };
+    let startup_listener = observer.scope(
+        startup_context,
+        startup_observation_key(StageId::StartupListenerReady),
+    );
     let listener = tokio::net::TcpListener::bind(server_address)
         .await
         .expect("cannot bind CXL bootstrap registrar");
+    startup_listener.finish(ObservationResult::Success, 1, 0);
     log::info!(
         "BADFS_SERVER_INIT_STAGE=cxl_bootstrap_bound address={} authority={} region={} layout_digest={} data_pool_offset={} data_pool_length={}",
         server_address,
@@ -385,6 +466,7 @@ async fn start_cxl_server(server_address: &str, mut cfg: ServerConfig) {
         let authority = std::sync::Arc::clone(&authority);
         let rpc_handler = rpc_handler.clone();
         let advanced_runtime = advanced_runtime.clone();
+        let observer = observer.clone();
         tokio::spawn(async move {
             let Some(frame) = read_bootstrap_frame(&mut stream).await else {
                 return;
@@ -439,6 +521,12 @@ async fn start_cxl_server(server_address: &str, mut cfg: ServerConfig) {
                 serving_session_generation(cluster_generation, session.session_id)
                     .expect("fabric session generation overflow");
             let lane_generation = request.exec_incarnation;
+            let mut lane_context = observer.begin_root(RootSyscallFamily::Other);
+            lane_context.duration_sampled = true;
+            let lane_scope = observer.scope(
+                lane_context,
+                startup_observation_key(StageId::StartupLaneProvision),
+            );
             let registered = if request.lane_role == ServingLaneRole::CLIENT_FS {
                 authority.register_lane(
                     request.endpoint_id,
@@ -465,6 +553,15 @@ async fn start_cxl_server(server_address: &str, mut cfg: ServerConfig) {
                     ),
                 )
             };
+            lane_scope.finish(
+                if registered.is_ok() {
+                    ObservationResult::Success
+                } else {
+                    ObservationResult::Error
+                },
+                1,
+                0,
+            );
             if let Err(error) = registered {
                 log::warn!(
                     "BADFS_CXL_BOOTSTRAP_REJECTED authority={} lane={} role={} session_generation={} lane_generation={} error={}",
@@ -540,6 +637,14 @@ fn env_u32(name: &str, default: u32) -> u32 {
         .and_then(|value| value.parse().ok())
         .filter(|value| *value != 0)
         .unwrap_or(default)
+}
+
+fn startup_observation_key(stage: StageId) -> ObservationKey {
+    ObservationKey {
+        component: ComponentId::StartupRecovery,
+        stage,
+        kind: ObservationKind::ExclusiveWork,
+    }
 }
 
 fn env_u64(name: &str, default: u64) -> u64 {

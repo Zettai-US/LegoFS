@@ -30,7 +30,7 @@ use badfs_server::internal_dispatcher::AuthorityInternalDispatcher;
 use badfs_server::{BadfsServer, ServerConfig};
 
 #[test]
-fn transport_only_authority_opens_client_lanes_without_a_durable_gate() {
+fn transport_only_authority_opens_client_lanes_with_a_runtime_gate() {
     let path = std::env::temp_dir().join(format!(
         "legofs-cxl-transport-only-{}-{}",
         std::process::id(),
@@ -61,13 +61,18 @@ fn transport_only_authority_opens_client_lanes_without_a_durable_gate() {
         ),
         layout,
         1,
+        0,
+        1,
+        1,
+        1,
         2,
     )
     .unwrap();
-    assert!(matches!(
-        authority.serving_gate_snapshot(),
-        Err(badfs_server::cxl_serving::CxlAuthorityError::AdmissionClosed)
-    ));
+    assert_eq!(
+        authority.serving_gate_snapshot().unwrap().state,
+        ServingGateState::AdmissionClosed
+    );
+    authority.publish_genesis_serving().unwrap();
     authority
         .register_lane(
             0,
@@ -112,10 +117,15 @@ async fn transport_only_quiesces_completions_only_at_range_persist_boundaries() 
         ),
         layout,
         1,
+        0,
+        1,
+        1,
+        1,
         2,
     )
     .unwrap();
     let server = BadfsServer::new(&ServerConfig::memory_for_test());
+    authority.publish_genesis_serving().unwrap();
     for lane_id in 0..2 {
         authority
             .register_lane(

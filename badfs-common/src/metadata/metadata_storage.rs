@@ -11,7 +11,45 @@ use bytes::BufMut;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
+
+const MAX_METADATA_PATH_COMPONENTS: usize = 64;
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct MetadataDentryAfterImage {
+    pub path: String,
+    pub parent: Metadata,
+    pub name: Vec<u8>,
+    pub child: Option<Metadata>,
+}
+
+fn join_metadata_path(parent: &str, name: &str) -> String {
+    if parent == "/" {
+        format!("/{name}")
+    } else {
+        format!("{}/{name}", parent.trim_end_matches('/'))
+    }
+}
+
+fn record_local_inode(inodes: &mut BTreeSet<u64>, metadata: &Metadata) {
+    if metadata.home_authority.is_none() && metadata.ino != 0 {
+        inodes.insert(metadata.ino);
+    }
+}
+
+#[derive(Debug, Clone, Default, Eq, PartialEq)]
+pub struct MetadataPublicationBatch {
+    pub dentries: Vec<MetadataDentryAfterImage>,
+    pub inodes: Vec<Metadata>,
+}
+
+/// Optional runtime visibility sink.  It is never recovery authority: a
+/// failure must make the direct view unavailable, while the already-applied
+/// durable/in-memory filesystem mutation remains authoritative.
+pub trait MetadataPublicationSink: Debug + Send + Sync {
+    fn publish_after_images(&self, batch: &MetadataPublicationBatch) -> std::io::Result<()>;
+    fn fail_closed(&self);
+}
 
 pub trait MetadataStorage
 where
@@ -90,6 +128,7 @@ pub struct DashMapMetadataStorage<MetadataWrapper> {
     inode_storage: DashMap<u64, MetadataWrapper>,
     wal: Option<Arc<WalWriter>>,
     mutation: Mutex<()>,
+    publication_sink: RwLock<Option<Arc<dyn MetadataPublicationSink>>>,
     last_applied_lsn: AtomicU64,
     next_inode: AtomicU64,
 }
@@ -795,6 +834,112 @@ mod tests {
         ));
         assert!(storage.read("/from").is_some());
     }
+
+    #[derive(Debug, Default)]
+    struct RecordingPublicationSink {
+        batches: Mutex<Vec<MetadataPublicationBatch>>,
+        reject: std::sync::atomic::AtomicBool,
+        failed_closed: std::sync::atomic::AtomicBool,
+    }
+
+    impl MetadataPublicationSink for RecordingPublicationSink {
+        fn publish_after_images(&self, batch: &MetadataPublicationBatch) -> std::io::Result<()> {
+            if self.reject.load(Ordering::Relaxed) {
+                return Err(std::io::Error::other("injected publication failure"));
+            }
+            self.batches.lock().unwrap().push(batch.clone());
+            Ok(())
+        }
+
+        fn fail_closed(&self) {
+            self.failed_closed.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn metadata_publication_groups_batch_after_images_at_the_mutation_boundary() {
+        let storage = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
+        let sink = Arc::new(RecordingPublicationSink::default());
+        let installed: Arc<dyn MetadataPublicationSink> = sink.clone();
+        storage.install_publication_sink(installed).unwrap();
+
+        storage
+            .create_logged_batch(&[
+                ("/a".to_owned(), Metadata::new_file(0o644, 1, 2, 3)),
+                ("/b".to_owned(), Metadata::new_file(0o600, 4, 5, 6)),
+            ])
+            .unwrap();
+        let batches = sink.batches.lock().unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].dentries.len(), 2);
+        assert_eq!(batches[0].inodes.len(), 2);
+        assert!(batches[0]
+            .dentries
+            .iter()
+            .all(|dentry| dentry.parent.ino == 1 && dentry.child.is_some()));
+        drop(batches);
+
+        storage
+            .remove_logged_batch(&["/a".to_owned(), "/b".to_owned()])
+            .unwrap();
+        let batches = sink.batches.lock().unwrap();
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[1].dentries.len(), 2);
+        assert!(batches[1]
+            .dentries
+            .iter()
+            .all(|dentry| dentry.child.is_none()));
+    }
+
+    #[test]
+    fn metadata_publication_failure_is_fail_closed_without_rewriting_posix_result() {
+        let storage = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
+        let sink = Arc::new(RecordingPublicationSink::default());
+        sink.reject.store(true, Ordering::Relaxed);
+        let installed: Arc<dyn MetadataPublicationSink> = sink.clone();
+        storage.install_publication_sink(installed).unwrap();
+
+        storage
+            .create_logged("/committed", Metadata::new_file(0o640, 7, 8, 9))
+            .unwrap();
+        assert!(storage.read("/committed").is_some());
+        assert!(sink.failed_closed.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn publication_sink_rebuilds_recovered_namespace_before_incremental_updates() {
+        let storage = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
+        storage
+            .create_logged("/dir", Metadata::new_dir(0o755, 1, 2, 3))
+            .unwrap();
+        storage
+            .create_logged("/dir/file", Metadata::new_file(0o640, 4, 5, 6))
+            .unwrap();
+
+        let sink = Arc::new(RecordingPublicationSink::default());
+        let installed: Arc<dyn MetadataPublicationSink> = sink.clone();
+        storage
+            .install_publication_sink_with_rebuild(installed)
+            .unwrap();
+
+        let batches = sink.batches.lock().unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(
+            batches[0]
+                .dentries
+                .iter()
+                .map(|dentry| dentry.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["/dir", "/dir/file"]
+        );
+        assert_eq!(batches[0].inodes.len(), 3);
+        drop(batches);
+
+        storage
+            .create_logged("/after", Metadata::new_file(0o600, 7, 8, 9))
+            .unwrap();
+        assert_eq!(sink.batches.lock().unwrap().len(), 2);
+    }
 }
 
 impl MetadataStorage for DashMapMetadataStorage<RWLockMetadataWrapper> {
@@ -806,6 +951,7 @@ impl MetadataStorage for DashMapMetadataStorage<RWLockMetadataWrapper> {
             inode_storage: DashMap::new(),
             wal: None,
             mutation: Mutex::new(()),
+            publication_sink: RwLock::new(None),
             last_applied_lsn: AtomicU64::new(0),
             next_inode: AtomicU64::new(2),
         };
@@ -914,6 +1060,95 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
             .unwrap_or_default()
     }
 
+    pub fn install_publication_sink(
+        &self,
+        sink: Arc<dyn MetadataPublicationSink>,
+    ) -> Result<(), crate::error::Error> {
+        let mut current = self
+            .publication_sink
+            .write()
+            .map_err(|_| crate::error::Error::Io)?;
+        if current.is_some() {
+            return Err(crate::error::Error::Exists);
+        }
+        *current = Some(sink);
+        Ok(())
+    }
+
+    /// Rebuild a complete runtime publication from the recovered namespace
+    /// and install the incremental sink without opening a mutation gap. This
+    /// must finish before the corresponding ServingGate enters SERVING so an
+    /// empty deterministic dentry slot can safely prove NotFound.
+    pub fn install_publication_sink_with_rebuild(
+        &self,
+        sink: Arc<dyn MetadataPublicationSink>,
+    ) -> Result<(), crate::error::Error> {
+        let _mutation = self.mutation.lock().map_err(|_| crate::error::Error::Io)?;
+        let mut current = self
+            .publication_sink
+            .write()
+            .map_err(|_| crate::error::Error::Io)?;
+        if current.is_some() {
+            return Err(crate::error::Error::Exists);
+        }
+        let batch = self
+            .namespace_publication_batch_locked()
+            .map_err(|_| crate::error::Error::Io)?;
+        if sink.publish_after_images(&batch).is_err() {
+            sink.fail_closed();
+            return Err(crate::error::Error::Io);
+        }
+        *current = Some(sink);
+        Ok(())
+    }
+
+    fn namespace_publication_batch_locked(&self) -> std::io::Result<MetadataPublicationBatch> {
+        let mut paths = self
+            .metadata_storage
+            .iter()
+            .filter_map(|entry| (entry.key().as_str() != "/").then(|| entry.key().clone()))
+            .collect::<Vec<_>>();
+        paths.sort();
+
+        let mut batch = MetadataPublicationBatch::default();
+        batch.dentries.reserve(paths.len());
+        for path in paths {
+            let (parent_path, name) = Self::get_parent_path(&path).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "recovered metadata path has no parent",
+                )
+            })?;
+            let parent = self.read(parent_path).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "recovered metadata parent is missing",
+                )
+            })?;
+            let child = self.read(&path).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "recovered metadata child is missing",
+                )
+            })?;
+            let name = name.as_bytes().to_vec();
+            batch.dentries.push(MetadataDentryAfterImage {
+                path,
+                parent,
+                name,
+                child: Some(child),
+            });
+        }
+
+        batch.inodes = self
+            .inode_storage
+            .iter()
+            .map(|entry| entry.value().access_ref(|metadata| metadata.clone()))
+            .collect();
+        batch.inodes.sort_by_key(|metadata| metadata.ino);
+        Ok(batch)
+    }
+
     fn log(&self, op: &MetaOp) -> Result<Option<WalRecord>, crate::error::Error> {
         self.wal
             .as_ref()
@@ -925,10 +1160,148 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
             })
     }
 
-    fn finish_record(&self, record: Option<&WalRecord>) {
+    fn finish_mutation(&self, record: Option<&WalRecord>, operation: &MetaOp) {
         if let Some(record) = record {
             self.last_applied_lsn.store(record.lsn, Ordering::SeqCst);
         }
+        self.publish_runtime_after_images(std::slice::from_ref(operation));
+    }
+
+    fn finish_mutations(&self, records: &[WalRecord], operations: &[MetaOp]) {
+        if let Some(record) = records.last() {
+            self.last_applied_lsn.store(record.lsn, Ordering::SeqCst);
+        }
+        self.publish_runtime_after_images(operations);
+    }
+
+    fn publish_runtime_after_images(&self, operations: &[MetaOp]) {
+        if operations.is_empty() {
+            return;
+        }
+        let sink = match self.publication_sink.read() {
+            Ok(sink) => sink.clone(),
+            Err(_) => None,
+        };
+        let Some(sink) = sink else {
+            return;
+        };
+        let result = self
+            .publication_batch_for_operations(operations)
+            .and_then(|batch| sink.publish_after_images(&batch));
+        if let Err(error) = result {
+            log::error!("runtime metadata publication failed closed: {}", error);
+            sink.fail_closed();
+        }
+    }
+
+    fn publication_batch_for_operations(
+        &self,
+        operations: &[MetaOp],
+    ) -> std::io::Result<MetadataPublicationBatch> {
+        let mut paths = BTreeSet::<String>::new();
+        let mut inodes = BTreeSet::<u64>::new();
+        for operation in operations {
+            match operation {
+                MetaOp::Create { path, metadata } => {
+                    paths.insert(path.clone());
+                    record_local_inode(&mut inodes, metadata);
+                }
+                MetaOp::DirentAdd { parent, name, .. } | MetaOp::DirentRemove { parent, name } => {
+                    paths.insert(join_metadata_path(parent, name));
+                }
+                MetaOp::UpdateSize { path, .. }
+                | MetaOp::Chmod { path, .. }
+                | MetaOp::Chown { path, .. }
+                | MetaOp::Touch { path, .. }
+                | MetaOp::Remove { path }
+                | MetaOp::SetNlink { path, .. }
+                | MetaOp::Truncate { path, .. }
+                | MetaOp::SetMetadata { path, .. }
+                | MetaOp::TruncateWithMetadata { path, .. } => {
+                    paths.insert(path.clone());
+                }
+                MetaOp::Rename { from, to } | MetaOp::RenameWithFlags { from, to, .. } => {
+                    paths.insert(from.clone());
+                    paths.insert(to.clone());
+                }
+                MetaOp::Link { existing, new_path } => {
+                    paths.insert(existing.clone());
+                    paths.insert(new_path.clone());
+                }
+                MetaOp::TruncateInodeWithMetadata { ino, metadata }
+                | MetaOp::SetInodeMetadata { ino, metadata }
+                | MetaOp::RemoveInode { ino, metadata } => {
+                    inodes.insert(*ino);
+                    record_local_inode(&mut inodes, metadata);
+                }
+                MetaOp::RemoveWithMetadata { path, metadata }
+                | MetaOp::DetachNamespace { path, metadata } => {
+                    paths.insert(path.clone());
+                    record_local_inode(&mut inodes, metadata);
+                }
+                MetaOp::RenameWithMetadata {
+                    from,
+                    to,
+                    source,
+                    replaced,
+                    ..
+                } => {
+                    paths.insert(from.clone());
+                    paths.insert(to.clone());
+                    record_local_inode(&mut inodes, source);
+                    if let Some(replaced) = replaced {
+                        record_local_inode(&mut inodes, replaced);
+                    }
+                }
+            }
+        }
+
+        let affected_paths = paths.clone();
+        let mut batch = MetadataPublicationBatch::default();
+        for path in paths {
+            if path == "/" {
+                if let Some(metadata) = self.read(&path) {
+                    record_local_inode(&mut inodes, &metadata);
+                }
+                continue;
+            }
+            let (parent_path, name) = Self::get_parent_path(&path).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "runtime metadata path has no parent",
+                )
+            })?;
+            let Some(parent) = self.read(parent_path) else {
+                if affected_paths.contains(parent_path) {
+                    continue;
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "runtime metadata parent disappeared",
+                ));
+            };
+            let child = self.read(&path);
+            if let Some(child) = &child {
+                record_local_inode(&mut inodes, child);
+            }
+            let name = name.as_bytes().to_vec();
+            batch.dentries.push(MetadataDentryAfterImage {
+                path,
+                parent,
+                name,
+                child,
+            });
+        }
+        for ino in inodes {
+            if let Some(metadata) = self
+                .inode_storage
+                .get(&ino)
+                .map(|entry| entry.value().access_ref(|metadata| metadata.clone()))
+            {
+                batch.inodes.push(metadata);
+            }
+        }
+        Ok(batch)
     }
 
     fn now() -> i64 {
@@ -936,6 +1309,68 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
             .duration_since(SystemTime::UNIX_EPOCH)
             .expect("failed to get time")
             .as_secs() as i64
+    }
+
+    /// Resolve one complete committed path while holding the namespace
+    /// mutation lock.  This is cold-path material for a CXL location hint, not
+    /// a client metadata cache and not recovery state.
+    pub fn metadata_path_after_images(
+        &self,
+        path: &str,
+    ) -> Result<Vec<MetadataDentryAfterImage>, crate::error::Error> {
+        let _mutation = self.mutation.lock().map_err(|_| crate::error::Error::Io)?;
+        self.metadata_path_after_images_locked(path)
+    }
+
+    /// Resolve and consume a path after-image without releasing the namespace
+    /// serialization boundary in between.  A direct-location hint must be
+    /// registered here; otherwise a concurrent rename/unlink could publish a
+    /// newer state before a stale cold-lookup image is installed.
+    pub fn with_metadata_path_after_images<T>(
+        &self,
+        path: &str,
+        consume: impl FnOnce(&[MetadataDentryAfterImage]) -> Result<T, crate::error::Error>,
+    ) -> Result<T, crate::error::Error> {
+        let _mutation = self.mutation.lock().map_err(|_| crate::error::Error::Io)?;
+        let path = self.metadata_path_after_images_locked(path)?;
+        consume(&path)
+    }
+
+    fn metadata_path_after_images_locked(
+        &self,
+        path: &str,
+    ) -> Result<Vec<MetadataDentryAfterImage>, crate::error::Error> {
+        if !path.starts_with('/') || path == "/" {
+            return if path == "/" {
+                Ok(Vec::new())
+            } else {
+                Err(crate::error::Error::Invalid)
+            };
+        }
+        let mut parent_path = "/".to_owned();
+        let mut parent = self.read("/").ok_or(crate::error::Error::NotFound)?;
+        let mut result = Vec::new();
+        for name in path.split('/').filter(|component| !component.is_empty()) {
+            if name == "." || name == ".." || name.len() > 255 || name.as_bytes().contains(&0) {
+                return Err(crate::error::Error::Invalid);
+            }
+            let child_path = join_metadata_path(&parent_path, name);
+            let child = self
+                .read(&child_path)
+                .ok_or(crate::error::Error::NotFound)?;
+            result.push(MetadataDentryAfterImage {
+                path: child_path.clone(),
+                parent,
+                name: name.as_bytes().to_vec(),
+                child: Some(child.clone()),
+            });
+            parent_path = child_path;
+            parent = child;
+            if result.len() > MAX_METADATA_PATH_COMPONENTS {
+                return Err(crate::error::Error::Invalid);
+            }
+        }
+        Ok(result)
     }
 
     pub fn read_by_inode(&self, ino: u64) -> Option<(String, Metadata)> {
@@ -1026,7 +1461,7 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
         };
         let record = self.log(&op)?;
         self.create(path, metadata);
-        self.finish_record(record.as_ref());
+        self.finish_mutation(record.as_ref(), &op);
         Ok(record)
     }
 
@@ -1076,9 +1511,7 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
         for (path, metadata) in &prepared {
             self.create(path, metadata.clone());
         }
-        if let Some(record) = records.last() {
-            self.finish_record(Some(record));
-        }
+        self.finish_mutations(&records, &operations);
         Ok(prepared
             .into_iter()
             .enumerate()
@@ -1104,7 +1537,7 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
         };
         let record = self.log(&op)?;
         self.apply_remove(path);
-        self.finish_record(record.as_ref());
+        self.finish_mutation(record.as_ref(), &op);
         Ok(record)
     }
 
@@ -1139,12 +1572,13 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
         {
             return Err(crate::error::Error::Invalid);
         }
-        let record = self.log(&MetaOp::DetachNamespace {
+        let op = MetaOp::DetachNamespace {
             path: path.to_owned(),
             metadata: metadata.clone(),
-        })?;
+        };
+        let record = self.log(&op)?;
         self.apply_detach(path, &metadata);
-        self.finish_record(record.as_ref());
+        self.finish_mutation(record.as_ref(), &op);
         Ok(record)
     }
 
@@ -1213,9 +1647,7 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
                 _ => unreachable!("remove batch emitted unexpected metadata operation"),
             }
         }
-        if let Some(record) = records.last() {
-            self.finish_record(Some(record));
-        }
+        self.finish_mutations(&records, &operations);
         Ok(records)
     }
 
@@ -1232,12 +1664,13 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
         if metadata.home_authority.is_some() || metadata.nlink != 0 {
             return Err(crate::error::Error::Invalid);
         }
-        let record = self.log(&MetaOp::RemoveInode {
+        let op = MetaOp::RemoveInode {
             ino,
             metadata: metadata.clone(),
-        })?;
+        };
+        let record = self.log(&op)?;
         self.apply_remove_inode(ino);
-        self.finish_record(record.as_ref());
+        self.finish_mutation(record.as_ref(), &op);
         Ok(record)
     }
 
@@ -1284,7 +1717,7 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
         };
         let record = self.log(&op)?;
         wrapper.access_mut(|current| *current = metadata.clone());
-        self.finish_record(record.as_ref());
+        self.finish_mutation(record.as_ref(), &op);
         Ok(record)
     }
 
@@ -1347,9 +1780,7 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
         for (wrapper, metadata) in changes {
             wrapper.access_mut(|current| *current = metadata.clone());
         }
-        if let Some(record) = records.last() {
-            self.finish_record(Some(record));
-        }
+        self.finish_mutations(&records, &operations);
         Ok(records)
     }
 
@@ -1394,6 +1825,18 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
                 });
             }
         }
+        let operations = attributes
+            .iter()
+            .filter_map(|(ino, _, _, _)| {
+                self.inode_storage
+                    .get(ino)
+                    .map(|entry| MetaOp::SetInodeMetadata {
+                        ino: *ino,
+                        metadata: entry.value().access_ref(|metadata| metadata.clone()),
+                    })
+            })
+            .collect::<Vec<_>>();
+        self.publish_runtime_after_images(&operations);
         Ok(())
     }
 
@@ -1415,7 +1858,7 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
         };
         let record = self.log(&op)?;
         wrapper.access_mut(|current| *current = metadata.clone());
-        self.finish_record(record.as_ref());
+        self.finish_mutation(record.as_ref(), &op);
         Ok(record)
     }
 
@@ -1444,7 +1887,7 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
         };
         let record = self.log(&op)?;
         wrapper.access_mut(|current| *current = metadata.clone());
-        self.finish_record(record.as_ref());
+        self.finish_mutation(record.as_ref(), &op);
         Ok(record)
     }
 
@@ -1528,7 +1971,7 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
         };
         let record = self.log(&op)?;
         wrapper.access_mut(|current| *current = metadata.clone());
-        self.finish_record(record.as_ref());
+        self.finish_mutation(record.as_ref(), &op);
         Ok(record)
     }
 
@@ -1561,7 +2004,7 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
         };
         let record = self.log(&op)?;
         wrapper.access_mut(|current| *current = metadata.clone());
-        self.finish_record(record.as_ref());
+        self.finish_mutation(record.as_ref(), &op);
         Ok(record)
     }
 
@@ -1591,7 +2034,7 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
         };
         let record = self.log(&op)?;
         self.apply_link(existing, new_path);
-        self.finish_record(record.as_ref());
+        self.finish_mutation(record.as_ref(), &op);
         Ok(record)
     }
 
@@ -1611,12 +2054,13 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
             .ok_or(crate::error::Error::NotFound)?;
         let mut metadata = wrapper.access_ref(|metadata| metadata.clone());
         metadata.nlink = nlink;
-        let record = self.log(&MetaOp::SetInodeMetadata {
+        let op = MetaOp::SetInodeMetadata {
             ino,
             metadata: metadata.clone(),
-        })?;
+        };
+        let record = self.log(&op)?;
         wrapper.access_mut(|current| *current = metadata.clone());
-        self.finish_record(record.as_ref());
+        self.finish_mutation(record.as_ref(), &op);
         Ok(record)
     }
 
@@ -1736,7 +2180,7 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
         };
         let record = self.log(&op)?;
         self.apply_rename(from, to, flags);
-        self.finish_record(record.as_ref());
+        self.finish_mutation(record.as_ref(), &op);
         Ok(record)
     }
 

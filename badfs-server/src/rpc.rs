@@ -22,8 +22,11 @@ use badfs_common::lifecycle::{
     LIFECYCLE_DIRECT_ARENA_MAX_SLOTS, LIFECYCLE_RECOVERY_OWNER,
 };
 use badfs_common::locks::{LockError, LockKind, LockManager, LockScope};
-use badfs_common::metadata::metadata_storage::{DashMapMetadataStorage, MetadataStorage};
+use badfs_common::metadata::metadata_storage::{
+    DashMapMetadataStorage, MetadataPublicationSink, MetadataStorage,
+};
 use badfs_common::metadata::metadata_wrapper::RWLockMetadataWrapper;
+use badfs_common::observation::{ObservationStatus, ObserverHandle};
 use badfs_common::openset::{OpenRelease, OpenSet};
 use badfs_common::persistence::{
     read_snapshot, read_wal, MetaOp, PersistenceFaults, WalRecord, WalWriter,
@@ -38,6 +41,9 @@ use badfs_common::data::data::BLOCK_SIZE;
 use badfs_common::data::data_storage::{DashMapDataStorage, DataStorage};
 use badfs_common::metadata::metadata::Metadata;
 use badfs_common::rpc::*;
+use badfs_common::serving_transport::direct_metadata::{
+    CxlDirectMetadataStore, DirectMetadataHint,
+};
 use badfs_common::serving_transport::internal::{
     AuthorityInternalOp, AuthorityInternalResponse, DentryKey, DentryPublication, FileId,
     NamespaceMutationIntent, NamespaceMutationKind, NamespaceParticipantPublication,
@@ -842,7 +848,10 @@ fn disable_staged_session(session: &mut FabricSession) {
             | FabricCapabilities::LIFECYCLE_BLOB
             | FabricCapabilities::SHARED_REGION
             | FabricCapabilities::LIFECYCLE_DIRECT_FINAL
-            | FabricCapabilities::LIFECYCLE_DIRECT_READ);
+            | FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY
+            | FabricCapabilities::LIFECYCLE_DIRECT_READ
+            | FabricCapabilities::LIFECYCLE_COHERENT_PUBLICATION
+            | FabricCapabilities::DIRECT_METADATA_READ);
     session.client_partition = None;
     session.server_partition = None;
     session.staging_slot_size = 0;
@@ -872,6 +881,9 @@ fn fabric_session_evidence(session: &FabricSession) -> serde_json::Value {
             "lifecycle_direct_read": session
                 .capabilities
                 .contains(FabricCapabilities::LIFECYCLE_DIRECT_READ),
+            "direct_metadata_read": session
+                .capabilities
+                .contains(FabricCapabilities::DIRECT_METADATA_READ),
         },
     })
 }
@@ -1416,6 +1428,7 @@ struct BadfsServerInner {
     locks: LockManager,
     opens: OpenSet,
     authority_control: Mutex<Option<AuthorityControl>>,
+    direct_metadata: RwLock<Option<Arc<CxlDirectMetadataStore>>>,
 }
 
 #[derive(Clone)]
@@ -1669,6 +1682,7 @@ struct ConnectionRegistration {
     lifecycle_blob: bool,
     lifecycle_direct: bool,
     lifecycle_direct_read: bool,
+    direct_metadata_read: bool,
     selected_region: Option<FabricRegionId>,
     region_size: u64,
 }
@@ -1700,6 +1714,9 @@ impl ServerConnectionState {
             lifecycle_direct_read: session
                 .capabilities
                 .contains(FabricCapabilities::LIFECYCLE_DIRECT_READ),
+            direct_metadata_read: session
+                .capabilities
+                .contains(FabricCapabilities::DIRECT_METADATA_READ),
             selected_region: session.selected_region,
             region_size: session.region_size,
         };
@@ -1714,6 +1731,7 @@ impl ServerConnectionState {
                 {
                     current.lifecycle_direct |= next.lifecycle_direct;
                     current.lifecycle_direct_read |= next.lifecycle_direct_read;
+                    current.direct_metadata_read |= next.direct_metadata_read;
                 }
             }
             Some(_) => {}
@@ -2382,6 +2400,7 @@ impl BadfsServerInner {
             lifecycle_remove_group: tokio::sync::Mutex::new(LifecycleRemoveGroupState::default()),
             visibility_durability: VisibilityDurabilityCounters::default(),
             authority_control: Mutex::new(None),
+            direct_metadata: RwLock::new(None),
             locks: LockManager::new(),
             opens: OpenSet::new(),
         }
@@ -2389,7 +2408,17 @@ impl BadfsServerInner {
 
     pub fn connect_fabric(&self, endpoint: FabricEndpoint) -> FabricSession {
         let session_id = SESSION_ID.fetch_add(1, Ordering::Relaxed);
-        let mut session = negotiate_fabric(&endpoint, &self.fabric_offer, session_id);
+        let mut offer = self.fabric_offer.clone();
+        if self
+            .direct_metadata
+            .read()
+            .map(|store| store.is_some())
+            .unwrap_or(false)
+        {
+            offer.endpoint.capabilities =
+                offer.endpoint.capabilities | FabricCapabilities::DIRECT_METADATA_READ;
+        }
+        let mut session = negotiate_fabric(&endpoint, &offer, session_id);
         if session.capabilities.contains(FabricCapabilities::STAGED_IO) {
             let mut active = self
                 .fabric_staging_session
@@ -3964,6 +3993,7 @@ impl BadfsServerInner {
 pub struct BadfsServer {
     data: Arc<BadfsServerInner>,
     connection: Option<Arc<ServerConnectionState>>,
+    observer: ObserverHandle,
 }
 
 fn complete_file_id(
@@ -4038,10 +4068,23 @@ fn dentry_key(
 
 impl BadfsServer {
     pub fn new(cfg: &ServerConfig) -> Self {
+        Self::new_with_observer(cfg, ObserverHandle::off())
+    }
+
+    pub fn new_with_observer(cfg: &ServerConfig, observer: ObserverHandle) -> Self {
         BadfsServer {
             data: Arc::new(BadfsServerInner::new(cfg)),
             connection: None,
+            observer,
         }
+    }
+
+    pub fn observation_status(&self) -> ObservationStatus {
+        self.observer.status()
+    }
+
+    pub fn observer_handle(&self) -> ObserverHandle {
+        self.observer.clone()
     }
 
     pub(crate) fn install_range_persist_admission(
@@ -4053,6 +4096,72 @@ impl BadfsServer {
             .as_ref()
             .ok_or(Error::NotSupported)?
             .install_range_persist_admission(admission)
+    }
+
+    pub(crate) fn install_direct_metadata_store(
+        &self,
+        store: Arc<CxlDirectMetadataStore>,
+    ) -> Result<(), Error> {
+        let mut current = self.data.direct_metadata.write().map_err(|_| Error::Io)?;
+        if current.is_some() {
+            return Err(Error::Exists);
+        }
+        let sink: Arc<dyn MetadataPublicationSink> = store.clone();
+        self.data
+            .metadata_storage
+            .install_publication_sink_with_rebuild(sink)?;
+        *current = Some(store);
+        Ok(())
+    }
+
+    pub(crate) fn direct_metadata_hint(
+        &self,
+        path: &str,
+    ) -> Result<Option<DirectMetadataHint>, Error> {
+        let store = self
+            .data
+            .direct_metadata
+            .read()
+            .map_err(|_| Error::Io)?
+            .clone();
+        let Some(store) = store else {
+            return Ok(None);
+        };
+        self.data
+            .metadata_storage
+            .with_metadata_path_after_images(path, |components| {
+                store
+                    .register_metadata_path(components)
+                    .map_err(|_| Error::Io)
+            })
+    }
+
+    pub(crate) fn direct_metadata_enabled_for_connection(&self) -> bool {
+        self.connection
+            .as_ref()
+            .and_then(|connection| connection.registration())
+            .is_some_and(|registration| registration.direct_metadata_read)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enable_direct_metadata_for_connection_for_test(&self) {
+        let connection = self
+            .connection
+            .as_ref()
+            .expect("test direct metadata connection is missing");
+        *connection
+            .registration
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ConnectionRegistration {
+            owner: 1,
+            staged_session_id: None,
+            lifecycle_blob: false,
+            lifecycle_direct: false,
+            lifecycle_direct_read: false,
+            direct_metadata_read: true,
+            selected_region: None,
+            region_size: 0,
+        });
     }
 
     pub(crate) fn install_authority_control(
@@ -4828,6 +4937,7 @@ impl BadfsServer {
         BadfsServer {
             data: Arc::new(BadfsServerInner::new_with_faults(cfg, Some(faults), None)),
             connection: None,
+            observer: ObserverHandle::off(),
         }
     }
 
@@ -4839,6 +4949,7 @@ impl BadfsServer {
         BadfsServer {
             data: Arc::new(BadfsServerInner::new_with_faults(cfg, None, Some(provider))),
             connection: None,
+            observer: ObserverHandle::off(),
         }
     }
 
@@ -4849,6 +4960,7 @@ impl BadfsServer {
                 server: Arc::downgrade(&self.data),
                 registration: Mutex::new(None),
             })),
+            observer: self.observer.clone(),
         }
     }
 
@@ -5458,6 +5570,155 @@ fn encode_dirents(entries: BTreeMap<String, badfs_common::file::FileType>) -> Ve
 }
 
 impl BadfsServer {
+    async fn lifecycle_metadata_view_from_metadata(
+        &self,
+        owner: u64,
+        metadata: Metadata,
+        acquire_read_snapshot: bool,
+    ) -> RPCResult<LifecycleMetadataView> {
+        if metadata.home_authority.is_some() {
+            return Ok(LifecycleMetadataView {
+                metadata,
+                range_length: 0,
+                read_snapshot: None,
+            });
+        }
+        let mut read_snapshot = None;
+        let range_length = if !metadata.is_dir() && !metadata.is_symlink() {
+            let file_id = metadata.ino;
+            let direct_read = if acquire_read_snapshot && metadata.size != 0 {
+                match self.require_lifecycle_direct_read(owner) {
+                    Ok(registration) => Some((
+                        registration,
+                        registration.selected_region.ok_or(Error::Invalid)?,
+                    )),
+                    Err(Error::NotSupported) => None,
+                    Err(error) => return Err(error),
+                }
+            } else {
+                None
+            };
+            let lifecycle_view = self
+                .run_lifecycle_blocking(move |lifecycle| {
+                    let info = lifecycle.file_info(file_id)?;
+                    let snapshot = if let Some((_, region_id)) = direct_read {
+                        match lifecycle.acquire_read_snapshot(owner, file_id, region_id) {
+                            Ok(snapshot) => Some(snapshot),
+                            Err(Error::NotSupported) => None,
+                            Err(error) => return Err(error),
+                        }
+                    } else {
+                        None
+                    };
+                    Ok((info, snapshot))
+                })
+                .await;
+            let (info, snapshot) = match lifecycle_view {
+                Ok(info) => info,
+                // The namespace WAL can become visible just before the grouped
+                // lifecycle identity. An empty file is already complete.
+                Err(Error::NotFound) if metadata.size == 0 => {
+                    return Ok(LifecycleMetadataView {
+                        metadata,
+                        range_length: 0,
+                        read_snapshot: None,
+                    });
+                }
+                Err(error) => return Err(error),
+            };
+            if !info.exists {
+                return Err(Error::NotFound);
+            }
+            if let Some(snapshot) = snapshot {
+                let (registration, region_id) = direct_read.ok_or(Error::Io)?;
+                if let Err(error) = Self::validate_lifecycle_read_snapshot_grant(
+                    registration,
+                    owner,
+                    file_id,
+                    region_id,
+                    &snapshot,
+                ) {
+                    let lease = snapshot.lease;
+                    if self
+                        .run_lifecycle_blocking(move |lifecycle| {
+                            lifecycle.release_read_snapshot(lease, &[], false)
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return Err(Error::Io);
+                    }
+                    return Err(error);
+                }
+                read_snapshot = Some(snapshot);
+            }
+            info.range_length
+        } else {
+            0
+        };
+        Ok(LifecycleMetadataView {
+            metadata,
+            range_length,
+            read_snapshot,
+        })
+    }
+
+    pub(crate) async fn open_lifecycle_path(
+        &self,
+        cred: Cred,
+        owner: u64,
+        ofd_id: u64,
+        path: String,
+        acquire_read_snapshot: bool,
+    ) -> RPCResult<Option<LifecycleOpenView>> {
+        if ofd_id == 0 {
+            return Err(Error::Invalid);
+        }
+        let (metadata, open_pinned) = {
+            let _namespace_layout = self
+                .data
+                .namespace_layout
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(metadata) = self.data.read_metadata_checked(&path)? else {
+                return Ok(None);
+            };
+            let local_regular = metadata.home_authority.is_none()
+                && !metadata.is_dir()
+                && !metadata.is_symlink()
+                && metadata.ino != 0
+                && metadata.nlink != 0;
+            if local_regular {
+                self.data
+                    .opens
+                    .open(&path, owner, ofd_id, Some(metadata.ino));
+            }
+            (metadata, local_regular)
+        };
+        let file_id = metadata.ino;
+        let view = match self
+            .lifecycle_metadata_view_from_metadata(owner, metadata, acquire_read_snapshot)
+            .await
+        {
+            Ok(view) => view,
+            Err(error) => {
+                if open_pinned
+                    && self
+                        .close_path_identity(cred, owner, ofd_id, path, Some(file_id))
+                        .await
+                        .is_err()
+                {
+                    return Err(Error::Io);
+                }
+                return match error {
+                    Error::NotFound => Ok(None),
+                    error => Err(error),
+                };
+            }
+        };
+        Ok(Some(LifecycleOpenView { view, open_pinned }))
+    }
+
     pub(crate) async fn open_path_identity(
         &self,
         _cred: Cred,
@@ -5521,6 +5782,76 @@ impl BadfsServer {
             Ok(())
         })
         .await
+    }
+
+    async fn release_read_snapshot_identity(
+        &self,
+        lease: LifecycleReadSnapshotLease,
+        mapped_ranges: Vec<LogicalRange>,
+        completed: bool,
+    ) -> RPCResult<LifecycleReadSnapshotRelease> {
+        self.require_lifecycle_direct_read(lease.owner)?;
+        let completed_ranges = mapped_ranges.clone();
+        let release = self
+            .run_lifecycle_blocking(move |lifecycle| {
+                lifecycle.release_read_snapshot(lease, &mapped_ranges, completed)
+            })
+            .await?;
+        let mapped_bytes = completed_ranges
+            .iter()
+            .map(|range| u64::from(range.length))
+            .sum::<u64>();
+        if release.mapped_range_count as usize != completed_ranges.len()
+            || release.mapped_bytes != mapped_bytes
+        {
+            return Err(Error::Io);
+        }
+        if release.first_release && release.completed {
+            for range in completed_ranges {
+                self.data.fabric_counters.record_data(
+                    FabricDataPath::TrustedDirect,
+                    FabricIoDirection::Read,
+                    range.length as usize,
+                );
+            }
+        }
+        Ok(release)
+    }
+
+    pub(crate) async fn close_lifecycle_path(
+        &self,
+        cred: Cred,
+        owner: u64,
+        ofd_id: u64,
+        path: String,
+        file_id: Option<u64>,
+        read_snapshot: Option<LifecycleReadSnapshotClose>,
+    ) -> RPCResult<LifecycleCloseResult> {
+        // Preserve the old semantic order: remove the OFD pin first, then
+        // retire the independent immutable-read lifetime. Both operations are
+        // attempted so a close error cannot leak a supplied snapshot lease.
+        let close = self
+            .close_path_identity(cred, owner, ofd_id, path, file_id)
+            .await;
+        let snapshot = match read_snapshot {
+            Some(snapshot) => Some(
+                self.release_read_snapshot_identity(
+                    snapshot.lease,
+                    snapshot.mapped_ranges,
+                    snapshot.completed,
+                )
+                .await,
+            ),
+            None => None,
+        };
+        close?;
+        let read_snapshot_release = match snapshot {
+            Some(release) => Some(release?),
+            None => None,
+        };
+        Ok(LifecycleCloseResult {
+            read_snapshot_release,
+        })
     }
 }
 
@@ -5590,82 +5921,14 @@ impl BadfsService for BadfsServer {
         let Some(metadata) = self.data.read_metadata_checked(&path)? else {
             return Ok(None);
         };
-        if metadata.home_authority.is_some() {
-            return Ok(Some(LifecycleMetadataView {
-                metadata,
-                range_length: 0,
-                read_snapshot: None,
-            }));
+        match self
+            .lifecycle_metadata_view_from_metadata(owner, metadata, acquire_read_snapshot)
+            .await
+        {
+            Ok(view) => Ok(Some(view)),
+            Err(Error::NotFound) => Ok(None),
+            Err(error) => Err(error),
         }
-        let mut read_snapshot = None;
-        let range_length = if !metadata.is_dir() && !metadata.is_symlink() {
-            let file_id = metadata.ino;
-            let direct_read = if acquire_read_snapshot && metadata.size != 0 {
-                match self.require_lifecycle_direct_read(owner) {
-                    Ok(registration) => Some((
-                        registration,
-                        registration.selected_region.ok_or(Error::Invalid)?,
-                    )),
-                    Err(Error::NotSupported) => None,
-                    Err(error) => return Err(error),
-                }
-            } else {
-                None
-            };
-            let lifecycle_view = self
-                .run_lifecycle_blocking(move |lifecycle| {
-                    let info = lifecycle.file_info(file_id)?;
-                    let snapshot = if let Some((_, region_id)) = direct_read {
-                        match lifecycle.acquire_read_snapshot(owner, file_id, region_id) {
-                            Ok(snapshot) => Some(snapshot),
-                            Err(Error::NotSupported) => None,
-                            Err(error) => return Err(error),
-                        }
-                    } else {
-                        None
-                    };
-                    Ok((info, snapshot))
-                })
-                .await;
-            let (info, snapshot) = match lifecycle_view {
-                Ok(info) => info,
-                // The metadata WAL is the namespace authority and is made
-                // durable immediately before the grouped lifecycle identity
-                // frame. A concurrent lookup may linearize in that narrow
-                // interval; an empty file needs no data layout yet and is a
-                // complete readable state.
-                Err(Error::NotFound) if metadata.size == 0 => {
-                    return Ok(Some(LifecycleMetadataView {
-                        metadata,
-                        range_length: 0,
-                        read_snapshot: None,
-                    }));
-                }
-                Err(error) => return Err(error),
-            };
-            if !info.exists {
-                return Ok(None);
-            }
-            if let Some(snapshot) = snapshot {
-                let (registration, region_id) = direct_read.ok_or(Error::Io)?;
-                Self::validate_lifecycle_read_snapshot_grant(
-                    registration,
-                    owner,
-                    file_id,
-                    region_id,
-                    &snapshot,
-                )?;
-                read_snapshot = Some(snapshot);
-            }
-            info.range_length
-        } else {
-            0
-        };
-        Ok(Some(LifecycleMetadataView {
-            metadata,
-            range_length,
-            read_snapshot,
-        }))
     }
 
     async fn read_metadata_by_inode(self, _: Context, file_id: u64) -> Option<Metadata> {
@@ -7270,32 +7533,8 @@ impl BadfsService for BadfsServer {
         mapped_ranges: Vec<LogicalRange>,
         completed: bool,
     ) -> RPCResult<LifecycleReadSnapshotRelease> {
-        self.require_lifecycle_direct_read(lease.owner)?;
-        let completed_ranges = mapped_ranges.clone();
-        let release = self
-            .run_lifecycle_blocking(move |lifecycle| {
-                lifecycle.release_read_snapshot(lease, &mapped_ranges, completed)
-            })
-            .await?;
-        let mapped_bytes = completed_ranges
-            .iter()
-            .map(|range| u64::from(range.length))
-            .sum::<u64>();
-        if release.mapped_range_count as usize != completed_ranges.len()
-            || release.mapped_bytes != mapped_bytes
-        {
-            return Err(Error::Io);
-        }
-        if release.first_release && release.completed {
-            for range in completed_ranges {
-                self.data.fabric_counters.record_data(
-                    FabricDataPath::TrustedDirect,
-                    FabricIoDirection::Read,
-                    range.length as usize,
-                );
-            }
-        }
-        Ok(release)
+        self.release_read_snapshot_identity(lease, mapped_ranges, completed)
+            .await
     }
 
     async fn lifecycle_truncate(
@@ -7354,6 +7593,14 @@ impl BadfsService for BadfsServer {
             audit.metadata_wal_persist_bytes = wal.persist_bytes;
             audit.metadata_wal_persist_ns = wal.persist_ns;
             audit.visibility_durability = data.visibility_durability.snapshot();
+            audit.direct_metadata = data
+                .direct_metadata
+                .read()
+                .map_err(|_| Error::Io)?
+                .as_ref()
+                .map(|store| store.audit().map_err(|_| Error::Io))
+                .transpose()?
+                .unwrap_or_default();
             Ok(audit)
         })
         .await

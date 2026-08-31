@@ -13,6 +13,7 @@ use crate::data::data::BLOCK_SIZE;
 use crate::error::Error;
 use crate::fabric::{fabric_checksum, FabricRegionId};
 use crate::range_persist::RangePersistAdmission;
+use crate::serving_transport::direct_metadata::DirectMetadataAudit;
 use serde::{Deserialize, Serialize};
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -654,6 +655,11 @@ pub struct LifecycleAudit {
     /// logical persistence work before page/alignment expansion by a provider.
     pub payload_persist_bytes: u64,
     pub payload_persist_ops: u64,
+    /// Direct-write items whose trusted writer completed DAX writeback and
+    /// the device persistence fence before authority commit. These items do
+    /// not require a duplicate server-side payload-provider barrier.
+    pub writer_persisted_direct_items: u64,
+    pub writer_persisted_direct_bytes: u64,
     /// Aggregate timing for successful direct-write commit groups. These are
     /// counters, not per-operation trace records, so production measurement
     /// does not add I/O to the write path.
@@ -720,6 +726,10 @@ pub struct LifecycleAudit {
     pub trace_barriers: u64,
     pub trace_durable: bool,
     pub visibility_durability: LifecycleVisibilityDurabilityAudit,
+    /// Runtime direct-metadata publication evidence. These counters describe
+    /// visibility acceleration only; they are neither durable state nor
+    /// recovery authority.
+    pub direct_metadata: DirectMetadataAudit,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
@@ -2420,6 +2430,8 @@ pub struct LifecycleStore {
     cow_copy_ops: AtomicU64,
     payload_persist_bytes: AtomicU64,
     payload_persist_ops: AtomicU64,
+    writer_persisted_direct_items: AtomicU64,
+    writer_persisted_direct_bytes: AtomicU64,
     direct_write_commit_groups: AtomicU64,
     direct_write_commit_items: AtomicU64,
     direct_write_merged_ranges: AtomicU64,
@@ -2807,6 +2819,8 @@ impl LifecycleStore {
             cow_copy_ops: AtomicU64::new(0),
             payload_persist_bytes: AtomicU64::new(0),
             payload_persist_ops: AtomicU64::new(0),
+            writer_persisted_direct_items: AtomicU64::new(0),
+            writer_persisted_direct_bytes: AtomicU64::new(0),
             direct_write_commit_groups: AtomicU64::new(0),
             direct_write_commit_items: AtomicU64::new(0),
             direct_write_merged_ranges: AtomicU64::new(0),
@@ -3401,6 +3415,12 @@ impl LifecycleStore {
             cow_copy_ops: self.cow_copy_ops.load(Ordering::Relaxed),
             payload_persist_bytes: self.payload_persist_bytes.load(Ordering::Relaxed),
             payload_persist_ops: self.payload_persist_ops.load(Ordering::Relaxed),
+            writer_persisted_direct_items: self
+                .writer_persisted_direct_items
+                .load(Ordering::Relaxed),
+            writer_persisted_direct_bytes: self
+                .writer_persisted_direct_bytes
+                .load(Ordering::Relaxed),
             direct_write_commit_groups: self.direct_write_commit_groups.load(Ordering::Relaxed),
             direct_write_commit_items: self.direct_write_commit_items.load(Ordering::Relaxed),
             direct_write_merged_ranges: self.direct_write_merged_ranges.load(Ordering::Relaxed),
@@ -3467,6 +3487,7 @@ impl LifecycleStore {
             trace_barriers: self.trace.barrier_count(),
             trace_durable: self.trace.durable,
             visibility_durability: LifecycleVisibilityDurabilityAudit::default(),
+            direct_metadata: DirectMetadataAudit::default(),
         })
     }
 }
@@ -6284,10 +6305,27 @@ impl LifecycleStore {
         }
         let trace_ns = trace_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         let total_ns = commit_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        let (writer_persisted_items, writer_persisted_bytes) = items
+            .iter()
+            .filter(|item| item.writer_persisted)
+            .fold((0u64, 0u64), |(count, bytes), item| {
+                let fenced_bytes = if item.zero_initialized {
+                    u64::from(item.request.range.length)
+                } else {
+                    item.dirty_spans
+                        .iter()
+                        .fold(0u64, |sum, span| sum.saturating_add(u64::from(span.length)))
+                };
+                (count.saturating_add(1), bytes.saturating_add(fenced_bytes))
+            });
         self.direct_write_commit_groups
             .fetch_add(1, Ordering::Relaxed);
         self.direct_write_commit_items
             .fetch_add(items.len() as u64, Ordering::Relaxed);
+        self.writer_persisted_direct_items
+            .fetch_add(writer_persisted_items, Ordering::Relaxed);
+        self.writer_persisted_direct_bytes
+            .fetch_add(writer_persisted_bytes, Ordering::Relaxed);
         self.direct_write_merged_ranges
             .fetch_add(merged_ranges, Ordering::Relaxed);
         self.direct_write_merged_items
@@ -11457,6 +11495,14 @@ mod tests {
         assert_eq!(after.coherent_acquire_bytes, before.coherent_acquire_bytes);
         assert_eq!(after.payload_persist_ops, before.payload_persist_ops);
         assert_eq!(after.payload_persist_bytes, before.payload_persist_bytes);
+        assert_eq!(
+            after.writer_persisted_direct_items,
+            before.writer_persisted_direct_items + 1
+        );
+        assert_eq!(
+            after.writer_persisted_direct_bytes,
+            before.writer_persisted_direct_bytes + u64::from(range.length)
+        );
         assert_eq!(after.state_log_barriers, before.state_log_barriers + 1);
         assert_eq!(store.read(1, range).unwrap().data, payload);
         drop(store);
@@ -11517,6 +11563,14 @@ mod tests {
         assert_eq!(after.coherent_acquire_bytes, before.coherent_acquire_bytes);
         assert_eq!(after.payload_persist_ops, before.payload_persist_ops);
         assert_eq!(after.payload_persist_bytes, before.payload_persist_bytes);
+        assert_eq!(
+            after.writer_persisted_direct_items,
+            before.writer_persisted_direct_items + 1
+        );
+        assert_eq!(
+            after.writer_persisted_direct_bytes,
+            before.writer_persisted_direct_bytes + u64::from(range.length)
+        );
         assert_eq!(after.state_log_barriers, before.state_log_barriers + 1);
         let mut expected = vec![0u8; range.length as usize];
         expected[100..104].copy_from_slice(b"new!");

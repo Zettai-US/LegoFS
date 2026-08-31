@@ -1,7 +1,10 @@
+use std::collections::{HashMap, HashSet};
+use std::convert::TryInto;
 use std::fs::OpenOptions;
 use std::sync::Arc;
 
 use badfs_common::fabric_mapping::{FabricMapAccess, FabricRegionMapping};
+use badfs_common::metadata::metadata::Metadata;
 use badfs_common::serving_transport::abi::{
     CompletionDisposition, ServingCqe, ServingSqe, SERVING_CQE_BYTES, SERVING_SQE_BYTES,
 };
@@ -9,13 +12,22 @@ use badfs_common::serving_transport::bootstrap::{
     decode_bootstrap_request, decode_bootstrap_response, encode_bootstrap_request,
     encode_bootstrap_response, ServingBootstrapRequest, ServingBootstrapResponse, ServingLaneRole,
 };
+use badfs_common::serving_transport::direct_metadata::{
+    dentry_key_digest, inode_record_offset, CxlDirectMetadataReader, CxlDirectMetadataStore,
+    DirectDentryCell, DirectDentryRef, DirectDentryState, DirectDentryTarget, DirectInodeRecord,
+    DirectMetadataHint, DirectMetadataMutation, DirectMetadataReadOutcome,
+    DirectMetadataRootSnapshot, DirectMetadataRootState, DirectPathComponent, DirectStatMetadata,
+    DIRECT_METADATA_DENTRY_BYTES, DIRECT_METADATA_INODE_BYTES,
+};
+use badfs_common::serving_transport::gate::{CxlServingGate, ServingGateState};
+use badfs_common::serving_transport::internal::{DentryKey, FileId};
 use badfs_common::serving_transport::lane::{
-    AuthorityLane, ClientLane, LaneAuthorityTimingSnapshot, LaneSequenceSnapshot,
+    AuthorityLane, ClientLane, LaneAuthorityTimingSnapshot, LaneCursorMode, LaneSequenceSnapshot,
     ServingRegionOwner, ServingTransportError,
 };
 use badfs_common::serving_transport::layout::{
-    ServingRegionLayout, DEFAULT_LANE_DEPTH, REQUEST_CELL_BYTES, RESPONSE_CELL_BYTES,
-    TXN_DURABLE_JOURNAL_BYTES,
+    ServingRegionLayout, DEFAULT_LANE_DEPTH, DIRECT_METADATA_SEGMENT_MAX_BYTES, REQUEST_CELL_BYTES,
+    RESPONSE_CELL_BYTES, TXN_DURABLE_JOURNAL_BYTES,
 };
 
 struct Fixture {
@@ -28,6 +40,10 @@ struct Fixture {
 
 impl Fixture {
     fn new(name: &str) -> Self {
+        Self::new_with_mode(name, LaneCursorMode::Owned)
+    }
+
+    fn new_with_mode(name: &str, cursor_mode: LaneCursorMode) -> Self {
         let path = std::env::temp_dir().join(format!(
             "legofs-serving-{}-{}-{}",
             name,
@@ -76,7 +92,7 @@ impl Fixture {
             )
             .unwrap(),
         );
-        let client = ClientLane::open(
+        let client = ClientLane::open_with_cursor_mode(
             client_mapping,
             layout,
             0,
@@ -85,9 +101,10 @@ impl Fixture {
             0x1122_3344,
             7,
             9,
+            cursor_mode,
         )
         .unwrap();
-        let authority = AuthorityLane::open(
+        let authority = AuthorityLane::open_with_cursor_mode(
             authority_mapping,
             layout,
             0,
@@ -96,6 +113,7 @@ impl Fixture {
             0x1122_3344,
             7,
             9,
+            cursor_mode,
         )
         .unwrap();
         Self {
@@ -106,6 +124,84 @@ impl Fixture {
             authority,
         }
     }
+}
+
+#[test]
+fn owned_cursor_fast_path_reads_only_peer_publication_words() {
+    let fixture = Fixture::new("owned-cursor-accesses");
+    fixture.client.submit(request(1, 101, 3), b"req").unwrap();
+    let pending = fixture.authority.poll_request().unwrap().unwrap();
+    fixture
+        .authority
+        .complete(&pending, CompletionDisposition::Completed, 0, 2, b"ok")
+        .unwrap();
+    fixture.client.poll_completion().unwrap().unwrap();
+
+    let client = fixture.client.local_access_snapshot();
+    assert_eq!(client.submit_calls, 1);
+    assert_eq!(client.completion_polls, 1);
+    assert_eq!(client.completions, 0);
+    assert_eq!(client.peer_publication_loads, 1);
+    assert_eq!(client.self_cursor_shared_loads, 0);
+    assert_eq!(client.capacity_refreshes, 0);
+    assert_eq!(client.shared_identity_rereads, 0);
+
+    let authority = fixture.authority.local_access_snapshot();
+    assert_eq!(authority.request_polls, 1);
+    assert_eq!(authority.completions, 1);
+    assert_eq!(authority.ready_loads, 1);
+    assert_eq!(authority.peer_publication_loads, 1);
+    assert_eq!(authority.self_cursor_shared_loads, 0);
+    assert_eq!(authority.capacity_refreshes, 0);
+}
+
+#[test]
+fn legacy_cursor_profile_preserves_and_counts_redundant_shared_reads() {
+    let fixture = Fixture::new_with_mode("legacy-cursor-accesses", LaneCursorMode::LegacyShared);
+    fixture.client.submit(request(1, 101, 3), b"req").unwrap();
+    let pending = fixture.authority.poll_request().unwrap().unwrap();
+    fixture
+        .authority
+        .complete(&pending, CompletionDisposition::Completed, 0, 2, b"ok")
+        .unwrap();
+    fixture.client.poll_completion().unwrap().unwrap();
+
+    let client = fixture.client.local_access_snapshot();
+    assert_eq!(client.self_cursor_shared_loads, 3);
+    assert_eq!(client.shared_identity_rereads, 1);
+    let authority = fixture.authority.local_access_snapshot();
+    assert_eq!(authority.ready_loads, 1);
+    assert_eq!(authority.self_cursor_shared_loads, 4);
+    assert_eq!(authority.peer_publication_loads, 3);
+}
+
+#[test]
+fn owned_cursor_rejects_non_quiescent_same_generation_attach() {
+    let fixture = Fixture::new("owned-non-quiescent-attach");
+    fixture.client.submit(request(1, 101, 3), b"req").unwrap();
+    assert_eq!(
+        ClientLane::open_with_cursor_mode(
+            Arc::new(
+                FabricRegionMapping::open(
+                    &fixture.path,
+                    fixture.layout.region_offset,
+                    fixture.layout.region_length,
+                    FabricMapAccess::ReadWrite,
+                )
+                .unwrap(),
+            ),
+            fixture.layout,
+            0,
+            ServingLaneRole::CLIENT_FS,
+            3,
+            0x1122_3344,
+            7,
+            9,
+            LaneCursorMode::Owned,
+        )
+        .unwrap_err(),
+        ServingTransportError::Protocol
+    );
 }
 
 impl Drop for Fixture {
@@ -200,8 +296,30 @@ fn layout_separates_writers_and_reserves_data_pool_after_serving_prefix() {
     assert_eq!(layout.txn_journal_length, TXN_DURABLE_JOURNAL_BYTES);
     assert_eq!(
         layout.txn_journal_offset + layout.txn_journal_length,
+        layout.metadata_segment_offset
+    );
+    assert_eq!(
+        layout.metadata_segment_length,
+        DIRECT_METADATA_SEGMENT_MAX_BYTES
+    );
+    assert_eq!(
+        layout.metadata_anchor_offset,
+        layout.metadata_segment_offset
+    );
+    assert_eq!(layout.metadata_anchor_length, layout.protection_granularity);
+    assert_eq!(
+        layout.metadata_segment_offset + layout.metadata_segment_length,
         layout.data_pool_offset
     );
+    assert!(
+        layout.metadata_dentry_offset
+            >= layout.metadata_anchor_offset + layout.metadata_anchor_length
+    );
+    assert!(
+        layout.metadata_dentry_offset + layout.metadata_dentry_length
+            <= layout.metadata_inode_offset
+    );
+    assert!(layout.metadata_inode_offset + layout.metadata_inode_length <= layout.data_pool_offset);
     assert_eq!(layout.txn_journal_offset % (2 * 1024 * 1024), 0);
 
     let mut incompatible = layout;
@@ -224,6 +342,60 @@ fn layout_separates_writers_and_reserves_data_pool_after_serving_prefix() {
     for pair in ranges.windows(2) {
         assert!(pair[0].0 + pair[0].1 <= pair[1].0);
     }
+}
+
+#[test]
+fn production_client_lanes_cache_color_corresponding_transport_fields() {
+    let layout = ServingRegionLayout::new(
+        0,
+        64 * 1024 * 1024 * 1024,
+        64,
+        DEFAULT_LANE_DEPTH,
+        2 * 1024 * 1024,
+    )
+    .unwrap();
+    let mut sq_producer_colors = HashSet::new();
+    let mut cq_producer_colors = HashSet::new();
+    let mut sq_entry_colors = HashSet::new();
+    let mut response_cell_colors = HashSet::new();
+
+    for lane_id in 0..layout.client_lane_count() {
+        let lane = layout.lane(lane_id).unwrap();
+        assert!(
+            sq_producer_colors.insert((lane.sq_producer_offset - lane.client_writer_offset) / 64)
+        );
+        assert!(cq_producer_colors
+            .insert((lane.cq_producer_offset - lane.authority_writer_offset) / 64));
+        assert!(sq_entry_colors.insert((lane.sq_entries_offset - lane.client_writer_offset) / 64));
+        assert!(response_cell_colors
+            .insert((lane.response_cells_offset - lane.authority_writer_offset) / 64));
+        assert!(
+            lane.request_cell_offset(u64::from(layout.depth - 1))
+                .unwrap()
+                + REQUEST_CELL_BYTES as u64
+                <= lane.client_writer_offset + lane.client_writer_length
+        );
+        assert!(
+            lane.response_cell_offset(u64::from(layout.depth - 1))
+                .unwrap()
+                + RESPONSE_CELL_BYTES as u64
+                <= lane.authority_writer_offset + lane.authority_writer_length
+        );
+    }
+
+    assert_eq!(
+        sq_producer_colors.len(),
+        layout.client_lane_count() as usize
+    );
+    assert_eq!(
+        cq_producer_colors.len(),
+        layout.client_lane_count() as usize
+    );
+    assert_eq!(sq_entry_colors.len(), layout.client_lane_count() as usize);
+    assert_eq!(
+        response_cell_colors.len(),
+        layout.client_lane_count() as usize
+    );
 }
 
 #[test]
@@ -258,8 +430,381 @@ fn production_layout_reserves_disjoint_role_namespaces() {
     );
     assert_eq!(
         layout.txn_journal_offset + layout.txn_journal_length,
-        layout.data_pool_offset
+        layout.metadata_segment_offset
     );
+}
+
+#[test]
+fn direct_metadata_records_are_fixed_width_little_endian_and_range_bound() {
+    let layout = ServingRegionLayout::new(
+        0,
+        64 * 1024 * 1024 * 1024,
+        10,
+        DEFAULT_LANE_DEPTH,
+        2 * 1024 * 1024,
+    )
+    .unwrap();
+    let root = FileId {
+        home_authority: 0,
+        home_generation: 10,
+        local_ino: 1,
+    };
+    let child = FileId {
+        home_authority: 0,
+        home_generation: 10,
+        local_ino: 2,
+    };
+    let snapshot = DirectMetadataRootSnapshot {
+        authority_id: 0,
+        format_generation: 10,
+        layout_digest: layout.layout_digest(),
+        segment_generation: 1,
+        publication_sequence: 2,
+        grace_sequence: 1,
+        root_file_id: root,
+        dentry_high_water: 1,
+        dentry_capacity: layout.metadata_dentry_length / DIRECT_METADATA_DENTRY_BYTES,
+        inode_capacity: layout.metadata_inode_length / DIRECT_METADATA_INODE_BYTES,
+        state: DirectMetadataRootState::Ready,
+    };
+    let encoded = snapshot.encode_le().unwrap();
+    assert_eq!(&encoded[16..20], &0u32.to_le_bytes());
+    assert_eq!(
+        DirectMetadataRootSnapshot::decode_le(&encoded).unwrap(),
+        snapshot
+    );
+    let mut corrupt = encoded;
+    corrupt[80] ^= 1;
+    assert!(DirectMetadataRootSnapshot::decode_le(&corrupt).is_err());
+
+    let dentry = DirectDentryCell {
+        segment_generation: 1,
+        cell_generation: 1,
+        parent: root,
+        child,
+        key_digest: dentry_key_digest(root, b"file").unwrap(),
+        state: DirectDentryState::Present,
+    };
+    let encoded = dentry.encode_le().unwrap();
+    assert_eq!(DirectDentryCell::decode_le(&encoded).unwrap(), dentry);
+    let mut corrupt = encoded;
+    corrupt[127] ^= 1;
+    assert!(DirectDentryCell::decode_le(&corrupt).is_err());
+
+    let inode_offset = inode_record_offset(layout, child.local_ino).unwrap();
+    let inode = DirectInodeRecord {
+        file_id: child,
+        version: 7,
+        metadata: DirectStatMetadata {
+            mode: libc::S_IFREG as u32 | 0o644,
+            uid: 1,
+            gid: 2,
+            nlink: 1,
+            size: 3901,
+            blocks: 8,
+            atime: 3,
+            mtime: 4,
+            ctime: 5,
+        },
+        file_version_ref: inode_offset + 64,
+        layout_root: 0,
+    };
+    let encoded = inode.encode_le().unwrap();
+    assert_eq!(
+        DirectInodeRecord::decode_le(&encoded, inode_offset).unwrap(),
+        inode
+    );
+
+    let hint = DirectMetadataHint {
+        authority_id: 0,
+        format_generation: 10,
+        segment_generation: 1,
+        components: vec![DirectDentryRef {
+            offset: layout.metadata_dentry_offset,
+        }],
+    };
+    hint.validate(layout).unwrap();
+    let mut outside = hint.clone();
+    outside.components[0].offset = layout.metadata_inode_offset;
+    assert!(outside.validate(layout).is_err());
+    assert!(inode_record_offset(layout, 0).is_err());
+    assert!(inode_record_offset(
+        layout,
+        layout.metadata_inode_length / DIRECT_METADATA_INODE_BYTES + 1
+    )
+    .is_err());
+}
+
+fn local_file_id(local_ino: u64) -> FileId {
+    FileId {
+        home_authority: 0,
+        home_generation: 3,
+        local_ino,
+    }
+}
+
+fn local_metadata(local_ino: u64, mode: u32, size: usize) -> Metadata {
+    Metadata {
+        ino: local_ino,
+        home_authority: None,
+        home_generation: 0,
+        mode,
+        uid: 1000,
+        gid: 1001,
+        nlink: 1,
+        size,
+        atime: 11,
+        mtime: 12,
+        ctime: 13,
+        symlink_target: None,
+    }
+}
+
+fn initialize_direct_metadata(
+    fixture: &Fixture,
+) -> (
+    CxlServingGate,
+    CxlDirectMetadataStore,
+    CxlDirectMetadataReader,
+    DirectMetadataHint,
+) {
+    let publisher_mapping = Arc::new(
+        FabricRegionMapping::open(
+            &fixture.path,
+            fixture.layout.region_offset,
+            fixture.layout.region_length,
+            FabricMapAccess::ReadWrite,
+        )
+        .unwrap(),
+    );
+    let gate = CxlServingGate::initialize_genesis(
+        Arc::clone(&publisher_mapping),
+        fixture.layout,
+        0,
+        3,
+        1,
+        1,
+        1,
+    )
+    .unwrap();
+    let closed = gate.current().unwrap();
+    gate.transition(closed, ServingGateState::Serving, 1)
+        .unwrap();
+    let store = CxlDirectMetadataStore::initialize(
+        publisher_mapping,
+        fixture.layout,
+        0,
+        3,
+        1,
+        local_file_id(1),
+    )
+    .unwrap();
+    let components = vec![
+        DirectPathComponent {
+            parent: local_file_id(1),
+            name: b"dir".to_vec(),
+            child: local_file_id(2),
+            child_metadata: None,
+            layout_root: 0,
+        },
+        DirectPathComponent {
+            parent: local_file_id(2),
+            name: b"file".to_vec(),
+            child: local_file_id(3),
+            child_metadata: Some(local_metadata(3, libc::S_IFREG as u32 | 0o640, 3901)),
+            layout_root: 0x55,
+        },
+    ];
+    let hint = store.register_path(&components).unwrap().unwrap();
+    let reader =
+        CxlDirectMetadataReader::open(fixture.client.mapping_arc(), fixture.layout, 0, 3).unwrap();
+    (gate, store, reader, hint)
+}
+
+#[test]
+fn direct_metadata_reader_hits_and_tombstones_under_stable_root() {
+    let fixture = Fixture::new("direct-metadata-reader-hit");
+    let (_gate, store, reader, hint) = initialize_direct_metadata(&fixture);
+
+    let hit = reader.read(&fixture.client, "/dir/file", &hint).unwrap();
+    assert_eq!(
+        hit,
+        DirectMetadataReadOutcome::Hit(local_metadata(3, libc::S_IFREG as u32 | 0o640, 3901))
+    );
+    assert_eq!(reader.read_cold(&fixture.client, "/dir/file").unwrap(), hit);
+    assert_eq!(
+        reader.read_cold(&fixture.client, "/dir/missing").unwrap(),
+        DirectMetadataReadOutcome::NotFound
+    );
+    assert_eq!(
+        fixture.client.direct_metadata_reader_state().unwrap(),
+        (0, 0)
+    );
+    assert_eq!(store.audit().unwrap().registered_hints, 1);
+
+    store
+        .publish_batch(&[DirectMetadataMutation::Dentry {
+            key: DentryKey::new(local_file_id(2), b"file").unwrap(),
+            target: DirectDentryTarget::Tombstone,
+        }])
+        .unwrap();
+    assert_eq!(
+        reader.read(&fixture.client, "/dir/file", &hint).unwrap(),
+        DirectMetadataReadOutcome::NotFound
+    );
+    assert_eq!(
+        reader.read_cold(&fixture.client, "/dir/file").unwrap(),
+        DirectMetadataReadOutcome::NotFound
+    );
+    assert_eq!(
+        fixture.client.direct_metadata_reader_state().unwrap(),
+        (0, 0)
+    );
+}
+
+#[test]
+fn cold_direct_metadata_resolves_bounded_hash_collisions() {
+    let fixture = Fixture::new("direct-metadata-reader-collision");
+    let (_gate, store, reader, _hint) = initialize_direct_metadata(&fixture);
+    let capacity = fixture.layout.metadata_dentry_length / DIRECT_METADATA_DENTRY_BYTES;
+    let mut starts = HashMap::<u64, Vec<u8>>::new();
+    let mut collision = None;
+    for index in 0..10_000u64 {
+        let name = format!("collision-{index}").into_bytes();
+        let digest = dentry_key_digest(local_file_id(1), &name).unwrap();
+        let start = u64::from_le_bytes(digest[..8].try_into().unwrap()) % capacity;
+        if let Some(first) = starts.insert(start, name.clone()) {
+            collision = Some((first, name));
+            break;
+        }
+    }
+    let (first_name, second_name) = collision.expect("test names did not collide");
+    let first_metadata = local_metadata(100, libc::S_IFREG as u32 | 0o640, 1);
+    let second_metadata = local_metadata(101, libc::S_IFREG as u32 | 0o600, 2);
+    let first_hint = store
+        .register_path(&[DirectPathComponent {
+            parent: local_file_id(1),
+            name: first_name.clone(),
+            child: local_file_id(100),
+            child_metadata: Some(first_metadata.clone()),
+            layout_root: 0,
+        }])
+        .unwrap()
+        .unwrap();
+    let second_hint = store
+        .register_path(&[DirectPathComponent {
+            parent: local_file_id(1),
+            name: second_name.clone(),
+            child: local_file_id(101),
+            child_metadata: Some(second_metadata.clone()),
+            layout_root: 0,
+        }])
+        .unwrap()
+        .unwrap();
+    assert_ne!(first_hint.components[0], second_hint.components[0]);
+
+    let first_path = format!("/{}", String::from_utf8(first_name).unwrap());
+    let second_path = format!("/{}", String::from_utf8(second_name).unwrap());
+    assert_eq!(
+        reader.read_cold(&fixture.client, &first_path).unwrap(),
+        DirectMetadataReadOutcome::Hit(first_metadata)
+    );
+    assert_eq!(
+        reader.read_cold(&fixture.client, &second_path).unwrap(),
+        DirectMetadataReadOutcome::Hit(second_metadata)
+    );
+}
+
+#[test]
+fn direct_metadata_reader_fails_closed_for_stale_corrupt_or_unstable_state() {
+    let fixture = Fixture::new("direct-metadata-reader-fail-closed");
+    let (gate, store, reader, hint) = initialize_direct_metadata(&fixture);
+
+    let mut stale = hint.clone();
+    stale.segment_generation += 1;
+    assert_eq!(
+        reader.read(&fixture.client, "/dir/file", &stale).unwrap(),
+        DirectMetadataReadOutcome::Fallback
+    );
+
+    let first_offset = hint.components[0].offset;
+    let wrong_parent = DirectDentryCell {
+        segment_generation: hint.segment_generation,
+        cell_generation: 99,
+        parent: local_file_id(9),
+        child: local_file_id(2),
+        key_digest: dentry_key_digest(local_file_id(9), b"dir").unwrap(),
+        state: DirectDentryState::Present,
+    };
+    fixture
+        .client
+        .mapping()
+        .write(first_offset, &wrong_parent.encode_le().unwrap())
+        .unwrap();
+    assert_eq!(
+        reader.read(&fixture.client, "/dir/file", &hint).unwrap(),
+        DirectMetadataReadOutcome::Fallback
+    );
+    assert_eq!(
+        fixture.client.direct_metadata_reader_state().unwrap(),
+        (0, 0)
+    );
+
+    let current = gate.current().unwrap();
+    gate.transition(current, ServingGateState::AdmissionClosed, 1)
+        .unwrap();
+    assert_eq!(
+        reader.read(&fixture.client, "/dir/file", &hint).unwrap(),
+        DirectMetadataReadOutcome::Fallback
+    );
+
+    let root = store.root_snapshot().unwrap();
+    fixture
+        .client
+        .mapping()
+        .store_u64(
+            fixture.layout.metadata_anchor_offset,
+            root.publication_sequence + 1,
+            std::sync::atomic::Ordering::Release,
+        )
+        .unwrap();
+    assert_eq!(
+        reader.read(&fixture.client, "/dir/file", &hint).unwrap(),
+        DirectMetadataReadOutcome::Fallback
+    );
+    assert_eq!(
+        fixture.client.direct_metadata_reader_state().unwrap(),
+        (0, 0)
+    );
+}
+
+#[test]
+fn direct_metadata_read_admission_is_lane_owned_and_blocks_retirement() {
+    let fixture = Fixture::new("direct-metadata-reader-admission");
+    {
+        let admission = fixture.client.enter_direct_metadata_read().unwrap();
+        assert_eq!(
+            fixture.client.direct_metadata_reader_state().unwrap(),
+            (u64::MAX, 0)
+        );
+        admission.capture(17).unwrap();
+        assert_eq!(
+            fixture.client.direct_metadata_reader_state().unwrap(),
+            (u64::MAX, 17)
+        );
+        assert!(!fixture
+            .owner
+            .retire_lane(0, ServingLaneRole::CLIENT_FS, 7, 9)
+            .unwrap());
+    }
+    assert_eq!(
+        fixture.client.direct_metadata_reader_state().unwrap(),
+        (0, 0)
+    );
+    assert!(fixture
+        .owner
+        .retire_lane(0, ServingLaneRole::CLIENT_FS, 7, 9)
+        .unwrap());
 }
 
 #[test]
@@ -616,7 +1161,9 @@ fn authority_timing_evidence_is_published_in_authority_owned_header() {
         sqe_consumed: 11,
         cqe_published: 10,
         authority_queue_wait_ns: 101,
+        successful_request_poll_ns: 151,
         dispatcher_backend_ns: 202,
+        completion_publication_wait_ns: 252,
         cqe_publish_ns: 303,
     };
     fixture.authority.publish_timing_evidence(expected).unwrap();
@@ -628,7 +1175,11 @@ fn authority_timing_evidence_is_published_in_authority_owned_header() {
 
 #[test]
 fn authority_checks_cq_credit_before_consuming_sq_and_generations_fail_closed() {
-    let fixture = Fixture::new("credit");
+    // This corruption injection overwrites the authority-owned shared cursor
+    // behind the authority's back, so exercise the retained legacy A/B path.
+    // The owned path proves capacity at its local reservation boundary and
+    // validates the shared cut at attach/retire instead.
+    let fixture = Fixture::new_with_mode("credit", LaneCursorMode::LegacyShared);
     fixture.client.submit(request(1, 2, 1), &[9]).unwrap();
     let lane = fixture.layout.lane(0).unwrap();
     fixture

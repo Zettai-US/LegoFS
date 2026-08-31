@@ -95,7 +95,9 @@ struct ActiveLane {
     sqe_consumed: AtomicU64,
     cqe_published: AtomicU64,
     authority_queue_wait_ns: AtomicU64,
+    successful_request_poll_ns: AtomicU64,
     dispatcher_backend_ns: AtomicU64,
+    completion_publication_wait_ns: AtomicU64,
     cqe_publish_ns: AtomicU64,
 }
 
@@ -128,7 +130,11 @@ impl ActiveLane {
                 .load(Ordering::Relaxed)
                 .saturating_add(u64::from(completing_current)),
             authority_queue_wait_ns: self.authority_queue_wait_ns.load(Ordering::Relaxed),
+            successful_request_poll_ns: self.successful_request_poll_ns.load(Ordering::Relaxed),
             dispatcher_backend_ns: self.dispatcher_backend_ns.load(Ordering::Relaxed),
+            completion_publication_wait_ns: self
+                .completion_publication_wait_ns
+                .load(Ordering::Relaxed),
             // The clean-release CQ publication itself follows this evidence
             // snapshot, so this total intentionally covers prior CQEs only.
             cqe_publish_ns: self.cqe_publish_ns.load(Ordering::Relaxed),
@@ -186,9 +192,9 @@ impl RangePersistAdmission for CxlRangePersistAdmission {
 
 pub struct CxlServingAuthority {
     owner: ServingRegionOwner,
-    // The distributed Gate belongs to the advanced recovery/takeover profile.
-    // The single-authority IO500 candidate needs only local admission for its
-    // SQ/CQ progress loop and deliberately leaves this absent.
+    // Runtime admission exists in both profiles. It is visibility state, not
+    // durable recovery authority; advanced recovery separately proves when a
+    // successor may reopen it.
     gate: Option<CxlServingGate>,
     local_gate_state: AtomicU64,
     mapping: Arc<FabricRegionMapping>,
@@ -204,13 +210,17 @@ pub struct CxlServingAuthority {
 }
 
 impl CxlServingAuthority {
-    /// Initialize only the shared CLIENT_FS lane catalog and the fixed set of
-    /// authority progress workers.  This is the single-authority transport
-    /// adapter: it does not create a durable ServingGate or any recovery state.
+    /// Initialize the shared CLIENT_FS lane catalog, runtime Gate, and fixed
+    /// progress workers without constructing transaction/recovery services.
+    #[allow(clippy::too_many_arguments)]
     pub fn initialize_transport_only(
         mapping: Arc<FabricRegionMapping>,
         layout: ServingRegionLayout,
         format_generation: u32,
+        authority_id: u32,
+        serving_incarnation: u64,
+        controller_term: u64,
+        controller_token: u64,
         dispatch_workers: usize,
     ) -> Result<Arc<Self>, CxlAuthorityError> {
         if dispatch_workers == 0 {
@@ -222,10 +232,19 @@ impl CxlServingAuthority {
             format_generation,
             layout.layout_digest(),
         )?;
+        let gate = CxlServingGate::initialize_genesis(
+            Arc::clone(&mapping),
+            layout,
+            authority_id,
+            format_generation,
+            serving_incarnation,
+            controller_term,
+            controller_token,
+        )?;
         Ok(Arc::new(Self {
             owner,
-            gate: None,
-            local_gate_state: AtomicU64::new(ServingGateState::Serving as u64),
+            gate: Some(gate),
+            local_gate_state: AtomicU64::new(ServingGateState::AdmissionClosed as u64),
             mapping,
             layout,
             format_generation,
@@ -631,7 +650,9 @@ impl CxlServingAuthority {
             sqe_consumed: AtomicU64::new(0),
             cqe_published: AtomicU64::new(0),
             authority_queue_wait_ns: AtomicU64::new(0),
+            successful_request_poll_ns: AtomicU64::new(0),
             dispatcher_backend_ns: AtomicU64::new(0),
+            completion_publication_wait_ns: AtomicU64::new(0),
             cqe_publish_ns: AtomicU64::new(0),
         }));
         Ok(())
@@ -716,8 +737,12 @@ impl CxlServingAuthority {
                         break;
                     }
                 };
+                let poll_started = Instant::now();
                 match active.lane.poll_request() {
                     Ok(Some(pending)) => {
+                        active
+                            .successful_request_poll_ns
+                            .fetch_add(elapsed_ns(poll_started), Ordering::Relaxed);
                         made_progress = true;
                         self.sqe_polled.fetch_add(1, Ordering::Relaxed);
                         active.sqe_consumed.fetch_add(1, Ordering::Relaxed);
@@ -740,10 +765,15 @@ impl CxlServingAuthority {
                                     active
                                         .dispatcher_backend_ns
                                         .fetch_add(elapsed_ns(dispatch_started), Ordering::Relaxed);
+                                    let publication_wait_started = Instant::now();
                                     let _publication = acquire_completion_publication(Arc::clone(
                                         &completion_persistence,
                                     ))
                                     .await;
+                                    active.completion_publication_wait_ns.fetch_add(
+                                        elapsed_ns(publication_wait_started),
+                                        Ordering::Relaxed,
+                                    );
                                     let evidence_boundary = (active.lane.lane_role()
                                         == ServingLaneRole::CLIENT_FS
                                         && pending.sqe.opcode == opcode::RELEASE_OWNER)
@@ -803,10 +833,15 @@ impl CxlServingAuthority {
                                     active
                                         .dispatcher_backend_ns
                                         .fetch_add(elapsed_ns(dispatch_started), Ordering::Relaxed);
+                                    let publication_wait_started = Instant::now();
                                     let _publication = acquire_completion_publication(Arc::clone(
                                         &completion_persistence,
                                     ))
                                     .await;
+                                    active.completion_publication_wait_ns.fetch_add(
+                                        elapsed_ns(publication_wait_started),
+                                        Ordering::Relaxed,
+                                    );
                                     let publish_started = Instant::now();
                                     let _completion_published = active
                                         .lane

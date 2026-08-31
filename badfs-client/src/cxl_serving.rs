@@ -1,23 +1,27 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::convert::TryFrom;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use badfs_common::fabric::{CxlBufferRef, FabricBlockHandle, FabricSession};
+use badfs_common::fabric::{CxlBufferRef, FabricBlockHandle, FabricCapabilities, FabricSession};
 use badfs_common::fabric_mapping::{FabricMapAccess, FabricRegionMapping};
 use badfs_common::fs_ops::{
-    decode_response, encode_op, fixed_request_commit_prefix_len, CodecError, FsOp, FsResponse,
-    FIXED_READ_CONTROL_MAX_ITEMS,
+    decode_response, encode_op, fixed_request_commit_prefix_len, opcode, CodecError, FsOp,
+    FsResponse, FIXED_READ_CONTROL_MAX_ITEMS,
 };
 use badfs_common::serving_transport::abi::{CompletionDisposition, ServingSqe};
 use badfs_common::serving_transport::bootstrap::{
     decode_bootstrap_response, encode_bootstrap_request, ServingBootstrapRequest, ServingLaneRole,
     MAX_BOOTSTRAP_BYTES,
 };
+use badfs_common::serving_transport::direct_metadata::{
+    CxlDirectMetadataReader, DirectMetadataHint, DirectMetadataReadOutcome,
+};
 use badfs_common::serving_transport::lane::{
-    ClientLane, LaneAuthorityTimingSnapshot, LaneSequenceSnapshot, ServingTransportError,
+    ClientLane, LaneAuthorityTimingSnapshot, LaneLocalAccessSnapshot, LaneSequenceSnapshot,
+    ServingTransportError,
 };
 use badfs_common::serving_transport::layout::RESPONSE_CELL_BYTES;
 use badfs_common::serving_transport::recovery::{
@@ -40,12 +44,40 @@ use badfs_common::lifecycle::{
 use badfs_common::locks::{LockKind, LockScope};
 use badfs_common::metadata::metadata::Metadata;
 use badfs_common::rpc::{
-    BadfsServiceClient, Blob, LifecycleMetadataView, RPCResult, StagedReadRequest,
-    StagedWriteRequest, StatFs,
+    BadfsServiceClient, Blob, LifecycleCloseResult, LifecycleMetadataView, LifecycleOpenView,
+    LifecycleReadSnapshotClose, RPCResult, StagedReadRequest, StagedWriteRequest, StatFs,
 };
 
 const FIRST_REQUEST_ID: u64 = 1;
 const OP_ID_NAMESPACE: u64 = 1 << 63;
+const CQ_SPIN_POLLS: u32 = 64;
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum CqWaitMode {
+    TimerSleep,
+    CooperativeYield,
+}
+
+impl CqWaitMode {
+    fn from_env() -> Result<Self, CxlServingClientError> {
+        match std::env::var("BADFS_SERVING_CQ_WAIT_MODE") {
+            Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
+                "timer_sleep" | "sleep" => Ok(Self::TimerSleep),
+                "cooperative_yield" | "yield" => Ok(Self::CooperativeYield),
+                _ => Err(CxlServingClientError::Configuration),
+            },
+            Err(std::env::VarError::NotPresent) => Ok(Self::TimerSleep),
+            Err(std::env::VarError::NotUnicode(_)) => Err(CxlServingClientError::Configuration),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TimerSleep => "timer_sleep",
+            Self::CooperativeYield => "cooperative_yield",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
 pub struct CxlServingCounters {
@@ -69,6 +101,32 @@ pub struct CxlServingEvidence {
     pub shared_sequences: LaneSequenceSnapshot,
     pub authority_timing: LaneAuthorityTimingSnapshot,
     pub client_timing: CxlClientTimingSnapshot,
+    pub cursor_mode: &'static str,
+    pub cq_wait_mode: &'static str,
+    pub open_mode: &'static str,
+    pub fused_open_attempts: u64,
+    pub fused_open_pins: u64,
+    pub fused_open_fallbacks: u64,
+    pub fused_close_attempts: u64,
+    pub fused_close_snapshot_releases: u64,
+    pub direct_metadata_capability: bool,
+    pub direct_metadata_attempts: u64,
+    pub direct_metadata_hits: u64,
+    pub direct_metadata_not_found_hits: u64,
+    pub direct_metadata_no_hint: u64,
+    pub direct_metadata_stale: u64,
+    pub direct_metadata_cold_attempts: u64,
+    pub direct_metadata_cold_hits: u64,
+    pub direct_metadata_cold_not_found_hits: u64,
+    pub direct_metadata_cold_fallbacks: u64,
+    pub direct_metadata_fallback_commands: u64,
+    pub direct_metadata_commands_elided: u64,
+    pub direct_metadata_read_ns: u64,
+    pub direct_metadata_gate_loads: u64,
+    pub direct_metadata_root_loads: u64,
+    pub direct_metadata_dentry_cell_loads: u64,
+    pub direct_metadata_inode_record_loads: u64,
+    pub client_lane_access: LaneLocalAccessSnapshot,
     pub dispatches_by_opcode: BTreeMap<u16, u64>,
     pub unsupported_serving_calls_after_cxl_ready: u64,
     pub filesystem_tcp_requests_after_cxl_ready: u64,
@@ -85,6 +143,10 @@ pub struct CxlClientTimingSnapshot {
     pub sq_credit_wait_ns: u64,
     pub sq_publish_ns: u64,
     pub cq_wait_ns: u64,
+    pub cq_empty_polls: u64,
+    pub cq_spin_polls: u64,
+    pub cq_cooperative_yields: u64,
+    pub cq_timer_sleeps: u64,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -101,6 +163,7 @@ pub enum CxlServingClientError {
     BootstrapRejected(i32),
     UnsupportedOpcode,
     LaneRole,
+    Configuration,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -158,15 +221,22 @@ impl ServingClient {
                 .create_metadata(context, cred, path, metadata)
                 .await
                 .map_err(|_| ServingCallError::Legacy),
-            Self::Cxl(_) => match self
-                .cxl_call(FsOp::CreateMetadata {
+            Self::Cxl(client) => match client
+                .call(FsOp::CreateMetadata {
                     cred,
-                    path,
+                    path: path.clone(),
                     metadata,
                 })
-                .await?
+                .await
+                .map_err(|_| ServingCallError::Cxl)?
             {
                 FsResponse::MetadataResult(result) => Ok(result),
+                FsResponse::MetadataResultWithHint(response) => {
+                    if response.result.is_ok() {
+                        client.install_direct_metadata_hint(&path, response.direct_metadata_hint);
+                    }
+                    Ok(response.result)
+                }
                 _ => Err(ServingCallError::UnexpectedResponse),
             },
         }
@@ -182,10 +252,10 @@ impl ServingClient {
                 .read_metadata(context, path)
                 .await
                 .map_err(|_| ServingCallError::Legacy),
-            Self::Cxl(_) => match self.cxl_call(FsOp::ReadMetadata { path }).await? {
-                FsResponse::MetadataOption(result) => Ok(result),
-                _ => Err(ServingCallError::UnexpectedResponse),
-            },
+            Self::Cxl(client) => client
+                .read_metadata(path)
+                .await
+                .map_err(|_| ServingCallError::Cxl),
         }
     }
 
@@ -200,17 +270,73 @@ impl ServingClient {
                 .read_lifecycle_metadata(context, path, acquire_read_snapshot)
                 .await
                 .map_err(|_| ServingCallError::Legacy),
-            Self::Cxl(_) => match self
-                .cxl_call(FsOp::ReadLifecycleMetadata {
-                    path,
+            Self::Cxl(client) => match client
+                .call(FsOp::ReadLifecycleMetadata {
+                    path: path.clone(),
                     acquire_read_snapshot,
                 })
-                .await?
+                .await
+                .map_err(|_| ServingCallError::Cxl)?
             {
                 FsResponse::LifecycleMetadataResult(result) => Ok(result),
+                FsResponse::LifecycleMetadataResultWithHint(response) => {
+                    if matches!(&response.result, Ok(Some(_))) {
+                        client.install_direct_metadata_hint(&path, response.direct_metadata_hint);
+                    }
+                    Ok(response.result)
+                }
                 _ => Err(ServingCallError::UnexpectedResponse),
             },
         }
+    }
+
+    pub fn fused_open_enabled(&self) -> bool {
+        matches!(self, Self::Cxl(_))
+    }
+
+    pub async fn open_lifecycle_path(
+        &self,
+        _context: tarpc::context::Context,
+        cred: Cred,
+        owner: u64,
+        ofd_id: u64,
+        path: String,
+        acquire_read_snapshot: bool,
+    ) -> Result<RPCResult<Option<LifecycleOpenView>>, ServingCallError> {
+        let Self::Cxl(client) = self else {
+            return Err(ServingCallError::Unsupported);
+        };
+        client.fused_open_attempts.fetch_add(1, Ordering::Relaxed);
+        let response = match client
+            .call(FsOp::OpenLifecyclePath {
+                cred,
+                owner,
+                ofd_id,
+                path: path.clone(),
+                acquire_read_snapshot,
+            })
+            .await
+            .map_err(|_| ServingCallError::Cxl)?
+        {
+            FsResponse::LifecycleOpenResult(result) => result,
+            FsResponse::LifecycleOpenResultWithHint(response) => {
+                if matches!(&response.result, Ok(Some(_))) {
+                    client.install_direct_metadata_hint(&path, response.direct_metadata_hint);
+                }
+                response.result
+            }
+            _ => return Err(ServingCallError::UnexpectedResponse),
+        };
+        match &response {
+            Ok(Some(view)) if view.open_pinned => {
+                client.fused_open_pins.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(_) => {
+                client.fused_open_fallbacks.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(_) => {}
+        }
+        Ok(response)
     }
 
     pub async fn read_metadata_by_inode(
@@ -976,6 +1102,48 @@ impl ServingClient {
         }
     }
 
+    pub async fn close_lifecycle_path(
+        &self,
+        _context: tarpc::context::Context,
+        cred: Cred,
+        owner: u64,
+        ofd_id: u64,
+        path: String,
+        file_id: Option<u64>,
+        read_snapshot: Option<LifecycleReadSnapshotClose>,
+    ) -> Result<RPCResult<LifecycleCloseResult>, ServingCallError> {
+        let Self::Cxl(client) = self else {
+            return Err(ServingCallError::Unsupported);
+        };
+        client.fused_close_attempts.fetch_add(1, Ordering::Relaxed);
+        let response = match client
+            .call(FsOp::CloseLifecyclePath {
+                cred,
+                owner,
+                ofd_id,
+                path,
+                file_id,
+                read_snapshot,
+            })
+            .await
+            .map_err(|_| ServingCallError::Cxl)?
+        {
+            FsResponse::LifecycleCloseResult(result) => result,
+            _ => return Err(ServingCallError::UnexpectedResponse),
+        };
+        if matches!(
+            &response,
+            Ok(LifecycleCloseResult {
+                read_snapshot_release: Some(_)
+            })
+        ) {
+            client
+                .fused_close_snapshot_releases
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(response)
+    }
+
     pub async fn release_owner(
         &self,
         context: tarpc::context::Context,
@@ -1645,7 +1813,11 @@ impl From<ServingTransportError> for CxlServingClientError {
 #[derive(Debug)]
 pub struct CxlServingClient {
     lane: ClientLane,
+    direct_metadata_reader: Option<CxlDirectMetadataReader>,
+    direct_metadata_hints: Mutex<HashMap<String, DirectMetadataHint>>,
+    direct_metadata_hint_capacity: usize,
     lane_role: ServingLaneRole,
+    cq_wait_mode: CqWaitMode,
     call_gate: tokio::sync::Mutex<()>,
     next_request_id: AtomicU64,
     sqe_submitted: AtomicU64,
@@ -1660,23 +1832,82 @@ pub struct CxlServingClient {
     sq_credit_wait_ns: AtomicU64,
     sq_publish_ns: AtomicU64,
     cq_wait_ns: AtomicU64,
+    cq_empty_polls: AtomicU64,
+    cq_spin_polls: AtomicU64,
+    cq_cooperative_yields: AtomicU64,
+    cq_timer_sleeps: AtomicU64,
+    fused_open_attempts: AtomicU64,
+    fused_open_pins: AtomicU64,
+    fused_open_fallbacks: AtomicU64,
+    fused_close_attempts: AtomicU64,
+    fused_close_snapshot_releases: AtomicU64,
+    direct_metadata_attempts: AtomicU64,
+    direct_metadata_hits: AtomicU64,
+    direct_metadata_not_found_hits: AtomicU64,
+    direct_metadata_no_hint: AtomicU64,
+    direct_metadata_stale: AtomicU64,
+    direct_metadata_cold_attempts: AtomicU64,
+    direct_metadata_cold_hits: AtomicU64,
+    direct_metadata_cold_not_found_hits: AtomicU64,
+    direct_metadata_cold_fallbacks: AtomicU64,
+    direct_metadata_fallback_commands: AtomicU64,
+    direct_metadata_commands_elided: AtomicU64,
+    direct_metadata_read_ns: AtomicU64,
 }
 
 impl CxlServingClient {
     pub fn from_lane(lane: ClientLane) -> Self {
-        Self::from_lane_with_bootstrap(lane, ServingLaneRole::CLIENT_FS, 0, 0, 0)
+        Self::from_lane_with_bootstrap(
+            lane,
+            ServingLaneRole::CLIENT_FS,
+            CqWaitMode::TimerSleep,
+            0,
+            0,
+            0,
+            None,
+            0,
+        )
+    }
+
+    /// Contract-test constructor for a pre-mapped direct metadata reader.
+    /// Production clients obtain the same pair only from bootstrap capability
+    /// negotiation; keeping this constructor explicit prevents tests from
+    /// silently bypassing the feature gate.
+    #[doc(hidden)]
+    pub fn from_lane_with_direct_metadata_for_test(
+        lane: ClientLane,
+        reader: CxlDirectMetadataReader,
+        hint_capacity: usize,
+    ) -> Self {
+        Self::from_lane_with_bootstrap(
+            lane,
+            ServingLaneRole::CLIENT_FS,
+            CqWaitMode::TimerSleep,
+            0,
+            0,
+            0,
+            Some(reader),
+            hint_capacity,
+        )
     }
 
     fn from_lane_with_bootstrap(
         lane: ClientLane,
         lane_role: ServingLaneRole,
+        cq_wait_mode: CqWaitMode,
         bootstrap_tcp_connections: u64,
         bootstrap_tcp_exchanges: u64,
         bootstrap_tcp_bytes: u64,
+        direct_metadata_reader: Option<CxlDirectMetadataReader>,
+        direct_metadata_hint_capacity: usize,
     ) -> Self {
         Self {
             lane,
+            direct_metadata_reader,
+            direct_metadata_hints: Mutex::new(HashMap::new()),
+            direct_metadata_hint_capacity,
             lane_role,
+            cq_wait_mode,
             call_gate: tokio::sync::Mutex::new(()),
             next_request_id: AtomicU64::new(FIRST_REQUEST_ID),
             sqe_submitted: AtomicU64::new(0),
@@ -1691,6 +1922,27 @@ impl CxlServingClient {
             sq_credit_wait_ns: AtomicU64::new(0),
             sq_publish_ns: AtomicU64::new(0),
             cq_wait_ns: AtomicU64::new(0),
+            cq_empty_polls: AtomicU64::new(0),
+            cq_spin_polls: AtomicU64::new(0),
+            cq_cooperative_yields: AtomicU64::new(0),
+            cq_timer_sleeps: AtomicU64::new(0),
+            fused_open_attempts: AtomicU64::new(0),
+            fused_open_pins: AtomicU64::new(0),
+            fused_open_fallbacks: AtomicU64::new(0),
+            fused_close_attempts: AtomicU64::new(0),
+            fused_close_snapshot_releases: AtomicU64::new(0),
+            direct_metadata_attempts: AtomicU64::new(0),
+            direct_metadata_hits: AtomicU64::new(0),
+            direct_metadata_not_found_hits: AtomicU64::new(0),
+            direct_metadata_no_hint: AtomicU64::new(0),
+            direct_metadata_stale: AtomicU64::new(0),
+            direct_metadata_cold_attempts: AtomicU64::new(0),
+            direct_metadata_cold_hits: AtomicU64::new(0),
+            direct_metadata_cold_not_found_hits: AtomicU64::new(0),
+            direct_metadata_cold_fallbacks: AtomicU64::new(0),
+            direct_metadata_fallback_commands: AtomicU64::new(0),
+            direct_metadata_commands_elided: AtomicU64::new(0),
+            direct_metadata_read_ns: AtomicU64::new(0),
         }
     }
 
@@ -1737,6 +1989,7 @@ impl CxlServingClient {
         if !response.accepted {
             return Err(CxlServingClientError::BootstrapRejected(response.errno));
         }
+        let response_format_generation = response.format_generation;
         let layout = response.layout.ok_or(CxlServingClientError::Bootstrap)?;
         let session = response.session.ok_or(CxlServingClientError::Bootstrap)?;
         if response.lane_id != request.endpoint_id
@@ -1764,6 +2017,29 @@ impl CxlServingClient {
             )
             .map_err(|_| CxlServingClientError::Bootstrap)?,
         );
+        let direct_metadata_reader = session
+            .capabilities
+            .contains(FabricCapabilities::DIRECT_METADATA_READ)
+            .then(|| {
+                CxlDirectMetadataReader::open(
+                    Arc::clone(&mapping),
+                    layout,
+                    request.requested_authority,
+                    response_format_generation,
+                )
+            })
+            .transpose()
+            .map_err(|_| CxlServingClientError::Bootstrap)?;
+        let direct_metadata_hint_capacity = direct_metadata_reader
+            .as_ref()
+            .map(|_| {
+                usize::try_from(
+                    layout.metadata_dentry_length
+                        / badfs_common::serving_transport::direct_metadata::DIRECT_METADATA_DENTRY_BYTES,
+                )
+                .unwrap_or(usize::MAX)
+            })
+            .unwrap_or(0);
         let lane = ClientLane::open(
             mapping,
             layout,
@@ -1777,8 +2053,18 @@ impl CxlServingClient {
         let bootstrap_tcp_bytes = 8u64
             .saturating_add(frame.len() as u64)
             .saturating_add(response_frame.len() as u64);
+        let cq_wait_mode = CqWaitMode::from_env()?;
         Ok((
-            Self::from_lane_with_bootstrap(lane, request.lane_role, 1, 1, bootstrap_tcp_bytes),
+            Self::from_lane_with_bootstrap(
+                lane,
+                request.lane_role,
+                cq_wait_mode,
+                1,
+                1,
+                bootstrap_tcp_bytes,
+                direct_metadata_reader,
+                direct_metadata_hint_capacity,
+            ),
             session,
         ))
     }
@@ -1791,6 +2077,137 @@ impl CxlServingClient {
         let body = encode_op(&op)?;
         let response = self.call_encoded(opcode, body).await?;
         Ok(decode_response(&response)?)
+    }
+
+    /// Transparent stat/read-metadata fast path. The same per-lane call gate
+    /// serializes admission with SQ/CQ operations; a validated direct hit does
+    /// not allocate a request id and does not publish an SQE.
+    pub async fn read_metadata(
+        &self,
+        path: String,
+    ) -> Result<Option<Metadata>, CxlServingClientError> {
+        if self.lane_role != ServingLaneRole::CLIENT_FS {
+            return Err(CxlServingClientError::LaneRole);
+        }
+        let gate_started = Instant::now();
+        let call = self.call_gate.lock().await;
+        self.call_gate_wait_ns
+            .fetch_add(elapsed_ns(gate_started), Ordering::Relaxed);
+
+        if let Some(reader) = &self.direct_metadata_reader {
+            self.direct_metadata_attempts
+                .fetch_add(1, Ordering::Relaxed);
+            let direct_started = Instant::now();
+            let hint = self.cached_direct_metadata_hint(&path);
+            let hinted_outcome = match hint.as_ref() {
+                Some(hint) => reader
+                    .read(&self.lane, &path, hint)
+                    .unwrap_or(DirectMetadataReadOutcome::Fallback),
+                None => {
+                    self.direct_metadata_no_hint.fetch_add(1, Ordering::Relaxed);
+                    DirectMetadataReadOutcome::Fallback
+                }
+            };
+            let outcome = match hinted_outcome {
+                DirectMetadataReadOutcome::Fallback => {
+                    if hint.is_some() {
+                        self.direct_metadata_stale.fetch_add(1, Ordering::Relaxed);
+                    }
+                    self.direct_metadata_cold_attempts
+                        .fetch_add(1, Ordering::Relaxed);
+                    match reader
+                        .read_cold(&self.lane, &path)
+                        .unwrap_or(DirectMetadataReadOutcome::Fallback)
+                    {
+                        DirectMetadataReadOutcome::Hit(metadata) => {
+                            self.direct_metadata_cold_hits
+                                .fetch_add(1, Ordering::Relaxed);
+                            DirectMetadataReadOutcome::Hit(metadata)
+                        }
+                        DirectMetadataReadOutcome::NotFound => {
+                            self.direct_metadata_cold_not_found_hits
+                                .fetch_add(1, Ordering::Relaxed);
+                            DirectMetadataReadOutcome::NotFound
+                        }
+                        DirectMetadataReadOutcome::Fallback => {
+                            self.direct_metadata_cold_fallbacks
+                                .fetch_add(1, Ordering::Relaxed);
+                            DirectMetadataReadOutcome::Fallback
+                        }
+                    }
+                }
+                outcome => outcome,
+            };
+            self.direct_metadata_read_ns
+                .fetch_add(elapsed_ns(direct_started), Ordering::Relaxed);
+            match outcome {
+                DirectMetadataReadOutcome::Hit(metadata) => {
+                    self.direct_metadata_hits.fetch_add(1, Ordering::Relaxed);
+                    self.direct_metadata_commands_elided
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Ok(Some(metadata));
+                }
+                DirectMetadataReadOutcome::NotFound => {
+                    self.direct_metadata_not_found_hits
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.direct_metadata_commands_elided
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Ok(None);
+                }
+                DirectMetadataReadOutcome::Fallback => {
+                    self.direct_metadata_fallback_commands
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        let body = encode_op(&FsOp::ReadMetadata { path: path.clone() })?;
+        let encoded = self
+            .call_encoded_while_locked(opcode::READ_METADATA, body, &call)
+            .await?;
+        match decode_response(&encoded)? {
+            FsResponse::MetadataOption(result) => Ok(result),
+            FsResponse::MetadataOptionWithHint(response) => {
+                self.install_direct_metadata_hint(&path, response.direct_metadata_hint);
+                Ok(response.result)
+            }
+            _ => Err(CxlServingClientError::UnsupportedOpcode),
+        }
+    }
+
+    fn cached_direct_metadata_hint(&self, path: &str) -> Option<DirectMetadataHint> {
+        if !direct_metadata_cache_key(path) {
+            return None;
+        }
+        self.direct_metadata_hints
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(path)
+            .cloned()
+    }
+
+    fn install_direct_metadata_hint(&self, path: &str, hint: Option<DirectMetadataHint>) {
+        if self.direct_metadata_reader.is_none()
+            || self.direct_metadata_hint_capacity == 0
+            || !direct_metadata_cache_key(path)
+        {
+            return;
+        }
+        let mut hints = self
+            .direct_metadata_hints
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match hint {
+            Some(hint)
+                if hints.contains_key(path) || hints.len() < self.direct_metadata_hint_capacity =>
+            {
+                hints.insert(path.to_owned(), hint);
+            }
+            Some(_) => {}
+            None => {
+                hints.remove(path);
+            }
+        }
     }
 
     pub async fn call_recovery(
@@ -1815,6 +2232,15 @@ impl CxlServingClient {
         let _call = self.call_gate.lock().await;
         self.call_gate_wait_ns
             .fetch_add(elapsed_ns(gate_started), Ordering::Relaxed);
+        self.call_encoded_while_locked(opcode, body, &_call).await
+    }
+
+    async fn call_encoded_while_locked(
+        &self,
+        opcode: u16,
+        body: Vec<u8>,
+        _call: &tokio::sync::MutexGuard<'_, ()>,
+    ) -> Result<Vec<u8>, CxlServingClientError> {
         let prepare_started = Instant::now();
         let opcode_counter = self
             .opcode_submitted
@@ -1854,10 +2280,21 @@ impl CxlServingClient {
                 break completion;
             }
             empty_polls = empty_polls.saturating_add(1);
-            if empty_polls < 64 {
+            self.cq_empty_polls.fetch_add(1, Ordering::Relaxed);
+            if empty_polls < CQ_SPIN_POLLS {
+                self.cq_spin_polls.fetch_add(1, Ordering::Relaxed);
                 std::hint::spin_loop();
             } else {
-                tokio::time::sleep(Duration::from_micros(10)).await;
+                match self.cq_wait_mode {
+                    CqWaitMode::TimerSleep => {
+                        self.cq_timer_sleeps.fetch_add(1, Ordering::Relaxed);
+                        tokio::time::sleep(Duration::from_micros(10)).await;
+                    }
+                    CqWaitMode::CooperativeYield => {
+                        self.cq_cooperative_yields.fetch_add(1, Ordering::Relaxed);
+                        tokio::task::yield_now().await;
+                    }
+                }
             }
         };
         self.cq_wait_ns
@@ -1891,6 +2328,11 @@ impl CxlServingClient {
     }
 
     pub fn evidence(&self, authority_id: u32) -> Result<CxlServingEvidence, ServingTransportError> {
+        let direct_read_audit = self
+            .direct_metadata_reader
+            .as_ref()
+            .map(CxlDirectMetadataReader::audit)
+            .unwrap_or_default();
         let dispatches_by_opcode = self
             .opcode_submitted
             .iter()
@@ -1921,7 +2363,54 @@ impl CxlServingClient {
                 sq_credit_wait_ns: self.sq_credit_wait_ns.load(Ordering::Relaxed),
                 sq_publish_ns: self.sq_publish_ns.load(Ordering::Relaxed),
                 cq_wait_ns: self.cq_wait_ns.load(Ordering::Relaxed),
+                cq_empty_polls: self.cq_empty_polls.load(Ordering::Relaxed),
+                cq_spin_polls: self.cq_spin_polls.load(Ordering::Relaxed),
+                cq_cooperative_yields: self.cq_cooperative_yields.load(Ordering::Relaxed),
+                cq_timer_sleeps: self.cq_timer_sleeps.load(Ordering::Relaxed),
             },
+            cursor_mode: self.lane.cursor_mode().as_str(),
+            cq_wait_mode: self.cq_wait_mode.as_str(),
+            // The A/B selector was removed after the fused path passed its
+            // fixed-work gate. Keep the evidence field as a fixed contract so
+            // old result readers fail closed if a split path reappears.
+            open_mode: "fused_pin",
+            fused_open_attempts: self.fused_open_attempts.load(Ordering::Relaxed),
+            fused_open_pins: self.fused_open_pins.load(Ordering::Relaxed),
+            fused_open_fallbacks: self.fused_open_fallbacks.load(Ordering::Relaxed),
+            fused_close_attempts: self.fused_close_attempts.load(Ordering::Relaxed),
+            fused_close_snapshot_releases: self
+                .fused_close_snapshot_releases
+                .load(Ordering::Relaxed),
+            direct_metadata_capability: self.direct_metadata_reader.is_some(),
+            direct_metadata_attempts: self.direct_metadata_attempts.load(Ordering::Relaxed),
+            direct_metadata_hits: self.direct_metadata_hits.load(Ordering::Relaxed),
+            direct_metadata_not_found_hits: self
+                .direct_metadata_not_found_hits
+                .load(Ordering::Relaxed),
+            direct_metadata_no_hint: self.direct_metadata_no_hint.load(Ordering::Relaxed),
+            direct_metadata_stale: self.direct_metadata_stale.load(Ordering::Relaxed),
+            direct_metadata_cold_attempts: self
+                .direct_metadata_cold_attempts
+                .load(Ordering::Relaxed),
+            direct_metadata_cold_hits: self.direct_metadata_cold_hits.load(Ordering::Relaxed),
+            direct_metadata_cold_not_found_hits: self
+                .direct_metadata_cold_not_found_hits
+                .load(Ordering::Relaxed),
+            direct_metadata_cold_fallbacks: self
+                .direct_metadata_cold_fallbacks
+                .load(Ordering::Relaxed),
+            direct_metadata_fallback_commands: self
+                .direct_metadata_fallback_commands
+                .load(Ordering::Relaxed),
+            direct_metadata_commands_elided: self
+                .direct_metadata_commands_elided
+                .load(Ordering::Relaxed),
+            direct_metadata_read_ns: self.direct_metadata_read_ns.load(Ordering::Relaxed),
+            direct_metadata_gate_loads: direct_read_audit.gate_loads,
+            direct_metadata_root_loads: direct_read_audit.root_loads,
+            direct_metadata_dentry_cell_loads: direct_read_audit.dentry_cell_loads,
+            direct_metadata_inode_record_loads: direct_read_audit.inode_record_loads,
+            client_lane_access: self.lane.local_access_snapshot(),
             dispatches_by_opcode,
             unsupported_serving_calls_after_cxl_ready: self
                 .unsupported_serving_calls
@@ -1935,6 +2424,24 @@ impl CxlServingClient {
             transport_fallbacks_after_cxl_ready: 0,
         })
     }
+}
+
+fn direct_metadata_cache_key(path: &str) -> bool {
+    if !path.starts_with('/') || path == "/" || path.as_bytes().contains(&0) {
+        return false;
+    }
+    let mut count = 0usize;
+    for component in path.split('/').filter(|component| !component.is_empty()) {
+        if component == "." || component == ".." || component.len() > 255 {
+            return false;
+        }
+        count += 1;
+        if count > badfs_common::serving_transport::direct_metadata::DIRECT_METADATA_MAX_COMPONENTS
+        {
+            return false;
+        }
+    }
+    count != 0
 }
 
 fn elapsed_ns(started: Instant) -> u64 {

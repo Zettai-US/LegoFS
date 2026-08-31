@@ -13,10 +13,13 @@ use crate::lifecycle::{
 };
 use crate::locks::{LockKind, LockScope};
 use crate::metadata::metadata::Metadata;
-use crate::rpc::{Blob, LifecycleMetadataView, RPCResult, StatFs};
+use crate::rpc::{
+    Blob, CxlMetadataResponse, LifecycleCloseResult, LifecycleMetadataView, LifecycleOpenView,
+    LifecycleReadSnapshotClose, RPCResult, StatFs,
+};
 use crate::serving_transport::layout::{REQUEST_CELL_BYTES, RESPONSE_CELL_BYTES};
 
-pub const FS_OP_CODEC_VERSION: u16 = 7;
+pub const FS_OP_CODEC_VERSION: u16 = 9;
 /// Conservative fixed-cell bound for direct-read control vectors. It covers
 /// both the full grant response (including an optional publication descriptor)
 /// and the lease-release request/response pair.
@@ -81,6 +84,8 @@ pub mod opcode {
     pub const CHOWN_BY_INODE: u16 = 56;
     pub const LOCK_ACQUIRE_BY_INODE: u16 = 57;
     pub const LOCK_PROBE_BY_INODE: u16 = 58;
+    pub const OPEN_LIFECYCLE_PATH: u16 = 59;
+    pub const CLOSE_LIFECYCLE_PATH: u16 = 60;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -220,12 +225,27 @@ pub enum FsOp {
         path: String,
         file_id: Option<u64>,
     },
+    OpenLifecyclePath {
+        cred: Cred,
+        owner: u64,
+        ofd_id: u64,
+        path: String,
+        acquire_read_snapshot: bool,
+    },
     ClosePath {
         cred: Cred,
         owner: u64,
         ofd_id: u64,
         path: String,
         file_id: Option<u64>,
+    },
+    CloseLifecyclePath {
+        cred: Cred,
+        owner: u64,
+        ofd_id: u64,
+        path: String,
+        file_id: Option<u64>,
+        read_snapshot: Option<LifecycleReadSnapshotClose>,
     },
     ReleaseOwner {
         owner: u64,
@@ -398,7 +418,9 @@ impl FsOp {
             Self::LifecycleAudit => opcode::LIFECYCLE_AUDIT,
             Self::FabricStats => opcode::FABRIC_STATS,
             Self::OpenPath { .. } => opcode::OPEN_PATH,
+            Self::OpenLifecyclePath { .. } => opcode::OPEN_LIFECYCLE_PATH,
             Self::ClosePath { .. } => opcode::CLOSE_PATH,
+            Self::CloseLifecyclePath { .. } => opcode::CLOSE_LIFECYCLE_PATH,
             Self::ReleaseOwner { .. } => opcode::RELEASE_OWNER,
             Self::Readlink { .. } => opcode::READLINK,
             Self::Chmod { .. } => opcode::CHMOD,
@@ -434,6 +456,8 @@ pub enum FsResponse {
     MetadataResult(RPCResult<Metadata>),
     MetadataOption(Option<Metadata>),
     LifecycleMetadataResult(RPCResult<Option<LifecycleMetadataView>>),
+    LifecycleOpenResult(RPCResult<Option<LifecycleOpenView>>),
+    LifecycleCloseResult(RPCResult<LifecycleCloseResult>),
     StatFs(StatFs),
     Blob(Blob),
     FileInfoResult(RPCResult<LifecycleFileInfo>),
@@ -457,6 +481,12 @@ pub enum FsResponse {
     StringResult(RPCResult<String>),
     LockProbeResult(RPCResult<Option<(LockKind, LockScope, u64)>>),
     ReadValidationResult(RPCResult<LifecycleReadValidation>),
+    /// Appended variants preserve every pre-v10 enum discriminant.  They are
+    /// emitted only for a connection that negotiated DIRECT_METADATA_READ.
+    MetadataResultWithHint(CxlMetadataResponse<RPCResult<Metadata>>),
+    MetadataOptionWithHint(CxlMetadataResponse<Option<Metadata>>),
+    LifecycleMetadataResultWithHint(CxlMetadataResponse<RPCResult<Option<LifecycleMetadataView>>>),
+    LifecycleOpenResultWithHint(CxlMetadataResponse<RPCResult<Option<LifecycleOpenView>>>),
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -549,6 +579,9 @@ mod tests {
         LifecycleDirtySpan, LifecyclePublicationGrant, LifecycleReadSnapshotEntry,
         LifecycleWritePrecondition, LIFECYCLE_READ_SNAPSHOT_MAX_RANGES,
     };
+    use crate::serving_transport::direct_metadata::{
+        DirectDentryRef, DirectMetadataHint, DIRECT_METADATA_MAX_COMPONENTS,
+    };
 
     #[test]
     fn product_serving_extensions_roundtrip_in_fixed_cells() {
@@ -585,6 +618,31 @@ mod tests {
         let operations = vec![
             FsOp::Readlink {
                 path: "/link".into(),
+            },
+            FsOp::OpenLifecyclePath {
+                cred: cred.clone(),
+                owner: 14,
+                ofd_id: 15,
+                path: "/file".into(),
+                acquire_read_snapshot: true,
+            },
+            FsOp::CloseLifecyclePath {
+                cred: cred.clone(),
+                owner: 14,
+                ofd_id: 15,
+                path: "/file".into(),
+                file_id: Some(4),
+                read_snapshot: Some(LifecycleReadSnapshotClose {
+                    lease: LifecycleReadSnapshotLease {
+                        read_snapshot_id: 20,
+                        owner: 14,
+                        server_epoch: 3,
+                        file_id: 4,
+                        layout_epoch: 7,
+                    },
+                    mapped_ranges: vec![range],
+                    completed: true,
+                }),
             },
             FsOp::Chmod {
                 cred: cred.clone(),
@@ -872,10 +930,75 @@ mod tests {
                 LifecycleMetadataView {
                     metadata: Metadata::new_file(0o644, 0, 0, 1),
                     range_length: range.length,
-                    read_snapshot: Some(snapshot),
+                    read_snapshot: Some(snapshot.clone()),
                 }
             ))))
             .is_ok()
         );
+        assert!(encode_response(&FsResponse::LifecycleOpenResult(Ok(Some(
+            LifecycleOpenView {
+                view: LifecycleMetadataView {
+                    metadata: Metadata::new_file(0o644, 0, 0, 1),
+                    range_length: range.length,
+                    read_snapshot: Some(snapshot.clone()),
+                },
+                open_pinned: true,
+            }
+        ))))
+        .is_ok());
+        assert!(encode_op(&FsOp::CloseLifecyclePath {
+            cred: Cred::root(),
+            owner: snapshot.lease.owner,
+            ofd_id: 11,
+            path: "/file".into(),
+            file_id: Some(snapshot.lease.file_id),
+            read_snapshot: Some(LifecycleReadSnapshotClose {
+                lease: snapshot.lease,
+                mapped_ranges: vec![range; LIFECYCLE_READ_SNAPSHOT_MAX_RANGES],
+                completed: true,
+            }),
+        })
+        .is_ok());
+        assert!(encode_response(&FsResponse::LifecycleCloseResult(Ok(
+            LifecycleCloseResult {
+                read_snapshot_release: Some(LifecycleReadSnapshotRelease {
+                    lease: snapshot.lease,
+                    first_release: true,
+                    completed: true,
+                    range_count: LIFECYCLE_READ_SNAPSHOT_MAX_RANGES as u32,
+                    mapped_range_count: LIFECYCLE_READ_SNAPSHOT_MAX_RANGES as u32,
+                    mapped_bytes: u64::from(range.length)
+                        * LIFECYCLE_READ_SNAPSHOT_MAX_RANGES as u64,
+                }),
+            }
+        )))
+        .is_ok());
+    }
+
+    #[test]
+    fn bounded_direct_metadata_hint_roundtrips_in_the_fixed_response_cell() {
+        let hint = DirectMetadataHint {
+            authority_id: 3,
+            format_generation: 10,
+            segment_generation: 17,
+            components: (0..DIRECT_METADATA_MAX_COMPONENTS)
+                .map(|index| DirectDentryRef {
+                    offset: 4096 + index as u64 * 128,
+                })
+                .collect(),
+        };
+        let encoded = encode_response(&FsResponse::MetadataOptionWithHint(CxlMetadataResponse {
+            result: Some(Metadata::new_file(0o644, 1, 2, 9)),
+            direct_metadata_hint: Some(hint),
+        }))
+        .unwrap();
+        assert!(encoded.len() <= RESPONSE_CELL_BYTES);
+        assert!(matches!(
+            decode_response(&encoded).unwrap(),
+            FsResponse::MetadataOptionWithHint(CxlMetadataResponse {
+                result: Some(_),
+                direct_metadata_hint: Some(_),
+            })
+        ));
     }
 }

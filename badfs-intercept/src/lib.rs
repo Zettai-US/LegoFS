@@ -17,6 +17,9 @@ use badfs_client::{
     BadfsClient, PosixPathStats, SyscallDispositionSummary,
 };
 use badfs_common::error::Error;
+use badfs_common::observation::{
+    ComponentId, ObservationKey, ObservationKind, ObservationResult, StageId,
+};
 
 static LOGGER_INITED: OnceCell<()> = OnceCell::new();
 static STRICT_LIFECYCLE_DIRECT: OnceCell<bool> = OnceCell::new();
@@ -199,6 +202,9 @@ fn write_posix_path_summary(client: &BadfsClient) -> std::io::Result<()> {
         client.syscall_disposition_summary(),
         serde_json::to_value(cxl_serving_evidence)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::Other, error))?,
+        serde_json::to_value(client.observation_status())
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::Other, error))?,
+        client.observation_status().arena_filename,
     )
 }
 
@@ -226,6 +232,8 @@ fn write_posix_path_summary_record(
     stats: PosixPathStats,
     syscall_classification: SyscallDispositionSummary,
     cxl_serving_evidence: serde_json::Value,
+    observation_status: serde_json::Value,
+    observation_arena_filename: Option<String>,
 ) -> std::io::Result<()> {
     if !std::fs::symlink_metadata(&directory)?.file_type().is_dir() {
         return Err(std::io::Error::new(
@@ -244,6 +252,9 @@ fn write_posix_path_summary_record(
         "stats": stats,
         "syscall_classification": syscall_classification,
         "cxl_serving_evidence": cxl_serving_evidence,
+        "observation_status": observation_status,
+        "observation_arena_filename": observation_arena_filename,
+        "observation_coverage": "legacy_adapter",
     });
     let mut output = OpenOptions::new().write(true).create_new(true).open(path)?;
     serde_json::to_writer(&mut output, &summary)
@@ -255,9 +266,10 @@ fn write_posix_path_summary_record(
 #[cfg(test)]
 mod tests {
     use super::{
-        badfs_enable_intercept_for_current_thread, write_posix_path_summary_record, PosixPathStats,
-        SyscallDispositionSummary,
+        badfs_enable_intercept_for_current_thread, observation_result,
+        write_posix_path_summary_record, PosixPathStats, SyscallDispositionSummary,
     };
+    use badfs_common::{error::Error, observation::ObservationResult};
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
     use std::process::Command;
@@ -265,6 +277,19 @@ mod tests {
 
     const RETIRED_TOKEN: &str = "BADFS_TRUSTED_DIRECT_FINAL_RETIRED";
     const STRICT_INIT_TOKEN: &str = "BADFS_STRICT_LIFECYCLE_DIRECT_INIT_FAILED";
+
+    #[test]
+    fn observation_keeps_kernel_forward_distinct_from_filesystem_errors() {
+        assert_eq!(observation_result(&Ok(0)), ObservationResult::Success);
+        assert_eq!(
+            observation_result(&Err(Error::ForwardToKernel)),
+            ObservationResult::Retry
+        );
+        assert_eq!(
+            observation_result(&Err(Error::NotSupported)),
+            ObservationResult::Error
+        );
+    }
 
     #[test]
     fn retired_config_child_body_must_not_run() {
@@ -501,7 +526,9 @@ mod tests {
                     "sqe_consumed": 1,
                     "cqe_published": 1,
                     "authority_queue_wait_ns": 1,
+                    "successful_request_poll_ns": 1,
                     "dispatcher_backend_ns": 1,
+                    "completion_publication_wait_ns": 1,
                     "cqe_publish_ns": 1
                 },
                 "client_timing": {
@@ -519,6 +546,13 @@ mod tests {
                 "blob_tcp_bytes_after_cxl_ready": 0,
                 "transport_fallbacks_after_cxl_ready": 0
             }]),
+            serde_json::json!({
+                "requested_mode": "off",
+                "effective_mode": "off",
+                "event_count": 0,
+                "valid": true
+            }),
+            None,
         )
         .unwrap();
         let path = directory.join("posix-path-17-19-000000000000001d.json");
@@ -541,6 +575,8 @@ mod tests {
             stats,
             classification,
             serde_json::json!([]),
+            serde_json::json!({"effective_mode": "off", "event_count": 0}),
+            None,
         )
         .is_err());
         std::fs::remove_file(path).unwrap();
@@ -819,15 +855,57 @@ fn dispatch_syscall(
                 let Some(client) = client.0.as_ref() else {
                     return Err(Error::ForwardToKernel);
                 };
-                tokio.block_on(client.syscall(num, a0, a1, a2, a3, a4, a5))
+                let context = client.begin_syscall_observation(num, a0, a1, a2, a3, a4, a5);
+                let observer = client.observer_handle();
+                let hook_scope = observer.scope(
+                    context,
+                    ObservationKey {
+                        component: ComponentId::SyscallIntercept,
+                        stage: StageId::HookToClient,
+                        kind: ObservationKind::Parent,
+                    },
+                );
+                let result = tokio
+                    .block_on(client.syscall_with_context(context, num, a0, a1, a2, a3, a4, a5));
+                hook_scope.finish(observation_result(&result), 1, 0);
+                Ok((observer, context, result))
             })
             .unwrap_or(Err(Error::ForwardToKernel))
     });
 
     match syscall_result {
-        Ok(Ok(result)) => DispatchResult::Handled(result),
+        Ok(Ok((observer, context, result))) => {
+            let translate_scope = observer.scope(
+                context,
+                ObservationKey {
+                    component: ComponentId::SyscallIntercept,
+                    stage: StageId::ResultTranslate,
+                    kind: ObservationKind::ExclusiveWork,
+                },
+            );
+            let dispatch = match result {
+                Ok(result) => DispatchResult::Handled(result),
+                Err(Error::ForwardToKernel) => DispatchResult::Forward,
+                Err(error) => DispatchResult::Errno(errno_for_error(error)),
+            };
+            let result = match dispatch {
+                DispatchResult::Handled(_) => ObservationResult::Success,
+                DispatchResult::Forward => ObservationResult::Retry,
+                DispatchResult::Errno(_) => ObservationResult::Error,
+            };
+            translate_scope.finish(result, 1, 0);
+            dispatch
+        }
         Ok(Err(Error::ForwardToKernel)) | Err(_) => DispatchResult::Forward,
         Ok(Err(error)) => DispatchResult::Errno(errno_for_error(error)),
+    }
+}
+
+fn observation_result(result: &Result<c_long, Error>) -> ObservationResult {
+    match result {
+        Ok(_) => ObservationResult::Success,
+        Err(Error::ForwardToKernel) => ObservationResult::Retry,
+        Err(_) => ObservationResult::Error,
     }
 }
 

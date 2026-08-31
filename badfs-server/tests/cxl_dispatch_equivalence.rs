@@ -272,3 +272,95 @@ async fn product_namespace_and_lock_extensions_dispatch_without_a_socket() {
         FsResponse::LockProbeResult(Ok(Some((LockKind::Exclusive, LockScope::Whole, 21))))
     ));
 }
+
+#[tokio::test]
+async fn fused_open_pins_one_local_inode_and_preserves_unlink_lifetime() {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let data_dir =
+        std::env::temp_dir().join(format!("badfs-fused-open-{}-{nonce}", std::process::id()));
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let mut config = ServerConfig::memory_for_test();
+    config.data_dir = Some(data_dir.clone());
+    config.lifecycle_blob = true;
+    config.wal_enabled = true;
+    let server = BadfsServer::new(&config);
+    let dispatcher = CxlFsDispatcher::new(server.clone());
+    let cred = Cred::root();
+    let created = match dispatch(
+        &dispatcher,
+        FsOp::CreateMetadata {
+            cred: cred.clone(),
+            path: "/pinned".into(),
+            metadata: Metadata::new_file(0o600, 0, 0, 1),
+        },
+    )
+    .await
+    {
+        FsResponse::MetadataResult(Ok(metadata)) => metadata,
+        other => panic!("unexpected create response: {:?}", other),
+    };
+    let opened = match dispatch(
+        &dispatcher,
+        FsOp::OpenLifecyclePath {
+            cred: cred.clone(),
+            owner: 41,
+            ofd_id: 51,
+            path: "/pinned".into(),
+            acquire_read_snapshot: false,
+        },
+    )
+    .await
+    {
+        FsResponse::LifecycleOpenResult(Ok(Some(opened))) => opened,
+        other => panic!("unexpected fused-open response: {:?}", other),
+    };
+    assert!(opened.open_pinned);
+    assert_eq!(opened.view.metadata.ino, created.ino);
+    assert!(matches!(
+        dispatch(
+            &dispatcher,
+            FsOp::RemoveMetadata {
+                cred: cred.clone(),
+                path: "/pinned".into(),
+            },
+        )
+        .await,
+        FsResponse::Unit(Ok(()))
+    ));
+    assert!(
+        BadfsService::read_metadata(server.clone(), Context::current(), "/pinned".into(),)
+            .await
+            .is_none()
+    );
+    assert!(
+        BadfsService::read_metadata_by_inode(server.clone(), Context::current(), created.ino,)
+            .await
+            .is_some()
+    );
+    assert!(matches!(
+        dispatch(
+            &dispatcher,
+            FsOp::CloseLifecyclePath {
+                cred,
+                owner: 41,
+                ofd_id: 51,
+                path: "/pinned".into(),
+                file_id: Some(created.ino),
+                read_snapshot: None,
+            },
+        )
+        .await,
+        FsResponse::LifecycleCloseResult(Ok(_))
+    ));
+    assert!(
+        BadfsService::read_metadata_by_inode(server.clone(), Context::current(), created.ino)
+            .await
+            .is_none()
+    );
+    drop(dispatcher);
+    drop(server);
+    std::fs::remove_dir_all(data_dir).unwrap();
+}

@@ -64,6 +64,10 @@ impl FabricCapabilities {
     /// Layout-v5 coherent publication descriptors allow a client to retain an
     /// immutable direct-read lease/mapping and validate it locally.
     pub const LIFECYCLE_COHERENT_PUBLICATION: Self = Self(1 << 9);
+    /// Runtime metadata records may be read directly from the negotiated CXL
+    /// mapping under the ServingGate and per-lane read-admission protocol.
+    /// The records are visibility state, never recovery authority.
+    pub const DIRECT_METADATA_READ: Self = Self(1 << 10);
     const KNOWN: Self = Self(
         Self::RPC_BLOB.0
             | Self::SHARED_REGION.0
@@ -73,7 +77,8 @@ impl FabricCapabilities {
             | Self::LIFECYCLE_DIRECT_FINAL.0
             | Self::LIFECYCLE_NAMESPACE_RECOVERY.0
             | Self::LIFECYCLE_DIRECT_READ.0
-            | Self::LIFECYCLE_COHERENT_PUBLICATION.0,
+            | Self::LIFECYCLE_COHERENT_PUBLICATION.0
+            | Self::DIRECT_METADATA_READ.0,
     );
 
     pub fn contains(self, other: Self) -> bool {
@@ -214,7 +219,8 @@ pub fn negotiate_fabric(
                     | FabricCapabilities::LIFECYCLE_DIRECT_FINAL
                     | FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY
                     | FabricCapabilities::LIFECYCLE_DIRECT_READ
-                    | FabricCapabilities::LIFECYCLE_COHERENT_PUBLICATION);
+                    | FabricCapabilities::LIFECYCLE_COHERENT_PUBLICATION
+                    | FabricCapabilities::DIRECT_METADATA_READ);
             (None, lifecycle_server_partition, 0)
         });
 
@@ -236,8 +242,28 @@ pub fn negotiate_fabric(
                     | FabricCapabilities::LIFECYCLE_DIRECT_FINAL
                     | FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY
                     | FabricCapabilities::LIFECYCLE_DIRECT_READ
-                    | FabricCapabilities::LIFECYCLE_COHERENT_PUBLICATION);
+                    | FabricCapabilities::LIFECYCLE_COHERENT_PUBLICATION
+                    | FabricCapabilities::DIRECT_METADATA_READ);
         }
+    }
+
+    // Direct mutable metadata publication is enabled only when both peers
+    // selected the same shared region and also negotiated the coherence
+    // contract used by the existing immutable lifecycle publication path.
+    if selected_region.is_none()
+        || !capabilities.contains(FabricCapabilities::SHARED_REGION)
+        || !capabilities.contains(FabricCapabilities::LIFECYCLE_COHERENT_PUBLICATION)
+    {
+        capabilities = capabilities
+            & (FabricCapabilities::RPC_BLOB
+                | FabricCapabilities::LIFECYCLE_BLOB
+                | FabricCapabilities::SHARED_REGION
+                | FabricCapabilities::STAGED_IO
+                | FabricCapabilities::BATCHED_IO
+                | FabricCapabilities::LIFECYCLE_DIRECT_FINAL
+                | FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY
+                | FabricCapabilities::LIFECYCLE_DIRECT_READ
+                | FabricCapabilities::LIFECYCLE_COHERENT_PUBLICATION);
     }
 
     FabricSession {
@@ -2019,6 +2045,44 @@ mod negotiation_tests {
             mismatch.capabilities,
             FabricCapabilities::RPC_BLOB | FabricCapabilities::LIFECYCLE_BLOB
         );
+    }
+
+    #[test]
+    fn direct_metadata_requires_the_selected_coherent_shared_region() {
+        let shared = region(19);
+        let direct = FabricCapabilities::RPC_BLOB
+            | FabricCapabilities::SHARED_REGION
+            | FabricCapabilities::LIFECYCLE_COHERENT_PUBLICATION
+            | FabricCapabilities::DIRECT_METADATA_READ;
+        let session = negotiate_fabric(
+            &endpoint(CLIENT_OWNER, vec![shared], direct),
+            &offer(vec![shared], direct),
+            190,
+        );
+        assert!(session
+            .capabilities
+            .contains(FabricCapabilities::DIRECT_METADATA_READ));
+
+        let without_coherence = FabricCapabilities::RPC_BLOB
+            | FabricCapabilities::SHARED_REGION
+            | FabricCapabilities::DIRECT_METADATA_READ;
+        let stripped = negotiate_fabric(
+            &endpoint(CLIENT_OWNER, vec![shared], without_coherence),
+            &offer(vec![shared], without_coherence),
+            191,
+        );
+        assert!(!stripped
+            .capabilities
+            .contains(FabricCapabilities::DIRECT_METADATA_READ));
+
+        let wrong_region = negotiate_fabric(
+            &endpoint(CLIENT_OWNER, vec![region(20)], direct),
+            &offer(vec![shared], direct),
+            192,
+        );
+        assert!(!wrong_region
+            .capabilities
+            .contains(FabricCapabilities::DIRECT_METADATA_READ));
     }
 
     #[test]
