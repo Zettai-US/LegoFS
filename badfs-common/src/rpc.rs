@@ -25,6 +25,15 @@ pub type RPCResult<T> = std::result::Result<T, Error>;
 pub struct CxlMetadataResponse<T> {
     pub result: T,
     pub direct_metadata_hint: Option<DirectMetadataHint>,
+    /// Optional fixed-ABI direct-mutation lease returned by an existing CXL
+    /// command. The bytes must decode as exactly one 256-byte lease; this is
+    /// never a pathname locator or a second transport exchange.
+    #[serde(default)]
+    pub direct_mutation_lease: Option<Vec<u8>>,
+    /// The authority granted the parent lease instead of creating the target;
+    /// the client must execute the same create through the shared-memory ABI.
+    #[serde(default)]
+    pub direct_mutation_retry: bool,
 }
 
 /// Namespace metadata plus the fixed lifecycle data-range granularity, fetched
@@ -62,6 +71,18 @@ pub struct LifecycleReadSnapshotClose {
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct LifecycleCloseResult {
     pub read_snapshot_release: Option<LifecycleReadSnapshotRelease>,
+}
+
+/// One path-independent close in a bounded CXL batch. Lifecycle descriptors
+/// are bound to stable FileId/OFD identities, so the authority does not need
+/// to carry repeated path strings through the hot request cell. Every item in
+/// this batch owns a read snapshot; writes, directories and lock-sensitive
+/// descriptors retain their immediate close path.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct LifecycleCloseBatchItem {
+    pub ofd_id: u64,
+    pub file_id: u64,
+    pub read_snapshot: LifecycleReadSnapshotClose,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, Eq, PartialEq)]
@@ -330,6 +351,10 @@ pub trait BadfsService {
         failpoint: Option<LifecycleFailpointSpec>,
     ) -> RPCResult<()>;
     async fn lifecycle_reclaim(extent_id: u64) -> RPCResult<()>;
+    /// Wait for the authority-local durable prefix captured at admission.
+    /// `Some(FileId)` waits that file's latest visible dependency; `None`
+    /// captures the complete authority prefix for sync(2)/clean shutdown.
+    async fn lifecycle_wait_durable(file_id: Option<u64>) -> RPCResult<()>;
     async fn lifecycle_audit() -> RPCResult<LifecycleAudit>;
     async fn read_dirents(father_path: String) -> Blob;
 

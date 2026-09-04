@@ -5,17 +5,22 @@ use badfs_client::cxl_serving::{CxlServingClient, ServingCallError, ServingClien
 use badfs_common::cred::Cred;
 use badfs_common::fabric_mapping::{FabricMapAccess, FabricRegionMapping};
 use badfs_common::fs_ops::{FsOp, FsResponse};
+use badfs_common::lifecycle::{
+    LifecyclePhysicalRef, LifecyclePublicationGrant, LifecycleReadSnapshotEntry, LogicalRange,
+};
 use badfs_common::metadata::metadata::Metadata;
+use badfs_common::rpc::BadfsService;
 use badfs_common::serving_transport::abi::CompletionDisposition;
 use badfs_common::serving_transport::bootstrap::ServingLaneRole;
 use badfs_common::serving_transport::direct_metadata::{
-    CxlDirectMetadataReader, CxlDirectMetadataStore, DirectDentryTarget, DirectMetadataMutation,
-    DirectPathComponent,
+    CxlDirectMetadataReader, CxlDirectMetadataStore, DirectDentryTarget, DirectFileLayoutSnapshot,
+    DirectMetadataMutation, DirectPathComponent, DirectPinnedFileOpenOutcome,
 };
 use badfs_common::serving_transport::gate::{CxlServingGate, ServingGateState};
 use badfs_common::serving_transport::internal::{DentryKey, FileId};
 use badfs_common::serving_transport::lane::{AuthorityLane, ClientLane, ServingRegionOwner};
 use badfs_common::serving_transport::layout::{ServingRegionLayout, DEFAULT_LANE_DEPTH};
+use badfs_server::cxl_serving::CxlServingAuthority;
 use badfs_server::dispatcher::CxlFsDispatcher;
 use badfs_server::{BadfsServer, ServerConfig};
 
@@ -294,5 +299,364 @@ async fn cold_direct_metadata_elides_all_commands_and_observes_unlink() {
     assert_eq!(evidence.direct_metadata_commands_elided, 3);
     assert_eq!(evidence.dispatches_by_opcode.get(&2), None);
     assert_eq!(evidence.filesystem_tcp_requests_after_cxl_ready, 0);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn direct_ro_open_and_ofd_pin_release_publish_no_sqe() {
+    let path = std::env::temp_dir().join(format!(
+        "legofs-cxl-direct-open-client-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let layout =
+        ServingRegionLayout::new(0, 128 * 1024 * 1024, 2, DEFAULT_LANE_DEPTH, 4096).unwrap();
+    let file = OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    file.set_len(layout.region_length).unwrap();
+    drop(file);
+
+    let owner_mapping = Arc::new(
+        FabricRegionMapping::open(&path, 0, layout.region_length, FabricMapAccess::ReadWrite)
+            .unwrap(),
+    );
+    let owner = ServingRegionOwner::initialize(
+        Arc::clone(&owner_mapping),
+        layout,
+        DIRECT_FORMAT_GENERATION,
+        layout.layout_digest(),
+    )
+    .unwrap();
+    owner
+        .initialize_lane(0, ServingLaneRole::CLIENT_FS, 7, 9)
+        .unwrap();
+    let gate = CxlServingGate::initialize_genesis(
+        Arc::clone(&owner_mapping),
+        layout,
+        0,
+        DIRECT_FORMAT_GENERATION,
+        11,
+        13,
+        17,
+    )
+    .unwrap();
+    let closed = gate.current().unwrap();
+    gate.transition(closed, ServingGateState::Serving, 11)
+        .unwrap();
+
+    let root = FileId {
+        home_authority: 0,
+        home_generation: DIRECT_FORMAT_GENERATION,
+        local_ino: 1,
+    };
+    let child = FileId {
+        home_authority: 0,
+        home_generation: DIRECT_FORMAT_GENERATION,
+        local_ino: 2,
+    };
+    let mut metadata = Metadata::new_file(0o644, 0, 0, 1);
+    metadata.ino = child.local_ino;
+    metadata.size = 3901;
+    let entry = LifecycleReadSnapshotEntry {
+        range: LogicalRange::new(0, 4096).unwrap(),
+        extent_id: 77,
+        extent_generation: 5,
+        layout_epoch: 12,
+        mapping_offset: 2 * 1024 * 1024,
+        mapping_length: 2 * 1024 * 1024,
+        data_length: 4096,
+        data_offset: 4096,
+        physical: LifecyclePhysicalRef::LegacyWindow {
+            window_id: 77,
+            block_index: 0,
+        },
+        checksum: 0,
+        publication: Some(LifecyclePublicationGrant {
+            mapping_offset: 4096,
+            mapping_length: 2 * 1024 * 1024,
+            descriptor_offset: 8192,
+        }),
+    };
+    let store = CxlDirectMetadataStore::initialize(
+        Arc::clone(&owner_mapping),
+        layout,
+        0,
+        DIRECT_FORMAT_GENERATION,
+        11,
+        root,
+    )
+    .unwrap();
+    store
+        .publish_batch(&[
+            DirectMetadataMutation::InodeWithLayout {
+                file: child,
+                metadata: metadata.clone(),
+                layout: Some(DirectFileLayoutSnapshot {
+                    file_id: child,
+                    server_epoch: 9,
+                    layout_epoch: 12,
+                    range_length: 4096,
+                    entries: vec![entry],
+                }),
+            },
+            DirectMetadataMutation::Dentry {
+                key: DentryKey::new(root, b"file").unwrap(),
+                target: DirectDentryTarget::Present(child),
+            },
+        ])
+        .unwrap();
+
+    let client_mapping = Arc::new(
+        FabricRegionMapping::open(&path, 0, layout.region_length, FabricMapAccess::ReadWrite)
+            .unwrap(),
+    );
+    let client_lane = ClientLane::open(
+        Arc::clone(&client_mapping),
+        layout,
+        0,
+        ServingLaneRole::CLIENT_FS,
+        DIRECT_FORMAT_GENERATION,
+        layout.layout_digest(),
+        7,
+        9,
+    )
+    .unwrap();
+    let reader =
+        CxlDirectMetadataReader::open(client_mapping, layout, 0, DIRECT_FORMAT_GENERATION).unwrap();
+    let client = Arc::new(CxlServingClient::from_lane_with_direct_metadata_for_test(
+        client_lane,
+        reader,
+        layout.metadata_dentry_length as usize / 128,
+    ));
+    let serving = ServingClient::Cxl(Arc::clone(&client));
+
+    let provisional = match serving
+        .direct_open_ro("/file".to_owned(), 41, 73)
+        .await
+        .unwrap()
+    {
+        DirectPinnedFileOpenOutcome::Hit(view) => {
+            assert_eq!(view.proof.metadata, metadata);
+            assert_eq!(view.proof.entries, vec![entry]);
+            view.pin
+        }
+        other => panic!("unexpected direct open outcome: {:?}", other),
+    };
+    assert_eq!(client.counters().sqe_submitted, 0);
+    assert!(!owner
+        .retire_lane(0, ServingLaneRole::CLIENT_FS, 7, 9)
+        .unwrap());
+    let live = serving.commit_direct_ofd_pin(provisional).unwrap();
+    assert!(!owner
+        .retire_lane(0, ServingLaneRole::CLIENT_FS, 7, 9)
+        .unwrap());
+    serving.release_direct_ofd_pin(live).unwrap();
+    assert_eq!(client.counters().sqe_submitted, 0);
+    assert!(owner
+        .retire_lane(0, ServingLaneRole::CLIENT_FS, 7, 9)
+        .unwrap());
+
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn live_direct_ofd_pin_materializes_by_file_id_on_same_cxl_lane() {
+    let path = std::env::temp_dir().join(format!(
+        "legofs-cxl-direct-pin-materialize-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let layout =
+        ServingRegionLayout::new(0, 128 * 1024 * 1024, 2, DEFAULT_LANE_DEPTH, 4096).unwrap();
+    let file = OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    file.set_len(layout.region_length).unwrap();
+    drop(file);
+
+    let owner_mapping = Arc::new(
+        FabricRegionMapping::open(&path, 0, layout.region_length, FabricMapAccess::ReadWrite)
+            .unwrap(),
+    );
+    let authority = CxlServingAuthority::initialize_transport_only(
+        Arc::clone(&owner_mapping),
+        layout,
+        DIRECT_FORMAT_GENERATION,
+        0,
+        11,
+        13,
+        17,
+        2,
+    )
+    .unwrap();
+    authority.publish_genesis_serving().unwrap();
+
+    let server = BadfsServer::new(&ServerConfig::memory_for_test());
+    let metadata = BadfsService::create_metadata(
+        server.clone(),
+        tarpc::context::Context::current(),
+        Cred::root(),
+        "/file".to_owned(),
+        Metadata::new_file(0o644, 0, 0, 1),
+    )
+    .await
+    .unwrap();
+    let root = FileId {
+        home_authority: 0,
+        home_generation: DIRECT_FORMAT_GENERATION,
+        local_ino: 1,
+    };
+    let child = FileId {
+        home_authority: 0,
+        home_generation: DIRECT_FORMAT_GENERATION,
+        local_ino: metadata.ino,
+    };
+    let store = Arc::new(
+        CxlDirectMetadataStore::initialize(
+            Arc::clone(&owner_mapping),
+            layout,
+            0,
+            DIRECT_FORMAT_GENERATION,
+            11,
+            root,
+        )
+        .unwrap(),
+    );
+    server
+        .install_direct_metadata_store_for_integration(Arc::clone(&store))
+        .unwrap();
+    store
+        .publish_batch(&[
+            DirectMetadataMutation::InodeWithLayout {
+                file: child,
+                metadata: metadata.clone(),
+                layout: Some(DirectFileLayoutSnapshot {
+                    file_id: child,
+                    server_epoch: 9,
+                    layout_epoch: 12,
+                    range_length: 4096,
+                    entries: vec![LifecycleReadSnapshotEntry {
+                        range: LogicalRange::new(0, 4096).unwrap(),
+                        extent_id: 77,
+                        extent_generation: 5,
+                        layout_epoch: 12,
+                        mapping_offset: 2 * 1024 * 1024,
+                        mapping_length: 2 * 1024 * 1024,
+                        data_length: 4096,
+                        data_offset: 4096,
+                        physical: LifecyclePhysicalRef::LegacyWindow {
+                            window_id: 77,
+                            block_index: 0,
+                        },
+                        checksum: 0,
+                        publication: Some(LifecyclePublicationGrant {
+                            mapping_offset: 4096,
+                            mapping_length: 2 * 1024 * 1024,
+                            descriptor_offset: 8192,
+                        }),
+                    }],
+                }),
+            },
+            DirectMetadataMutation::Dentry {
+                key: DentryKey::new(root, b"file").unwrap(),
+                target: DirectDentryTarget::Present(child),
+            },
+        ])
+        .unwrap();
+    authority
+        .register_lane(
+            0,
+            ServingLaneRole::CLIENT_FS,
+            7,
+            9,
+            server.for_connection_for_test(),
+        )
+        .unwrap();
+    let progress = authority.spawn_progress();
+
+    let client_mapping = Arc::new(
+        FabricRegionMapping::open(&path, 0, layout.region_length, FabricMapAccess::ReadWrite)
+            .unwrap(),
+    );
+    let lane = ClientLane::open(
+        Arc::clone(&client_mapping),
+        layout,
+        0,
+        ServingLaneRole::CLIENT_FS,
+        DIRECT_FORMAT_GENERATION,
+        layout.layout_digest(),
+        7,
+        9,
+    )
+    .unwrap();
+    let reader =
+        CxlDirectMetadataReader::open(client_mapping, layout, 0, DIRECT_FORMAT_GENERATION).unwrap();
+    let cxl = Arc::new(CxlServingClient::from_lane_with_direct_metadata_for_test(
+        lane,
+        reader,
+        layout.metadata_dentry_length as usize / 128,
+    ));
+    let serving = ServingClient::Cxl(Arc::clone(&cxl));
+    let provisional = match serving
+        .direct_open_ro("/file".to_owned(), 41, 73)
+        .await
+        .unwrap()
+    {
+        DirectPinnedFileOpenOutcome::Hit(view) => view.pin,
+        other => panic!("unexpected direct open outcome: {:?}", other),
+    };
+    assert_eq!(cxl.counters().sqe_submitted, 0);
+    let live = serving.commit_direct_ofd_pin(provisional).unwrap();
+    serving
+        .materialize_direct_ofd_pin(live)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cxl.counters().sqe_submitted, 1);
+    serving.release_direct_ofd_pin(live).unwrap();
+    serving
+        .lock_acquire_by_inode(
+            tarpc::context::Context::current(),
+            Cred::root(),
+            41,
+            73,
+            child.local_ino,
+            badfs_common::locks::LockKind::Shared,
+            badfs_common::locks::LockScope::Whole,
+            true,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    serving
+        .close_path(
+            tarpc::context::Context::current(),
+            Cred::root(),
+            41,
+            73,
+            "/file".to_owned(),
+            Some(child.local_ino),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let evidence = cxl.evidence(0).unwrap();
+    assert_eq!(evidence.dispatches_by_opcode.get(&66), Some(&1));
+    assert_eq!(evidence.transport_fallbacks_after_cxl_ready, 0);
+
+    progress.abort();
     std::fs::remove_file(path).unwrap();
 }

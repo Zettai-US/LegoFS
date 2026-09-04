@@ -160,6 +160,24 @@ void __attribute__((noreturn)) xlongjmp(long rip, long rsp, long rax);
 static bool patch_all_objs;
 
 /*
+ * musl implements posix_spawn() with clone(CLONE_VM | CLONE_VFORK) and a
+ * bounded child stack that shares one parent frame with the spawn arguments.
+ * Calling an arbitrary preload hook from that child is both outside the
+ * async-signal-safe vfork contract and capable of overwriting those arguments
+ * before execve().  Remember the special clone in the issuing thread, then
+ * forward every child syscall at the assembly boundary until exec or _exit.
+ *
+ * Initial-exec TLS is intentional: the interceptor is a startup dependency,
+ * and this state must be reachable without allocation or __tls_get_addr() in
+ * the vfork child.  CLONE_VFORK suspends the parent, whose post-clone path
+ * clears the shared TLS state before it resumes application code.
+ */
+static __thread bool vfork_clone_pending
+	__attribute__((tls_model("initial-exec")));
+static __thread bool bypass_hook_in_vfork_child
+	__attribute__((tls_model("initial-exec")));
+
+/*
  * Information collected during disassemble phase, and anything else
  * needed for hotpatching are stored in this dynamically allocated
  * array of structs.
@@ -665,9 +683,13 @@ struct wrapper_ret
 intercept_routine_post_clone(struct context *context)
 {
 	if (THREAD_PID == 0) {
-		if (intercept_hook_point_clone_child != NULL)
+		bypass_hook_in_vfork_child = vfork_clone_pending;
+		if (!bypass_hook_in_vfork_child &&
+			intercept_hook_point_clone_child != NULL)
 			intercept_hook_point_clone_child();
 	} else {
+		bypass_hook_in_vfork_child = false;
+		vfork_clone_pending = false;
 		if (intercept_hook_point_clone_parent != NULL)
 			intercept_hook_point_clone_parent(THREAD_PID);
 	}
@@ -716,6 +738,17 @@ intercept_routine(struct context *context)
 
 	get_syscall_in_context(context, &desc);
 
+	/*
+	 * Do not enter logging or an application hook in a CLONE_VFORK child.
+	 * Returning SECOND_RET_REG=0 makes the assembly wrapper restore the
+	 * original registers and execute the ecall at its own shallow boundary.
+	 * A successful exec installs fresh TLS; a failed exec and _exit remain on
+	 * this direct-forward path until the suspended parent clears the state.
+	 */
+	if (bypass_hook_in_vfork_child)
+		return (struct wrapper_ret){
+			FIRST_RET_REG = SYSCALL_NR, SECOND_RET_REG = 0 };
+
 	if (handle_magic_syscalls(&desc, &result) == 0)
 		return (struct wrapper_ret){FIRST_RET_REG = result, SECOND_RET_REG = 1 };
 
@@ -754,12 +787,19 @@ intercept_routine(struct context *context)
 		 */
 
 		if (desc.nr == SYS_clone && desc.args[1] != 0) {
+			vfork_clone_pending =
+				(desc.args[0] & (CLONE_VM | CLONE_VFORK)) ==
+				(CLONE_VM | CLONE_VFORK);
 			return (struct wrapper_ret){
 				FIRST_RET_REG = SYSCALL_NR, SECOND_RET_REG = 2 };
 		}
 #ifdef SYS_clone3
 		else if (desc.nr == SYS_clone3 &&
 			((struct clone_args *)desc.args[0])->stack != 0) {
+			vfork_clone_pending =
+				(((struct clone_args *)desc.args[0])->flags &
+				 (CLONE_VM | CLONE_VFORK)) ==
+				(CLONE_VM | CLONE_VFORK);
 			return (struct wrapper_ret){
 				FIRST_RET_REG = SYSCALL_NR, SECOND_RET_REG = 2 };
 		}

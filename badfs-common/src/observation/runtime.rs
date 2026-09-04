@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::convert::TryFrom;
 use std::env;
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -164,6 +165,21 @@ pub struct ObserverHandle {
     inner: Option<Arc<ObserverInner>>,
 }
 
+impl fmt::Debug for ObserverHandle {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ObserverHandle")
+            .field(
+                "enabled",
+                &self
+                    .inner
+                    .as_ref()
+                    .is_some_and(|inner| inner.effective_mode != ObservationMode::Off),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
 struct ObserverInner {
     id: u64,
     requested_mode: ObservationMode,
@@ -174,6 +190,7 @@ struct ObserverInner {
     trace_sequences: [AtomicU64; 8],
     run_hash: u64,
     exec_incarnation: u64,
+    workload_endpoint_mask: u64,
     arena: Option<MappedArena>,
     arena_bytes: usize,
     arena_open_count: u64,
@@ -445,11 +462,11 @@ impl ObserverHandle {
         let Some(slot) = inner.producer_slot() else {
             return;
         };
-        let stage = match edge {
-            RequestEdge::Submit => StageId::SqPublish,
-            RequestEdge::Observe => StageId::Admission,
-            RequestEdge::Publish => StageId::CqePublish,
-            RequestEdge::Consume => StageId::Decode,
+        let (component, stage) = match edge {
+            RequestEdge::Submit => (ComponentId::CxlClientTransport, StageId::SqPublish),
+            RequestEdge::Observe => (ComponentId::AuthorityProgress, StageId::Admission),
+            RequestEdge::Publish => (ComponentId::AuthorityProgress, StageId::CqePublish),
+            RequestEdge::Consume => (ComponentId::CxlClientTransport, StageId::Decode),
         };
         inner.write_event(
             slot,
@@ -460,7 +477,7 @@ impl ObserverHandle {
                 op_id: identity.op_id,
                 value0: hashes[0],
                 value1: hashes[1],
-                component: ComponentId::CxlClientTransport as u16,
+                component: component as u16,
                 stage: stage as u16,
                 root: context.root as u16,
                 semantic: context.semantic as u16,
@@ -470,6 +487,26 @@ impl ObserverHandle {
                 ..ObservationEvent::default()
             },
         );
+    }
+
+    /// Re-select duration sampling from the compound serving identity. Client
+    /// and authority observers share the run hash, so correlated request
+    /// parent intervals use the same sample set without carrying trace fields
+    /// in the SQE/CQE ABI.
+    pub fn bind_request_context(
+        &self,
+        mut context: ObservationContext,
+        identity: RequestIdentity,
+    ) -> ObservationContext {
+        let Some(inner) = self.enabled_inner() else {
+            context.duration_sampled = false;
+            return context;
+        };
+        let hashes = request_hashes(identity);
+        let mixed = mix64(inner.run_hash ^ mix64(hashes[0]) ^ hashes[1].rotate_left(23));
+        context.duration_sampled =
+            inner.sample_shift == 0 || mixed & ((1u64 << inner.sample_shift) - 1) == 0;
+        context
     }
 
     pub fn status(&self) -> ObservationStatus {
@@ -484,6 +521,24 @@ impl ObserverHandle {
             .as_ref()
             .and_then(|inner| inner.arena.as_ref())
             .map(|arena| arena.path().to_owned())
+    }
+
+    pub fn effective_mode(&self) -> ObservationMode {
+        self.enabled_inner()
+            .map_or(ObservationMode::Off, |inner| inner.effective_mode)
+    }
+
+    /// Diagnostic and preflight lanes use the serving protocol too, but they
+    /// must not contaminate workload component banks.
+    pub fn for_workload_endpoint(&self, endpoint_id: u32) -> Self {
+        let Some(inner) = self.enabled_inner() else {
+            return Self::off();
+        };
+        if endpoint_id < 64 && inner.workload_endpoint_mask & (1u64 << endpoint_id) != 0 {
+            self.clone()
+        } else {
+            Self::off()
+        }
     }
 
     fn enabled_inner(&self) -> Option<&Arc<ObserverInner>> {
@@ -584,6 +639,7 @@ impl ObserverInner {
             trace_sequences: std::array::from_fn(|_| AtomicU64::new(0)),
             run_hash: 0,
             exec_incarnation: 0,
+            workload_endpoint_mask: 0,
             arena: None,
             arena_bytes: 0,
             arena_open_count: 0,
@@ -804,6 +860,7 @@ fn initialize_inner(config: &ObservationConfig) -> Result<ObserverInner, String>
         trace_sequences: std::array::from_fn(|_| AtomicU64::new(0)),
         run_hash,
         exec_incarnation: config.identity.exec_incarnation,
+        workload_endpoint_mask: config.workload_endpoint_mask,
         arena: Some(arena),
         arena_bytes: config.arena_bytes,
         arena_open_count: 1,

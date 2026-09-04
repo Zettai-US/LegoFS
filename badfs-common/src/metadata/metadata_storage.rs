@@ -181,6 +181,35 @@ mod tests {
     }
 
     #[test]
+    fn durable_inode_grant_survives_replay_and_checkpoint_without_reuse() {
+        let dir = tempdir();
+        let wal_path = dir.join("inode-grant.wal");
+        let snapshot_path = dir.join("inode-grant.snap");
+        let mut running = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
+        running.attach_wal(Arc::new(WalWriter::open(&wal_path).unwrap()));
+        let (start, record) = running.reserve_inode_block_logged(64).unwrap();
+        assert_eq!(start, 2);
+        assert!(record.is_some());
+        let snapshot = running.checkpoint(&snapshot_path).unwrap();
+        assert_eq!(snapshot.next_inode, 66);
+
+        let recovered = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
+        recovered.restore_snapshot(&read_snapshot(&snapshot_path).unwrap().unwrap());
+        let (next, _) = recovered.reserve_inode_block_logged(1).unwrap();
+        assert_eq!(next, 66);
+
+        let replayed = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
+        for record in read_wal(&wal_path).unwrap() {
+            replayed.replay_record(&record);
+        }
+        // Checkpoint trimmed the grant WAL, so the snapshot is the allocator
+        // authority for the consumed prefix.
+        replayed.restore_snapshot(&snapshot);
+        let (after_checkpoint, _) = replayed.reserve_inode_block_logged(1).unwrap();
+        assert_eq!(after_checkpoint, 66);
+    }
+
+    #[test]
     fn authority_local_inode_lookup_ignores_colliding_remote_alias() {
         let storage = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
         storage
@@ -484,6 +513,43 @@ mod tests {
         }
         assert_eq!(recovered.read("/batch-a").unwrap().uid, 10);
         assert_eq!(recovered.read("/batch-b").unwrap().gid, 40);
+    }
+
+    #[test]
+    fn deferred_create_is_runtime_visible_but_requires_a_wal_prefix_cut_for_recovery() {
+        let dir = tempdir();
+        let volatile_path = dir.join("volatile.wal");
+        let mut volatile = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
+        volatile.attach_wal(Arc::new(WalWriter::open(&volatile_path).unwrap()));
+        volatile
+            .create_logged_batch_with_durability(
+                &[("/volatile".to_owned(), Metadata::new_file(0o644, 1, 2, 3))],
+                false,
+            )
+            .unwrap();
+        assert!(volatile.read("/volatile").is_some());
+        assert!(read_wal(&volatile_path).unwrap().is_empty());
+        drop(volatile);
+        assert!(read_wal(&volatile_path).unwrap().is_empty());
+
+        let durable_path = dir.join("durable.wal");
+        let wal = Arc::new(WalWriter::open(&durable_path).unwrap());
+        let mut durable = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
+        durable.attach_wal(wal.clone());
+        durable
+            .create_logged_batch_with_durability(
+                &[("/durable".to_owned(), Metadata::new_file(0o600, 4, 5, 6))],
+                false,
+            )
+            .unwrap();
+        wal.persist_deferred().unwrap();
+        drop(durable);
+
+        let recovered = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
+        for record in read_wal(&durable_path).unwrap() {
+            recovered.replay_record(&record);
+        }
+        assert!(recovered.read("/durable").is_some());
     }
 
     #[test]
@@ -1253,6 +1319,7 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
                         record_local_inode(&mut inodes, replaced);
                     }
                 }
+                MetaOp::ReserveInodes { .. } => {}
             }
         }
 
@@ -1465,6 +1532,28 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
         Ok(record)
     }
 
+    /// Durably advance the allocator before issuing a direct-mutation grant.
+    /// The grant is intentionally coarse: one WAL barrier protects the whole
+    /// interval, never one barrier per subsequent file create.
+    pub fn reserve_inode_block_logged(
+        &self,
+        count: u32,
+    ) -> Result<(u64, Option<WalRecord>), crate::error::Error> {
+        if count == 0 {
+            return Err(crate::error::Error::Invalid);
+        }
+        let _mutation = self.mutation.lock().map_err(|_| crate::error::Error::Io)?;
+        let start = self.next_inode.load(Ordering::SeqCst).max(2);
+        let end = start
+            .checked_add(u64::from(count))
+            .ok_or(crate::error::Error::Invalid)?;
+        let op = MetaOp::ReserveInodes { start, count };
+        let record = self.log(&op)?;
+        self.next_inode.store(end, Ordering::SeqCst);
+        self.finish_mutation(record.as_ref(), &op);
+        Ok((start, record))
+    }
+
     /// Persist independent creates with one WAL barrier.  The batch changes
     /// only the durability cut: every namespace operation retains its own LSN
     /// and replay record, and nothing is published in memory until the full
@@ -1472,6 +1561,18 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
     pub fn create_logged_batch(
         &self,
         entries: &[(String, Metadata)],
+    ) -> Result<Vec<(Metadata, Option<WalRecord>)>, crate::error::Error> {
+        self.create_logged_batch_with_durability(entries, true)
+    }
+
+    /// Append one namespace batch either as a durable WAL cut or as the
+    /// volatile suffix owned by the authority persistence coordinator. In the
+    /// deferred form the exact framed records and LSNs remain process-local
+    /// until the coordinator closes the continuous WAL prefix.
+    pub fn create_logged_batch_with_durability(
+        &self,
+        entries: &[(String, Metadata)],
+        durable: bool,
     ) -> Result<Vec<(Metadata, Option<WalRecord>)>, crate::error::Error> {
         if entries.is_empty() {
             return Ok(Vec::new());
@@ -1502,7 +1603,12 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
             })
             .collect::<Vec<_>>();
         let records = match self.wal.as_ref() {
-            Some(wal) => wal.append_batch(&operations).map_err(|error| {
+            Some(wal) => (if durable {
+                wal.append_batch(&operations)
+            } else {
+                wal.append_batch_deferred(&operations)
+            })
+            .map_err(|error| {
                 log::error!("WAL create batch append failed: {}", error);
                 crate::error::Error::Io
             })?,
@@ -1602,6 +1708,15 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
         paths: &[String],
         retained_final_paths: &BTreeMap<u64, String>,
     ) -> Result<Vec<WalRecord>, crate::error::Error> {
+        self.remove_logged_batch_retaining_with_durability(paths, retained_final_paths, true)
+    }
+
+    pub fn remove_logged_batch_retaining_with_durability(
+        &self,
+        paths: &[String],
+        retained_final_paths: &BTreeMap<u64, String>,
+        durable: bool,
+    ) -> Result<Vec<WalRecord>, crate::error::Error> {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
@@ -1634,7 +1749,12 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
             }
         }
         let records = match self.wal.as_ref() {
-            Some(wal) => wal.append_batch(&operations).map_err(|error| {
+            Some(wal) => (if durable {
+                wal.append_batch(&operations)
+            } else {
+                wal.append_batch_deferred(&operations)
+            })
+            .map_err(|error| {
                 log::error!("WAL remove batch append failed: {}", error);
                 crate::error::Error::Io
             })?,
@@ -2214,6 +2334,7 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
             covered_lsn: self.last_applied_lsn(),
             entries,
             inode_states,
+            next_inode: self.next_inode.load(Ordering::SeqCst).max(2),
         }
     }
 
@@ -2278,8 +2399,10 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
             }
             self.metadata_storage.insert(e.path.clone(), wrapper);
         }
-        self.next_inode
-            .store(max_inode.saturating_add(1).max(2), Ordering::SeqCst);
+        self.next_inode.store(
+            snap.next_inode.max(max_inode.saturating_add(1)).max(2),
+            Ordering::SeqCst,
+        );
         self.last_applied_lsn
             .store(snap.covered_lsn, Ordering::SeqCst);
     }
@@ -2396,6 +2519,11 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
                 }
             }
             MetaOp::RemoveInode { ino, .. } => self.apply_remove_inode(*ino),
+            MetaOp::ReserveInodes { start, count } => {
+                if let Some(end) = start.checked_add(u64::from(*count)) {
+                    self.next_inode.fetch_max(end.max(2), Ordering::SeqCst);
+                }
+            }
         }
     }
 

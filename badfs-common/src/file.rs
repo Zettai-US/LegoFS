@@ -2,6 +2,9 @@ use bytes::BufMut;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
+use crate::serving_transport::direct_ofd::DirectOfdPinToken;
+use crate::serving_transport::lane::DirectReadEpochToken;
+
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, Ord, PartialOrd, Eq, PartialEq, Serialize, Deserialize)]
 pub enum FileType {
@@ -152,6 +155,65 @@ impl SomethingOpen {
             SomethingOpen::OpenDir(_) => false,
         }
     }
+    pub fn mark_authority_lock_state(&mut self) {
+        if let SomethingOpen::OpenFile(f) = self {
+            f.authority_lock_state = true;
+        }
+    }
+    pub fn has_authority_lock_state(&self) -> bool {
+        match self {
+            SomethingOpen::OpenFile(f) => f.authority_lock_state,
+            SomethingOpen::OpenDir(_) => false,
+        }
+    }
+    pub fn install_direct_read_epoch(
+        &mut self,
+        epoch: DirectReadEpochToken,
+    ) -> Result<(), DirectReadEpochToken> {
+        match self {
+            SomethingOpen::OpenFile(file) => file.install_direct_read_epoch(epoch),
+            SomethingOpen::OpenDir(_) => Err(epoch),
+        }
+    }
+    pub fn take_direct_read_epoch(&mut self) -> Option<DirectReadEpochToken> {
+        match self {
+            SomethingOpen::OpenFile(file) => file.take_direct_read_epoch(),
+            SomethingOpen::OpenDir(_) => None,
+        }
+    }
+    pub fn has_direct_read_epoch(&self) -> bool {
+        match self {
+            SomethingOpen::OpenFile(file) => file.has_direct_read_epoch(),
+            SomethingOpen::OpenDir(_) => false,
+        }
+    }
+    pub fn install_direct_ofd_pin(
+        &mut self,
+        pin: DirectOfdPinToken,
+    ) -> Result<(), DirectOfdPinToken> {
+        match self {
+            SomethingOpen::OpenFile(file) => file.install_direct_ofd_pin(pin),
+            SomethingOpen::OpenDir(_) => Err(pin),
+        }
+    }
+    pub fn take_direct_ofd_pin(&mut self) -> Option<DirectOfdPinToken> {
+        match self {
+            SomethingOpen::OpenFile(file) => file.take_direct_ofd_pin(),
+            SomethingOpen::OpenDir(_) => None,
+        }
+    }
+    pub fn has_direct_ofd_pin(&self) -> bool {
+        match self {
+            SomethingOpen::OpenFile(file) => file.has_direct_ofd_pin(),
+            SomethingOpen::OpenDir(_) => false,
+        }
+    }
+    pub fn direct_ofd_pin(&self) -> Option<DirectOfdPinToken> {
+        match self {
+            SomethingOpen::OpenFile(file) => file.direct_ofd_pin(),
+            SomethingOpen::OpenDir(_) => None,
+        }
+    }
     pub fn as_dir<'x>(&mut self) -> &mut OpenDir {
         match self {
             SomethingOpen::OpenFile(_) => todo!(),
@@ -173,6 +235,11 @@ pub struct OpenFile {
     dirty: bool,
     max_written_offset: usize,
     cached_read: bool,
+    /// Once any inode-scoped advisory lock operation is issued, final close
+    /// must reach the authority synchronously to release process/OFD locks.
+    authority_lock_state: bool,
+    direct_read_epoch: Option<DirectReadEpochToken>,
+    direct_ofd_pin: Option<DirectOfdPinToken>,
 }
 
 /// OpenDir
@@ -199,7 +266,45 @@ impl OpenFile {
             dirty: false,
             max_written_offset: 0,
             cached_read: false,
+            authority_lock_state: false,
+            direct_read_epoch: None,
+            direct_ofd_pin: None,
         }
+    }
+    pub fn install_direct_read_epoch(
+        &mut self,
+        epoch: DirectReadEpochToken,
+    ) -> Result<(), DirectReadEpochToken> {
+        if self.direct_read_epoch.is_some() {
+            return Err(epoch);
+        }
+        self.direct_read_epoch = Some(epoch);
+        Ok(())
+    }
+    pub fn take_direct_read_epoch(&mut self) -> Option<DirectReadEpochToken> {
+        self.direct_read_epoch.take()
+    }
+    pub fn has_direct_read_epoch(&self) -> bool {
+        self.direct_read_epoch.is_some()
+    }
+    pub fn install_direct_ofd_pin(
+        &mut self,
+        pin: DirectOfdPinToken,
+    ) -> Result<(), DirectOfdPinToken> {
+        if self.direct_ofd_pin.is_some() {
+            return Err(pin);
+        }
+        self.direct_ofd_pin = Some(pin);
+        Ok(())
+    }
+    pub fn take_direct_ofd_pin(&mut self) -> Option<DirectOfdPinToken> {
+        self.direct_ofd_pin.take()
+    }
+    pub fn has_direct_ofd_pin(&self) -> bool {
+        self.direct_ofd_pin.is_some()
+    }
+    pub fn direct_ofd_pin(&self) -> Option<DirectOfdPinToken> {
+        self.direct_ofd_pin
     }
     pub fn path(&self) -> &str {
         &self.path

@@ -1,6 +1,7 @@
 pub mod authority_mesh;
 pub mod authority_transaction;
 pub mod cxl_serving;
+pub mod direct_mutation;
 pub mod dispatcher;
 pub mod internal_dispatcher;
 pub mod recovery_dispatcher;
@@ -33,6 +34,7 @@ use crate::authority_mesh::{
 };
 use crate::authority_transaction::AuthorityTransactionStore;
 use crate::cxl_serving::CxlServingAuthority;
+use crate::direct_mutation::{DirectMutationCoordinator, DirectMutationService};
 use crate::internal_dispatcher::AuthorityInternalDispatcher;
 use crate::recovery_dispatcher::{BackgroundSnapshotTask, RecoveryControlDispatcher};
 
@@ -294,6 +296,46 @@ async fn start_cxl_server(server_address: &str, mut cfg: ServerConfig) {
             serving_gate.publication_generation,
             serving_gate.serving_incarnation,
         );
+        let direct_mutation_ready = cfg.wal_enabled
+            && cfg.lifecycle_blob
+            && cfg.lifecycle_direct_final
+            && cfg.lifecycle_direct_read
+            && cfg.lifecycle_coherent_read_cache
+            && cfg.lifecycle_packed_small_segments;
+        let direct_mutation_coordinator = DirectMutationCoordinator::open_with_reader_registry(
+            std::sync::Arc::clone(&mapping),
+            layout,
+            authority_id,
+            format_generation,
+            authority.direct_reader_registry(),
+        )
+        .expect("cannot open direct CXL mutation coordinator");
+        let direct_mutation = if direct_mutation_ready {
+            DirectMutationService::new_command_free(
+                direct_mutation_coordinator,
+                rpc_handler.clone(),
+            )
+        } else {
+            DirectMutationService::new_disabled(direct_mutation_coordinator, rpc_handler.clone())
+        };
+        log::info!(
+            "BADFS_DIRECT_MUTATION_PROFILE={} wal={} lifecycle={} direct_final={} direct_read={} coherent={} packed={} apply_progress=explicit_boundaries",
+            if direct_mutation_ready {
+                "command_free"
+            } else {
+                "disabled"
+            },
+            cfg.wal_enabled,
+            cfg.lifecycle_blob,
+            cfg.lifecycle_direct_final,
+            cfg.lifecycle_direct_read,
+            cfg.lifecycle_coherent_read_cache,
+            cfg.lifecycle_packed_small_segments,
+        );
+        authority
+            .install_direct_mutation_service(std::sync::Arc::clone(&direct_mutation))
+            .expect("cannot install direct CXL mutation service");
+        let _direct_mutation_progress = direct_mutation.spawn_background();
     }
     let namespace_recovery_ns = startup_started.elapsed().as_nanos() - authority_open_ns;
     let advanced_control_started = startup_started.elapsed().as_nanos();
@@ -528,11 +570,13 @@ async fn start_cxl_server(server_address: &str, mut cfg: ServerConfig) {
                 startup_observation_key(StageId::StartupLaneProvision),
             );
             let registered = if request.lane_role == ServingLaneRole::CLIENT_FS {
-                authority.register_lane(
+                authority.register_lane_with_peer(
                     request.endpoint_id,
                     request.lane_role,
                     session_generation,
                     lane_generation,
+                    request.process_id,
+                    request.exec_incarnation,
                     connection,
                 )
             } else {

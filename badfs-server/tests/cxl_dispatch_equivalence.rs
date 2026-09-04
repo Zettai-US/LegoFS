@@ -1,4 +1,5 @@
 use badfs_common::cred::Cred;
+use badfs_common::error::Error;
 use badfs_common::fs_ops::{decode_response, encode_op, FsOp, FsResponse};
 use badfs_common::locks::{LockKind, LockScope};
 use badfs_common::metadata::metadata::Metadata;
@@ -360,6 +361,105 @@ async fn fused_open_pins_one_local_inode_and_preserves_unlink_lifetime() {
             .await
             .is_none()
     );
+    drop(dispatcher);
+    drop(server);
+    std::fs::remove_dir_all(data_dir).unwrap();
+}
+
+#[tokio::test]
+async fn compound_create_open_pins_the_new_inode_before_publication_returns() {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let data_dir = std::env::temp_dir().join(format!(
+        "badfs-compound-create-open-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let mut config = ServerConfig::memory_for_test();
+    config.data_dir = Some(data_dir.clone());
+    config.lifecycle_blob = true;
+    config.wal_enabled = true;
+    let server = BadfsServer::new(&config);
+    let dispatcher = CxlFsDispatcher::new(server.clone());
+    let cred = Cred::root();
+
+    let opened = match dispatch(
+        &dispatcher,
+        FsOp::OpenOrCreateLifecyclePath {
+            cred: cred.clone(),
+            owner: 71,
+            ofd_id: 81,
+            path: "/created-and-pinned".into(),
+            metadata: Metadata::new_file(0o600, 0, 0, 1),
+            exclusive: true,
+            acquire_read_snapshot: false,
+        },
+    )
+    .await
+    {
+        FsResponse::LifecycleOpenResult(Ok(Some(opened))) => opened,
+        other => panic!("unexpected compound create/open response: {:?}", other),
+    };
+    assert!(opened.open_pinned);
+    let file_id = opened.view.metadata.ino;
+    assert_ne!(file_id, 0);
+
+    assert!(matches!(
+        dispatch(
+            &dispatcher,
+            FsOp::OpenOrCreateLifecyclePath {
+                cred: cred.clone(),
+                owner: 72,
+                ofd_id: 82,
+                path: "/created-and-pinned".into(),
+                metadata: Metadata::new_file(0o600, 0, 0, 2),
+                exclusive: true,
+                acquire_read_snapshot: false,
+            },
+        )
+        .await,
+        FsResponse::LifecycleOpenResult(Err(Error::Exists))
+    ));
+
+    assert!(matches!(
+        dispatch(
+            &dispatcher,
+            FsOp::RemoveMetadata {
+                cred: cred.clone(),
+                path: "/created-and-pinned".into(),
+            },
+        )
+        .await,
+        FsResponse::Unit(Ok(()))
+    ));
+    assert!(
+        BadfsService::read_metadata_by_inode(server.clone(), Context::current(), file_id)
+            .await
+            .is_some()
+    );
+    assert!(matches!(
+        dispatch(
+            &dispatcher,
+            FsOp::CloseLifecyclePath {
+                cred,
+                owner: 71,
+                ofd_id: 81,
+                path: "/created-and-pinned".into(),
+                file_id: Some(file_id),
+                read_snapshot: None,
+            },
+        )
+        .await,
+        FsResponse::LifecycleCloseResult(Ok(_))
+    ));
+    assert!(
+        BadfsService::read_metadata_by_inode(server.clone(), Context::current(), file_id)
+            .await
+            .is_none()
+    );
+
     drop(dispatcher);
     drop(server);
     std::fs::remove_dir_all(data_dir).unwrap();

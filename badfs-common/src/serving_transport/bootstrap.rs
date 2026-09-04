@@ -5,7 +5,7 @@ use crate::fabric::{FabricEndpoint, FabricRegionId, FabricSession};
 use crate::serving_transport::layout::ServingRegionLayout;
 
 pub const SERVING_BOOTSTRAP_VERSION: u16 = 3;
-pub const SERVING_FORMAT_GENERATION: u32 = 10;
+pub const SERVING_FORMAT_GENERATION: u32 = 13;
 pub const MAX_BOOTSTRAP_BYTES: usize = 64 * 1024;
 
 /// Authorization class for one SPSC serving lane.  This is a fixed-width ABI

@@ -1709,6 +1709,11 @@ fn server_config(
         lifecycle_direct_final: true,
         lifecycle_direct_read: direct_read,
         lifecycle_coherent_read_cache: false,
+        lifecycle_packed_small_segments: false,
+        lifecycle_small_segment_count: 0,
+        lifecycle_durability_profile: badfs_common::lifecycle::LifecycleDurabilityProfile::DBeforeV,
+        payload_persistence_owner:
+            badfs_common::lifecycle::PayloadPersistenceOwner::WriterBeforeVisibility,
         lifecycle_device: Some(pool_path.display().to_string()),
         lifecycle_region_size: POOL_SIZE,
         lifecycle_pool_offset: 0,

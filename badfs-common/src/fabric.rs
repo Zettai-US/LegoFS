@@ -68,6 +68,16 @@ impl FabricCapabilities {
     /// mapping under the ServingGate and per-lane read-admission protocol.
     /// The records are visibility state, never recovery authority.
     pub const DIRECT_METADATA_READ: Self = Self(1 << 10);
+    /// Layout-v7 packs 4 KiB immutable lifecycle cells into mapping-aligned
+    /// segments. The bit is negotiated independently so a v6 peer can never
+    /// reinterpret a segment placement as a legacy extent mapping.
+    pub const PACKED_SMALL_SEGMENTS: Self = Self(1 << 11);
+    /// The authority may acquire an immutable writer-owned range through the
+    /// negotiated coherent mapping and close its payload durability locally.
+    pub const AUTHORITY_BI_PERSIST: Self = Self(1 << 12);
+    /// The writer persists its immutable range locally and submits the exact
+    /// completion receipt through the serving lane.
+    pub const WRITER_PERSIST_RECEIPT: Self = Self(1 << 13);
     const KNOWN: Self = Self(
         Self::RPC_BLOB.0
             | Self::SHARED_REGION.0
@@ -78,7 +88,10 @@ impl FabricCapabilities {
             | Self::LIFECYCLE_NAMESPACE_RECOVERY.0
             | Self::LIFECYCLE_DIRECT_READ.0
             | Self::LIFECYCLE_COHERENT_PUBLICATION.0
-            | Self::DIRECT_METADATA_READ.0,
+            | Self::DIRECT_METADATA_READ.0
+            | Self::PACKED_SMALL_SEGMENTS.0
+            | Self::AUTHORITY_BI_PERSIST.0
+            | Self::WRITER_PERSIST_RECEIPT.0,
     );
 
     pub fn contains(self, other: Self) -> bool {
@@ -220,7 +233,10 @@ pub fn negotiate_fabric(
                     | FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY
                     | FabricCapabilities::LIFECYCLE_DIRECT_READ
                     | FabricCapabilities::LIFECYCLE_COHERENT_PUBLICATION
-                    | FabricCapabilities::DIRECT_METADATA_READ);
+                    | FabricCapabilities::DIRECT_METADATA_READ
+                    | FabricCapabilities::PACKED_SMALL_SEGMENTS
+                    | FabricCapabilities::AUTHORITY_BI_PERSIST
+                    | FabricCapabilities::WRITER_PERSIST_RECEIPT);
             (None, lifecycle_server_partition, 0)
         });
 
@@ -243,7 +259,10 @@ pub fn negotiate_fabric(
                     | FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY
                     | FabricCapabilities::LIFECYCLE_DIRECT_READ
                     | FabricCapabilities::LIFECYCLE_COHERENT_PUBLICATION
-                    | FabricCapabilities::DIRECT_METADATA_READ);
+                    | FabricCapabilities::DIRECT_METADATA_READ
+                    | FabricCapabilities::PACKED_SMALL_SEGMENTS
+                    | FabricCapabilities::AUTHORITY_BI_PERSIST
+                    | FabricCapabilities::WRITER_PERSIST_RECEIPT);
         }
     }
 

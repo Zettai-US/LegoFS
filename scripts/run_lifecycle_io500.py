@@ -31,6 +31,10 @@ EXTENT_DESCRIPTOR_BYTES = 32
 PUBLICATION_DESCRIPTOR_BYTES = 64
 POOL_SUPERBLOCK_BYTES = 4096
 POOL_LAYOUT_VERSION = 6
+PACKED_POOL_LAYOUT_VERSION = 7
+DEFAULT_CXL_MAP_ALIGNMENT = 4096
+SMALL_CELL_BYTES = 4096
+MIN_SMALL_SEGMENT_BYTES = 2 * MIB
 DEFAULT_POOL_DATA_GIB = 2
 # Layout v6 keeps byte capacity and descriptor capacity independent. The
 # default descriptor bound still covers every 4 KiB page in the 2 GiB
@@ -123,12 +127,29 @@ class RunnerError(RuntimeError):
 
 @dataclass(frozen=True)
 class PoolGeometry:
+    layout_version: int
+    requested_data_bytes: int
     data_bytes: int
     max_extents: int
     descriptor_count: int
     publication_descriptor_offset: int
+    publication_descriptor_count: int
     header_bytes: int
     file_bytes: int
+    map_alignment: int
+    small_segment_count: int
+    small_segment_bytes: int
+    small_cell_count: int
+    small_area_offset: int
+    small_area_bytes: int
+    general_data_offset: int
+    format_checksum: int
+
+
+def align_up(value: int, alignment: int) -> int:
+    if value < 0 or alignment <= 0 or alignment & (alignment - 1):
+        raise RunnerError("invalid aligned pool geometry")
+    return (value + alignment - 1) // alignment * alignment
 
 
 def make_pool_geometry(data_bytes: int, max_extents: int) -> PoolGeometry:
@@ -153,12 +174,114 @@ def make_pool_geometry(data_bytes: int, max_extents: int) -> PoolGeometry:
         // EXTENT_PAGE_BYTES
     ) * EXTENT_PAGE_BYTES
     return PoolGeometry(
+        layout_version=POOL_LAYOUT_VERSION,
+        requested_data_bytes=data_bytes,
         data_bytes=data_bytes,
         max_extents=max_extents,
         descriptor_count=descriptor_count,
         publication_descriptor_offset=publication_offset,
+        publication_descriptor_count=descriptor_count,
         header_bytes=header_bytes,
         file_bytes=header_bytes + data_bytes,
+        map_alignment=DEFAULT_CXL_MAP_ALIGNMENT,
+        small_segment_count=0,
+        small_segment_bytes=0,
+        small_cell_count=0,
+        small_area_offset=0,
+        small_area_bytes=0,
+        general_data_offset=header_bytes,
+        format_checksum=0,
+    )
+
+
+def packed_format_checksum(geometry: PoolGeometry) -> int:
+    fields = (
+        geometry.layout_version,
+        geometry.descriptor_count,
+        geometry.header_bytes,
+        geometry.data_bytes,
+        geometry.data_bytes,
+        geometry.file_bytes,
+        geometry.map_alignment,
+        MIB,
+        0,
+        geometry.publication_descriptor_offset,
+        geometry.publication_descriptor_count,
+        geometry.small_segment_count,
+        geometry.small_segment_bytes,
+        geometry.small_cell_count,
+        geometry.small_area_offset,
+        geometry.small_area_bytes,
+        geometry.general_data_offset,
+    )
+    value = 0xCBF2_9CE4_8422_2325
+    for field in fields:
+        for byte in int(field).to_bytes(8, "little"):
+            value = ((value ^ byte) * 0x0000_0100_0000_01B3) & 0xFFFF_FFFF_FFFF_FFFF
+    return value
+
+
+def make_packed_pool_geometry(
+    data_bytes: int,
+    max_extents: int,
+    small_segment_count: int | None = None,
+    map_alignment: int = DEFAULT_CXL_MAP_ALIGNMENT,
+) -> PoolGeometry:
+    if data_bytes <= 0 or data_bytes % SMALL_CELL_BYTES:
+        raise RunnerError("pool data capacity must be a positive 4 KiB multiple")
+    if not 1 <= max_extents <= 0xFFFF_FFFF:
+        raise RunnerError("pool max extents must be between 1 and 2^32-1")
+    if (
+        map_alignment < SMALL_CELL_BYTES
+        or map_alignment & (map_alignment - 1)
+        or map_alignment % SMALL_CELL_BYTES
+    ):
+        raise RunnerError("CXL map alignment must be a power-of-two 4 KiB multiple")
+    segment_bytes = max(MIN_SMALL_SEGMENT_BYTES, map_alignment)
+    cells_per_segment = segment_bytes // SMALL_CELL_BYTES
+    if small_segment_count is None:
+        small_segment_count = data_bytes // (2 * segment_bytes)
+    if not 1 <= small_segment_count <= 0xFFFF_FFFF:
+        raise RunnerError("packed small-segment count must be between 1 and 2^32-1")
+    small_area_bytes = small_segment_count * segment_bytes
+    if small_area_bytes + map_alignment > data_bytes:
+        raise RunnerError("packed small-segment area leaves no aligned general extent area")
+    small_cell_count = small_segment_count * cells_per_segment
+    publication_descriptor_count = small_cell_count + max_extents
+    publication_offset = align_up(
+        POOL_SUPERBLOCK_BYTES + max_extents * EXTENT_DESCRIPTOR_BYTES,
+        PUBLICATION_DESCRIPTOR_BYTES,
+    )
+    header_bytes = align_up(
+        publication_offset
+        + publication_descriptor_count * PUBLICATION_DESCRIPTOR_BYTES,
+        map_alignment,
+    )
+    general_data_offset = header_bytes + small_area_bytes
+    geometry = PoolGeometry(
+        layout_version=PACKED_POOL_LAYOUT_VERSION,
+        requested_data_bytes=data_bytes,
+        data_bytes=data_bytes - small_area_bytes,
+        max_extents=max_extents,
+        descriptor_count=max_extents,
+        publication_descriptor_offset=publication_offset,
+        publication_descriptor_count=publication_descriptor_count,
+        header_bytes=header_bytes,
+        file_bytes=header_bytes + data_bytes,
+        map_alignment=map_alignment,
+        small_segment_count=small_segment_count,
+        small_segment_bytes=segment_bytes,
+        small_cell_count=small_cell_count,
+        small_area_offset=header_bytes,
+        small_area_bytes=small_area_bytes,
+        general_data_offset=general_data_offset,
+        format_checksum=0,
+    )
+    return PoolGeometry(
+        **{
+            **geometry.__dict__,
+            "format_checksum": packed_format_checksum(geometry),
+        }
     )
 
 
@@ -177,10 +300,16 @@ POOL_BYTES = DEFAULT_POOL_GEOMETRY.file_bytes
 
 
 def configured_pool_geometry(args: argparse.Namespace) -> PoolGeometry:
-    return make_pool_geometry(
-        getattr(args, "pool_data_gib", DEFAULT_POOL_DATA_GIB) * GIB,
-        getattr(args, "pool_max_extents", DEFAULT_LIFECYCLE_MAX_EXTENTS),
-    )
+    data_bytes = getattr(args, "pool_data_gib", DEFAULT_POOL_DATA_GIB) * GIB
+    max_extents = getattr(args, "pool_max_extents", DEFAULT_LIFECYCLE_MAX_EXTENTS)
+    if getattr(args, "packed_small_segments", "off") == "on":
+        requested = getattr(args, "small_segment_count", 0)
+        return make_packed_pool_geometry(
+            data_bytes,
+            max_extents,
+            None if requested == 0 else requested,
+        )
+    return make_pool_geometry(data_bytes, max_extents)
 
 
 @dataclass(frozen=True)
@@ -701,12 +830,21 @@ def preflight(args: argparse.Namespace, paths: RuntimePaths) -> dict[str, Any]:
             args, "read_cache_entries", DEFAULT_READ_CACHE_ENTRIES
         ),
         "pool": {
+            "layout_version": pool.layout_version,
+            "requested_data_bytes": pool.requested_data_bytes,
             "max_extents": pool.max_extents,
             "data_bytes": pool.data_bytes,
             "header_bytes": pool.header_bytes,
             "publication_descriptor_offset": pool.publication_descriptor_offset,
-            "publication_descriptor_count": pool.descriptor_count,
+            "publication_descriptor_count": pool.publication_descriptor_count,
             "file_bytes": pool.file_bytes,
+            "packed_small_segments": pool.layout_version == PACKED_POOL_LAYOUT_VERSION,
+            "small_segment_count": pool.small_segment_count,
+            "small_segment_bytes": pool.small_segment_bytes,
+            "small_cell_count": pool.small_cell_count,
+            "small_area_offset": pool.small_area_offset,
+            "small_area_bytes": pool.small_area_bytes,
+            "general_data_offset": pool.general_data_offset,
         },
         "host": snapshot,
         "artifacts": artifacts,
@@ -768,6 +906,13 @@ def server_environment(
             "BADFS_LIFECYCLE_DEVICE": str(pool),
             "BADFS_LIFECYCLE_POOL_SIZE": str(geometry.file_bytes),
             "BADFS_LIFECYCLE_MAX_EXTENTS": str(geometry.max_extents),
+            "BADFS_LIFECYCLE_PACKED_SMALL_SEGMENTS": (
+                "1" if geometry.layout_version == PACKED_POOL_LAYOUT_VERSION else "0"
+            ),
+            "BADFS_LIFECYCLE_SMALL_SEGMENT_COUNT": str(geometry.small_segment_count),
+            "BADFS_START_MODE": "genesis",
+            "BADFS_LIFECYCLE_FRESH_PROVISIONED": "functional_model_only",
+            "BADFS_LIFECYCLE_PROVISIONING_GENERATION": "1",
             "BADFS_LIFECYCLE_FAILPOINTS": "0",
             "BADFS_LIFECYCLE_TRACE": str(trace),
             "BADFS_LIFECYCLE_TRACE_MODE": getattr(args, "lifecycle_trace", "full"),
@@ -790,6 +935,7 @@ def client_environment(
     pools: list[Path] | None = None,
     posix_trace_dir: Path | None,
 ) -> dict[str, str]:
+    geometry = configured_pool_geometry(args)
     environment = clean_subprocess_env()
     coherent_read_cache = getattr(args, "client_read_cache", "on") == "on"
     configured_pools = pools if pools is not None else ([pool] if pool is not None else [])
@@ -810,6 +956,9 @@ def client_environment(
             "BADFS_LIFECYCLE_DIRECT_READ": "1",
             "BADFS_LIFECYCLE_COHERENT_PUBLICATION": "1",
             "BADFS_LIFECYCLE_COHERENT_READ_CACHE": "1" if coherent_read_cache else "0",
+            "BADFS_LIFECYCLE_PACKED_SMALL_SEGMENTS": (
+                "1" if geometry.layout_version == PACKED_POOL_LAYOUT_VERSION else "0"
+            ),
             "BADFS_LIFECYCLE_READ_CACHE_ENTRIES": str(
                 getattr(args, "read_cache_entries", DEFAULT_READ_CACHE_ENTRIES)
             ),
@@ -1122,7 +1271,7 @@ def decode_pool_header(
     publication_descriptor_count = struct.unpack_from("<Q", prefix, 120)[0]
     expected = {
         "magic": 0xBADF5C01,
-        "version": POOL_LAYOUT_VERSION,
+        "version": geometry.layout_version,
         "page_size": EXTENT_PAGE_BYTES,
         "descriptor_size": EXTENT_DESCRIPTOR_BYTES,
         "descriptor_count": geometry.descriptor_count,
@@ -1131,7 +1280,7 @@ def decode_pool_header(
         "file_size": geometry.file_bytes,
         "publication_descriptor_offset": geometry.publication_descriptor_offset,
         "publication_descriptor_size": PUBLICATION_DESCRIPTOR_BYTES,
-        "publication_descriptor_count": geometry.descriptor_count,
+        "publication_descriptor_count": geometry.publication_descriptor_count,
     }
     actual = {
         "magic": magic,
@@ -1146,6 +1295,29 @@ def decode_pool_header(
         "publication_descriptor_size": publication_descriptor_size,
         "publication_descriptor_count": publication_descriptor_count,
     }
+    if geometry.layout_version == PACKED_POOL_LAYOUT_VERSION:
+        if len(prefix) < 184:
+            raise RunnerError("packed lifecycle pool header is truncated")
+        packed_actual = {
+            "small_segment_count": struct.unpack_from("<Q", prefix, 128)[0],
+            "small_segment_bytes": struct.unpack_from("<Q", prefix, 136)[0],
+            "small_cell_count": struct.unpack_from("<Q", prefix, 144)[0],
+            "small_area_offset": struct.unpack_from("<Q", prefix, 152)[0],
+            "small_area_bytes": struct.unpack_from("<Q", prefix, 160)[0],
+            "general_data_offset": struct.unpack_from("<Q", prefix, 168)[0],
+            "format_checksum": struct.unpack_from("<Q", prefix, 176)[0],
+        }
+        packed_expected = {
+            "small_segment_count": geometry.small_segment_count,
+            "small_segment_bytes": geometry.small_segment_bytes,
+            "small_cell_count": geometry.small_cell_count,
+            "small_area_offset": geometry.small_area_offset,
+            "small_area_bytes": geometry.small_area_bytes,
+            "general_data_offset": geometry.general_data_offset,
+            "format_checksum": geometry.format_checksum,
+        }
+        actual.update(packed_actual)
+        expected.update(packed_expected)
     if actual != expected:
         raise RunnerError(f"lifecycle pool geometry changed: {actual} != {expected}")
     return {
@@ -1162,7 +1334,7 @@ def pool_snapshot(
     if not path.is_file() or path.is_symlink():
         raise RunnerError(f"lifecycle pool is not a regular file: {path}")
     with path.open("rb", buffering=0) as source:
-        prefix = source.read(128)
+        prefix = source.read(184)
     return decode_pool_header(prefix, path.stat().st_size, geometry)
 
 
@@ -2492,6 +2664,21 @@ def add_common_arguments(parser: argparse.ArgumentParser) -> None:
         help="extent/publication descriptor capacity of each lifecycle pool",
     )
     parser.add_argument(
+        "--packed-small-segments",
+        choices=("off", "on"),
+        default="off",
+        help="select layout v6 baseline or layout v7 packed 4 KiB cells",
+    )
+    parser.add_argument(
+        "--small-segment-count",
+        type=int,
+        default=0,
+        help=(
+            "layout-v7 2 MiB segment count; zero deterministically reserves half "
+            "of --pool-data-gib for 4 KiB cells"
+        ),
+    )
+    parser.add_argument(
         "--write-arena-slots",
         type=int,
         default=DEFAULT_WRITE_ARENA_SLOTS,
@@ -2547,6 +2734,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         raise RunnerError(f"--mpi-ranks must be between 1 and {MAX_MPI_RANKS}")
     if not 1 <= args.pool_data_gib <= 1024:
         raise RunnerError("--pool-data-gib must be between 1 and 1024")
+    if not 0 <= args.small_segment_count <= 0xFFFF_FFFF:
+        raise RunnerError("--small-segment-count must be between 0 and 2^32-1")
+    if args.packed_small_segments == "off" and args.small_segment_count != 0:
+        raise RunnerError("--small-segment-count requires --packed-small-segments=on")
     configured_pool_geometry(args)
     if not 0 <= args.write_arena_slots <= 256:
         raise RunnerError("--write-arena-slots must be between 0 and 256")

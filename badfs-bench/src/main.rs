@@ -1,4 +1,4 @@
-use badfs_client::BadfsClient;
+use badfs_client::{BadfsClient, PosixPathStats};
 use badfs_common::distributor::{ConsistentHashDistributor, Distributor};
 use badfs_common::fs_ops::opcode;
 use badfs_common::metadata::metadata::LinuxStatx;
@@ -38,6 +38,16 @@ impl BenchMode {
     fn from_env() -> Result<Self, String> {
         Self::parse(env::var("BADFS_BENCH_MODE").ok().as_deref())
     }
+}
+
+fn direct_ro_open_is_proven(stats: &PosixPathStats) -> bool {
+    let elided = stats.direct_ro_open_commands_elided;
+    elided > 0
+        && stats.direct_ro_open_hits == elided
+        && stats.direct_ro_layout_roots_loaded == elided
+        && stats.direct_ro_epoch_acquires == elided
+        && stats.direct_ro_close_commands_elided == elided
+        && stats.direct_ro_epoch_releases == elided
 }
 
 macro_rules! print_fabric_stats {
@@ -91,6 +101,18 @@ impl Config {
             iterations: parse_env("BADFS_BENCH_ITERATIONS", 3),
             path: env::var("BADFS_BENCH_PATH").unwrap_or_else(|_| "/bench.dat".to_string()),
         }
+    }
+}
+
+fn bool_env_checked(name: &str, default: bool) -> Result<bool, String> {
+    match env::var(name) {
+        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Ok(true),
+            "0" | "false" | "no" | "off" => Ok(false),
+            _ => Err(format!("invalid {name} boolean value {value:?}")),
+        },
+        Err(env::VarError::NotPresent) => Ok(default),
+        Err(env::VarError::NotUnicode(_)) => Err(format!("invalid non-Unicode {name}")),
     }
 }
 
@@ -176,7 +198,11 @@ async fn main() {
     }
 
     if mode == BenchMode::SyscallMatrix {
+        let close_batching = bool_env_checked("BADFS_LIFECYCLE_CLOSE_BATCH", true)
+            .expect("invalid lifecycle close-batch selector");
+        eprintln!("BADFS_SYSCALL_MATRIX_PHASE state=begin phase=operations");
         run_syscall_matrix(&client).await;
+        eprintln!("BADFS_SYSCALL_MATRIX_PHASE state=end phase=operations");
         let syscall_summary = client.syscall_disposition_summary();
         assert_eq!(
             syscall_summary.totals.forbidden_badfs_forward, 0,
@@ -187,7 +213,10 @@ async fn main() {
             syscall_summary.totals.non_badfs_forward, 0,
             "syscall matrix unexpectedly exercised a non-BadFS object"
         );
+        eprintln!("BADFS_SYSCALL_MATRIX_PHASE state=begin phase=shutdown");
         client.shutdown().await;
+        eprintln!("BADFS_SYSCALL_MATRIX_PHASE state=end phase=shutdown");
+        let posix = client.posix_path_stats();
         let evidence = client
             .cxl_serving_evidence()
             .expect("failed to capture syscall-matrix CXL evidence");
@@ -216,16 +245,53 @@ async fn main() {
                 > 0,
             "fused open path pinned no existing regular file"
         );
+        let fused_close_snapshot_releases = evidence
+            .iter()
+            .map(|record| record.fused_close_snapshot_releases)
+            .sum::<u64>();
         assert!(
-            evidence
-                .iter()
-                .map(|record| record.fused_close_snapshot_releases)
-                .sum::<u64>()
-                > 0,
-            "fused close path retired no read snapshot"
+            fused_close_snapshot_releases > 0 || posix.direct_ro_close_commands_elided > 0,
+            "neither fused snapshot close nor direct-RO epoch close was exercised"
         );
-        let lifecycle_open_opcode = opcode::OPEN_LIFECYCLE_PATH;
-        let lifecycle_close_opcode = opcode::CLOSE_LIFECYCLE_PATH;
+        let batched_close_commands = evidence
+            .iter()
+            .map(|record| record.batched_close_commands)
+            .sum::<u64>();
+        let batched_close_items = evidence
+            .iter()
+            .map(|record| record.batched_close_items)
+            .sum::<u64>();
+        if close_batching {
+            if fused_close_snapshot_releases > 0 {
+                assert!(
+                    batched_close_commands > 0
+                        && batched_close_commands <= batched_close_items
+                        && batched_close_items <= fused_close_snapshot_releases,
+                    "fused clean-read closes were not consumed by a bounded CXL batch"
+                );
+            } else {
+                assert_eq!(
+                    (batched_close_commands, batched_close_items),
+                    (0, 0),
+                    "command-free direct-RO closes unexpectedly emitted a close batch"
+                );
+                assert_eq!(
+                    posix.direct_ro_epoch_acquires,
+                    posix.direct_ro_epoch_releases
+                );
+            }
+        } else {
+            assert_eq!(
+                (batched_close_commands, batched_close_items),
+                (0, 0),
+                "immediate-close control unexpectedly used the batch opcode"
+            );
+        }
+        let lifecycle_close_opcode = if close_batching {
+            opcode::CLOSE_LIFECYCLE_PATHS
+        } else {
+            opcode::CLOSE_LIFECYCLE_PATH
+        };
         let read_metadata_dispatched = evidence.iter().any(|record| {
             record
                 .dispatches_by_opcode
@@ -235,24 +301,36 @@ async fn main() {
                 > 0
         });
         let read_metadata_directly_proven = evidence.iter().any(|record| {
+            let base_validated_attempts = record
+                .direct_metadata_attempts
+                .saturating_sub(record.direct_metadata_overlay_validated_hits);
             record.direct_metadata_capability
                 && record.direct_metadata_attempts > 0
                 && record.direct_metadata_attempts == record.direct_metadata_commands_elided
                 && record.direct_metadata_fallback_commands == 0
                 && record.direct_metadata_commands_elided
                     == record.direct_metadata_hits + record.direct_metadata_not_found_hits
-                && record.direct_metadata_gate_loads
-                    >= record.direct_metadata_attempts.saturating_mul(2)
-                && record.direct_metadata_root_loads
-                    >= record.direct_metadata_attempts.saturating_mul(2)
+                && record.direct_metadata_gate_loads >= base_validated_attempts.saturating_mul(2)
+                && record.direct_metadata_root_loads >= base_validated_attempts.saturating_mul(2)
         });
         assert!(
             read_metadata_dispatched || read_metadata_directly_proven,
-            "READ_METADATA was neither dispatched nor elided by a validated direct CXL read"
+            "READ_METADATA was neither dispatched nor elided by a validated direct CXL read: {evidence:?}"
+        );
+        let lifecycle_open_dispatched = evidence.iter().any(|record| {
+            record
+                .dispatches_by_opcode
+                .get(&opcode::OPEN_LIFECYCLE_PATH)
+                .copied()
+                .unwrap_or(0)
+                > 0
+        });
+        assert!(
+            lifecycle_open_dispatched || direct_ro_open_is_proven(&posix),
+            "OPEN_LIFECYCLE_PATH was neither dispatched nor elided by a validated direct-RO open: {posix:?}"
         );
         for required in [
             opcode::CREATE_METADATA,
-            lifecycle_open_opcode,
             opcode::REMOVE_METADATA,
             opcode::RENAME,
             // Descriptor operations are deliberately FileId/OFD-routed.  A
@@ -272,7 +350,6 @@ async fn main() {
             opcode::LOCK_ACQUIRE_BY_INODE,
             opcode::LOCK_PROBE_BY_INODE,
             opcode::OPEN_PATH,
-            lifecycle_close_opcode,
         ] {
             assert!(
                 evidence.iter().any(|record| record
@@ -282,6 +359,25 @@ async fn main() {
                     .unwrap_or(0)
                     > 0),
                 "required CXL opcode {required} was not dispatched"
+            );
+        }
+        let lifecycle_close_dispatched = evidence.iter().any(|record| {
+            record
+                .dispatches_by_opcode
+                .get(&lifecycle_close_opcode)
+                .copied()
+                .unwrap_or(0)
+                > 0
+        });
+        if fused_close_snapshot_releases > 0 {
+            assert!(
+                lifecycle_close_dispatched,
+                "snapshot release was not carried by CXL opcode {lifecycle_close_opcode}"
+            );
+        } else {
+            assert!(
+                !lifecycle_close_dispatched,
+                "command-free direct-RO close unexpectedly dispatched CXL opcode {lifecycle_close_opcode}"
             );
         }
         let calls: u64 = evidence.iter().map(|record| record.sqe_submitted).sum();
@@ -389,10 +485,13 @@ async fn checked_syscall(
     num: libc::c_long,
     args: [libc::c_long; 6],
 ) -> libc::c_long {
-    client
+    eprintln!("BADFS_SYSCALL_MATRIX_STEP state=begin name={name}");
+    let result = client
         .syscall(num, args[0], args[1], args[2], args[3], args[4], args[5])
         .await
-        .unwrap_or_else(|error| panic!("syscall matrix {name} failed: {error:?}"))
+        .unwrap_or_else(|error| panic!("syscall matrix {name} failed: {error:?}"));
+    eprintln!("BADFS_SYSCALL_MATRIX_STEP state=end name={name}");
+    result
 }
 
 async fn rejected_syscall(
@@ -402,6 +501,7 @@ async fn rejected_syscall(
     num: libc::c_long,
     args: [libc::c_long; 6],
 ) {
+    eprintln!("BADFS_SYSCALL_MATRIX_STEP state=begin name={name}");
     let error = client
         .syscall(num, args[0], args[1], args[2], args[3], args[4], args[5])
         .await
@@ -411,6 +511,7 @@ async fn rejected_syscall(
         expected_errno,
         "syscall matrix {name} returned {error:?}"
     );
+    eprintln!("BADFS_SYSCALL_MATRIX_STEP state=end name={name}");
 }
 
 async fn run_syscall_matrix(client: &BadfsClient) {
@@ -1856,7 +1957,8 @@ fn mib_per_sec(bytes: usize, secs: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{intercept_path, BenchMode};
+    use super::{direct_ro_open_is_proven, intercept_path, BenchMode};
+    use badfs_client::PosixPathStats;
 
     #[test]
     fn benchmark_mode_uses_semantic_values_and_rejects_unknown_input() {
@@ -1879,5 +1981,25 @@ mod tests {
     fn benchmark_create_uses_intercept_path_while_direct_io_uses_server_path() {
         assert_eq!(intercept_path("/badfs", "/bench.dat"), "/badfs/bench.dat");
         assert_eq!(intercept_path("/badfs/", "/bench.dat"), "/badfs/bench.dat");
+    }
+
+    #[test]
+    fn direct_ro_open_proof_requires_a_closed_validated_epoch() {
+        let mut stats = PosixPathStats {
+            direct_ro_open_hits: 1,
+            direct_ro_layout_roots_loaded: 1,
+            direct_ro_open_commands_elided: 1,
+            direct_ro_close_commands_elided: 1,
+            direct_ro_epoch_acquires: 1,
+            direct_ro_epoch_releases: 1,
+            ..PosixPathStats::default()
+        };
+        assert!(direct_ro_open_is_proven(&stats));
+
+        stats.direct_ro_epoch_releases = 0;
+        assert!(!direct_ro_open_is_proven(&stats));
+        stats.direct_ro_epoch_releases = 1;
+        stats.direct_ro_layout_roots_loaded = 0;
+        assert!(!direct_ro_open_is_proven(&stats));
     }
 }

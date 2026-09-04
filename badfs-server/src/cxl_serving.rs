@@ -1,28 +1,41 @@
+use std::collections::{HashMap, HashSet};
 use std::convert::TryFrom;
 use std::fmt;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
+use badfs_common::error::Error;
 use badfs_common::fabric_mapping::FabricRegionMapping;
-use badfs_common::fs_ops::opcode;
+use badfs_common::fs_ops::{opcode, semantic_family_for_opcode};
+use badfs_common::observation::{
+    ComponentId, ObservationContext, ObservationKey, ObservationKind, ObservationMode,
+    ObservationResult, ObserverHandle, RequestEdge, RequestIdentity, RootSyscallFamily,
+    SemanticOperationFamily, StageId,
+};
 use badfs_common::range_persist::{RangePersistAdmission, RangePersistAdmissionGuard};
 use badfs_common::serving_transport::abi::CompletionDisposition;
 use badfs_common::serving_transport::bootstrap::ServingLaneRole;
 use badfs_common::serving_transport::clean_restart::{CleanRestartError, CxlCleanRestartStore};
+use badfs_common::serving_transport::direct_ofd::DirectOfdPinState;
 use badfs_common::serving_transport::gate::{
     CxlServingGate, ServingGateError, ServingGateSnapshot, ServingGateState,
 };
 use badfs_common::serving_transport::lane::{
-    AuthorityLane, LaneAuthorityTimingSnapshot, ServingRegionOwner, ServingTransportError,
+    AuthorityLane, LaneAuthorityTimingSnapshot, PersistenceHandoffPhase, ServingRegionOwner,
+    ServingTransportError,
 };
 use badfs_common::serving_transport::layout::ServingRegionLayout;
 use badfs_common::serving_transport::recovery::opcode as recovery_opcode;
 
+use crate::direct_mutation::{
+    DirectMutationLaneIdentity, DirectMutationReaderRegistry, DirectMutationService,
+};
 use crate::dispatcher::CxlFsDispatcher;
 use crate::internal_dispatcher::AuthorityInternalDispatcher;
 use crate::recovery_dispatcher::RecoveryControlDispatcher;
+use crate::rpc::DirectOfdPinInspector;
 use crate::BadfsServer;
 
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
@@ -30,7 +43,13 @@ pub struct CxlAuthorityCounters {
     pub sqe_polled: u64,
     pub completed: u64,
     pub rejected: u64,
+    pub handoff_requests: u64,
+    pub handoff_grants: u64,
+    pub handoff_releases: u64,
+    pub handoff_drain_wait_ns: u64,
 }
+
+const PERSISTENCE_HANDOFF_EMPTY_PROBE_STRIDE: u64 = 8;
 
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
 pub struct CxlAuthorityQuiescence {
@@ -58,6 +77,7 @@ pub enum CxlAuthorityError {
     DuplicateLane,
     InvalidWorkerCount,
     UnsupportedLaneRole,
+    DirectMutationInstallation,
 }
 
 impl fmt::Display for CxlAuthorityError {
@@ -90,8 +110,21 @@ struct ActiveLane {
     lane_id: u32,
     lane: AuthorityLane,
     dispatcher: LaneDispatcher,
+    reclaim_server: Option<BadfsServer>,
+    observer: ObserverHandle,
+    authority_id: u32,
+    peer_process_id: u32,
+    peer_exec_incarnation: u64,
+    empty_poll_clock_stride: u64,
     busy: AtomicBool,
     clean_retire_requested: AtomicBool,
+    handoff_observed_generation: AtomicU64,
+    handoff_pending_generation: AtomicU64,
+    handoff_granted_generation: AtomicU64,
+    handoff_drain_started: Mutex<Option<(u64, Instant)>>,
+    handoff_failed: AtomicBool,
+    handoff_empty_polls: AtomicU64,
+    direct_ofd_pin_sequence: AtomicU64,
     sqe_consumed: AtomicU64,
     cqe_published: AtomicU64,
     authority_queue_wait_ns: AtomicU64,
@@ -101,16 +134,37 @@ struct ActiveLane {
     cqe_publish_ns: AtomicU64,
 }
 
+#[derive(Default)]
+struct LanePollObservation {
+    empty_polls_since_request: u64,
+    last_sampled_empty_poll: Option<Instant>,
+}
+
 enum LaneDispatcher {
     ClientFs(CxlFsDispatcher),
     AuthorityInternal(AuthorityInternalDispatcher),
     RecoveryControl(RecoveryControlDispatcher),
 }
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum PersistenceHandoffLaneAction {
+    Normal,
+    Blocked,
+    Progressed,
+}
+
 impl LaneDispatcher {
-    async fn dispatch(&self, opcode: u16, body: &[u8]) -> Result<Vec<u8>, ()> {
+    async fn dispatch(
+        &self,
+        context: ObservationContext,
+        opcode: u16,
+        body: &[u8],
+    ) -> Result<Vec<u8>, ()> {
         match self {
-            Self::ClientFs(dispatcher) => dispatcher.dispatch(opcode, body).await.map_err(|_| ()),
+            Self::ClientFs(dispatcher) => dispatcher
+                .dispatch_with_context(context, opcode, body)
+                .await
+                .map_err(|_| ()),
             Self::AuthorityInternal(dispatcher) => {
                 dispatcher.dispatch(opcode, body).await.map_err(|_| ())
             }
@@ -122,6 +176,47 @@ impl LaneDispatcher {
 }
 
 impl ActiveLane {
+    fn observation_context(&self, opcode: u16) -> ObservationContext {
+        let mut context = self.observer.begin_root(RootSyscallFamily::Other);
+        context.semantic =
+            semantic_family_for_opcode(opcode).unwrap_or(SemanticOperationFamily::Other);
+        context
+    }
+
+    fn request_identity(&self, request_id: u64, op_id: u64) -> RequestIdentity {
+        RequestIdentity {
+            peer_process_id: self.peer_process_id,
+            authority_id: self.authority_id,
+            lane_id: self.lane_id,
+            peer_exec_incarnation: self.peer_exec_incarnation,
+            session_generation: self.lane.session_generation(),
+            lane_generation: self.lane.lane_generation(),
+            request_id,
+            op_id,
+        }
+    }
+
+    fn record_request_service(
+        &self,
+        context: ObservationContext,
+        started: Instant,
+        result: ObservationResult,
+        bytes: u64,
+    ) {
+        self.observer.record_duration(
+            context,
+            ObservationKey {
+                component: ComponentId::AuthorityProgress,
+                stage: StageId::AuthorityRequestService,
+                kind: ObservationKind::Parent,
+            },
+            result,
+            elapsed_ns(started),
+            1,
+            bytes,
+        );
+    }
+
     fn timing_snapshot(&self, completing_current: bool) -> LaneAuthorityTimingSnapshot {
         LaneAuthorityTimingSnapshot {
             sqe_consumed: self.sqe_consumed.load(Ordering::Relaxed),
@@ -192,6 +287,7 @@ impl RangePersistAdmission for CxlRangePersistAdmission {
 
 pub struct CxlServingAuthority {
     owner: ServingRegionOwner,
+    authority_id: u32,
     // Runtime admission exists in both profiles. It is visibility state, not
     // durable recovery authority; advanced recovery separately proves when a
     // successor may reopen it.
@@ -202,11 +298,21 @@ pub struct CxlServingAuthority {
     format_generation: u32,
     lanes: RwLock<Vec<Arc<ActiveLane>>>,
     dispatch_permits: Arc<tokio::sync::Semaphore>,
+    // Receipt acceptance is the dependency that lets wait-durable dispatches
+    // finish. Keep one bounded admission outside the ordinary pool so those
+    // waiters can never consume every path by which D is able to advance.
+    dependency_progress_permits: Arc<tokio::sync::Semaphore>,
     sqe_polled: Arc<AtomicU64>,
     completed: Arc<AtomicU64>,
     rejected: Arc<AtomicU64>,
+    handoff_requests: AtomicU64,
+    handoff_grants: AtomicU64,
+    handoff_releases: AtomicU64,
+    handoff_drain_wait_ns: AtomicU64,
     retired_client_lanes: AtomicU64,
     completion_persistence: Arc<CompletionPersistenceState>,
+    direct_reader_registry: Arc<DirectMutationReaderRegistry>,
+    direct_mutation: RwLock<Option<Arc<DirectMutationService>>>,
 }
 
 impl CxlServingAuthority {
@@ -243,6 +349,7 @@ impl CxlServingAuthority {
         )?;
         Ok(Arc::new(Self {
             owner,
+            authority_id,
             gate: Some(gate),
             local_gate_state: AtomicU64::new(ServingGateState::AdmissionClosed as u64),
             mapping,
@@ -250,11 +357,18 @@ impl CxlServingAuthority {
             format_generation,
             lanes: RwLock::new(Vec::new()),
             dispatch_permits: Arc::new(tokio::sync::Semaphore::new(dispatch_workers)),
+            dependency_progress_permits: Arc::new(tokio::sync::Semaphore::new(1)),
             sqe_polled: Arc::new(AtomicU64::new(0)),
             completed: Arc::new(AtomicU64::new(0)),
             rejected: Arc::new(AtomicU64::new(0)),
+            handoff_requests: AtomicU64::new(0),
+            handoff_grants: AtomicU64::new(0),
+            handoff_releases: AtomicU64::new(0),
+            handoff_drain_wait_ns: AtomicU64::new(0),
             retired_client_lanes: AtomicU64::new(0),
             completion_persistence: Arc::new(CompletionPersistenceState::default()),
+            direct_reader_registry: Arc::new(DirectMutationReaderRegistry::default()),
+            direct_mutation: RwLock::new(None),
         }))
     }
 
@@ -289,6 +403,7 @@ impl CxlServingAuthority {
         )?;
         Ok(Arc::new(Self {
             owner,
+            authority_id,
             gate: Some(gate),
             local_gate_state: AtomicU64::new(ServingGateState::AdmissionClosed as u64),
             mapping,
@@ -296,11 +411,18 @@ impl CxlServingAuthority {
             format_generation,
             lanes: RwLock::new(Vec::new()),
             dispatch_permits: Arc::new(tokio::sync::Semaphore::new(dispatch_workers)),
+            dependency_progress_permits: Arc::new(tokio::sync::Semaphore::new(1)),
             sqe_polled: Arc::new(AtomicU64::new(0)),
             completed: Arc::new(AtomicU64::new(0)),
             rejected: Arc::new(AtomicU64::new(0)),
+            handoff_requests: AtomicU64::new(0),
+            handoff_grants: AtomicU64::new(0),
+            handoff_releases: AtomicU64::new(0),
+            handoff_drain_wait_ns: AtomicU64::new(0),
             retired_client_lanes: AtomicU64::new(0),
             completion_persistence: Arc::new(CompletionPersistenceState::default()),
+            direct_reader_registry: Arc::new(DirectMutationReaderRegistry::default()),
+            direct_mutation: RwLock::new(None),
         }))
     }
 
@@ -372,6 +494,7 @@ impl CxlServingAuthority {
         )?;
         Ok(Arc::new(Self {
             owner,
+            authority_id,
             gate: Some(gate),
             local_gate_state: AtomicU64::new(ServingGateState::Recovering as u64),
             mapping,
@@ -379,12 +502,38 @@ impl CxlServingAuthority {
             format_generation,
             lanes: RwLock::new(Vec::new()),
             dispatch_permits: Arc::new(tokio::sync::Semaphore::new(dispatch_workers)),
+            dependency_progress_permits: Arc::new(tokio::sync::Semaphore::new(1)),
             sqe_polled: Arc::new(AtomicU64::new(0)),
             completed: Arc::new(AtomicU64::new(0)),
             rejected: Arc::new(AtomicU64::new(0)),
+            handoff_requests: AtomicU64::new(0),
+            handoff_grants: AtomicU64::new(0),
+            handoff_releases: AtomicU64::new(0),
+            handoff_drain_wait_ns: AtomicU64::new(0),
             retired_client_lanes: AtomicU64::new(0),
             completion_persistence: Arc::new(CompletionPersistenceState::default()),
+            direct_reader_registry: Arc::new(DirectMutationReaderRegistry::default()),
+            direct_mutation: RwLock::new(None),
         }))
+    }
+
+    pub fn direct_reader_registry(&self) -> Arc<DirectMutationReaderRegistry> {
+        Arc::clone(&self.direct_reader_registry)
+    }
+
+    pub fn install_direct_mutation_service(
+        &self,
+        service: Arc<DirectMutationService>,
+    ) -> Result<(), CxlAuthorityError> {
+        let mut current = self
+            .direct_mutation
+            .write()
+            .map_err(|_| CxlAuthorityError::DirectMutationInstallation)?;
+        if current.is_some() {
+            return Err(CxlAuthorityError::DirectMutationInstallation);
+        }
+        *current = Some(service);
+        Ok(())
     }
 
     /// Bind the backend's physical persistence primitive to this authority's
@@ -558,11 +707,33 @@ impl CxlServingAuthority {
     }
 
     pub fn register_lane(
-        &self,
+        self: &Arc<Self>,
         lane_id: u32,
         lane_role: ServingLaneRole,
         session_generation: u64,
         lane_generation: u64,
+        connection: BadfsServer,
+    ) -> Result<(), CxlAuthorityError> {
+        self.register_lane_with_peer(
+            lane_id,
+            lane_role,
+            session_generation,
+            lane_generation,
+            0,
+            lane_generation,
+            connection,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_lane_with_peer(
+        self: &Arc<Self>,
+        lane_id: u32,
+        lane_role: ServingLaneRole,
+        session_generation: u64,
+        lane_generation: u64,
+        peer_process_id: u32,
+        peer_exec_incarnation: u64,
         connection: BadfsServer,
     ) -> Result<(), CxlAuthorityError> {
         if !self.serving_admission_open() {
@@ -571,12 +742,36 @@ impl CxlServingAuthority {
         if lane_role != ServingLaneRole::CLIENT_FS {
             return Err(CxlAuthorityError::UnsupportedLaneRole);
         }
+        let inspector: Arc<dyn DirectOfdPinInspector> = self.clone();
+        connection
+            .install_direct_ofd_pin_inspector(inspector)
+            .map_err(|_| CxlAuthorityError::DirectMutationInstallation)?;
+        let observer = connection.observer_handle().for_workload_endpoint(lane_id);
+        let direct_mutation = self
+            .direct_mutation
+            .read()
+            .map_err(|_| CxlAuthorityError::DirectMutationInstallation)?
+            .clone();
+        let dispatcher = CxlFsDispatcher::new_for_cxl_lane(
+            connection.clone(),
+            direct_mutation,
+            self.authority_id,
+            DirectMutationLaneIdentity {
+                lane_id,
+                session_generation,
+                lane_generation,
+            },
+        );
         self.register_active_lane(
             lane_id,
             lane_role,
             session_generation,
             lane_generation,
-            LaneDispatcher::ClientFs(CxlFsDispatcher::new(connection)),
+            observer,
+            peer_process_id,
+            peer_exec_incarnation,
+            LaneDispatcher::ClientFs(dispatcher),
+            Some(connection),
         )
     }
 
@@ -592,7 +787,11 @@ impl CxlServingAuthority {
             ServingLaneRole::AUTHORITY_INTERNAL,
             session_generation,
             lane_generation,
+            ObserverHandle::off(),
+            0,
+            0,
             LaneDispatcher::AuthorityInternal(dispatcher),
+            None,
         )
     }
 
@@ -608,7 +807,11 @@ impl CxlServingAuthority {
             ServingLaneRole::RECOVERY_CONTROL,
             session_generation,
             lane_generation,
+            ObserverHandle::off(),
+            0,
+            0,
             LaneDispatcher::RecoveryControl(dispatcher),
+            None,
         )
     }
 
@@ -618,8 +821,17 @@ impl CxlServingAuthority {
         lane_role: ServingLaneRole,
         session_generation: u64,
         lane_generation: u64,
+        observer: ObserverHandle,
+        peer_process_id: u32,
+        peer_exec_incarnation: u64,
         dispatcher: LaneDispatcher,
+        reclaim_server: Option<BadfsServer>,
     ) -> Result<(), CxlAuthorityError> {
+        let empty_poll_clock_stride = match observer.effective_mode() {
+            ObservationMode::Off => 0,
+            ObservationMode::Aggregate => 1024,
+            ObservationMode::Sampled => 1,
+        };
         let _publication =
             acquire_completion_publication_blocking(Arc::clone(&self.completion_persistence));
         let mut lanes = self
@@ -641,12 +853,35 @@ impl CxlServingAuthority {
             session_generation,
             lane_generation,
         )?;
+        let direct_ofd_pin_sequence = lane.direct_ofd_pin_table_sequence()?;
+        if lane_role == ServingLaneRole::CLIENT_FS {
+            self.direct_reader_registry
+                .register(DirectMutationLaneIdentity {
+                    lane_id,
+                    session_generation,
+                    lane_generation,
+                })
+                .map_err(|_| CxlAuthorityError::DirectMutationInstallation)?;
+        }
         lanes.push(Arc::new(ActiveLane {
             lane_id,
             lane,
             dispatcher,
+            reclaim_server,
+            observer,
+            authority_id: self.authority_id,
+            peer_process_id,
+            peer_exec_incarnation,
+            empty_poll_clock_stride,
             busy: AtomicBool::new(false),
             clean_retire_requested: AtomicBool::new(false),
+            handoff_observed_generation: AtomicU64::new(0),
+            handoff_pending_generation: AtomicU64::new(0),
+            handoff_granted_generation: AtomicU64::new(0),
+            handoff_drain_started: Mutex::new(None),
+            handoff_failed: AtomicBool::new(false),
+            handoff_empty_polls: AtomicU64::new(0),
+            direct_ofd_pin_sequence: AtomicU64::new(direct_ofd_pin_sequence),
             sqe_consumed: AtomicU64::new(0),
             cqe_published: AtomicU64::new(0),
             authority_queue_wait_ns: AtomicU64::new(0),
@@ -683,7 +918,16 @@ impl CxlServingAuthority {
                 active.lane.session_generation(),
                 active.lane.lane_generation(),
             ) {
-                Ok(true) => retired = retired.saturating_add(1),
+                Ok(true) => {
+                    self.direct_reader_registry
+                        .unregister(DirectMutationLaneIdentity {
+                            lane_id: active.lane.lane_id(),
+                            session_generation: active.lane.session_generation(),
+                            lane_generation: active.lane.lane_generation(),
+                        })
+                        .map_err(|_| CxlAuthorityError::DirectMutationInstallation)?;
+                    retired = retired.saturating_add(1);
+                }
                 Ok(false) => retained.push(active),
                 Err(error) => {
                     retained.push(active);
@@ -704,12 +948,173 @@ impl CxlServingAuthority {
         Ok((retired, active_client_lanes))
     }
 
+    fn fail_persistence_handoff(&self, active: &ActiveLane) {
+        if !active.handoff_failed.swap(true, Ordering::AcqRel) {
+            self.rejected.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Handle only an already granted lane before its normal SQ poll. The
+    /// steady-state path is process-local: a CXL release-word load occurs only
+    /// while the writer owns the handoff.
+    fn progress_granted_persistence_handoff(
+        &self,
+        active: &ActiveLane,
+    ) -> PersistenceHandoffLaneAction {
+        if active.lane.lane_role() != ServingLaneRole::CLIENT_FS {
+            return PersistenceHandoffLaneAction::Normal;
+        }
+        if active.handoff_failed.load(Ordering::Acquire) {
+            return PersistenceHandoffLaneAction::Blocked;
+        }
+        let generation = active.handoff_granted_generation.load(Ordering::Acquire);
+        if generation == 0 {
+            return PersistenceHandoffLaneAction::Normal;
+        }
+        match active.lane.probe_persistence_release_generation() {
+            Ok(release) if release != generation => PersistenceHandoffLaneAction::Blocked,
+            Ok(_) => match active.lane.observe_persistence_handoff() {
+                Ok(PersistenceHandoffPhase::Idle(observed)) if observed == generation => {
+                    active
+                        .handoff_granted_generation
+                        .store(0, Ordering::Release);
+                    self.handoff_releases.fetch_add(1, Ordering::Relaxed);
+                    PersistenceHandoffLaneAction::Progressed
+                }
+                Ok(PersistenceHandoffPhase::Granted(observed)) if observed == generation => {
+                    PersistenceHandoffLaneAction::Blocked
+                }
+                Ok(_) | Err(_) => {
+                    self.fail_persistence_handoff(active);
+                    PersistenceHandoffLaneAction::Blocked
+                }
+            },
+            Err(_) => {
+                self.fail_persistence_handoff(active);
+                PersistenceHandoffLaneAction::Blocked
+            }
+        }
+    }
+
+    /// Grant a previously observed request while the caller owns
+    /// `active.busy`. An unbalanced cursor cut is a drain wait, not a protocol
+    /// failure; no shared word is changed and another lane may progress.
+    fn try_grant_persistence_handoff(&self, active: &ActiveLane) -> bool {
+        let generation = active.handoff_pending_generation.load(Ordering::Acquire);
+        if generation == 0 {
+            return false;
+        }
+        match active.lane.observe_persistence_handoff() {
+            Ok(PersistenceHandoffPhase::Requested(observed)) if observed == generation => {}
+            Ok(_) | Err(_) => {
+                self.fail_persistence_handoff(active);
+                return false;
+            }
+        }
+        let sequence = match active.lane.sequence_snapshot() {
+            Ok(sequence) => sequence,
+            Err(_) => {
+                self.fail_persistence_handoff(active);
+                return false;
+            }
+        };
+        if sequence.sq_produced != sequence.sq_consumed
+            || sequence.sq_consumed != sequence.cq_produced
+            || sequence.cq_produced != sequence.cq_consumed
+        {
+            return false;
+        }
+        let drain_started = active
+            .handoff_drain_started
+            .lock()
+            .ok()
+            .and_then(|mut started| started.take());
+        let started = match drain_started {
+            Some((observed, started)) if observed == generation => started,
+            _ => {
+                self.fail_persistence_handoff(active);
+                return false;
+            }
+        };
+        if active.lane.grant_persistence_handoff(generation).is_err() {
+            self.fail_persistence_handoff(active);
+            return false;
+        }
+        self.handoff_drain_wait_ns
+            .fetch_add(elapsed_ns(started), Ordering::Relaxed);
+        active
+            .handoff_pending_generation
+            .store(0, Ordering::Release);
+        active
+            .handoff_granted_generation
+            .store(generation, Ordering::Release);
+        self.handoff_grants.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// Probe the request word only after an empty SQ poll. Eight empty polls
+    /// bound functional-model traffic without adding any handoff load to a
+    /// successful command dequeue.
+    fn probe_persistence_handoff_after_empty(&self, active: &ActiveLane, empty_polls: u64) -> bool {
+        if active.lane.lane_role() != ServingLaneRole::CLIENT_FS
+            || active.handoff_failed.load(Ordering::Acquire)
+            || empty_polls % PERSISTENCE_HANDOFF_EMPTY_PROBE_STRIDE != 0
+        {
+            return false;
+        }
+        if active.handoff_pending_generation.load(Ordering::Acquire) != 0 {
+            return self.try_grant_persistence_handoff(active);
+        }
+        let request = match active.lane.probe_persistence_request_generation() {
+            Ok(request) => request,
+            Err(_) => {
+                self.fail_persistence_handoff(active);
+                return false;
+            }
+        };
+        let observed = active.handoff_observed_generation.load(Ordering::Acquire);
+        if request == observed {
+            return false;
+        }
+        if observed.checked_add(1) != Some(request)
+            || !matches!(
+                active.lane.observe_persistence_handoff(),
+                Ok(PersistenceHandoffPhase::Requested(generation)) if generation == request
+            )
+        {
+            self.fail_persistence_handoff(active);
+            return false;
+        }
+        let mut drain_started = match active.handoff_drain_started.lock() {
+            Ok(started) => started,
+            Err(_) => {
+                self.fail_persistence_handoff(active);
+                return false;
+            }
+        };
+        if drain_started.is_some() {
+            self.fail_persistence_handoff(active);
+            return false;
+        }
+        *drain_started = Some((request, Instant::now()));
+        drop(drain_started);
+        active
+            .handoff_observed_generation
+            .store(request, Ordering::Release);
+        active
+            .handoff_pending_generation
+            .store(request, Ordering::Release);
+        self.handoff_requests.fetch_add(1, Ordering::Relaxed);
+        self.try_grant_persistence_handoff(active)
+    }
+
     pub fn spawn_progress(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let authority = Arc::clone(self);
         tokio::spawn(async move { authority.progress_forever().await })
     }
 
     async fn progress_forever(self: Arc<Self>) {
+        let mut poll_observation = HashMap::<u32, LanePollObservation>::new();
         loop {
             let lanes = self
                 .lanes
@@ -723,6 +1128,25 @@ impl CxlServingAuthority {
                 {
                     continue;
                 }
+                match self.progress_granted_persistence_handoff(&active) {
+                    PersistenceHandoffLaneAction::Normal => {}
+                    PersistenceHandoffLaneAction::Blocked => continue,
+                    PersistenceHandoffLaneAction::Progressed => {
+                        made_progress = true;
+                        continue;
+                    }
+                }
+                if active.handoff_pending_generation.load(Ordering::Acquire) != 0 {
+                    if active
+                        .busy
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        made_progress |= self.try_grant_persistence_handoff(&active);
+                        active.busy.store(false, Ordering::Release);
+                    }
+                    continue;
+                }
                 if active
                     .busy
                     .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -730,41 +1154,163 @@ impl CxlServingAuthority {
                 {
                     continue;
                 }
-                let permit = match Arc::clone(&self.dispatch_permits).try_acquire_owned() {
-                    Ok(permit) => permit,
-                    Err(_) => {
-                        active.busy.store(false, Ordering::Release);
-                        break;
-                    }
-                };
+                let (permit, dependency_progress_only) =
+                    match Arc::clone(&self.dispatch_permits).try_acquire_owned() {
+                        Ok(permit) => (permit, false),
+                        Err(_) => match Arc::clone(&self.dependency_progress_permits)
+                            .try_acquire_owned()
+                        {
+                            Ok(permit) => (permit, true),
+                            Err(_) => {
+                                active.busy.store(false, Ordering::Release);
+                                continue;
+                            }
+                        },
+                    };
                 let poll_started = Instant::now();
                 match active.lane.poll_request() {
+                    Ok(Some(pending))
+                        if dependency_progress_only
+                            && pending.sqe.opcode != opcode::LIFECYCLE_PAYLOAD_PERSIST_RECEIPT =>
+                    {
+                        if active.lane.defer_request(&pending).is_err() {
+                            self.rejected.fetch_add(1, Ordering::Relaxed);
+                        }
+                        drop(permit);
+                        active.busy.store(false, Ordering::Release);
+                        continue;
+                    }
                     Ok(Some(pending)) => {
+                        active.handoff_empty_polls.store(0, Ordering::Relaxed);
+                        let request_started = poll_started.clone();
+                        let successful_poll_ns = elapsed_ns(poll_started);
                         active
                             .successful_request_poll_ns
-                            .fetch_add(elapsed_ns(poll_started), Ordering::Relaxed);
+                            .fetch_add(successful_poll_ns, Ordering::Relaxed);
                         made_progress = true;
                         self.sqe_polled.fetch_add(1, Ordering::Relaxed);
                         active.sqe_consumed.fetch_add(1, Ordering::Relaxed);
+                        let identity =
+                            active.request_identity(pending.sqe.request_id, pending.sqe.op_id);
+                        let context = active.observer.bind_request_context(
+                            active.observation_context(pending.sqe.opcode),
+                            identity,
+                        );
+                        let poll_state = poll_observation.entry(active.lane_id).or_default();
+                        let last_sampled_empty_poll = poll_state.last_sampled_empty_poll.take();
+                        let empty_polls = std::mem::take(&mut poll_state.empty_polls_since_request);
+                        let sq_detection_bound_ns = if context.duration_sampled {
+                            last_sampled_empty_poll.map(elapsed_ns).unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        active.observer.record_duration(
+                            context,
+                            ObservationKey {
+                                component: ComponentId::AuthorityProgress,
+                                stage: StageId::SqDetectionBound,
+                                kind: ObservationKind::Wait,
+                            },
+                            ObservationResult::Success,
+                            sq_detection_bound_ns,
+                            u64::from(last_sampled_empty_poll.is_some()),
+                            0,
+                        );
+                        active.observer.record(
+                            context,
+                            ObservationKey {
+                                component: ComponentId::AuthorityProgress,
+                                stage: StageId::LaneScan,
+                                kind: ObservationKind::Counter,
+                            },
+                            ObservationResult::Success,
+                            empty_polls.saturating_add(1),
+                            empty_polls,
+                        );
+                        active.observer.record_duration(
+                            context,
+                            ObservationKey {
+                                component: ComponentId::AuthorityProgress,
+                                stage: StageId::Admission,
+                                kind: ObservationKind::ExclusiveWork,
+                            },
+                            ObservationResult::Success,
+                            successful_poll_ns,
+                            1,
+                            pending.body.len() as u64,
+                        );
+                        active
+                            .observer
+                            .record_request(context, identity, RequestEdge::Observe);
                         let dequeued = Instant::now();
                         let completed = Arc::clone(&self.completed);
                         let rejected = Arc::clone(&self.rejected);
                         let completion_persistence = Arc::clone(&self.completion_persistence);
                         tokio::spawn(async move {
-                            let _permit = permit;
+                            let mut dispatch_permit = Some(permit);
+                            let scheduler_wait_ns = elapsed_ns(dequeued);
                             active
                                 .authority_queue_wait_ns
-                                .fetch_add(elapsed_ns(dequeued), Ordering::Relaxed);
+                                .fetch_add(scheduler_wait_ns, Ordering::Relaxed);
+                            active.observer.record_duration(
+                                context,
+                                ObservationKey {
+                                    component: ComponentId::AuthorityProgress,
+                                    stage: StageId::SchedulerWait,
+                                    kind: ObservationKind::Wait,
+                                },
+                                ObservationResult::Success,
+                                scheduler_wait_ns,
+                                1,
+                                0,
+                            );
+                            let dispatch_scope = active.observer.scope(
+                                context,
+                                ObservationKey {
+                                    component: ComponentId::AuthorityProgress,
+                                    stage: StageId::ActiveDispatch,
+                                    kind: ObservationKind::Parent,
+                                },
+                            );
                             let dispatch_started = Instant::now();
-                            match active
+                            let dispatch_result = active
                                 .dispatcher
-                                .dispatch(pending.sqe.opcode, &pending.body)
-                                .await
-                            {
+                                .dispatch(context, pending.sqe.opcode, &pending.body)
+                                .await;
+                            // The reserved dependency slot exists to admit
+                            // receipt evidence into the authority ledger.  A
+                            // CQ publication can legitimately pause behind a
+                            // physical persistence boundary; retaining the
+                            // sole reserved slot across that pause would stop
+                            // every remaining receipt from satisfying the
+                            // same boundary.  Ordinary dispatch permits keep
+                            // their existing end-to-end concurrency bound.
+                            if dependency_progress_only {
+                                drop(dispatch_permit.take());
+                            }
+                            let dispatch_ns = elapsed_ns(dispatch_started);
+                            active
+                                .dispatcher_backend_ns
+                                .fetch_add(dispatch_ns, Ordering::Relaxed);
+                            dispatch_scope.finish(
+                                if dispatch_result.is_ok() {
+                                    ObservationResult::Success
+                                } else {
+                                    ObservationResult::Error
+                                },
+                                1,
+                                pending.body.len() as u64,
+                            );
+                            match dispatch_result {
                                 Ok(response) => {
-                                    active
-                                        .dispatcher_backend_ns
-                                        .fetch_add(elapsed_ns(dispatch_started), Ordering::Relaxed);
+                                    let publication_wait_scope = active.observer.scope(
+                                        context,
+                                        ObservationKey {
+                                            component: ComponentId::AuthorityProgress,
+                                            stage: StageId::CompletionPublicationWait,
+                                            kind: ObservationKind::Wait,
+                                        },
+                                    );
                                     let publication_wait_started = Instant::now();
                                     let _publication = acquire_completion_publication(Arc::clone(
                                         &completion_persistence,
@@ -774,6 +1320,7 @@ impl CxlServingAuthority {
                                         elapsed_ns(publication_wait_started),
                                         Ordering::Relaxed,
                                     );
+                                    publication_wait_scope.finish(ObservationResult::Success, 1, 0);
                                     let evidence_boundary = (active.lane.lane_role()
                                         == ServingLaneRole::CLIENT_FS
                                         && pending.sqe.opcode == opcode::RELEASE_OWNER)
@@ -787,6 +1334,12 @@ impl CxlServingAuthority {
                                             .is_err()
                                         {
                                             rejected.fetch_add(1, Ordering::Relaxed);
+                                            active.record_request_service(
+                                                context,
+                                                request_started,
+                                                ObservationResult::Error,
+                                                response.len() as u64,
+                                            );
                                             active.busy.store(false, Ordering::Release);
                                             return;
                                         }
@@ -802,6 +1355,14 @@ impl CxlServingAuthority {
                                             .clean_retire_requested
                                             .store(true, Ordering::Release);
                                     }
+                                    let publish_scope = active.observer.scope(
+                                        context,
+                                        ObservationKey {
+                                            component: ComponentId::AuthorityProgress,
+                                            stage: StageId::CqePublish,
+                                            kind: ObservationKind::ExclusiveWork,
+                                        },
+                                    );
                                     let publish_started = Instant::now();
                                     let completion_published = active
                                         .lane
@@ -813,6 +1374,15 @@ impl CxlServingAuthority {
                                             &response,
                                         )
                                         .is_ok();
+                                    publish_scope.finish(
+                                        if completion_published {
+                                            ObservationResult::Success
+                                        } else {
+                                            ObservationResult::Error
+                                        },
+                                        1,
+                                        response.len() as u64,
+                                    );
                                     if completion_published {
                                         active.cqe_publish_ns.fetch_add(
                                             elapsed_ns(publish_started),
@@ -820,6 +1390,17 @@ impl CxlServingAuthority {
                                         );
                                         active.cqe_published.fetch_add(1, Ordering::Relaxed);
                                         completed.fetch_add(1, Ordering::Relaxed);
+                                        active.observer.record_request(
+                                            context,
+                                            identity,
+                                            RequestEdge::Publish,
+                                        );
+                                        active.record_request_service(
+                                            context,
+                                            request_started,
+                                            ObservationResult::Success,
+                                            response.len() as u64,
+                                        );
                                     } else {
                                         if clean_release {
                                             active
@@ -827,12 +1408,23 @@ impl CxlServingAuthority {
                                                 .store(false, Ordering::Release);
                                         }
                                         rejected.fetch_add(1, Ordering::Relaxed);
+                                        active.record_request_service(
+                                            context,
+                                            request_started,
+                                            ObservationResult::Error,
+                                            response.len() as u64,
+                                        );
                                     }
                                 }
                                 Err(_) => {
-                                    active
-                                        .dispatcher_backend_ns
-                                        .fetch_add(elapsed_ns(dispatch_started), Ordering::Relaxed);
+                                    let publication_wait_scope = active.observer.scope(
+                                        context,
+                                        ObservationKey {
+                                            component: ComponentId::AuthorityProgress,
+                                            stage: StageId::CompletionPublicationWait,
+                                            kind: ObservationKind::Wait,
+                                        },
+                                    );
                                     let publication_wait_started = Instant::now();
                                     let _publication = acquire_completion_publication(Arc::clone(
                                         &completion_persistence,
@@ -842,8 +1434,17 @@ impl CxlServingAuthority {
                                         elapsed_ns(publication_wait_started),
                                         Ordering::Relaxed,
                                     );
+                                    publication_wait_scope.finish(ObservationResult::Success, 1, 0);
+                                    let publish_scope = active.observer.scope(
+                                        context,
+                                        ObservationKey {
+                                            component: ComponentId::AuthorityProgress,
+                                            stage: StageId::CqePublish,
+                                            kind: ObservationKind::ExclusiveWork,
+                                        },
+                                    );
                                     let publish_started = Instant::now();
-                                    let _completion_published = active
+                                    let completion_published = active
                                         .lane
                                         .complete(
                                             &pending,
@@ -853,17 +1454,78 @@ impl CxlServingAuthority {
                                             &[],
                                         )
                                         .is_ok();
+                                    publish_scope.finish(
+                                        if completion_published {
+                                            ObservationResult::Success
+                                        } else {
+                                            ObservationResult::Error
+                                        },
+                                        1,
+                                        0,
+                                    );
                                     active
                                         .cqe_publish_ns
                                         .fetch_add(elapsed_ns(publish_started), Ordering::Relaxed);
                                     active.cqe_published.fetch_add(1, Ordering::Relaxed);
                                     rejected.fetch_add(1, Ordering::Relaxed);
+                                    if completion_published {
+                                        active.observer.record_request(
+                                            context,
+                                            identity,
+                                            RequestEdge::Publish,
+                                        );
+                                    }
+                                    active.record_request_service(
+                                        context,
+                                        request_started,
+                                        ObservationResult::Error,
+                                        0,
+                                    );
                                 }
                             }
                             active.busy.store(false, Ordering::Release);
                         });
                     }
                     Ok(None) => {
+                        let handoff_empty_polls = active
+                            .handoff_empty_polls
+                            .fetch_add(1, Ordering::Relaxed)
+                            .saturating_add(1);
+                        if active.empty_poll_clock_stride != 0 {
+                            let state = poll_observation.entry(active.lane_id).or_default();
+                            state.empty_polls_since_request =
+                                state.empty_polls_since_request.saturating_add(1);
+                            if state.empty_polls_since_request % active.empty_poll_clock_stride == 0
+                            {
+                                state.last_sampled_empty_poll = Some(Instant::now());
+                            }
+                        }
+                        made_progress |= self
+                            .probe_persistence_handoff_after_empty(&active, handoff_empty_polls);
+                        if let Some(server) = active
+                            .reclaim_server
+                            .as_ref()
+                            .filter(|server| server.has_pending_direct_ofd_reclaims())
+                        {
+                            if let Ok(sequence) = active.lane.direct_ofd_pin_table_sequence() {
+                                let previous =
+                                    active.direct_ofd_pin_sequence.load(Ordering::Acquire);
+                                if sequence != previous && sequence != 0 && sequence & 1 == 0 {
+                                    active
+                                        .direct_ofd_pin_sequence
+                                        .store(sequence, Ordering::Release);
+                                    match server.schedule_released_direct_ofd_pin_reap() {
+                                        Ok(()) => made_progress = true,
+                                        Err(error) => log::warn!(
+                                            "BADFS_DIRECT_OFD_REAP_SCHEDULE_FAILED lane={} sequence={} error={:?}",
+                                            active.lane_id,
+                                            sequence,
+                                            error,
+                                        ),
+                                    }
+                                }
+                            }
+                        }
                         drop(permit);
                         active.busy.store(false, Ordering::Release);
                     }
@@ -872,7 +1534,7 @@ impl CxlServingAuthority {
                         self.rejected.fetch_add(1, Ordering::Relaxed);
                         active.busy.store(false, Ordering::Release);
                     }
-                }
+                };
             }
             if !made_progress {
                 // Device-DAX atomics are ordinary coherent loads on hardware,
@@ -889,6 +1551,10 @@ impl CxlServingAuthority {
             sqe_polled: self.sqe_polled.load(Ordering::Relaxed),
             completed: self.completed.load(Ordering::Relaxed),
             rejected: self.rejected.load(Ordering::Relaxed),
+            handoff_requests: self.handoff_requests.load(Ordering::Relaxed),
+            handoff_grants: self.handoff_grants.load(Ordering::Relaxed),
+            handoff_releases: self.handoff_releases.load(Ordering::Relaxed),
+            handoff_drain_wait_ns: self.handoff_drain_wait_ns.load(Ordering::Relaxed),
         }
     }
 
@@ -898,6 +1564,75 @@ impl CxlServingAuthority {
 
     fn durable_gate(&self) -> Result<&CxlServingGate, CxlAuthorityError> {
         self.gate.as_ref().ok_or(CxlAuthorityError::AdmissionClosed)
+    }
+}
+
+impl DirectOfdPinInspector for CxlServingAuthority {
+    fn active_local_pins(&self) -> Result<HashSet<u64>, Error> {
+        let lanes = self.lanes.read().map_err(|_| Error::Io)?;
+        let mut pinned = HashSet::new();
+        for active in lanes.iter() {
+            if active.lane.lane_role() != ServingLaneRole::CLIENT_FS {
+                continue;
+            }
+            // One unreadable lane invalidates the complete authority snapshot.
+            // The reclaim caller treats that error as every candidate pinned;
+            // neither timeout nor a torn client record authorizes reclaim.
+            let snapshot = active
+                .lane
+                .direct_ofd_pin_snapshot()
+                .map_err(|_| Error::Io)?;
+            for pin in snapshot.active {
+                if pin.record.file.home_authority == self.authority_id
+                    && pin.record.file.home_generation == self.format_generation
+                {
+                    pinned.insert(pin.record.file.local_ino);
+                }
+            }
+        }
+        Ok(pinned)
+    }
+
+    fn validate_live_pin(
+        &self,
+        lane_id: u32,
+        session_generation: u64,
+        lane_generation: u64,
+        owner: u64,
+        ofd_id: u64,
+        file: badfs_common::serving_transport::internal::FileId,
+        slot_index: u32,
+        slot_generation: u64,
+    ) -> Result<bool, Error> {
+        if file.home_authority != self.authority_id
+            || file.home_generation != self.format_generation
+        {
+            return Ok(false);
+        }
+        let lanes = self.lanes.read().map_err(|_| Error::Io)?;
+        let Some(active) = lanes.iter().find(|active| {
+            active.lane_id == lane_id
+                && active.lane.lane_role() == ServingLaneRole::CLIENT_FS
+                && active.lane.session_generation() == session_generation
+                && active.lane.lane_generation() == lane_generation
+        }) else {
+            return Ok(false);
+        };
+        let snapshot = active
+            .lane
+            .direct_ofd_pin_snapshot()
+            .map_err(|_| Error::Io)?;
+        Ok(snapshot.active.iter().any(|pin| {
+            pin.lane_id == lane_id
+                && pin.slot_index == slot_index
+                && pin.record.slot_generation == slot_generation
+                && pin.record.state == DirectOfdPinState::Live
+                && pin.record.session_generation == session_generation
+                && pin.record.lane_generation == lane_generation
+                && pin.record.owner == owner
+                && pin.record.ofd_id == ofd_id
+                && pin.record.file == file
+        }))
     }
 }
 
@@ -954,5 +1689,306 @@ fn quiescence_wait(polls: &mut u32) {
         std::hint::spin_loop();
     } else {
         std::thread::sleep(Duration::from_micros(10));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::OpenOptions;
+
+    use badfs_common::fabric_mapping::FabricMapAccess;
+    use badfs_common::fs_ops::{decode_response, encode_op, FsOp, FsResponse};
+    use badfs_common::serving_transport::abi::ServingSqe;
+    use badfs_common::serving_transport::lane::ClientLane;
+    use badfs_common::serving_transport::layout::{DEFAULT_LANE_DEPTH, RESPONSE_CELL_BYTES};
+
+    use crate::ServerConfig;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn durability_receipt_progresses_when_general_dispatch_pool_is_exhausted() {
+        let path = std::env::temp_dir().join(format!(
+            "legofs-cxl-dependency-progress-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let layout =
+            ServingRegionLayout::new(0, 128 * 1024 * 1024, 1, DEFAULT_LANE_DEPTH, 4096).unwrap();
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(layout.region_length).unwrap();
+        drop(file);
+        let open_mapping = || {
+            Arc::new(
+                FabricRegionMapping::open(
+                    &path,
+                    layout.region_offset,
+                    layout.region_length,
+                    FabricMapAccess::ReadWrite,
+                )
+                .unwrap(),
+            )
+        };
+        let authority = CxlServingAuthority::initialize_transport_only(
+            open_mapping(),
+            layout,
+            1,
+            0,
+            1,
+            1,
+            1,
+            1,
+        )
+        .unwrap();
+        authority.publish_genesis_serving().unwrap();
+        authority
+            .register_lane(
+                0,
+                ServingLaneRole::CLIENT_FS,
+                7,
+                9,
+                BadfsServer::new(&ServerConfig::memory_for_test()).for_connection_for_test(),
+            )
+            .unwrap();
+        let client = ClientLane::open(
+            open_mapping(),
+            layout,
+            0,
+            ServingLaneRole::CLIENT_FS,
+            1,
+            layout.layout_digest(),
+            7,
+            9,
+        )
+        .unwrap();
+
+        let _held_general_permit = Arc::clone(&authority.dispatch_permits)
+            .acquire_owned()
+            .await
+            .unwrap();
+        let progress = authority.spawn_progress();
+        let operation = FsOp::LifecyclePayloadPersistReceipts {
+            receipts: Vec::new(),
+        };
+        let body = encode_op(&operation).unwrap();
+        client
+            .submit(
+                ServingSqe {
+                    opcode: operation.opcode(),
+                    flags: 0,
+                    format_generation: 1,
+                    session_generation: 7,
+                    lane_generation: 9,
+                    request_id: 1,
+                    op_id: 1 << 63 | 1,
+                    body_len: body.len() as u32,
+                    response_capacity: RESPONSE_CELL_BYTES as u32,
+                },
+                &body,
+            )
+            .unwrap();
+
+        let completion = tokio::time::timeout(Duration::from_millis(250), async {
+            loop {
+                if let Some(completion) = client.poll_completion().unwrap() {
+                    break completion;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("durability receipt was starved behind blocking dispatch work");
+        assert!(matches!(
+            decode_response(&completion.response).unwrap(),
+            FsResponse::Unit(_)
+        ));
+        progress.abort();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn receipt_admission_does_not_wait_for_an_earlier_receipt_cqe() {
+        let path = std::env::temp_dir().join(format!(
+            "legofs-cxl-dependency-cqe-progress-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let layout =
+            ServingRegionLayout::new(0, 128 * 1024 * 1024, 2, DEFAULT_LANE_DEPTH, 4096).unwrap();
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(layout.region_length).unwrap();
+        drop(file);
+        let open_mapping = || {
+            Arc::new(
+                FabricRegionMapping::open(
+                    &path,
+                    layout.region_offset,
+                    layout.region_length,
+                    FabricMapAccess::ReadWrite,
+                )
+                .unwrap(),
+            )
+        };
+        let authority = CxlServingAuthority::initialize_transport_only(
+            open_mapping(),
+            layout,
+            1,
+            0,
+            1,
+            1,
+            1,
+            1,
+        )
+        .unwrap();
+        authority.publish_genesis_serving().unwrap();
+        for (lane_id, session_generation) in [(0, 7), (1, 8)] {
+            authority
+                .register_lane(
+                    lane_id,
+                    ServingLaneRole::CLIENT_FS,
+                    session_generation,
+                    9,
+                    BadfsServer::new(&ServerConfig::memory_for_test()).for_connection_for_test(),
+                )
+                .unwrap();
+        }
+        let client0 = ClientLane::open(
+            open_mapping(),
+            layout,
+            0,
+            ServingLaneRole::CLIENT_FS,
+            1,
+            layout.layout_digest(),
+            7,
+            9,
+        )
+        .unwrap();
+        let client1 = ClientLane::open(
+            open_mapping(),
+            layout,
+            1,
+            ServingLaneRole::CLIENT_FS,
+            1,
+            layout.layout_digest(),
+            8,
+            9,
+        )
+        .unwrap();
+        let submit = |client: &ClientLane, request_id: u64, session_generation: u64| {
+            let operation = FsOp::LifecyclePayloadPersistReceipts {
+                receipts: Vec::new(),
+            };
+            let body = encode_op(&operation).unwrap();
+            client
+                .submit(
+                    ServingSqe {
+                        opcode: operation.opcode(),
+                        flags: 0,
+                        format_generation: 1,
+                        session_generation,
+                        lane_generation: 9,
+                        request_id,
+                        op_id: 1 << 63 | request_id,
+                        body_len: body.len() as u32,
+                        response_capacity: RESPONSE_CELL_BYTES as u32,
+                    },
+                    &body,
+                )
+                .unwrap();
+        };
+
+        // Exclude the ordinary pool and hold CQ publication closed.  The
+        // first receipt may finish ledger dispatch but cannot publish its
+        // CQE.  The reserved dependency slot must nevertheless admit the
+        // second receipt instead of turning CQ ordering into a dependency
+        // cycle.
+        let _held_general_permit = Arc::clone(&authority.dispatch_permits)
+            .acquire_owned()
+            .await
+            .unwrap();
+        authority
+            .completion_persistence
+            .persistence_active
+            .store(true, Ordering::Release);
+        let progress = authority.spawn_progress();
+        submit(&client0, 1, 7);
+        let first_admitted = tokio::time::timeout(Duration::from_millis(250), async {
+            loop {
+                if authority.dependency_progress_permits.available_permits() == 1
+                    && authority.sqe_polled.load(Ordering::Acquire) == 1
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(
+            first_admitted.is_ok(),
+            "first receipt retained dependency admission until CQ publication: permits={} sequence={:?} polled={} progress_finished={} gate={} lanes={:?}",
+            authority.dependency_progress_permits.available_permits(),
+            client0.sequence_snapshot().unwrap(),
+            authority.sqe_polled.load(Ordering::Acquire),
+            progress.is_finished(),
+            authority.local_gate_state.load(Ordering::Acquire),
+            authority
+                .lanes
+                .read()
+                .unwrap()
+                .iter()
+                .map(|active| (
+                    active.lane_id,
+                    active.busy.load(Ordering::Acquire),
+                    active.handoff_pending_generation.load(Ordering::Acquire),
+                    active.handoff_granted_generation.load(Ordering::Acquire),
+                ))
+                .collect::<Vec<_>>(),
+        );
+
+        submit(&client1, 2, 8);
+        tokio::time::timeout(Duration::from_millis(250), async {
+            while authority.sqe_polled.load(Ordering::Acquire) != 2
+                || authority.dependency_progress_permits.available_permits() != 1
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("second receipt was blocked by the first receipt's CQ publication");
+
+        authority
+            .completion_persistence
+            .persistence_active
+            .store(false, Ordering::Release);
+        for client in [&client0, &client1] {
+            tokio::time::timeout(Duration::from_millis(250), async {
+                loop {
+                    if client.poll_completion().unwrap().is_some() {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("receipt CQE did not publish after persistence admission reopened");
+        }
+        progress.abort();
+        std::fs::remove_file(path).unwrap();
     }
 }

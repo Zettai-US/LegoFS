@@ -18,5 +18,6 @@ pub mod persistence;
 pub mod range_persist;
 pub mod rpc;
 pub mod serving_transport;
+pub mod small_segment;
 pub mod telemetry;
 pub mod txnlog;

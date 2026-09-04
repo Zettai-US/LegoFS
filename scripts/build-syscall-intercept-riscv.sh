@@ -176,6 +176,19 @@ select_cross_tools() {
     RISCV_OBJDUMP=${RISCV_OBJDUMP:-$(select_tool riscv64-linux-gnu-objdump objdump)}
     RISCV_AR=${RISCV_AR:-$(select_tool riscv64-linux-gnu-ar ar)}
     RISCV_RANLIB=${RISCV_RANLIB:-$(select_tool riscv64-linux-gnu-ranlib ranlib)}
+
+    # CMake interprets a relative -DCMAKE_AR/-DCMAKE_RANLIB value relative to
+    # its source directory instead of resolving it through PATH.  Normalize
+    # every caller-supplied cross-tool name before exporting the toolchain.
+    for variable in RISCV_LD RISCV_OBJCOPY RISCV_OBJDUMP RISCV_AR RISCV_RANLIB; do
+        value=${!variable}
+        if [[ "$value" != /* ]]; then
+            value=$(command -v "$value") || fail "missing RISC-V tool: $value"
+            printf -v "$variable" '%s' "$value"
+        elif [[ ! -x "$value" ]]; then
+            fail "RISC-V tool is not executable: $value"
+        fi
+    done
 }
 
 generate_fixed_patch_manifest() {

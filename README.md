@@ -348,9 +348,71 @@ direct read/write counters to be non-zero and Blob/staging/legacy payload
 counters to be zero. File-backed and simulator results are not physical-CXL
 performance evidence.
 
-### Current multi-QEMU IO500 measurement
+### Latest multi-QEMU development measurement
 
-The current complete measurement is the 2026-08-18 `standard` run
+The latest complete development measurement is the 2026-09-04 `tiny` run
+`batched-ofd-pin-v119-10c1s-tiny-r1` on `vlm-server`: 10 MPI ranks in 10
+client QEMU guests, one LegoFS server guest, and one shared 64 GiB CXL Type 3
+region backed by the CXLMemSim `ssd-stream` functional model. The run used the
+real syscall-intercept path and CXL serving transport and completed all 13
+phases with MPI `rc=0` inside the 600-second bound.
+
+| phase | result | elapsed |
+|---|---:|---:|
+| `ior-easy-write` | 0.000172 GiB/s | 57.362 s |
+| `mdtest-easy-write` | 0.043887 kIOPS | 5.150 s |
+| `ior-hard-write` | 0.000026 GiB/s | 23.621 s |
+| `mdtest-hard-write` | 0.019374 kIOPS | 54.904 s |
+| `find` | 0.012253 kIOPS | 93.981 s |
+| `ior-easy-read` | 0.000464 GiB/s | 21.396 s |
+| `mdtest-easy-stat` | 0.984197 kIOPS | 1.696 s |
+| `ior-hard-read` | 0.000233 GiB/s | 2.296 s |
+| `mdtest-hard-stat` | 0.121478 kIOPS | 10.020 s |
+| `mdtest-easy-delete` | 0.008019 kIOPS | 21.912 s |
+| `mdtest-hard-read` | 0.039443 kIOPS | 27.505 s |
+| `mdtest-hard-delete` | 0.038840 kIOPS | 109.028 s |
+| `ior-rnd4K-easy-read` | 0.000111 GiB/s | 2.704 s |
+
+The development score is `BW=0.000148 GiB/s`, `IOPS=0.044473 kIOPS`, and
+`TOTAL=0.002564`. This is an intentionally short semantic smoke workload, so
+IO500 correctly marks it `[INVALID]`; it is neither a submission score nor an
+official-profile result.
+
+The targeted same-host, same-platform comparison is
+`placement-route-restore-v118-10c1s-tiny-r2`. That predecessor timed out in
+`mdtest-hard-delete` and completed only 11 phases. Its `mdtest-easy-delete`
+took 212.582 seconds at 0.003002 kIOPS; v119 took 21.912 seconds at
+0.008019 kIOPS, a 9.702x elapsed-time reduction and 2.671x reported-rate
+increase. The implementation change replaces one all-client OFD-pin-table
+scan per final inode with one snapshot per remove group/reaper batch. Within
+the easy-delete boundaries, pin-table traffic fell from 152,654 GETS plus
+152,432 PUTS to 7,965 GETS plus 7,733 PUTS, a 94.855% reduction. These counts
+include the ten rank lanes and the still-active preflight lane; earlier counts
+that omitted that lane understated the old traffic.
+
+The remaining cost is still dominated by the same component: 27
+trace-observable whole-snapshot intervals occupy at least 18.433 seconds, or
+84.1% of the new easy-delete wall time. This identifies the next optimization
+boundary without attributing unrelated phase variation to this delete-only
+change. Every rank reported zero Blob TCP bytes after CXL readiness, final
+lifecycle inspection reported no pending operation, payload dependency,
+arena slot, active read lease, or quarantined extent, and the final visible and
+durable sequences were equal.
+
+The workload bundle itself is not fully qualified: post-run lifecycle evidence
+validation rejected `PLACEMENT_ROUTED` because its authority-evidence formula
+does not account for the completed writer receipts, and that exception occurs
+before the runner invokes `io500-verify`. The saved result therefore proves
+13-phase/MPI completion but is not verifier-qualified. The run remains
+`FunctionalModelOnly` with `physical_hardware_evidence=false`. QEMU,
+CXLMemSim, Linux, OpenSBI, and U-Boot hashes were unchanged from v118; only the
+LegoFS server and derived guest payload changed. Detailed causal evidence is
+recorded in
+[`docs/cxl-bi/iterations/I41-batched-ofd-pin-inspection.md`](docs/cxl-bi/iterations/I41-batched-ofd-pin-inspection.md).
+
+### Last official-profile cross-host reference
+
+The most recent official-profile measurement is the 2026-08-18 `standard` run
 `standard-10c1s-delete-final-validation-20260818-r10` on giga2: 10 MPI ranks
 in 10 client QEMU guests, one LegoFS server guest, a shared 64 GiB CXL Type 3
 region backed by CXLMemSim `ssd-stream`, and the official 300-second workload
@@ -394,6 +456,9 @@ physical-CXL performance evidence or an IO500 leaderboard claim. Root-cause
 counts, the delete design, component-cost boundaries, and the verifier anomaly
 are recorded in
 [`docs/perf/io500-giga2-standard.md`](docs/perf/io500-giga2-standard.md).
+Because this run used a different host and an official 300-second profile, its
+absolute values are historical context and must not be used as a direct
+performance A/B for the 2026-09-04 `vlm-server` tiny run.
 
 ## Known Limitations
 

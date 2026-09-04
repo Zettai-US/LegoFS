@@ -28,6 +28,7 @@ QEMU_SCRIPT = REPO / "scripts" / "qemu-riscv64-cxl-2node.sh"
 BUILD_RS = REPO / "badfs-intercept" / "build.rs"
 INTERCEPT_RS = REPO / "badfs-intercept" / "src" / "lib.rs"
 VENDORED_SOURCE = REPO / "third_party" / "syscall-intercept-riscv"
+INTERCEPT_SOURCE = VENDORED_SOURCE / "src" / "intercept.c"
 
 EXPECTED_REPOSITORY = "https://github.com/alpha-unito/syscall_intercept.git"
 EXPECTED_COMMIT = "7dbdf6ab9c576f96843ef2553b7efc7d15cf66b4"
@@ -384,12 +385,37 @@ class SyscallInterceptRiscvContractTest(unittest.TestCase):
         self.assertIn("addi sp, sp, -80", asm)
         self.assertNotIn("addi sp, sp, -72", asm)
 
+    def test_vfork_child_bypasses_hooks_until_exec_or_exit(self) -> None:
+        source = INTERCEPT_SOURCE.read_text(encoding="ascii")
+        self.assertIn("vfork_clone_pending", source)
+        self.assertIn("bypass_hook_in_vfork_child", source)
+        self.assertIn("CLONE_VM | CLONE_VFORK", source)
+        self.assertIn(
+            "if (!bypass_hook_in_vfork_child &&\n"
+            "\t\t\tintercept_hook_point_clone_child != NULL)",
+            source,
+        )
+
+        bypass = source.index("if (bypass_hook_in_vfork_child)")
+        magic = source.index("if (handle_magic_syscalls", bypass)
+        logging = source.index("intercept_log_syscall", bypass)
+        hook = source.index("if (intercept_hook_point != NULL)", bypass)
+        self.assertLess(bypass, magic)
+        self.assertLess(bypass, logging)
+        self.assertLess(bypass, hook)
+
+        direct = source[bypass:magic]
+        self.assertIn("FIRST_RET_REG = SYSCALL_NR", direct)
+        self.assertIn("SECOND_RET_REG = 0", direct)
+
     def test_product_builder_copies_vendor_and_exports_pinned_capstone(self) -> None:
         script = PRODUCT_BUILD_SCRIPT.read_text(encoding="ascii")
         self.assertIn('cp -a "$SOURCE_REAL"/. "$SOURCE_COPY"/', script)
         self.assertIn('archive --format=tar "$CAPSTONE_COMMIT"', script)
         self.assertIn("generate_syscall_patch_manifest.py", script)
         self.assertIn("-DUSE_PREBUILT_CAPSTONE=ON", script)
+        self.assertIn('for variable in RISCV_LD RISCV_OBJCOPY RISCV_OBJDUMP', script)
+        self.assertIn('value=$(command -v "$value")', script)
 
     def test_build_requires_pinned_capstone_mirror_without_network_fallback(self) -> None:
         script = PRODUCT_BUILD_SCRIPT.read_text(encoding="ascii")

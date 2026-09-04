@@ -11,7 +11,16 @@ use crate::serving_transport::abi::{
 };
 use crate::serving_transport::bootstrap::ServingLaneRole;
 use crate::serving_transport::clean_restart::{CleanRestartAuthorization, CleanStopCertificate};
+use crate::serving_transport::direct_ofd::{
+    initialize_table as initialize_direct_ofd_pin_table,
+    publish_provisional as publish_provisional_direct_ofd_pin,
+    scan_active as scan_active_direct_ofd_pins, table_idle as direct_ofd_pin_table_idle,
+    table_pristine as direct_ofd_pin_table_pristine,
+    table_sequence as direct_ofd_pin_table_sequence, transition as transition_direct_ofd_pin,
+    DirectOfdPinSnapshot, DirectOfdPinState, DirectOfdPinToken,
+};
 use crate::serving_transport::gate::{ServingGateSnapshot, ServingGateState};
+use crate::serving_transport::internal::FileId;
 use crate::serving_transport::layout::{LaneLayout, ServingRegionLayout};
 
 const REGION_STATE: u64 = 0;
@@ -241,6 +250,7 @@ impl ServingRegionOwner {
             } else {
                 if (state != READY && state != RETIRED)
                     || !lane_sequences_balanced(&self.mapping, lane)?
+                    || !persistence_handoff_idle(&self.mapping, lane)?
                     || self
                         .mapping
                         .load_u64(lane.descriptor_offset + LANE_ROLE, Ordering::Acquire)?
@@ -289,7 +299,10 @@ impl ServingRegionOwner {
             lane.client_ready_offset,
             lane.direct_reader_active_offset,
             lane.direct_reader_grace_offset,
+            lane.persist_request_generation_offset,
+            lane.persist_release_generation_offset,
             lane.server_ready_offset,
+            lane.persist_grant_generation_offset,
             lane.authority_sqe_consumed_evidence_offset,
             lane.authority_cqe_published_evidence_offset,
             lane.authority_queue_wait_ns_offset,
@@ -300,6 +313,14 @@ impl ServingRegionOwner {
         ] {
             self.mapping.store_u64(offset, 0, Ordering::Relaxed)?;
         }
+        initialize_direct_ofd_pin_table(
+            &self.mapping,
+            lane,
+            self.format_generation,
+            self.layout_digest,
+            session_generation,
+            lane_generation,
+        )?;
         self.mapping.store_u64(
             lane.descriptor_offset + LANE_SESSION_GENERATION,
             session_generation,
@@ -358,11 +379,22 @@ impl ServingRegionOwner {
         if !lane_sequences_balanced(&self.mapping, lane)? {
             return Ok(false);
         }
+        if !persistence_handoff_idle(&self.mapping, lane)? {
+            return Ok(false);
+        }
         if self
             .mapping
             .load_u64(lane.direct_reader_active_offset, Ordering::Acquire)?
             != DIRECT_READER_INACTIVE
         {
+            return Ok(false);
+        }
+        if !direct_ofd_pin_table_idle(
+            &self.mapping,
+            lane,
+            self.format_generation,
+            self.layout_digest,
+        )? {
             return Ok(false);
         }
         self.mapping
@@ -377,11 +409,22 @@ impl ServingRegionOwner {
         if !lane_sequences_balanced(&self.mapping, lane)? {
             return Err(ServingTransportError::Protocol);
         }
+        if !persistence_handoff_idle(&self.mapping, lane)? {
+            return Err(ServingTransportError::Protocol);
+        }
         if self
             .mapping
             .load_u64(lane.direct_reader_active_offset, Ordering::Acquire)?
             != DIRECT_READER_INACTIVE
         {
+            return Err(ServingTransportError::Protocol);
+        }
+        if !direct_ofd_pin_table_idle(
+            &self.mapping,
+            lane,
+            self.format_generation,
+            self.layout_digest,
+        )? {
             return Err(ServingTransportError::Protocol);
         }
         self.mapping
@@ -406,8 +449,10 @@ impl ServingRegionOwner {
 #[derive(Debug)]
 pub struct ClientLane {
     mapping: Arc<FabricRegionMapping>,
+    region: ServingRegionLayout,
     layout: LaneLayout,
     format_generation: u32,
+    layout_digest: u64,
     session_generation: u64,
     lane_generation: u64,
     lane_role: ServingLaneRole,
@@ -415,6 +460,9 @@ pub struct ClientLane {
     legacy_producer: Mutex<()>,
     legacy_consumer: Mutex<()>,
     owned: Mutex<ClientOwnedCursorState>,
+    direct_readers: Mutex<DirectReaderState>,
+    direct_ofd_pin_writer: Mutex<()>,
+    persistence_handoff: Mutex<()>,
     local_access: LaneLocalAccessCounters,
 }
 
@@ -424,40 +472,72 @@ pub struct ClientLane {
 /// timeout is never a substitute for that observation.
 #[derive(Debug)]
 pub struct DirectMetadataReadAdmission<'a> {
-    mapping: &'a FabricRegionMapping,
-    active_offset: u64,
-    grace_offset: u64,
+    lane: &'a ClientLane,
+    active: bool,
 }
 
 impl DirectMetadataReadAdmission<'_> {
     pub fn capture(&self, grace_sequence: u64) -> Result<(), ServingTransportError> {
-        if grace_sequence == 0 || grace_sequence == DIRECT_READER_ENTERING {
-            return Err(ServingTransportError::GenerationMismatch);
+        self.lane.capture_direct_reader_grace(grace_sequence)
+    }
+
+    pub fn captured_grace_sequence(&self) -> Result<u64, ServingTransportError> {
+        let state = self
+            .lane
+            .direct_readers
+            .lock()
+            .map_err(|_| ServingTransportError::Protocol)?;
+        if state.references == 0 || state.captured_grace == 0 {
+            return Err(ServingTransportError::Protocol);
         }
-        self.mapping
-            .store_u64(self.grace_offset, grace_sequence, Ordering::Release)?;
-        Ok(())
+        Ok(state.captured_grace)
+    }
+
+    /// Convert this transient read-side critical section into one OFD-owned
+    /// authority epoch. The returned token is intentionally non-Copy and must
+    /// be consumed by the last OFD close.
+    pub fn persist(mut self) -> Result<DirectReadEpochToken, ServingTransportError> {
+        let state = self
+            .lane
+            .direct_readers
+            .lock()
+            .map_err(|_| ServingTransportError::Protocol)?;
+        if state.references == 0 || state.captured_grace == 0 {
+            return Err(ServingTransportError::Protocol);
+        }
+        let token = DirectReadEpochToken {
+            session_generation: self.lane.session_generation,
+            lane_generation: self.lane.lane_generation,
+            captured_grace: state.captured_grace,
+        };
+        drop(state);
+        self.active = false;
+        Ok(token)
     }
 }
 
 impl Drop for DirectMetadataReadAdmission<'_> {
     fn drop(&mut self) {
-        let _ = self
-            .mapping
-            .store_u64(self.grace_offset, 0, Ordering::Relaxed);
-        let _ = self.mapping.store_u64(
-            self.active_offset,
-            DIRECT_READER_INACTIVE,
-            Ordering::Release,
-        );
+        if self.active {
+            let _ = self.lane.release_direct_reader_reference();
+        }
     }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct DirectReadEpochToken {
+    session_generation: u64,
+    lane_generation: u64,
+    captured_grace: u64,
 }
 
 #[derive(Debug)]
 pub struct AuthorityLane {
     mapping: Arc<FabricRegionMapping>,
+    region: ServingRegionLayout,
     layout: LaneLayout,
     format_generation: u32,
+    layout_digest: u64,
     session_generation: u64,
     lane_generation: u64,
     lane_role: ServingLaneRole,
@@ -465,6 +545,7 @@ pub struct AuthorityLane {
     legacy_consumer: Mutex<()>,
     legacy_producer: Mutex<()>,
     owned: Mutex<AuthorityOwnedCursorState>,
+    persistence_handoff: Mutex<()>,
     local_access: LaneLocalAccessCounters,
 }
 
@@ -480,6 +561,12 @@ struct ClientOwnedCursorState {
     next_sq_sequence: u64,
     next_cq_sequence: u64,
     submitted: Vec<Option<SubmittedIdentity>>,
+}
+
+#[derive(Debug, Default)]
+struct DirectReaderState {
+    references: u64,
+    captured_grace: u64,
 }
 
 #[derive(Debug)]
@@ -517,6 +604,44 @@ pub struct LaneSequenceSnapshot {
     pub sq_consumed: u64,
     pub cq_produced: u64,
     pub cq_consumed: u64,
+}
+
+/// The three independently owned publication words of one lane-local
+/// persistence handoff. They are sampled release -> grant -> request so an
+/// observed grant is ordered after the request that authorized it.
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PersistenceHandoffSnapshot {
+    pub request_generation: u64,
+    pub release_generation: u64,
+    pub grant_generation: u64,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum PersistenceHandoffPhase {
+    Idle(u64),
+    Requested(u64),
+    Granted(u64),
+}
+
+impl PersistenceHandoffSnapshot {
+    pub fn phase(self) -> Result<PersistenceHandoffPhase, ServingTransportError> {
+        if self.request_generation == self.release_generation
+            && self.release_generation == self.grant_generation
+        {
+            return Ok(PersistenceHandoffPhase::Idle(self.request_generation));
+        }
+        let next = self
+            .release_generation
+            .checked_add(1)
+            .ok_or(ServingTransportError::Protocol)?;
+        if self.request_generation == next && self.grant_generation == self.release_generation {
+            return Ok(PersistenceHandoffPhase::Requested(next));
+        }
+        if self.request_generation == next && self.grant_generation == next {
+            return Ok(PersistenceHandoffPhase::Granted(next));
+        }
+        Err(ServingTransportError::Protocol)
+    }
 }
 
 /// Authority-owned counters accumulated in process-local atomics and published
@@ -584,12 +709,17 @@ impl ClientLane {
         if cursor_mode == LaneCursorMode::Owned && !sequences_fully_quiescent(sequences) {
             return Err(ServingTransportError::Protocol);
         }
+        if !persistence_handoff_idle(&mapping, layout)? {
+            return Err(ServingTransportError::Protocol);
+        }
         let depth =
             usize::try_from(layout.depth).map_err(|_| ServingTransportError::InvalidLayout)?;
         let result = Self {
             mapping,
+            region,
             layout,
             format_generation,
+            layout_digest,
             session_generation,
             lane_generation,
             lane_role,
@@ -601,6 +731,9 @@ impl ClientLane {
                 next_cq_sequence: sequences.cq_consumed,
                 submitted: vec![None; depth],
             }),
+            direct_readers: Mutex::new(DirectReaderState::default()),
+            direct_ofd_pin_writer: Mutex::new(()),
+            persistence_handoff: Mutex::new(()),
             local_access: LaneLocalAccessCounters::default(),
         };
         if result
@@ -632,25 +765,40 @@ impl ClientLane {
         Arc::clone(&self.mapping)
     }
 
+    pub const fn region_layout(&self) -> ServingRegionLayout {
+        self.region
+    }
+
     /// Publish read admission before any Gate or metadata reference is loaded.
     /// The caller must keep the returned guard alive through the final
     /// RootAnchor and Gate revalidation.
     pub fn enter_direct_metadata_read(
         &self,
     ) -> Result<DirectMetadataReadAdmission<'_>, ServingTransportError> {
-        self.mapping
-            .compare_exchange_u64(
-                self.layout.direct_reader_active_offset,
-                DIRECT_READER_INACTIVE,
-                DIRECT_READER_ENTERING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )?
+        let mut state = self
+            .direct_readers
+            .lock()
             .map_err(|_| ServingTransportError::Protocol)?;
+        if state.references == 0 {
+            self.mapping
+                .compare_exchange_u64(
+                    self.layout.direct_reader_active_offset,
+                    DIRECT_READER_INACTIVE,
+                    DIRECT_READER_ENTERING,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )?
+                .map_err(|_| ServingTransportError::Protocol)?;
+            state.captured_grace = 0;
+        }
+        state.references = state
+            .references
+            .checked_add(1)
+            .ok_or(ServingTransportError::Protocol)?;
+        drop(state);
         let admission = DirectMetadataReadAdmission {
-            mapping: &self.mapping,
-            active_offset: self.layout.direct_reader_active_offset,
-            grace_offset: self.layout.direct_reader_grace_offset,
+            lane: self,
+            active: true,
         };
         if self.mapping.load_u64(
             self.layout.descriptor_offset + LANE_STATE,
@@ -661,6 +809,160 @@ impl ClientLane {
             return Err(ServingTransportError::GenerationMismatch);
         }
         Ok(admission)
+    }
+
+    fn capture_direct_reader_grace(
+        &self,
+        grace_sequence: u64,
+    ) -> Result<(), ServingTransportError> {
+        if grace_sequence == 0 || grace_sequence == DIRECT_READER_ENTERING {
+            return Err(ServingTransportError::GenerationMismatch);
+        }
+        let mut state = self
+            .direct_readers
+            .lock()
+            .map_err(|_| ServingTransportError::Protocol)?;
+        if state.references == 0 {
+            return Err(ServingTransportError::Protocol);
+        }
+        let captured = if state.captured_grace == 0 {
+            grace_sequence
+        } else {
+            state.captured_grace.min(grace_sequence)
+        };
+        self.mapping.store_u64(
+            self.layout.direct_reader_grace_offset,
+            captured,
+            Ordering::Release,
+        )?;
+        state.captured_grace = captured;
+        Ok(())
+    }
+
+    fn release_direct_reader_reference(&self) -> Result<(), ServingTransportError> {
+        let mut state = self
+            .direct_readers
+            .lock()
+            .map_err(|_| ServingTransportError::Protocol)?;
+        state.references = state
+            .references
+            .checked_sub(1)
+            .ok_or(ServingTransportError::Protocol)?;
+        if state.references == 0 {
+            state.captured_grace = 0;
+            self.mapping
+                .store_u64(self.layout.direct_reader_grace_offset, 0, Ordering::Relaxed)?;
+            self.mapping.store_u64(
+                self.layout.direct_reader_active_offset,
+                DIRECT_READER_INACTIVE,
+                Ordering::Release,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn release_direct_read_epoch(
+        &self,
+        token: DirectReadEpochToken,
+    ) -> Result<(), ServingTransportError> {
+        if token.session_generation != self.session_generation
+            || token.lane_generation != self.lane_generation
+            || token.captured_grace == 0
+        {
+            return Err(ServingTransportError::GenerationMismatch);
+        }
+        self.release_direct_reader_reference()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_provisional_direct_ofd_pin(
+        &self,
+        owner: u64,
+        ofd_id: u64,
+        file: FileId,
+        metadata_segment_generation: u64,
+        layout_generation: u64,
+        server_epoch: u64,
+        layout_epoch: u64,
+        captured_grace_sequence: u64,
+    ) -> Result<Option<DirectOfdPinToken>, ServingTransportError> {
+        let _writer = self
+            .direct_ofd_pin_writer
+            .lock()
+            .map_err(|_| ServingTransportError::Protocol)?;
+        Ok(publish_provisional_direct_ofd_pin(
+            &self.mapping,
+            self.layout,
+            self.format_generation,
+            self.layout_digest,
+            owner,
+            ofd_id,
+            file,
+            metadata_segment_generation,
+            layout_generation,
+            server_epoch,
+            layout_epoch,
+            captured_grace_sequence,
+        )?)
+    }
+
+    pub fn commit_direct_ofd_pin(
+        &self,
+        token: DirectOfdPinToken,
+    ) -> Result<DirectOfdPinToken, ServingTransportError> {
+        let _writer = self
+            .direct_ofd_pin_writer
+            .lock()
+            .map_err(|_| ServingTransportError::Protocol)?;
+        Ok(transition_direct_ofd_pin(
+            &self.mapping,
+            self.layout,
+            self.format_generation,
+            self.layout_digest,
+            token,
+            DirectOfdPinState::Provisional,
+            DirectOfdPinState::Live,
+        )?)
+    }
+
+    pub fn abort_direct_ofd_pin(
+        &self,
+        token: DirectOfdPinToken,
+    ) -> Result<(), ServingTransportError> {
+        let _writer = self
+            .direct_ofd_pin_writer
+            .lock()
+            .map_err(|_| ServingTransportError::Protocol)?;
+        transition_direct_ofd_pin(
+            &self.mapping,
+            self.layout,
+            self.format_generation,
+            self.layout_digest,
+            token,
+            DirectOfdPinState::Provisional,
+            DirectOfdPinState::Released,
+        )?;
+        Ok(())
+    }
+
+    pub fn release_direct_ofd_pin(
+        &self,
+        token: DirectOfdPinToken,
+    ) -> Result<(), ServingTransportError> {
+        let _writer = self
+            .direct_ofd_pin_writer
+            .lock()
+            .map_err(|_| ServingTransportError::Protocol)?;
+        transition_direct_ofd_pin(
+            &self.mapping,
+            self.layout,
+            self.format_generation,
+            self.layout_digest,
+            token,
+            DirectOfdPinState::Live,
+            DirectOfdPinState::Released,
+        )?;
+        Ok(())
     }
 
     pub fn direct_metadata_reader_state(&self) -> Result<(u64, u64), ServingTransportError> {
@@ -709,6 +1011,107 @@ impl ClientLane {
                 .mapping
                 .load_u64(self.layout.cq_consumer_offset, Ordering::Acquire)?,
         })
+    }
+
+    pub fn persistence_handoff_snapshot(
+        &self,
+    ) -> Result<PersistenceHandoffSnapshot, ServingTransportError> {
+        self.validate_live_identity()?;
+        let snapshot = load_persistence_handoff_snapshot(&self.mapping, self.layout)?;
+        snapshot.phase()?;
+        Ok(snapshot)
+    }
+
+    /// Request the next exact persistence generation. Process-local
+    /// application admission is closed by the caller before this method; the
+    /// balanced-cursor check is the final shared-lane precondition.
+    pub fn request_persistence_handoff(&self) -> Result<u64, ServingTransportError> {
+        if self.lane_role != ServingLaneRole::CLIENT_FS {
+            return Err(ServingTransportError::Protocol);
+        }
+        let _guard = self
+            .persistence_handoff
+            .lock()
+            .map_err(|_| ServingTransportError::Protocol)?;
+        self.validate_live_identity()?;
+        if !sequences_fully_quiescent(load_sequence_snapshot(&self.mapping, self.layout)?) {
+            return Err(ServingTransportError::Protocol);
+        }
+        let current =
+            match load_persistence_handoff_snapshot(&self.mapping, self.layout)?.phase()? {
+                PersistenceHandoffPhase::Idle(generation) => generation,
+                _ => return Err(ServingTransportError::Protocol),
+            };
+        let next = current
+            .checked_add(1)
+            .ok_or(ServingTransportError::Protocol)?;
+        self.mapping.store_u64(
+            self.layout.persist_request_generation_offset,
+            next,
+            Ordering::Release,
+        )?;
+        self.validate_live_identity()?;
+        Ok(next)
+    }
+
+    pub fn observe_persistence_grant(
+        &self,
+        generation: u64,
+    ) -> Result<bool, ServingTransportError> {
+        if self.lane_role != ServingLaneRole::CLIENT_FS || generation == 0 {
+            return Err(ServingTransportError::Protocol);
+        }
+        let _guard = self
+            .persistence_handoff
+            .lock()
+            .map_err(|_| ServingTransportError::Protocol)?;
+        self.validate_live_identity()?;
+        match load_persistence_handoff_snapshot(&self.mapping, self.layout)?.phase()? {
+            PersistenceHandoffPhase::Requested(observed) if observed == generation => Ok(false),
+            PersistenceHandoffPhase::Granted(observed) if observed == generation => Ok(true),
+            _ => Err(ServingTransportError::Protocol),
+        }
+    }
+
+    pub fn release_persistence_handoff(
+        &self,
+        generation: u64,
+    ) -> Result<(), ServingTransportError> {
+        if self.lane_role != ServingLaneRole::CLIENT_FS || generation == 0 {
+            return Err(ServingTransportError::Protocol);
+        }
+        let _guard = self
+            .persistence_handoff
+            .lock()
+            .map_err(|_| ServingTransportError::Protocol)?;
+        self.validate_live_identity()?;
+        if !sequences_fully_quiescent(load_sequence_snapshot(&self.mapping, self.layout)?) {
+            return Err(ServingTransportError::Protocol);
+        }
+        match load_persistence_handoff_snapshot(&self.mapping, self.layout)?.phase()? {
+            PersistenceHandoffPhase::Granted(observed) if observed == generation => {}
+            _ => return Err(ServingTransportError::Protocol),
+        }
+        self.mapping.store_u64(
+            self.layout.persist_release_generation_offset,
+            generation,
+            Ordering::Release,
+        )?;
+        self.validate_live_identity()?;
+        Ok(())
+    }
+
+    fn validate_live_identity(&self) -> Result<(), ServingTransportError> {
+        validate_live_lane_identity(
+            &self.mapping,
+            self.region,
+            self.layout,
+            self.lane_role,
+            self.format_generation,
+            self.layout_digest,
+            self.session_generation,
+            self.lane_generation,
+        )
     }
 
     pub fn authority_timing_snapshot(
@@ -991,6 +1394,19 @@ impl ClientLane {
 }
 
 impl AuthorityLane {
+    pub fn direct_ofd_pin_table_sequence(&self) -> Result<u64, ServingTransportError> {
+        Ok(direct_ofd_pin_table_sequence(&self.mapping, self.layout)?)
+    }
+
+    pub fn direct_ofd_pin_snapshot(&self) -> Result<DirectOfdPinSnapshot, ServingTransportError> {
+        Ok(scan_active_direct_ofd_pins(
+            &self.mapping,
+            self.layout,
+            self.format_generation,
+            self.layout_digest,
+        )?)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn open(
         mapping: Arc<FabricRegionMapping>,
@@ -1041,10 +1457,15 @@ impl AuthorityLane {
         if cursor_mode == LaneCursorMode::Owned && !sequences_fully_quiescent(sequences) {
             return Err(ServingTransportError::Protocol);
         }
+        if !persistence_handoff_idle(&mapping, layout)? {
+            return Err(ServingTransportError::Protocol);
+        }
         Ok(Self {
             mapping,
+            region,
             layout,
             format_generation,
+            layout_digest,
             session_generation,
             lane_generation,
             lane_role,
@@ -1058,6 +1479,7 @@ impl AuthorityLane {
                 cached_cq_consumed: sequences.cq_consumed,
                 reserved_sequence: None,
             }),
+            persistence_handoff: Mutex::new(()),
             local_access: LaneLocalAccessCounters::default(),
         })
     }
@@ -1107,6 +1529,81 @@ impl AuthorityLane {
         })
     }
 
+    pub fn observe_persistence_handoff(
+        &self,
+    ) -> Result<PersistenceHandoffPhase, ServingTransportError> {
+        if self.lane_role != ServingLaneRole::CLIENT_FS {
+            return Err(ServingTransportError::Protocol);
+        }
+        self.validate_live_identity()?;
+        load_persistence_handoff_snapshot(&self.mapping, self.layout)?.phase()
+    }
+
+    /// One-word steady-state probe used after an empty SQ poll. A changed
+    /// value is never acted upon directly: the authority must then call
+    /// `observe_persistence_handoff`, which revalidates the complete identity
+    /// and three-word state before granting anything.
+    pub fn probe_persistence_request_generation(&self) -> Result<u64, ServingTransportError> {
+        if self.lane_role != ServingLaneRole::CLIENT_FS {
+            return Err(ServingTransportError::Protocol);
+        }
+        Ok(self.mapping.load_u64(
+            self.layout.persist_request_generation_offset,
+            Ordering::Acquire,
+        )?)
+    }
+
+    /// One-word probe used only while this authority has already granted the
+    /// lane. Equality triggers a full validated observation before serving is
+    /// resumed.
+    pub fn probe_persistence_release_generation(&self) -> Result<u64, ServingTransportError> {
+        if self.lane_role != ServingLaneRole::CLIENT_FS {
+            return Err(ServingTransportError::Protocol);
+        }
+        Ok(self.mapping.load_u64(
+            self.layout.persist_release_generation_offset,
+            Ordering::Acquire,
+        )?)
+    }
+
+    pub fn grant_persistence_handoff(&self, generation: u64) -> Result<(), ServingTransportError> {
+        if self.lane_role != ServingLaneRole::CLIENT_FS || generation == 0 {
+            return Err(ServingTransportError::Protocol);
+        }
+        let _guard = self
+            .persistence_handoff
+            .lock()
+            .map_err(|_| ServingTransportError::Protocol)?;
+        self.validate_live_identity()?;
+        if !sequences_fully_quiescent(load_sequence_snapshot(&self.mapping, self.layout)?) {
+            return Err(ServingTransportError::Protocol);
+        }
+        match load_persistence_handoff_snapshot(&self.mapping, self.layout)?.phase()? {
+            PersistenceHandoffPhase::Requested(observed) if observed == generation => {}
+            _ => return Err(ServingTransportError::Protocol),
+        }
+        self.mapping.store_u64(
+            self.layout.persist_grant_generation_offset,
+            generation,
+            Ordering::Release,
+        )?;
+        self.validate_live_identity()?;
+        Ok(())
+    }
+
+    fn validate_live_identity(&self) -> Result<(), ServingTransportError> {
+        validate_live_lane_identity(
+            &self.mapping,
+            self.region,
+            self.layout,
+            self.lane_role,
+            self.format_generation,
+            self.layout_digest,
+            self.session_generation,
+            self.lane_generation,
+        )
+    }
+
     pub fn publish_timing_evidence(
         &self,
         snapshot: LaneAuthorityTimingSnapshot,
@@ -1151,6 +1648,43 @@ impl AuthorityLane {
             LaneCursorMode::LegacyShared => self.poll_request_legacy_shared(),
             LaneCursorMode::Owned => self.poll_request_owned(),
         }
+    }
+
+    /// Release only the authority-local reservation created by
+    /// [`poll_request`] without consuming the SQE or publishing a CQE.  The
+    /// authority scheduler uses this when its ordinary dispatch pool is full
+    /// and the lane head is not a dependency-progress command.  No shared
+    /// producer/consumer word advances, so the same request remains the next
+    /// request observed after capacity becomes available.
+    pub fn defer_request(&self, pending: &PendingRequest) -> Result<(), ServingTransportError> {
+        match self.cursor_mode {
+            LaneCursorMode::LegacyShared => {
+                let _guard = self
+                    .legacy_consumer
+                    .lock()
+                    .map_err(|_| ServingTransportError::Protocol)?;
+                let tail = self
+                    .mapping
+                    .load_u64(self.layout.sq_consumer_offset, Ordering::Relaxed)?;
+                if tail != pending.absolute_sequence {
+                    return Err(ServingTransportError::Protocol);
+                }
+            }
+            LaneCursorMode::Owned => {
+                let mut state = self
+                    .owned
+                    .lock()
+                    .map_err(|_| ServingTransportError::Protocol)?;
+                if state.reserved_sequence != Some(pending.absolute_sequence)
+                    || state.next_sq_sequence != pending.absolute_sequence
+                    || state.next_cq_sequence != pending.absolute_sequence
+                {
+                    return Err(ServingTransportError::Protocol);
+                }
+                state.reserved_sequence = None;
+            }
+        }
+        Ok(())
     }
 
     fn poll_request_legacy_shared(&self) -> Result<Option<PendingRequest>, ServingTransportError> {
@@ -1515,6 +2049,43 @@ fn lane_sequences_balanced(
     Ok(sq_produced == sq_consumed && sq_consumed == cq_produced && cq_produced == cq_consumed)
 }
 
+fn load_persistence_handoff_snapshot(
+    mapping: &FabricRegionMapping,
+    lane: LaneLayout,
+) -> Result<PersistenceHandoffSnapshot, ServingTransportError> {
+    // Request brackets the independently owned release/grant words. A client
+    // that starts the next generation while this sample is in progress is
+    // detected instead of manufacturing an impossible mixed cut.
+    for _ in 0..4 {
+        let request_before =
+            mapping.load_u64(lane.persist_request_generation_offset, Ordering::Acquire)?;
+        let release_generation =
+            mapping.load_u64(lane.persist_release_generation_offset, Ordering::Acquire)?;
+        let grant_generation =
+            mapping.load_u64(lane.persist_grant_generation_offset, Ordering::Acquire)?;
+        let request_after =
+            mapping.load_u64(lane.persist_request_generation_offset, Ordering::Acquire)?;
+        if request_before == request_after {
+            return Ok(PersistenceHandoffSnapshot {
+                request_generation: request_after,
+                release_generation,
+                grant_generation,
+            });
+        }
+    }
+    Err(ServingTransportError::Protocol)
+}
+
+fn persistence_handoff_idle(
+    mapping: &FabricRegionMapping,
+    lane: LaneLayout,
+) -> Result<bool, ServingTransportError> {
+    Ok(matches!(
+        load_persistence_handoff_snapshot(mapping, lane)?.phase()?,
+        PersistenceHandoffPhase::Idle(_)
+    ))
+}
+
 fn load_sequence_snapshot(
     mapping: &FabricRegionMapping,
     lane: LaneLayout,
@@ -1548,7 +2119,10 @@ fn lane_is_pristine(
         lane.client_ready_offset,
         lane.direct_reader_active_offset,
         lane.direct_reader_grace_offset,
+        lane.persist_request_generation_offset,
+        lane.persist_release_generation_offset,
         lane.server_ready_offset,
+        lane.persist_grant_generation_offset,
         lane.authority_sqe_consumed_evidence_offset,
         lane.authority_cqe_published_evidence_offset,
         lane.authority_queue_wait_ns_offset,
@@ -1561,7 +2135,7 @@ fn lane_is_pristine(
             return Ok(false);
         }
     }
-    Ok(true)
+    direct_ofd_pin_table_pristine(mapping, lane).map_err(Into::into)
 }
 
 fn validate_open(
@@ -1592,6 +2166,33 @@ fn validate_open(
         return Err(ServingTransportError::GenerationMismatch);
     }
     Ok(lane)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_live_lane_identity(
+    mapping: &FabricRegionMapping,
+    region: ServingRegionLayout,
+    lane: LaneLayout,
+    lane_role: ServingLaneRole,
+    format_generation: u32,
+    layout_digest: u64,
+    session_generation: u64,
+    lane_generation: u64,
+) -> Result<(), ServingTransportError> {
+    validate_region_catalog(mapping, region, format_generation, layout_digest)?;
+    if mapping.load_u64(lane.descriptor_offset + LANE_STATE, Ordering::Acquire)? != READY
+        || mapping.load_u64(
+            lane.descriptor_offset + LANE_SESSION_GENERATION,
+            Ordering::Acquire,
+        )? != session_generation
+        || mapping.load_u64(lane.descriptor_offset + LANE_GENERATION, Ordering::Acquire)?
+            != lane_generation
+        || mapping.load_u64(lane.descriptor_offset + LANE_ROLE, Ordering::Acquire)?
+            != u64::from(lane_role.abi_value())
+    {
+        return Err(ServingTransportError::GenerationMismatch);
+    }
+    Ok(())
 }
 
 fn validate_region_catalog(

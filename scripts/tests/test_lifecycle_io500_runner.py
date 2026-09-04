@@ -233,6 +233,21 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
         self.assertEqual(geometry.header_bytes, MODULE.POOL_HEADER_BYTES)
         self.assertEqual(geometry.file_bytes, 64 * MODULE.GIB + MODULE.POOL_HEADER_BYTES)
 
+    def test_packed_geometry_reserves_half_the_payload_and_512_cells_per_segment(self):
+        geometry = MODULE.make_packed_pool_geometry(2 * MODULE.GIB, 524_288)
+        self.assertEqual(geometry.layout_version, MODULE.PACKED_POOL_LAYOUT_VERSION)
+        self.assertEqual(geometry.small_segment_count, 512)
+        self.assertEqual(geometry.small_segment_bytes, 2 * MODULE.MIB)
+        self.assertEqual(geometry.small_cell_count, 512 * 512)
+        self.assertEqual(
+            geometry.publication_descriptor_count,
+            geometry.small_cell_count + geometry.max_extents,
+        )
+        self.assertEqual(geometry.small_area_bytes, MODULE.GIB)
+        self.assertEqual(geometry.data_bytes, MODULE.GIB)
+        self.assertEqual(geometry.file_bytes, geometry.header_bytes + 2 * MODULE.GIB)
+        self.assertNotEqual(geometry.format_checksum, 0)
+
     def test_official_workload_axes_require_a_clean_verifier(self):
         result = {"no_invalid": True}
         verifier = {"rc": 0, "stdout": "[OK] All data is valid!\n", "stderr": ""}
@@ -748,6 +763,41 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
         self.assertEqual(record["allocated_pages"], 256)
         with self.assertRaises(MODULE.RunnerError):
             MODULE.decode_pool_header(bytes(header), MODULE.POOL_BYTES - 1)
+
+    def test_packed_pool_header_requires_exact_durable_geometry(self):
+        geometry = MODULE.make_packed_pool_geometry(64 * MODULE.MIB, 1024, 4)
+        header = bytearray(184)
+        struct.pack_into(
+            "<II", header, 0, 0xBADF5C01, MODULE.PACKED_POOL_LAYOUT_VERSION
+        )
+        struct.pack_into(
+            "<II",
+            header,
+            16,
+            MODULE.EXTENT_PAGE_BYTES,
+            MODULE.EXTENT_DESCRIPTOR_BYTES,
+        )
+        struct.pack_into("<Q", header, 24, geometry.descriptor_count)
+        struct.pack_into("<Q", header, 32, geometry.header_bytes)
+        struct.pack_into("<Q", header, 40, geometry.data_bytes)
+        struct.pack_into("<Q", header, 104, geometry.publication_descriptor_offset)
+        struct.pack_into("<Q", header, 112, MODULE.PUBLICATION_DESCRIPTOR_BYTES)
+        struct.pack_into("<Q", header, 120, geometry.publication_descriptor_count)
+        for offset, value in (
+            (128, geometry.small_segment_count),
+            (136, geometry.small_segment_bytes),
+            (144, geometry.small_cell_count),
+            (152, geometry.small_area_offset),
+            (160, geometry.small_area_bytes),
+            (168, geometry.general_data_offset),
+            (176, geometry.format_checksum),
+        ):
+            struct.pack_into("<Q", header, offset, value)
+        record = MODULE.decode_pool_header(bytes(header), geometry.file_bytes, geometry)
+        self.assertEqual(record["small_cell_count"], geometry.small_cell_count)
+        struct.pack_into("<Q", header, 176, geometry.format_checksum ^ 1)
+        with self.assertRaises(MODULE.RunnerError):
+            MODULE.decode_pool_header(bytes(header), geometry.file_bytes, geometry)
 
     def test_rank_environment_is_explicit_and_preloads_interceptor(self):
         values = MODULE.workload_rank_environment(

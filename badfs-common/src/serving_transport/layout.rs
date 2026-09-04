@@ -13,6 +13,10 @@ pub const TXN_MARKER_SEGMENT_BYTES: u64 = 16 * 1024 * 1024;
 pub const TXN_DURABLE_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
 pub const DIRECT_METADATA_SEGMENT_MAX_BYTES: u64 = 256 * 1024 * 1024;
 pub const DIRECT_METADATA_SEGMENT_MIN_BYTES: u64 = 16 * 1024 * 1024;
+// One 64-file mutation lease needs at least a create and a final
+// FileVersion/release record per file before retirement can advance. Keep the
+// minimum independent of a provider's larger protection granule.
+pub const DIRECT_MUTATION_LANE_MIN_BYTES: u64 = 256 * 1024;
 pub const MAX_AUTHORITY_LANES: u32 = 4;
 const AUTHORITY_INTERNAL_LANES: u32 = MAX_AUTHORITY_LANES * MAX_AUTHORITY_LANES;
 const RECOVERY_CONTROL_LANES: u32 = MAX_AUTHORITY_LANES;
@@ -41,6 +45,10 @@ pub struct LaneLayout {
     pub client_ready_offset: u64,
     pub direct_reader_active_offset: u64,
     pub direct_reader_grace_offset: u64,
+    pub direct_ofd_pin_header_offset: u64,
+    pub direct_ofd_pin_records_offset: u64,
+    pub persist_request_generation_offset: u64,
+    pub persist_release_generation_offset: u64,
     pub sq_entries_offset: u64,
     pub request_cells_offset: u64,
     pub authority_writer_offset: u64,
@@ -48,6 +56,7 @@ pub struct LaneLayout {
     pub sq_consumer_offset: u64,
     pub cq_producer_offset: u64,
     pub server_ready_offset: u64,
+    pub persist_grant_generation_offset: u64,
     pub authority_sqe_consumed_evidence_offset: u64,
     pub authority_cqe_published_evidence_offset: u64,
     pub authority_queue_wait_ns_offset: u64,
@@ -122,10 +131,18 @@ pub struct ServingRegionLayout {
     pub metadata_segment_length: u64,
     pub metadata_anchor_offset: u64,
     pub metadata_anchor_length: u64,
+    pub direct_directory_catalog_offset: u64,
+    pub direct_directory_catalog_length: u64,
+    pub direct_mutation_arena_offset: u64,
+    pub direct_mutation_arena_length: u64,
+    pub direct_durable_cursor_offset: u64,
+    pub direct_durable_cursor_length: u64,
     pub metadata_dentry_offset: u64,
     pub metadata_dentry_length: u64,
     pub metadata_inode_offset: u64,
     pub metadata_inode_length: u64,
+    pub metadata_layout_offset: u64,
+    pub metadata_layout_length: u64,
     pub data_pool_offset: u64,
     pub data_pool_length: u64,
 }
@@ -232,7 +249,7 @@ impl ServingRegionLayout {
             DIRECT_METADATA_SEGMENT_MAX_BYTES,
         );
         let metadata_segment_length = align_down(desired_metadata_length, protection_granularity)?;
-        if metadata_segment_length < protection_granularity.saturating_mul(3)
+        if metadata_segment_length < protection_granularity.saturating_mul(4)
             || prefix_without_metadata
                 .checked_add(metadata_segment_length)
                 .filter(|length| *length < authority_partition_length)
@@ -245,18 +262,64 @@ impl ServingRegionLayout {
         let metadata_anchor_offset = metadata_segment_offset;
         let metadata_anchor_length = protection_granularity;
         let metadata_payload_length = metadata_segment_length - metadata_anchor_length;
+        // Direct-mutation publication is page-owner separated: the authority
+        // owns the directory catalog and D/R cursors, while every client lane
+        // receives one whole provider protection granule (at least 64 KiB)
+        // containing its immutable records, markers and after-images.
+        let direct_directory_catalog_offset = metadata_anchor_offset
+            .checked_add(metadata_anchor_length)
+            .ok_or_else(|| invalid("direct directory catalog offset overflow"))?;
+        let direct_directory_catalog_length =
+            align_up(DIRECT_MUTATION_LANE_MIN_BYTES, protection_granularity)?;
+        let direct_mutation_lane_stride =
+            align_up(DIRECT_MUTATION_LANE_MIN_BYTES, protection_granularity)?;
+        let direct_mutation_arena_offset = direct_directory_catalog_offset
+            .checked_add(direct_directory_catalog_length)
+            .ok_or_else(|| invalid("direct mutation arena offset overflow"))?;
+        let direct_mutation_arena_length = direct_mutation_lane_stride
+            .checked_mul(u64::from(Self::client_lane_count_for(max_clients)))
+            .ok_or_else(|| invalid("direct mutation arena overflow"))?;
+        let direct_durable_cursor_offset = direct_mutation_arena_offset
+            .checked_add(direct_mutation_arena_length)
+            .ok_or_else(|| invalid("direct durable cursor offset overflow"))?;
+        let direct_durable_cursor_raw = u64::from(Self::client_lane_count_for(max_clients))
+            .checked_mul(64)
+            .ok_or_else(|| invalid("direct durable cursor overflow"))?;
+        let direct_durable_cursor_length =
+            align_up(direct_durable_cursor_raw.max(4096), protection_granularity)?;
+        let direct_runtime_length = direct_directory_catalog_length
+            .checked_add(direct_mutation_arena_length)
+            .and_then(|length| length.checked_add(direct_durable_cursor_length))
+            .ok_or_else(|| invalid("direct mutation runtime ranges overflow"))?;
+        let ordinary_metadata_payload_length = metadata_payload_length
+            .checked_sub(direct_runtime_length)
+            .filter(|length| *length >= protection_granularity.saturating_mul(3))
+            .ok_or_else(|| invalid("direct mutation ranges leave insufficient metadata"))?;
+        // Namespace keys, inode/file-version state, and immutable file-layout
+        // records are independent runtime objects. Keep them in disjoint
+        // protection-granularity ranges so a layout writer never shares a
+        // page with the stat-only hot path.
         let metadata_dentry_length =
-            align_down(metadata_payload_length / 2, protection_granularity)?;
-        let metadata_inode_length = metadata_payload_length - metadata_dentry_length;
-        if metadata_dentry_length == 0 || metadata_inode_length == 0 {
+            align_down(ordinary_metadata_payload_length / 3, protection_granularity)?;
+        let metadata_inode_length =
+            align_down(ordinary_metadata_payload_length / 3, protection_granularity)?;
+        let metadata_layout_length = ordinary_metadata_payload_length
+            .checked_sub(metadata_dentry_length)
+            .and_then(|remaining| remaining.checked_sub(metadata_inode_length))
+            .ok_or_else(|| invalid("direct metadata subrange overflow"))?;
+        if metadata_dentry_length == 0 || metadata_inode_length == 0 || metadata_layout_length == 0
+        {
             return Err(invalid("direct metadata subranges are empty"));
         }
-        let metadata_dentry_offset = metadata_anchor_offset
-            .checked_add(metadata_anchor_length)
+        let metadata_dentry_offset = direct_durable_cursor_offset
+            .checked_add(direct_durable_cursor_length)
             .ok_or_else(|| invalid("direct metadata dentry offset overflow"))?;
         let metadata_inode_offset = metadata_dentry_offset
             .checked_add(metadata_dentry_length)
             .ok_or_else(|| invalid("direct metadata inode offset overflow"))?;
+        let metadata_layout_offset = metadata_inode_offset
+            .checked_add(metadata_inode_length)
+            .ok_or_else(|| invalid("direct metadata layout offset overflow"))?;
         let region_length = prefix_without_metadata
             .checked_add(metadata_segment_length)
             .ok_or_else(|| invalid("direct metadata prefix overflow"))?;
@@ -287,10 +350,18 @@ impl ServingRegionLayout {
             metadata_segment_length,
             metadata_anchor_offset,
             metadata_anchor_length,
+            direct_directory_catalog_offset,
+            direct_directory_catalog_length,
+            direct_mutation_arena_offset,
+            direct_mutation_arena_length,
+            direct_durable_cursor_offset,
+            direct_durable_cursor_length,
             metadata_dentry_offset,
             metadata_dentry_length,
             metadata_inode_offset,
             metadata_inode_length,
+            metadata_layout_offset,
+            metadata_layout_length,
             data_pool_offset,
             data_pool_length,
         })
@@ -344,6 +415,10 @@ impl ServingRegionLayout {
             client_ready_offset: client_header_offset + 128,
             direct_reader_active_offset: client_header_offset + 192,
             direct_reader_grace_offset: client_header_offset + 256,
+            direct_ofd_pin_header_offset: client_header_offset + 448,
+            direct_ofd_pin_records_offset: client_header_offset + 512,
+            persist_request_generation_offset: client_header_offset + 320,
+            persist_release_generation_offset: client_header_offset + 384,
             sq_entries_offset,
             request_cells_offset,
             authority_writer_offset,
@@ -351,6 +426,7 @@ impl ServingRegionLayout {
             sq_consumer_offset: authority_header_offset,
             cq_producer_offset: authority_header_offset + 64,
             server_ready_offset: authority_header_offset + 128,
+            persist_grant_generation_offset: authority_header_offset + 192,
             authority_sqe_consumed_evidence_offset: authority_header_offset + 256,
             authority_cqe_published_evidence_offset: authority_header_offset + 320,
             authority_queue_wait_ns_offset: authority_header_offset + 384,
@@ -432,7 +508,7 @@ impl ServingRegionLayout {
 
     pub fn layout_digest(self) -> u64 {
         let mut encoded = Vec::with_capacity(128);
-        encoded.extend_from_slice(b"legofs-serving-transport-v10-direct-metadata");
+        encoded.extend_from_slice(b"legofs-serving-transport-v14-persistence-handoff");
         encoded.extend_from_slice(b"bincode-1.3.3-fixint-le-reject-trailing");
         encoded.extend_from_slice(&FS_OP_CODEC_VERSION.to_le_bytes());
         for value in [
@@ -458,12 +534,32 @@ impl ServingRegionLayout {
             self.metadata_segment_length,
             self.metadata_anchor_offset,
             self.metadata_anchor_length,
+            self.direct_directory_catalog_offset,
+            self.direct_directory_catalog_length,
+            self.direct_mutation_arena_offset,
+            self.direct_mutation_arena_length,
+            self.direct_durable_cursor_offset,
+            self.direct_durable_cursor_length,
             self.metadata_dentry_offset,
             self.metadata_dentry_length,
             self.metadata_inode_offset,
             self.metadata_inode_length,
+            self.metadata_layout_offset,
+            self.metadata_layout_length,
             self.data_pool_offset,
             self.data_pool_length,
+        ] {
+            encoded.extend_from_slice(&value.to_le_bytes());
+        }
+        let lane_zero = self
+            .lane(0)
+            .expect("validated serving layout always contains lane zero");
+        for value in [
+            lane_zero.persist_request_generation_offset,
+            lane_zero.persist_release_generation_offset,
+            lane_zero.persist_grant_generation_offset,
+            lane_zero.direct_ofd_pin_header_offset,
+            lane_zero.direct_ofd_pin_records_offset,
         ] {
             encoded.extend_from_slice(&value.to_le_bytes());
         }

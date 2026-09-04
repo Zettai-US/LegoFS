@@ -4,8 +4,10 @@ use serde::{Deserialize, Serialize};
 use crate::cred::Cred;
 use crate::error::Error;
 use crate::fabric::FabricPathStats;
+#[cfg(test)]
+use crate::lifecycle::LifecyclePhysicalRef;
 use crate::lifecycle::{
-    LifecycleAudit, LifecycleDirectGrant, LifecycleDirectPrepareResult,
+    HostPersistReceipt, LifecycleAudit, LifecycleDirectGrant, LifecycleDirectPrepareResult,
     LifecycleDirectWriteBatchItem, LifecycleFileInfo, LifecycleLease, LifecycleOperationIdGrant,
     LifecycleOperationResult, LifecycleReadGrant, LifecycleReadLease, LifecycleReadRelease,
     LifecycleReadResult, LifecycleReadSnapshotGrant, LifecycleReadSnapshotLease,
@@ -13,17 +15,22 @@ use crate::lifecycle::{
 };
 use crate::locks::{LockKind, LockScope};
 use crate::metadata::metadata::Metadata;
+use crate::observation::SemanticOperationFamily;
 use crate::rpc::{
-    Blob, CxlMetadataResponse, LifecycleCloseResult, LifecycleMetadataView, LifecycleOpenView,
-    LifecycleReadSnapshotClose, RPCResult, StatFs,
+    Blob, CxlMetadataResponse, LifecycleCloseBatchItem, LifecycleCloseResult,
+    LifecycleMetadataView, LifecycleOpenView, LifecycleReadSnapshotClose, RPCResult, StatFs,
 };
+use crate::serving_transport::internal::FileId;
 use crate::serving_transport::layout::{REQUEST_CELL_BYTES, RESPONSE_CELL_BYTES};
 
-pub const FS_OP_CODEC_VERSION: u16 = 9;
+pub const FS_OP_CODEC_VERSION: u16 = 21;
 /// Conservative fixed-cell bound for direct-read control vectors. It covers
 /// both the full grant response (including an optional publication descriptor)
 /// and the lease-release request/response pair.
 pub const FIXED_READ_CONTROL_MAX_ITEMS: usize = 64;
+/// Semantic cap for one clean read-close batch. The encoder remains the final
+/// fixed-cell authority and rejects any vector that exceeds 8 KiB.
+pub const LIFECYCLE_CLOSE_BATCH_MAX_ITEMS: usize = 32;
 
 pub mod opcode {
     pub const CREATE_METADATA: u16 = 1;
@@ -86,6 +93,12 @@ pub mod opcode {
     pub const LOCK_PROBE_BY_INODE: u16 = 58;
     pub const OPEN_LIFECYCLE_PATH: u16 = 59;
     pub const CLOSE_LIFECYCLE_PATH: u16 = 60;
+    pub const OPEN_OR_CREATE_LIFECYCLE_PATH: u16 = 61;
+    pub const LIFECYCLE_COMMIT_DIRECT_WRITE_ARENA_BATCH_AND_CLOSE: u16 = 62;
+    pub const CLOSE_LIFECYCLE_PATHS: u16 = 63;
+    pub const LIFECYCLE_WAIT_DURABLE: u16 = 64;
+    pub const LIFECYCLE_PAYLOAD_PERSIST_RECEIPT: u16 = 65;
+    pub const MATERIALIZE_DIRECT_OFD_PIN: u16 = 66;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -182,6 +195,18 @@ pub enum FsOp {
         new_file_size: Option<u64>,
         items: Vec<LifecycleDirectWriteBatchItem>,
     },
+    /// Single-authority final-write fast path. Publication keeps the exact
+    /// semantics of `LIFECYCLE_COMMIT_DIRECT_WRITE_ARENA_BATCH`; the OFD pin
+    /// is released only after every item reaches terminal success.
+    LifecycleCommitDirectWriteArenaBatchAndClose {
+        cred: Cred,
+        owner: u64,
+        ofd_id: u64,
+        path: String,
+        file_id: u64,
+        new_file_size: Option<u64>,
+        items: Vec<LifecycleDirectWriteBatchItem>,
+    },
     LifecycleReleaseDirectWriteArena {
         leases: Vec<LifecycleLease>,
     },
@@ -232,6 +257,19 @@ pub enum FsOp {
         path: String,
         acquire_read_snapshot: bool,
     },
+    /// CXL-only single-authority fast path for `open(O_CREAT)`. The authority
+    /// performs lookup-or-create and installs the OFD pin before returning the
+    /// published namespace result. Payload preparation/publication remains a
+    /// separate operation so create batching is not coupled to data writes.
+    OpenOrCreateLifecyclePath {
+        cred: Cred,
+        owner: u64,
+        ofd_id: u64,
+        path: String,
+        metadata: Metadata,
+        exclusive: bool,
+        acquire_read_snapshot: bool,
+    },
     ClosePath {
         cred: Cred,
         owner: u64,
@@ -246,6 +284,13 @@ pub enum FsOp {
         path: String,
         file_id: Option<u64>,
         read_snapshot: Option<LifecycleReadSnapshotClose>,
+    },
+    /// Batch clean, already-unmapped read descriptors without changing close
+    /// semantics. Every item is replay-safe and path-independent by FileId.
+    CloseLifecyclePaths {
+        cred: Cred,
+        owner: u64,
+        items: Vec<LifecycleCloseBatchItem>,
     },
     ReleaseOwner {
         owner: u64,
@@ -373,6 +418,28 @@ pub enum FsOp {
         lease: LifecycleLease,
         failpoint: Option<crate::lifecycle::LifecycleFailpointSpec>,
     },
+    /// Appended in codec v14. `None` captures the authority-wide visible
+    /// prefix; `Some(file_id)` captures only that file's latest dependency.
+    LifecycleWaitDurable {
+        file_id: Option<u64>,
+    },
+    /// CXL-only runtime completion evidence from the writer host. This
+    /// software receipt does not add or claim a new hardware primitive.
+    LifecyclePayloadPersistReceipts {
+        receipts: Vec<HostPersistReceipt>,
+    },
+    /// Materialize one client-owned CXL OFD pin into authority OpenSet state.
+    /// This variant is append-only so every pre-v21 FsOp discriminant remains
+    /// unchanged. The authority validates the complete runtime pin identity
+    /// directly from the serving lane before accepting the handoff.
+    MaterializeDirectOfdPin {
+        owner: u64,
+        ofd_id: u64,
+        file: FileId,
+        lane_id: u32,
+        slot_index: u32,
+        slot_generation: u64,
+    },
 }
 
 impl FsOp {
@@ -404,6 +471,9 @@ impl FsOp {
             Self::LifecycleCommitDirectWriteArenaBatch { .. } => {
                 opcode::LIFECYCLE_COMMIT_DIRECT_WRITE_ARENA_BATCH
             }
+            Self::LifecycleCommitDirectWriteArenaBatchAndClose { .. } => {
+                opcode::LIFECYCLE_COMMIT_DIRECT_WRITE_ARENA_BATCH_AND_CLOSE
+            }
             Self::LifecycleReleaseDirectWriteArena { .. } => {
                 opcode::LIFECYCLE_RELEASE_DIRECT_WRITE_ARENA
             }
@@ -419,8 +489,10 @@ impl FsOp {
             Self::FabricStats => opcode::FABRIC_STATS,
             Self::OpenPath { .. } => opcode::OPEN_PATH,
             Self::OpenLifecyclePath { .. } => opcode::OPEN_LIFECYCLE_PATH,
+            Self::OpenOrCreateLifecyclePath { .. } => opcode::OPEN_OR_CREATE_LIFECYCLE_PATH,
             Self::ClosePath { .. } => opcode::CLOSE_PATH,
             Self::CloseLifecyclePath { .. } => opcode::CLOSE_LIFECYCLE_PATH,
+            Self::CloseLifecyclePaths { .. } => opcode::CLOSE_LIFECYCLE_PATHS,
             Self::ReleaseOwner { .. } => opcode::RELEASE_OWNER,
             Self::Readlink { .. } => opcode::READLINK,
             Self::Chmod { .. } => opcode::CHMOD,
@@ -446,8 +518,94 @@ impl FsOp {
             Self::LifecyclePersist { .. } => opcode::LIFECYCLE_PERSIST,
             Self::LifecycleCommit { .. } => opcode::LIFECYCLE_COMMIT,
             Self::LifecyclePublish { .. } => opcode::LIFECYCLE_PUBLISH,
+            Self::LifecycleWaitDurable { .. } => opcode::LIFECYCLE_WAIT_DURABLE,
+            Self::LifecyclePayloadPersistReceipts { .. } => {
+                opcode::LIFECYCLE_PAYLOAD_PERSIST_RECEIPT
+            }
+            Self::MaterializeDirectOfdPin { .. } => opcode::MATERIALIZE_DIRECT_OFD_PIN,
         }
     }
+
+    /// Stable, allocation-free classification shared by the client and the
+    /// authority observer. The serving wire remains unchanged: the server can
+    /// classify a request from the opcode already present in the SQE.
+    pub fn semantic_family(&self) -> SemanticOperationFamily {
+        semantic_family_for_opcode(self.opcode())
+            .expect("every FsOp opcode must have an observation semantic family")
+    }
+}
+
+pub const fn semantic_family_for_opcode(opcode: u16) -> Option<SemanticOperationFamily> {
+    use SemanticOperationFamily as Family;
+
+    Some(match opcode {
+        opcode::CREATE_METADATA
+        | opcode::LINK
+        | opcode::SYMLINK
+        | opcode::OPEN_OR_CREATE_LIFECYCLE_PATH => Family::Create,
+        opcode::READ_METADATA
+        | opcode::READ_LIFECYCLE_METADATA
+        | opcode::READ_METADATA_BY_INODE
+        | opcode::ACCESS_CHECK
+        | opcode::STATFS
+        | opcode::LIFECYCLE_FILE_INFO
+        | opcode::LIFECYCLE_RANGE_GENERATION
+        | opcode::LIFECYCLE_STATUS
+        | opcode::LIFECYCLE_AUDIT
+        | opcode::FABRIC_STATS
+        | opcode::LOCK_PROBE
+        | opcode::LIFECYCLE_VALIDATE_READ
+        | opcode::LOCK_PROBE_BY_INODE => Family::Stat,
+        opcode::UPDATE_METADATA_SIZE
+        | opcode::UPDATE_METADATA_SIZE_BY_INODE
+        | opcode::TRUNCATE
+        | opcode::TRUNCATE_BY_INODE
+        | opcode::LIFECYCLE_ENSURE_FILE
+        | opcode::LIFECYCLE_GRANT_OPERATION_IDS
+        | opcode::LIFECYCLE_PREPARE_DIRECT_WRITE
+        | opcode::LIFECYCLE_ACQUIRE_DIRECT_WRITE_ARENA
+        | opcode::LIFECYCLE_COMMIT_DIRECT_WRITE_ARENA_BATCH
+        | opcode::LIFECYCLE_COMMIT_DIRECT_WRITE_ARENA_BATCH_AND_CLOSE
+        | opcode::LIFECYCLE_RELEASE_DIRECT_WRITE_ARENA
+        | opcode::LIFECYCLE_COMMIT_DIRECT_WRITE_ARENA_SLOT
+        | opcode::LIFECYCLE_RESERVE
+        | opcode::LIFECYCLE_PREPARE
+        | opcode::LIFECYCLE_DIRECT_GRANT
+        | opcode::LIFECYCLE_STORE_DIRECT
+        | opcode::LIFECYCLE_FINISH_DIRECT_WRITE
+        | opcode::LIFECYCLE_COMMIT
+        | opcode::LIFECYCLE_PUBLISH => Family::Write,
+        opcode::REMOVE_METADATA | opcode::LIFECYCLE_UNLINK_DATA_SHARD => Family::Unlink,
+        opcode::RENAME => Family::Rename,
+        opcode::FSYNC
+        | opcode::LIFECYCLE_PERSIST
+        | opcode::LIFECYCLE_WAIT_DURABLE
+        | opcode::LIFECYCLE_PAYLOAD_PERSIST_RECEIPT => Family::Fsync,
+        opcode::READ_DIRENTS => Family::Readdir,
+        opcode::LIFECYCLE_READ
+        | opcode::LIFECYCLE_ACQUIRE_READ
+        | opcode::LIFECYCLE_ACQUIRE_READS
+        | opcode::LIFECYCLE_ACQUIRE_READ_SNAPSHOT
+        | opcode::LIFECYCLE_RELEASE_READ
+        | opcode::LIFECYCLE_RELEASE_READS
+        | opcode::LIFECYCLE_RELEASE_READ_SNAPSHOT
+        | opcode::READLINK => Family::Read,
+        opcode::OPEN_PATH | opcode::OPEN_LIFECYCLE_PATH | opcode::MATERIALIZE_DIRECT_OFD_PIN => {
+            Family::Open
+        }
+        opcode::CLOSE_PATH
+        | opcode::CLOSE_LIFECYCLE_PATH
+        | opcode::CLOSE_LIFECYCLE_PATHS
+        | opcode::RELEASE_OWNER => Family::Close,
+        opcode::CHMOD
+        | opcode::CHMOD_BY_INODE
+        | opcode::CHOWN
+        | opcode::CHOWN_BY_INODE
+        | opcode::UTIMENS
+        | opcode::LOCK_ACQUIRE
+        | opcode::LOCK_ACQUIRE_BY_INODE => Family::Other,
+        _ => return None,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -487,6 +645,13 @@ pub enum FsResponse {
     MetadataOptionWithHint(CxlMetadataResponse<Option<Metadata>>),
     LifecycleMetadataResultWithHint(CxlMetadataResponse<RPCResult<Option<LifecycleMetadataView>>>),
     LifecycleOpenResultWithHint(CxlMetadataResponse<RPCResult<Option<LifecycleOpenView>>>),
+    /// Appended in codec v13 so all earlier response discriminants remain
+    /// stable for explicit version negotiation failures.
+    LifecycleCloseBatchResult(RPCResult<Vec<LifecycleCloseResult>>),
+    /// Appended after v13. A completed CXL namespace mutation may use its
+    /// existing CQ response to provision the next directory-writer lease;
+    /// this is not a second request or transport exchange.
+    UnitWithDirectMutationLease(CxlMetadataResponse<RPCResult<()>>),
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -539,6 +704,33 @@ pub fn fixed_request_commit_prefix_len(
     fits
 }
 
+/// Largest clean-close prefix that fits one fixed CXL request cell. The
+/// semantic batch cap bounds authority work; this helper also accounts for a
+/// snapshot's variable mapped-range vector.
+pub fn fixed_request_close_prefix_len(
+    cred: &Cred,
+    owner: u64,
+    items: &[LifecycleCloseBatchItem],
+) -> usize {
+    let upper = items.len().min(LIFECYCLE_CLOSE_BATCH_MAX_ITEMS);
+    let mut fits = 0usize;
+    let mut does_not_fit = upper.saturating_add(1);
+    while fits.saturating_add(1) < does_not_fit {
+        let candidate = fits + (does_not_fit - fits) / 2;
+        let op = FsOp::CloseLifecyclePaths {
+            cred: cred.clone(),
+            owner,
+            items: items[..candidate].to_vec(),
+        };
+        if encode_op(&op).is_ok() {
+            fits = candidate;
+        } else {
+            does_not_fit = candidate;
+        }
+    }
+    fits
+}
+
 pub fn decode_op(input: &[u8]) -> Result<FsOp, CodecError> {
     if input.len() > REQUEST_CELL_BYTES {
         return Err(CodecError::TooLarge);
@@ -577,11 +769,24 @@ mod tests {
     use crate::fabric::FabricRegionId;
     use crate::lifecycle::{
         LifecycleDirtySpan, LifecyclePublicationGrant, LifecycleReadSnapshotEntry,
-        LifecycleWritePrecondition, LIFECYCLE_READ_SNAPSHOT_MAX_RANGES,
+        LifecycleWritePrecondition, PayloadPersistTicket, LIFECYCLE_READ_SNAPSHOT_MAX_RANGES,
     };
     use crate::serving_transport::direct_metadata::{
         DirectDentryRef, DirectMetadataHint, DIRECT_METADATA_MAX_COMPONENTS,
     };
+
+    #[test]
+    fn every_serving_opcode_has_one_observation_semantic_family() {
+        for value in opcode::CREATE_METADATA..=opcode::MATERIALIZE_DIRECT_OFD_PIN {
+            assert!(
+                semantic_family_for_opcode(value).is_some(),
+                "opcode {} lacks an observation semantic family",
+                value
+            );
+        }
+        assert_eq!(semantic_family_for_opcode(0), None);
+        assert_eq!(semantic_family_for_opcode(u16::MAX), None);
+    }
 
     #[test]
     fn product_serving_extensions_roundtrip_in_fixed_cells() {
@@ -615,6 +820,30 @@ mod tests {
             precondition: LifecycleWritePrecondition::RangeGeneration(0),
             failpoint: None,
         };
+        let persist_receipt = HostPersistReceipt::new(
+            PayloadPersistTicket {
+                authority_id: 0,
+                region_id: FabricRegionId::from_u128(1),
+                allocation_generation: 1,
+                writer_domain_id: 2,
+                writer_session_generation: 3,
+                file_id: 4,
+                publication_identity: crate::lifecycle::PayloadPublicationIdentity::LayoutEpoch(7),
+                op_id: 8,
+                extent_id: 9,
+                extent_generation: 1,
+                mapping_offset: 4096,
+                mapping_length: 65_536,
+                data_offset: 0,
+                data_length: 47_008,
+                range_count: 1,
+                range_bytes: 47_008,
+                range_set_digest: [0x5a; 32],
+            },
+            1,
+            1,
+        )
+        .unwrap();
         let operations = vec![
             FsOp::Readlink {
                 path: "/link".into(),
@@ -625,6 +854,15 @@ mod tests {
                 ofd_id: 15,
                 path: "/file".into(),
                 acquire_read_snapshot: true,
+            },
+            FsOp::OpenOrCreateLifecyclePath {
+                cred: cred.clone(),
+                owner: 14,
+                ofd_id: 16,
+                path: "/new-file".into(),
+                metadata: Metadata::new_file(0o640, 0, 0, 1),
+                exclusive: true,
+                acquire_read_snapshot: false,
             },
             FsOp::CloseLifecyclePath {
                 cred: cred.clone(),
@@ -643,6 +881,25 @@ mod tests {
                     mapped_ranges: vec![range],
                     completed: true,
                 }),
+            },
+            FsOp::CloseLifecyclePaths {
+                cred: cred.clone(),
+                owner: 14,
+                items: vec![LifecycleCloseBatchItem {
+                    ofd_id: 17,
+                    file_id: 4,
+                    read_snapshot: LifecycleReadSnapshotClose {
+                        lease: LifecycleReadSnapshotLease {
+                            read_snapshot_id: 21,
+                            owner: 14,
+                            server_epoch: 3,
+                            file_id: 4,
+                            layout_epoch: 7,
+                        },
+                        mapped_ranges: vec![range],
+                        completed: true,
+                    },
+                }],
             },
             FsOp::Chmod {
                 cred: cred.clone(),
@@ -766,12 +1023,87 @@ mod tests {
                 lease: arena_lease,
                 failpoint: None,
             },
+            FsOp::LifecycleWaitDurable { file_id: Some(9) },
+            FsOp::LifecyclePayloadPersistReceipts {
+                receipts: vec![persist_receipt],
+            },
+            FsOp::MaterializeDirectOfdPin {
+                owner: 14,
+                ofd_id: 15,
+                file: FileId {
+                    home_authority: 1,
+                    home_generation: 3,
+                    local_ino: 4,
+                },
+                lane_id: 7,
+                slot_index: 11,
+                slot_generation: 13,
+            },
         ];
         for operation in operations {
             let expected_opcode = operation.opcode();
             let encoded = encode_op(&operation).unwrap();
             assert!(encoded.len() <= REQUEST_CELL_BYTES);
             assert_eq!(decode_op(&encoded).unwrap().opcode(), expected_opcode);
+        }
+    }
+
+    #[test]
+    fn materialize_direct_ofd_pin_is_append_only_fixed_width_little_endian() {
+        let operation = FsOp::MaterializeDirectOfdPin {
+            owner: 0x1112_1314_1516_1718,
+            ofd_id: 0x2122_2324_2526_2728,
+            file: FileId {
+                home_authority: 0x3132_3334,
+                home_generation: 0x4142_4344,
+                local_ino: 0x5152_5354_5556_5758,
+            },
+            lane_id: 0x6162_6364,
+            slot_index: 0x7172_7374,
+            slot_generation: 0x8182_8384_8586_8788,
+        };
+        assert_eq!(operation.opcode(), opcode::MATERIALIZE_DIRECT_OFD_PIN);
+        assert_eq!(operation.semantic_family(), SemanticOperationFamily::Open);
+
+        let encoded = encode_op(&operation).unwrap();
+        // Fixed-int bincode uses a 32-bit little-endian enum discriminant.
+        // This is the 66th FsOp variant (index 65), appended after every v20
+        // variant, followed by exactly 48 bytes of fixed-width identity.
+        assert_eq!(encoded.len(), 52);
+        assert_eq!(&encoded[0..4], &65u32.to_le_bytes());
+        assert_eq!(&encoded[4..12], &0x1112_1314_1516_1718u64.to_le_bytes());
+        assert_eq!(&encoded[12..20], &0x2122_2324_2526_2728u64.to_le_bytes());
+        assert_eq!(&encoded[20..24], &0x3132_3334u32.to_le_bytes());
+        assert_eq!(&encoded[24..28], &0x4142_4344u32.to_le_bytes());
+        assert_eq!(&encoded[28..36], &0x5152_5354_5556_5758u64.to_le_bytes());
+        assert_eq!(&encoded[36..40], &0x6162_6364u32.to_le_bytes());
+        assert_eq!(&encoded[40..44], &0x7172_7374u32.to_le_bytes());
+        assert_eq!(&encoded[44..52], &0x8182_8384_8586_8788u64.to_le_bytes());
+
+        match decode_op(&encoded).unwrap() {
+            FsOp::MaterializeDirectOfdPin {
+                owner,
+                ofd_id,
+                file,
+                lane_id,
+                slot_index,
+                slot_generation,
+            } => {
+                assert_eq!(owner, 0x1112_1314_1516_1718);
+                assert_eq!(ofd_id, 0x2122_2324_2526_2728);
+                assert_eq!(
+                    file,
+                    FileId {
+                        home_authority: 0x3132_3334,
+                        home_generation: 0x4142_4344,
+                        local_ino: 0x5152_5354_5556_5758,
+                    }
+                );
+                assert_eq!(lane_id, 0x6162_6364);
+                assert_eq!(slot_index, 0x7172_7374);
+                assert_eq!(slot_generation, 0x8182_8384_8586_8788);
+            }
+            other => panic!("unexpected operation: {:?}", other),
         }
     }
 
@@ -793,6 +1125,48 @@ mod tests {
             }
             other => panic!("unexpected operation: {:?}", other),
         }
+    }
+
+    #[test]
+    fn maximum_writer_receipt_cohort_fits_one_fixed_request_cell() {
+        let ranges = [(0u32, 4096u32)];
+        let (range_set_digest, range_bytes) =
+            crate::lifecycle::payload_persist_range_set_digest(4096, &ranges).unwrap();
+        let receipts = (1..=crate::lifecycle::HOST_PERSIST_RECEIPT_BATCH_MAX as u64)
+            .map(|sequence| {
+                HostPersistReceipt::new(
+                    PayloadPersistTicket {
+                        authority_id: 0,
+                        region_id: FabricRegionId::from_u128(1),
+                        allocation_generation: 1,
+                        writer_domain_id: 2,
+                        writer_session_generation: 3,
+                        file_id: sequence,
+                        publication_identity:
+                            crate::lifecycle::PayloadPublicationIdentity::DirectMutation {
+                                lane_id: 0,
+                                lane_generation: 4,
+                                record_sequence: sequence,
+                            },
+                        op_id: sequence,
+                        extent_id: sequence,
+                        extent_generation: 1,
+                        mapping_offset: 4096 * sequence,
+                        mapping_length: 4096,
+                        data_offset: 0,
+                        data_length: 4096,
+                        range_count: 1,
+                        range_bytes,
+                        range_set_digest,
+                    },
+                    1,
+                    sequence,
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let encoded = encode_op(&FsOp::LifecyclePayloadPersistReceipts { receipts }).unwrap();
+        assert!(encoded.len() <= REQUEST_CELL_BYTES);
     }
 
     #[test]
@@ -839,6 +1213,18 @@ mod tests {
             items: items[..prefix].to_vec(),
         })
         .is_ok());
+        assert!(
+            encode_op(&FsOp::LifecycleCommitDirectWriteArenaBatchAndClose {
+                cred: cred.clone(),
+                owner: 7,
+                ofd_id: 11,
+                path: "/short-final-path".into(),
+                file_id: 9,
+                new_file_size: Some(47_008),
+                items: items[..1].to_vec(),
+            })
+            .is_ok()
+        );
         assert_eq!(
             encode_op(&FsOp::LifecycleCommitDirectWriteArenaBatch {
                 cred,
@@ -873,7 +1259,12 @@ mod tests {
             region_id: FabricRegionId::from_u128(8),
             mapping_offset: 9,
             mapping_length: 2 * 1024 * 1024,
+            data_offset: 0,
             data_length: range.length,
+            physical: LifecyclePhysicalRef::LegacyWindow {
+                window_id: lease.extent_id,
+                block_index: 0,
+            },
             checksum: 10,
             publication,
         };
@@ -907,7 +1298,12 @@ mod tests {
             layout_epoch: 7,
             mapping_offset: 9,
             mapping_length: 2 * 1024 * 1024,
+            data_offset: 0,
             data_length: range.length,
+            physical: LifecyclePhysicalRef::LegacyWindow {
+                window_id: 5,
+                block_index: 0,
+            },
             checksum: 10,
             publication,
         };
@@ -973,6 +1369,36 @@ mod tests {
             }
         )))
         .is_ok());
+
+        let close_item = LifecycleCloseBatchItem {
+            ofd_id: 11,
+            file_id: snapshot.lease.file_id,
+            read_snapshot: LifecycleReadSnapshotClose {
+                lease: snapshot.lease,
+                mapped_ranges: vec![range; LIFECYCLE_READ_SNAPSHOT_MAX_RANGES],
+                completed: true,
+            },
+        };
+        let close_items = vec![close_item; LIFECYCLE_CLOSE_BATCH_MAX_ITEMS];
+        let prefix =
+            fixed_request_close_prefix_len(&Cred::root(), snapshot.lease.owner, &close_items);
+        assert!(prefix > 0 && prefix <= LIFECYCLE_CLOSE_BATCH_MAX_ITEMS);
+        assert!(encode_op(&FsOp::CloseLifecyclePaths {
+            cred: Cred::root(),
+            owner: snapshot.lease.owner,
+            items: close_items[..prefix].to_vec(),
+        })
+        .is_ok());
+        if prefix < close_items.len() {
+            assert_eq!(
+                encode_op(&FsOp::CloseLifecyclePaths {
+                    cred: Cred::root(),
+                    owner: snapshot.lease.owner,
+                    items: close_items[..=prefix].to_vec(),
+                }),
+                Err(CodecError::TooLarge)
+            );
+        }
     }
 
     #[test]
@@ -990,6 +1416,8 @@ mod tests {
         let encoded = encode_response(&FsResponse::MetadataOptionWithHint(CxlMetadataResponse {
             result: Some(Metadata::new_file(0o644, 1, 2, 9)),
             direct_metadata_hint: Some(hint),
+            direct_mutation_lease: None,
+            direct_mutation_retry: false,
         }))
         .unwrap();
         assert!(encoded.len() <= RESPONSE_CELL_BYTES);
@@ -998,7 +1426,29 @@ mod tests {
             FsResponse::MetadataOptionWithHint(CxlMetadataResponse {
                 result: Some(_),
                 direct_metadata_hint: Some(_),
+                direct_mutation_lease: None,
+                direct_mutation_retry: false,
             })
+        ));
+
+        let encoded = encode_response(&FsResponse::UnitWithDirectMutationLease(
+            CxlMetadataResponse {
+                result: Ok(()),
+                direct_metadata_hint: None,
+                direct_mutation_lease: Some(vec![0x5a; 256]),
+                direct_mutation_retry: false,
+            },
+        ))
+        .unwrap();
+        assert!(encoded.len() <= RESPONSE_CELL_BYTES);
+        assert!(matches!(
+            decode_response(&encoded).unwrap(),
+            FsResponse::UnitWithDirectMutationLease(CxlMetadataResponse {
+                result: Ok(()),
+                direct_metadata_hint: None,
+                direct_mutation_lease: Some(lease),
+                direct_mutation_retry: false,
+            }) if lease == vec![0x5a; 256]
         ));
     }
 }

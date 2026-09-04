@@ -7,6 +7,9 @@ use std::path::Path;
 use std::sync::atomic::{fence, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock, RwLockReadGuard};
 
+#[cfg(target_arch = "riscv64")]
+use core::arch::{asm, global_asm};
+
 use crate::backend::{
     LifecyclePublicationDescriptor, CXL_PUBLICATION_DESCRIPTOR_BYTES, CXL_PUBLICATION_PUBLISHED_BIT,
 };
@@ -21,6 +24,132 @@ use crate::fabric::{
 pub enum FabricMapAccess {
     ReadOnly,
     ReadWrite,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum FabricMapProtection {
+    None,
+    ReadOnly,
+    ReadWrite,
+}
+
+/// Exact mechanism used to close a writer-local durability dependency.
+///
+/// `RiscvZicbomDax` deliberately names both halves of its contract. Zicbom is
+/// only the standard cache-clean mechanism; callers must separately prove
+/// that the mapping is persistent device-DAX capacity whose platform contract
+/// makes a clean followed by the RISC-V persistence ordering boundary durable.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum FabricLocalPersistMechanism {
+    Msync,
+    RiscvZicbomDax { block_size: usize },
+}
+
+impl FabricLocalPersistMechanism {
+    pub fn riscv_zicbom_dax() -> io::Result<Self> {
+        riscv_zicbom_block_size().map(|block_size| Self::RiscvZicbomDax { block_size })
+    }
+
+    pub fn kind(self) -> &'static str {
+        match self {
+            Self::Msync => "msync",
+            Self::RiscvZicbomDax { .. } => "riscv-zicbom-dax",
+        }
+    }
+}
+
+#[cfg(target_arch = "riscv64")]
+#[repr(C)]
+struct RiscvHwprobePair {
+    key: i64,
+    value: u64,
+}
+
+#[cfg(target_arch = "riscv64")]
+fn riscv_zicbom_block_size() -> io::Result<usize> {
+    const RISCV_HWPROBE_SYSCALL: libc::c_long = 258;
+    const RISCV_HWPROBE_KEY_IMA_EXT_0: i64 = 4;
+    const RISCV_HWPROBE_KEY_ZICBOM_BLOCK_SIZE: i64 = 12;
+    const RISCV_HWPROBE_EXT_ZICBOM: u64 = 1_u64 << 55;
+
+    // A null CPU set asks for the intersection across all online CPUs. That
+    // is required because this process may migrate after probing.
+    let mut pairs = [
+        RiscvHwprobePair {
+            key: RISCV_HWPROBE_KEY_IMA_EXT_0,
+            value: 0,
+        },
+        RiscvHwprobePair {
+            key: RISCV_HWPROBE_KEY_ZICBOM_BLOCK_SIZE,
+            value: 0,
+        },
+    ];
+    let rc = unsafe {
+        libc::syscall(
+            RISCV_HWPROBE_SYSCALL,
+            pairs.as_mut_ptr(),
+            pairs.len(),
+            0usize,
+            std::ptr::null::<libc::c_ulong>(),
+            0u32,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if pairs[0].key != RISCV_HWPROBE_KEY_IMA_EXT_0
+        || pairs[0].value & RISCV_HWPROBE_EXT_ZICBOM == 0
+        || pairs[1].key != RISCV_HWPROBE_KEY_ZICBOM_BLOCK_SIZE
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "RISC-V Zicbom is not available on every online CPU",
+        ));
+    }
+    let block_size = usize::try_from(pairs[1].value)
+        .ok()
+        .filter(|size| *size != 0 && size.is_power_of_two())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "RISC-V Zicbom block size is unavailable or invalid",
+            )
+        })?;
+    Ok(block_size)
+}
+
+#[cfg(not(target_arch = "riscv64"))]
+fn riscv_zicbom_block_size() -> io::Result<usize> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "RISC-V Zicbom persistence is available only on riscv64",
+    ))
+}
+
+// cbo.clean uses the standard Zicbom I-type encoding with rs1=a0. Keeping the
+// whole range loop in one leaf routine avoids one function call per cache
+// block and lets generic rv64 builds retain runtime capability selection.
+#[cfg(target_arch = "riscv64")]
+global_asm!(
+    ".pushsection .text.badfs_riscv_zicbom_clean,\"ax\",@progbits",
+    ".balign 4",
+    ".hidden badfs_riscv_zicbom_clean_range",
+    ".type badfs_riscv_zicbom_clean_range,@function",
+    "badfs_riscv_zicbom_clean_range:",
+    "1:",
+    "bgeu a0, a1, 2f",
+    ".4byte 0x0015200f",
+    "add a0, a0, a2",
+    "j 1b",
+    "2:",
+    "ret",
+    ".size badfs_riscv_zicbom_clean_range, .-badfs_riscv_zicbom_clean_range",
+    ".popsection",
+);
+
+#[cfg(target_arch = "riscv64")]
+extern "C" {
+    fn badfs_riscv_zicbom_clean_range(start: usize, end: usize, block_size: usize);
 }
 
 #[derive(Debug)]
@@ -317,11 +446,61 @@ impl FabricRegionMapping {
         Ok(())
     }
 
+    /// Change access to an exact page-aligned subrange without replacing the
+    /// surrounding mapping. Packed lifecycle segments use this to keep every
+    /// ungranted cell `PROT_NONE` while amortizing one mmap across hundreds of
+    /// 4 KiB candidates.
+    pub fn protect_range(
+        &self,
+        absolute_offset: u64,
+        length: usize,
+        protection: FabricMapProtection,
+    ) -> io::Result<()> {
+        if self.access != FabricMapAccess::ReadWrite || length == 0 {
+            return Err(invalid_input("invalid fabric protection range"));
+        }
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page_size <= 0 {
+            return Err(invalid_input("unable to determine system page size"));
+        }
+        let page_size = page_size as usize;
+        let local_offset = self.checked_local_range(absolute_offset, length)?;
+        if !local_offset.is_multiple_of(page_size) || !length.is_multiple_of(page_size) {
+            return Err(invalid_input("fabric protection range is not page aligned"));
+        }
+        let flags = match protection {
+            FabricMapProtection::None => libc::PROT_NONE,
+            FabricMapProtection::ReadOnly => libc::PROT_READ,
+            FabricMapProtection::ReadWrite => libc::PROT_READ | libc::PROT_WRITE,
+        };
+        let rc = unsafe {
+            libc::mprotect(
+                self.ptr.add(local_offset).cast::<libc::c_void>(),
+                length,
+                flags,
+            )
+        };
+        if rc == 0 {
+            fence(Ordering::SeqCst);
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
     /// Persist locally modified byte intervals before relinquishing a direct
     /// write lease. Intervals are mapping-relative; page expansion is needed
     /// by msync but does not change filesystem visibility. The device's DAX
     /// flush path supplies the final persistence-domain fence.
     pub fn persist_local_ranges(&self, ranges: &[(u32, u32)]) -> io::Result<()> {
+        self.persist_local_ranges_with(ranges, FabricLocalPersistMechanism::Msync)
+    }
+
+    pub fn persist_local_ranges_with(
+        &self,
+        ranges: &[(u32, u32)],
+        mechanism: FabricLocalPersistMechanism,
+    ) -> io::Result<()> {
         if self.access != FabricMapAccess::ReadWrite || ranges.is_empty() {
             return Err(invalid_input("invalid fabric persistence ranges"));
         }
@@ -334,7 +513,43 @@ impl FabricRegionMapping {
                     .ok_or_else(|| invalid_input("fabric persistence range overflows"))
             })
             .collect::<io::Result<Vec<_>>>()?;
-        self.persist_absolute_ranges(&absolute)
+        match mechanism {
+            FabricLocalPersistMechanism::Msync => self.persist_absolute_ranges(&absolute),
+            FabricLocalPersistMechanism::RiscvZicbomDax { block_size } => {
+                self.persist_absolute_ranges_zicbom(&absolute, block_size)
+            }
+        }
+    }
+
+    fn persist_absolute_ranges_zicbom(
+        &self,
+        ranges: &[(u64, u64)],
+        block_size: usize,
+    ) -> io::Result<()> {
+        if block_size == 0 || !block_size.is_power_of_two() {
+            return Err(invalid_input("invalid Zicbom block size"));
+        }
+        let merged = self.expanded_local_ranges(ranges, block_size)?;
+        #[cfg(target_arch = "riscv64")]
+        {
+            for (start, end) in merged {
+                let start = unsafe { self.ptr.add(start) } as usize;
+                let end = unsafe { self.ptr.add(end) } as usize;
+                unsafe { badfs_riscv_zicbom_clean_range(start, end, block_size) };
+            }
+            // Match Linux's RISC-V pmem API: all cache-block cleans in this
+            // logical batch precede one device-output persistence boundary.
+            unsafe { asm!("fence ow, ow", options(nostack)) };
+            Ok(())
+        }
+        #[cfg(not(target_arch = "riscv64"))]
+        {
+            let _ = merged;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "RISC-V Zicbom persistence is available only on riscv64",
+            ))
+        }
     }
 
     /// Persist absolute byte ranges within this statically mapped CXL
@@ -349,35 +564,7 @@ impl FabricRegionMapping {
         if page_size <= 0 {
             return Err(invalid_input("unable to determine system page size"));
         }
-        let page_size = page_size as usize;
-        let mut expanded = Vec::with_capacity(ranges.len());
-        for &(absolute_offset, length) in ranges {
-            let length = usize::try_from(length)
-                .map_err(|_| invalid_input("fabric persistence length exceeds native size"))?;
-            let start = self.checked_local_range(absolute_offset, length)?;
-            let end = start
-                .checked_add(length)
-                .filter(|end| length != 0 && *end <= self.len)
-                .ok_or_else(|| invalid_input("fabric persistence range exceeds mapping"))?;
-            let page_start = start / page_size * page_size;
-            let page_end = end
-                .checked_add(page_size - 1)
-                .ok_or_else(|| invalid_input("fabric persistence range overflows"))?
-                / page_size
-                * page_size;
-            expanded.push((page_start, page_end.min(self.len)));
-        }
-        expanded.sort_unstable();
-        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(expanded.len());
-        for (start, end) in expanded {
-            if let Some((_, previous_end)) = merged.last_mut() {
-                if start <= *previous_end {
-                    *previous_end = (*previous_end).max(end);
-                    continue;
-                }
-            }
-            merged.push((start, end));
-        }
+        let merged = self.expanded_local_ranges(ranges, page_size as usize)?;
         fence(Ordering::Release);
         for (start, end) in merged {
             let rc = unsafe {
@@ -393,6 +580,45 @@ impl FabricRegionMapping {
         }
         fence(Ordering::SeqCst);
         Ok(())
+    }
+
+    fn expanded_local_ranges(
+        &self,
+        ranges: &[(u64, u64)],
+        alignment: usize,
+    ) -> io::Result<Vec<(usize, usize)>> {
+        if alignment == 0 || !alignment.is_power_of_two() {
+            return Err(invalid_input("invalid fabric persistence alignment"));
+        }
+        let mut expanded = Vec::with_capacity(ranges.len());
+        for &(absolute_offset, length) in ranges {
+            let length = usize::try_from(length)
+                .map_err(|_| invalid_input("fabric persistence length exceeds native size"))?;
+            let start = self.checked_local_range(absolute_offset, length)?;
+            let end = start
+                .checked_add(length)
+                .filter(|end| length != 0 && *end <= self.len)
+                .ok_or_else(|| invalid_input("fabric persistence range exceeds mapping"))?;
+            let aligned_start = start / alignment * alignment;
+            let aligned_end = end
+                .checked_add(alignment - 1)
+                .ok_or_else(|| invalid_input("fabric persistence range overflows"))?
+                / alignment
+                * alignment;
+            expanded.push((aligned_start, aligned_end.min(self.len)));
+        }
+        expanded.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(expanded.len());
+        for (start, end) in expanded {
+            if let Some((_, previous_end)) = merged.last_mut() {
+                if start <= *previous_end {
+                    *previous_end = (*previous_end).max(end);
+                    continue;
+                }
+            }
+            merged.push((start, end));
+        }
+        Ok(merged)
     }
 
     /// Persist the complete mapped envelope with one device durability

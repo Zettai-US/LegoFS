@@ -118,6 +118,9 @@ fn stable_discriminants_do_not_move() {
     assert_eq!(StageId::CqDetectionBound as u16, 18);
     assert_eq!(StageId::PersistenceBarrier as u16, 51);
     assert_eq!(StageId::StartupLaneProvision as u16, 58);
+    assert_eq!(StageId::TransportRemoteWait as u16, 59);
+    assert_eq!(StageId::AuthorityRequestService as u16, 60);
+    assert_eq!(StageId::CompletionPublicationWait as u16, 61);
     assert_eq!(ObservationKind::Parent as u8, 1);
     assert_eq!(ObservationKind::RequestLink as u8, 6);
     assert_eq!(ObservationMode::Off as u8, 0);
@@ -155,7 +158,7 @@ fn event_record_is_exactly_64_bytes_and_little_endian() {
 #[test]
 fn schema_compatibility_is_explicit() {
     assert_eq!(SCHEMA_MAJOR, 1);
-    assert_eq!(SCHEMA_MINOR, 0);
+    assert_eq!(SCHEMA_MINOR, 2);
     assert!(badfs_common::observation::schema_is_compatible(
         SCHEMA_MAJOR,
         SCHEMA_MINOR,

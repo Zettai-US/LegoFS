@@ -8,24 +8,35 @@ use std::convert::{TryFrom, TryInto};
 use std::fmt;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::fabric_mapping::FabricRegionMapping;
+use crate::lifecycle::{
+    LifecyclePhysicalRef, LifecyclePublicationGrant, LifecycleReadSnapshotEntry, LogicalRange,
+};
 use crate::metadata::metadata::Metadata;
 use crate::metadata::metadata_storage::{MetadataPublicationBatch, MetadataPublicationSink};
+use crate::serving_transport::direct_ofd::DirectOfdPinToken;
 use crate::serving_transport::gate::{CxlServingGate, ServingGateState};
 use crate::serving_transport::internal::{DentryKey, FileId};
 use crate::serving_transport::lane::ClientLane;
+use crate::serving_transport::lane::DirectReadEpochToken;
 use crate::serving_transport::layout::ServingRegionLayout;
 
 pub const DIRECT_METADATA_ROOT_BYTES: usize = 128;
 pub const DIRECT_METADATA_DENTRY_BYTES: u64 = 128;
 pub const DIRECT_METADATA_INODE_BYTES: u64 = 128;
+pub const DIRECT_FILE_LAYOUT_ROOT_BYTES: u64 = 256;
+pub const DIRECT_FILE_LAYOUT_ENTRY_BYTES: u64 = 256;
+pub const DIRECT_FILE_LAYOUT_MAX_RANGES: usize = 64;
 pub const DIRECT_METADATA_MAX_COMPONENTS: usize = 64;
 pub const DIRECT_METADATA_MAX_PROBES: usize = 64;
+const DIRECT_FILE_LAYOUT_QUEUE_DEPTH: usize = 4096;
 
 const ROOT_MAGIC: u64 = 0x3154_4f4f_524d_444c; // "LDMROOT1"
 const ROOT_VERSION: u32 = 1;
@@ -34,9 +45,16 @@ const DENTRY_VERSION: u32 = 1;
 const DENTRY_PRESENT: u32 = 1;
 const DENTRY_FALLBACK: u32 = 2;
 const INODE_VALID: u64 = 1;
+const FILE_LAYOUT_ROOT_MAGIC: u64 = 0x3154_4f4f_5246_444c; // "LDFROOT1"
+const FILE_LAYOUT_ENTRY_MAGIC: u64 = 0x3159_5254_4e45_464c; // "LFENTRY1"
+const FILE_LAYOUT_VERSION: u32 = 1;
+const FILE_LAYOUT_READY: u32 = 1;
+const FILE_LAYOUT_LEGACY_WINDOW: u32 = 1;
+const FILE_LAYOUT_SMALL_CELL: u32 = 2;
 const ROOT_SEQUENCE_RELATIVE: u64 = 0;
 const ROOT_PAYLOAD_RELATIVE: u64 = 64;
 const MAX_ROOT_READ_ATTEMPTS: usize = 128;
+const MAX_STABLE_READ_ATTEMPTS: usize = 16;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 #[repr(u32)]
@@ -355,6 +373,288 @@ impl DirectInodeRecord {
     }
 }
 
+/// Immutable runtime root for one bounded lifecycle file layout. The root and
+/// its entries are visibility acceleration only; durable lifecycle state is
+/// recovered first and republishes them before ServingGate opens.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct DirectFileLayoutRoot {
+    pub segment_generation: u64,
+    pub layout_generation: u64,
+    pub file_id: FileId,
+    pub server_epoch: u64,
+    pub layout_epoch: u64,
+    pub range_length: u32,
+    pub entry_count: u32,
+    pub entries_offset: u64,
+}
+
+impl DirectFileLayoutRoot {
+    pub fn encode_le(self) -> io::Result<[u8; DIRECT_FILE_LAYOUT_ROOT_BYTES as usize]> {
+        self.validate()?;
+        let mut bytes = [0u8; DIRECT_FILE_LAYOUT_ROOT_BYTES as usize];
+        bytes[0..8].copy_from_slice(&FILE_LAYOUT_ROOT_MAGIC.to_le_bytes());
+        bytes[8..12].copy_from_slice(&FILE_LAYOUT_VERSION.to_le_bytes());
+        bytes[12..16].copy_from_slice(&FILE_LAYOUT_READY.to_le_bytes());
+        bytes[16..24].copy_from_slice(&self.segment_generation.to_le_bytes());
+        bytes[24..32].copy_from_slice(&self.layout_generation.to_le_bytes());
+        encode_file_id(self.file_id, &mut bytes[32..48]);
+        bytes[48..56].copy_from_slice(&self.server_epoch.to_le_bytes());
+        bytes[56..64].copy_from_slice(&self.layout_epoch.to_le_bytes());
+        bytes[64..68].copy_from_slice(&self.range_length.to_le_bytes());
+        bytes[68..72].copy_from_slice(&self.entry_count.to_le_bytes());
+        bytes[72..80].copy_from_slice(&self.entries_offset.to_le_bytes());
+        let entry_bytes = u64::from(self.entry_count)
+            .checked_mul(DIRECT_FILE_LAYOUT_ENTRY_BYTES)
+            .ok_or_else(|| invalid("direct file layout byte count overflows"))?;
+        bytes[80..88].copy_from_slice(&entry_bytes.to_le_bytes());
+        let digest: [u8; 32] = Sha256::digest(&bytes[..88]).into();
+        bytes[88..120].copy_from_slice(&digest);
+        Ok(bytes)
+    }
+
+    pub fn decode_le(bytes: &[u8]) -> io::Result<Self> {
+        if bytes.len() != DIRECT_FILE_LAYOUT_ROOT_BYTES as usize
+            || u64::from_le_bytes(bytes[0..8].try_into().unwrap()) != FILE_LAYOUT_ROOT_MAGIC
+            || u32::from_le_bytes(bytes[8..12].try_into().unwrap()) != FILE_LAYOUT_VERSION
+            || u32::from_le_bytes(bytes[12..16].try_into().unwrap()) != FILE_LAYOUT_READY
+            || Sha256::digest(&bytes[..88]).as_slice() != &bytes[88..120]
+            || bytes[120..].iter().any(|byte| *byte != 0)
+        {
+            return Err(invalid("corrupt direct file layout root"));
+        }
+        let result = Self {
+            segment_generation: u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
+            layout_generation: u64::from_le_bytes(bytes[24..32].try_into().unwrap()),
+            file_id: decode_file_id(&bytes[32..48]),
+            server_epoch: u64::from_le_bytes(bytes[48..56].try_into().unwrap()),
+            layout_epoch: u64::from_le_bytes(bytes[56..64].try_into().unwrap()),
+            range_length: u32::from_le_bytes(bytes[64..68].try_into().unwrap()),
+            entry_count: u32::from_le_bytes(bytes[68..72].try_into().unwrap()),
+            entries_offset: u64::from_le_bytes(bytes[72..80].try_into().unwrap()),
+        };
+        let entry_bytes = u64::from_le_bytes(bytes[80..88].try_into().unwrap());
+        if entry_bytes
+            != u64::from(result.entry_count)
+                .checked_mul(DIRECT_FILE_LAYOUT_ENTRY_BYTES)
+                .ok_or_else(|| invalid("direct file layout byte count overflows"))?
+        {
+            return Err(invalid("mismatched direct file layout byte count"));
+        }
+        result.validate()?;
+        Ok(result)
+    }
+
+    fn validate(self) -> io::Result<()> {
+        self.file_id
+            .validate()
+            .map_err(|_| invalid("invalid direct file layout FileId"))?;
+        if self.segment_generation == 0
+            || self.layout_generation == 0
+            || self.server_epoch == 0
+            || self.layout_epoch == 0
+            || self.entry_count as usize > DIRECT_FILE_LAYOUT_MAX_RANGES
+            || ((self.entry_count == 0) != (self.entries_offset == 0 && self.range_length == 0))
+            || (self.entry_count != 0 && self.range_length == 0)
+        {
+            return Err(invalid("invalid direct file layout root"));
+        }
+        Ok(())
+    }
+}
+
+/// One immutable range record referenced by `DirectFileLayoutRoot`.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct DirectFileLayoutEntry {
+    pub segment_generation: u64,
+    pub layout_generation: u64,
+    pub file_id: FileId,
+    pub entry_index: u32,
+    pub entry_count: u32,
+    pub entry: LifecycleReadSnapshotEntry,
+}
+
+impl DirectFileLayoutEntry {
+    pub fn encode_le(self) -> io::Result<[u8; DIRECT_FILE_LAYOUT_ENTRY_BYTES as usize]> {
+        self.validate()?;
+        let mut bytes = [0u8; DIRECT_FILE_LAYOUT_ENTRY_BYTES as usize];
+        let physical_kind = match self.entry.physical {
+            LifecyclePhysicalRef::LegacyWindow { .. } => FILE_LAYOUT_LEGACY_WINDOW,
+            LifecyclePhysicalRef::SmallCell(_) => FILE_LAYOUT_SMALL_CELL,
+        };
+        bytes[0..8].copy_from_slice(&FILE_LAYOUT_ENTRY_MAGIC.to_le_bytes());
+        bytes[8..12].copy_from_slice(&FILE_LAYOUT_VERSION.to_le_bytes());
+        bytes[12..16].copy_from_slice(&physical_kind.to_le_bytes());
+        bytes[16..24].copy_from_slice(&self.segment_generation.to_le_bytes());
+        bytes[24..32].copy_from_slice(&self.layout_generation.to_le_bytes());
+        encode_file_id(self.file_id, &mut bytes[32..48]);
+        bytes[48..52].copy_from_slice(&self.entry_index.to_le_bytes());
+        bytes[52..56].copy_from_slice(&self.entry_count.to_le_bytes());
+        bytes[56..64].copy_from_slice(&self.entry.range.start.to_le_bytes());
+        bytes[64..68].copy_from_slice(&self.entry.range.length.to_le_bytes());
+        bytes[68..72].copy_from_slice(&self.entry.data_offset.to_le_bytes());
+        bytes[72..80].copy_from_slice(&self.entry.extent_id.to_le_bytes());
+        bytes[80..88].copy_from_slice(&self.entry.extent_generation.to_le_bytes());
+        bytes[88..96].copy_from_slice(&self.entry.layout_epoch.to_le_bytes());
+        bytes[96..104].copy_from_slice(&self.entry.mapping_offset.to_le_bytes());
+        bytes[104..112].copy_from_slice(&self.entry.mapping_length.to_le_bytes());
+        bytes[112..116].copy_from_slice(&self.entry.data_length.to_le_bytes());
+        bytes[120..128].copy_from_slice(&self.entry.checksum.to_le_bytes());
+        if let Some(publication) = self.entry.publication {
+            bytes[128..136].copy_from_slice(&publication.mapping_offset.to_le_bytes());
+            bytes[136..144].copy_from_slice(&publication.mapping_length.to_le_bytes());
+            bytes[144..152].copy_from_slice(&publication.descriptor_offset.to_le_bytes());
+        }
+        match self.entry.physical {
+            LifecyclePhysicalRef::LegacyWindow {
+                window_id,
+                block_index,
+            } => {
+                bytes[152..160].copy_from_slice(&window_id.to_le_bytes());
+                bytes[168..172].copy_from_slice(&block_index.to_le_bytes());
+            }
+            LifecyclePhysicalRef::SmallCell(reference) => {
+                bytes[152..160].copy_from_slice(&reference.segment_id.to_le_bytes());
+                bytes[160..168].copy_from_slice(&reference.segment_generation.to_le_bytes());
+                bytes[168..172].copy_from_slice(&reference.cell_index.to_le_bytes());
+                bytes[176..184].copy_from_slice(&reference.cell_generation.to_le_bytes());
+            }
+        }
+        let digest: [u8; 32] = Sha256::digest(&bytes[..184]).into();
+        bytes[184..216].copy_from_slice(&digest);
+        Ok(bytes)
+    }
+
+    pub fn decode_le(bytes: &[u8]) -> io::Result<Self> {
+        if bytes.len() != DIRECT_FILE_LAYOUT_ENTRY_BYTES as usize
+            || u64::from_le_bytes(bytes[0..8].try_into().unwrap()) != FILE_LAYOUT_ENTRY_MAGIC
+            || u32::from_le_bytes(bytes[8..12].try_into().unwrap()) != FILE_LAYOUT_VERSION
+            || bytes[116..120].iter().any(|byte| *byte != 0)
+            || bytes[172..176].iter().any(|byte| *byte != 0)
+            || Sha256::digest(&bytes[..184]).as_slice() != &bytes[184..216]
+            || bytes[216..].iter().any(|byte| *byte != 0)
+        {
+            return Err(invalid("corrupt direct file layout entry"));
+        }
+        let physical = match u32::from_le_bytes(bytes[12..16].try_into().unwrap()) {
+            FILE_LAYOUT_LEGACY_WINDOW => {
+                if bytes[160..168].iter().any(|byte| *byte != 0)
+                    || bytes[176..184].iter().any(|byte| *byte != 0)
+                {
+                    return Err(invalid("corrupt legacy direct layout physical ref"));
+                }
+                LifecyclePhysicalRef::LegacyWindow {
+                    window_id: u64::from_le_bytes(bytes[152..160].try_into().unwrap()),
+                    block_index: u32::from_le_bytes(bytes[168..172].try_into().unwrap()),
+                }
+            }
+            FILE_LAYOUT_SMALL_CELL => {
+                LifecyclePhysicalRef::SmallCell(crate::small_segment::SmallCellRef {
+                    segment_id: u64::from_le_bytes(bytes[152..160].try_into().unwrap()),
+                    segment_generation: u64::from_le_bytes(bytes[160..168].try_into().unwrap()),
+                    cell_index: u32::from_le_bytes(bytes[168..172].try_into().unwrap()),
+                    cell_generation: u64::from_le_bytes(bytes[176..184].try_into().unwrap()),
+                })
+            }
+            _ => return Err(invalid("unknown direct layout physical ref")),
+        };
+        let range = LogicalRange::new(
+            u64::from_le_bytes(bytes[56..64].try_into().unwrap()),
+            u32::from_le_bytes(bytes[64..68].try_into().unwrap()),
+        )
+        .map_err(|_| invalid("invalid direct layout logical range"))?;
+        let publication_words = (
+            u64::from_le_bytes(bytes[128..136].try_into().unwrap()),
+            u64::from_le_bytes(bytes[136..144].try_into().unwrap()),
+            u64::from_le_bytes(bytes[144..152].try_into().unwrap()),
+        );
+        let publication = match publication_words {
+            (0, 0, 0) => None,
+            (mapping_offset, mapping_length, descriptor_offset) => {
+                Some(LifecyclePublicationGrant {
+                    mapping_offset,
+                    mapping_length,
+                    descriptor_offset,
+                })
+            }
+        };
+        let result = Self {
+            segment_generation: u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
+            layout_generation: u64::from_le_bytes(bytes[24..32].try_into().unwrap()),
+            file_id: decode_file_id(&bytes[32..48]),
+            entry_index: u32::from_le_bytes(bytes[48..52].try_into().unwrap()),
+            entry_count: u32::from_le_bytes(bytes[52..56].try_into().unwrap()),
+            entry: LifecycleReadSnapshotEntry {
+                range,
+                extent_id: u64::from_le_bytes(bytes[72..80].try_into().unwrap()),
+                extent_generation: u64::from_le_bytes(bytes[80..88].try_into().unwrap()),
+                layout_epoch: u64::from_le_bytes(bytes[88..96].try_into().unwrap()),
+                mapping_offset: u64::from_le_bytes(bytes[96..104].try_into().unwrap()),
+                mapping_length: u64::from_le_bytes(bytes[104..112].try_into().unwrap()),
+                data_length: u32::from_le_bytes(bytes[112..116].try_into().unwrap()),
+                data_offset: u32::from_le_bytes(bytes[68..72].try_into().unwrap()),
+                physical,
+                checksum: u64::from_le_bytes(bytes[120..128].try_into().unwrap()),
+                publication,
+            },
+        };
+        result.validate()?;
+        Ok(result)
+    }
+
+    fn validate(self) -> io::Result<()> {
+        self.file_id
+            .validate()
+            .map_err(|_| invalid("invalid direct layout entry FileId"))?;
+        if self.segment_generation == 0
+            || self.layout_generation == 0
+            || self.entry_count == 0
+            || self.entry_count as usize > DIRECT_FILE_LAYOUT_MAX_RANGES
+            || self.entry_index >= self.entry_count
+            || self.entry.extent_id == 0
+            || self.entry.extent_generation == 0
+            || self.entry.layout_epoch == 0
+            || self.entry.mapping_length == 0
+            || self.entry.data_length != self.entry.range.length
+        {
+            return Err(invalid("invalid direct file layout entry"));
+        }
+        let mapping_end = self
+            .entry
+            .mapping_offset
+            .checked_add(self.entry.mapping_length)
+            .ok_or_else(|| invalid("direct file layout mapping overflows"))?;
+        let data_end = u64::from(self.entry.data_offset)
+            .checked_add(u64::from(self.entry.data_length))
+            .ok_or_else(|| invalid("direct file layout data range overflows"))?;
+        if mapping_end <= self.entry.mapping_offset || data_end > self.entry.mapping_length {
+            return Err(invalid("invalid direct file layout bounds"));
+        }
+        if let Some(publication) = self.entry.publication {
+            let publication_end = publication
+                .mapping_offset
+                .checked_add(publication.mapping_length)
+                .ok_or_else(|| invalid("direct file layout publication mapping overflows"))?;
+            if publication.mapping_length == 0
+                || publication.descriptor_offset < publication.mapping_offset
+                || publication
+                    .descriptor_offset
+                    .checked_add(crate::backend::CXL_PUBLICATION_DESCRIPTOR_BYTES as u64)
+                    .filter(|end| *end <= publication_end)
+                    .is_none()
+            {
+                return Err(invalid("invalid direct file layout publication bounds"));
+            }
+        }
+        match self.entry.physical {
+            LifecyclePhysicalRef::LegacyWindow { window_id, .. } if window_id != 0 => {}
+            LifecyclePhysicalRef::SmallCell(reference)
+                if reference.segment_generation != 0 && reference.cell_generation != 0 => {}
+            _ => return Err(invalid("invalid direct file layout physical ref")),
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DirectDentryRef {
     pub offset: u64,
@@ -405,17 +705,118 @@ pub enum DirectMetadataReadOutcome {
     Fallback,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub struct DirectFileOpenView {
+    pub metadata: Metadata,
+    pub file_id: FileId,
+    pub server_epoch: u64,
+    pub range_length: u32,
+    pub layout_epoch: u64,
+    pub entries: Vec<LifecycleReadSnapshotEntry>,
+    pub epoch: DirectReadEpochToken,
+}
+
+/// A complete direct-open proof held beneath a caller-owned short QSBR
+/// admission.  It contains runtime identity needed to publish a per-OFD pin,
+/// but owns no long-lived reader reference itself.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct DirectFileOpenProof {
+    pub metadata: Metadata,
+    pub file_id: FileId,
+    pub metadata_segment_generation: u64,
+    pub layout_generation: u64,
+    pub server_epoch: u64,
+    pub range_length: u32,
+    pub layout_epoch: u64,
+    pub entries: Vec<LifecycleReadSnapshotEntry>,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum DirectFileOpenProofOutcome {
+    Hit(DirectFileOpenProof),
+    NotFound,
+    Fallback,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct DirectPinnedFileOpenView {
+    pub proof: DirectFileOpenProof,
+    pub pin: DirectOfdPinToken,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum DirectPinnedFileOpenOutcome {
+    Hit(DirectPinnedFileOpenView),
+    NotFound,
+    Fallback,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum DirectFileOpenOutcome {
+    Hit(DirectFileOpenView),
+    NotFound,
+    Fallback,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+enum DirectMetadataRecordOutcome {
+    Hit {
+        record: DirectInodeRecord,
+        root: DirectMetadataRootSnapshot,
+    },
+    NotFound,
+    Retry(DirectMetadataRetryReason),
+    Fallback,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum DirectMetadataRetryReason {
+    RootUnavailable,
+    DentryDecode,
+    InodeDecode,
+    SnapshotChanged,
+}
+
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DirectMetadataAudit {
     pub publication_batches: u64,
     pub dentry_writes: u64,
     pub inode_writes: u64,
+    /// Time spent preparing future-version records while the currently
+    /// published RootAnchor remains readable.
+    pub record_prepare_ns: u64,
+    /// Time for which the RootAnchor sequence is actually odd. Payload
+    /// preparation is deliberately excluded from this interval.
+    pub root_odd_ns: u64,
+    pub root_odd_max_ns: u64,
     pub registered_hints: u64,
     pub capacity_failures: u64,
     pub publication_failures: u64,
     pub dentry_high_water: u64,
     pub dentry_capacity: u64,
     pub inode_capacity: u64,
+    pub layout_roots: u64,
+    pub layout_entries: u64,
+    pub layout_bytes_used: u64,
+    pub layout_capacity_bytes: u64,
+    /// Layout enrichment is deliberately outside the foreground metadata
+    /// publication cut. The synchronous inode record carries layout_root=0,
+    /// so any dropped, stale, or unfinished job remains a correct fallback.
+    pub layout_jobs_enqueued: u64,
+    pub layout_jobs_dropped: u64,
+    pub layout_jobs_coalesced: u64,
+    pub layout_job_batches: u64,
+    pub layout_jobs_resolved: u64,
+    pub layout_jobs_without_layout: u64,
+    pub layout_jobs_stale: u64,
+    pub layout_resolve_failures: u64,
+    pub layout_resolve_ns: u64,
+    pub layout_publish_completions: u64,
+    pub layout_publish_failures: u64,
+    pub layout_publish_ns: u64,
+    pub layout_worker_wakes: u64,
+    pub layout_worker_runs: u64,
+    pub layout_worker_failures: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -424,6 +825,13 @@ pub struct DirectMetadataReadAudit {
     pub root_loads: u64,
     pub dentry_cell_loads: u64,
     pub inode_record_loads: u64,
+    pub unstable_read_retries: u64,
+    pub unstable_read_recoveries: u64,
+    pub unstable_read_exhaustions: u64,
+    pub unstable_root_unavailable: u64,
+    pub unstable_dentry_decode: u64,
+    pub unstable_inode_decode: u64,
+    pub unstable_snapshot_changed: u64,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -437,6 +845,46 @@ pub enum DirectMetadataMutation {
         metadata: Metadata,
         layout_root: u64,
     },
+    InodeWithLayout {
+        file: FileId,
+        metadata: Metadata,
+        layout: Option<DirectFileLayoutSnapshot>,
+    },
+    /// Background layout enrichment may update only the exact inode
+    /// after-image that scheduled it. A later chmod/write/unlink makes this
+    /// mutation a no-op, preventing an old layout from reviving stale inode
+    /// metadata.
+    InodeLayoutIfCurrent {
+        file: FileId,
+        metadata: Metadata,
+        layout: DirectFileLayoutSnapshot,
+    },
+}
+
+/// Complete current layout reconstructed from the durable lifecycle store.
+/// It is passed in process memory to the runtime publisher and never encoded
+/// as recovery authority.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct DirectFileLayoutSnapshot {
+    pub file_id: FileId,
+    pub server_epoch: u64,
+    pub layout_epoch: u64,
+    pub range_length: u32,
+    pub entries: Vec<LifecycleReadSnapshotEntry>,
+}
+
+pub trait DirectFileLayoutResolver: Send + Sync {
+    fn resolve_layout(
+        &self,
+        file: FileId,
+        metadata: &Metadata,
+    ) -> io::Result<Option<DirectFileLayoutSnapshot>>;
+}
+
+#[derive(Debug, Clone)]
+struct DirectFileLayoutJob {
+    file: FileId,
+    metadata: Metadata,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -471,18 +919,35 @@ struct DirectMetadataStoreState {
     dentries: HashMap<DentryKey, DentryAllocation>,
     dentry_slots: HashMap<u64, DentryKey>,
     inodes: HashSet<FileId>,
+    inode_metadata: HashMap<FileId, Metadata>,
+    layout_roots: HashMap<FileId, u64>,
+    next_layout_offset: u64,
     audit: DirectMetadataAudit,
 }
 
 /// Single-writer runtime publisher.  Its RootAnchor is a visibility seqlock,
 /// not a durable log or recovery authority.
-#[derive(Debug)]
 pub struct CxlDirectMetadataStore {
     mapping: Arc<FabricRegionMapping>,
     layout: ServingRegionLayout,
     authority_id: u32,
     format_generation: u32,
     writer: Mutex<DirectMetadataStoreState>,
+    layout_resolver: RwLock<Option<Arc<dyn DirectFileLayoutResolver>>>,
+    pending_layout_jobs: Mutex<HashMap<FileId, DirectFileLayoutJob>>,
+    layout_worker_wake: SyncSender<()>,
+    layout_worker_receiver: Mutex<Option<Receiver<()>>>,
+}
+
+impl fmt::Debug for CxlDirectMetadataStore {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        output
+            .debug_struct("CxlDirectMetadataStore")
+            .field("authority_id", &self.authority_id)
+            .field("format_generation", &self.format_generation)
+            .field("layout", &self.layout)
+            .finish_non_exhaustive()
+    }
 }
 
 impl CxlDirectMetadataStore {
@@ -540,6 +1005,7 @@ impl CxlDirectMetadataStore {
             root.publication_sequence,
             Ordering::Release,
         )?;
+        let (layout_worker_wake, layout_worker_receiver) = mpsc::sync_channel(1);
         Ok(Self {
             mapping,
             layout,
@@ -550,13 +1016,216 @@ impl CxlDirectMetadataStore {
                 dentries: HashMap::new(),
                 dentry_slots: HashMap::new(),
                 inodes: HashSet::new(),
+                inode_metadata: HashMap::new(),
+                layout_roots: HashMap::new(),
+                next_layout_offset: layout.metadata_layout_offset,
                 audit: DirectMetadataAudit {
                     dentry_capacity,
                     inode_capacity,
+                    layout_capacity_bytes: layout.metadata_layout_length,
                     ..DirectMetadataAudit::default()
                 },
             }),
+            layout_resolver: RwLock::new(None),
+            pending_layout_jobs: Mutex::new(HashMap::new()),
+            layout_worker_wake,
+            layout_worker_receiver: Mutex::new(Some(layout_worker_receiver)),
         })
+    }
+
+    pub fn install_layout_resolver(
+        &self,
+        resolver: Arc<dyn DirectFileLayoutResolver>,
+    ) -> io::Result<()> {
+        let mut current = self
+            .layout_resolver
+            .write()
+            .map_err(|_| invalid("direct layout resolver poisoned"))?;
+        if current.is_some() {
+            return Err(invalid("direct layout resolver already installed"));
+        }
+        *current = Some(resolver);
+        Ok(())
+    }
+
+    /// Start the single authority-local runtime-layout publisher. The worker
+    /// blocks on semantic V/D events; it never polls CXL cachelines or uses a
+    /// timeout as evidence. Holding only a Weak reference lets dropping the
+    /// store disconnect the channel and terminate the detached worker.
+    pub fn spawn_layout_publisher(self: &Arc<Self>) -> io::Result<std::thread::JoinHandle<()>> {
+        let receiver = self
+            .layout_worker_receiver
+            .lock()
+            .map_err(|_| invalid("direct layout worker receiver poisoned"))?
+            .take()
+            .ok_or_else(|| invalid("direct layout publisher already started"))?;
+        let store: Weak<Self> = Arc::downgrade(self);
+        std::thread::Builder::new()
+            .name(format!("legofs-layout-a{}", self.authority_id))
+            .spawn(move || {
+                while receiver.recv().is_ok() {
+                    let Some(store) = store.upgrade() else {
+                        break;
+                    };
+                    if let Ok(mut state) = store.writer.lock() {
+                        state.audit.layout_worker_runs =
+                            state.audit.layout_worker_runs.saturating_add(1);
+                    }
+                    if store.publish_pending_layouts().is_err() {
+                        if let Ok(mut state) = store.writer.lock() {
+                            state.audit.layout_worker_failures =
+                                state.audit.layout_worker_failures.saturating_add(1);
+                        }
+                    }
+                }
+            })
+    }
+
+    /// Notify the runtime publisher that a semantic event may have made
+    /// queued layouts resolvable. A depth-one permit coalesces bursts without
+    /// losing the fact that progress is pending.
+    pub fn notify_layout_progress(&self) -> io::Result<()> {
+        if let Ok(mut state) = self.writer.lock() {
+            state.audit.layout_worker_wakes = state.audit.layout_worker_wakes.saturating_add(1);
+        }
+        match self.layout_worker_wake.try_send(()) {
+            Ok(()) | Err(TrySendError::Full(())) => Ok(()),
+            Err(TrySendError::Disconnected(())) => Err(invalid("direct layout publisher stopped")),
+        }
+    }
+
+    fn enqueue_layout_job(&self, job: DirectFileLayoutJob) {
+        let outcome = self
+            .pending_layout_jobs
+            .lock()
+            .ok()
+            .and_then(|mut pending| {
+                if pending.len() >= DIRECT_FILE_LAYOUT_QUEUE_DEPTH
+                    && !pending.contains_key(&job.file)
+                {
+                    return None;
+                }
+                Some(pending.insert(job.file, job).is_some())
+            });
+        if let Ok(mut state) = self.writer.lock() {
+            match outcome {
+                Some(replaced) => {
+                    state.audit.layout_jobs_enqueued =
+                        state.audit.layout_jobs_enqueued.saturating_add(1);
+                    if replaced {
+                        state.audit.layout_jobs_coalesced =
+                            state.audit.layout_jobs_coalesced.saturating_add(1);
+                    }
+                }
+                None => {
+                    state.audit.layout_jobs_dropped =
+                        state.audit.layout_jobs_dropped.saturating_add(1);
+                }
+            }
+        }
+        if outcome.is_some() {
+            let _ = self.notify_layout_progress();
+        }
+    }
+
+    /// Resolve the latest pending layout for each FileId and publish every
+    /// still-current result beneath one RootAnchor transition. This is an
+    /// explicit demand boundary, not a wall-clock guess: ordinary mutation
+    /// bursts never compete with a timer-fired layout worker.
+    pub fn publish_pending_layouts(&self) -> io::Result<()> {
+        let resolver = self
+            .layout_resolver
+            .read()
+            .map_err(|_| invalid("direct layout resolver poisoned"))?
+            .clone();
+        let Some(resolver) = resolver else {
+            return Ok(());
+        };
+        let mut jobs = {
+            let mut pending = self
+                .pending_layout_jobs
+                .lock()
+                .map_err(|_| invalid("direct layout jobs poisoned"))?;
+            std::mem::take(&mut *pending)
+                .into_values()
+                .collect::<Vec<_>>()
+        };
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        jobs.sort_by_key(|job| {
+            (
+                job.file.home_authority,
+                job.file.home_generation,
+                job.file.local_ino,
+            )
+        });
+        if let Ok(mut state) = self.writer.lock() {
+            state.audit.layout_job_batches = state.audit.layout_job_batches.saturating_add(1);
+        }
+
+        let mut mutations = Vec::with_capacity(jobs.len());
+        let mut not_yet_durable = Vec::new();
+        for job in jobs {
+            let resolve_started = Instant::now();
+            let resolved = resolver.resolve_layout(job.file, &job.metadata);
+            let resolve_ns = elapsed_ns(resolve_started);
+            if let Ok(mut state) = self.writer.lock() {
+                state.audit.layout_jobs_resolved =
+                    state.audit.layout_jobs_resolved.saturating_add(1);
+                state.audit.layout_resolve_ns =
+                    state.audit.layout_resolve_ns.saturating_add(resolve_ns);
+            }
+            match resolved {
+                Ok(Some(layout)) => {
+                    mutations.push(DirectMetadataMutation::InodeLayoutIfCurrent {
+                        file: job.file,
+                        metadata: job.metadata,
+                        layout,
+                    });
+                }
+                Ok(None) => {
+                    if let Ok(mut state) = self.writer.lock() {
+                        state.audit.layout_jobs_without_layout =
+                            state.audit.layout_jobs_without_layout.saturating_add(1);
+                    }
+                    not_yet_durable.push(job);
+                }
+                Err(_) => {
+                    if let Ok(mut state) = self.writer.lock() {
+                        state.audit.layout_resolve_failures =
+                            state.audit.layout_resolve_failures.saturating_add(1);
+                    }
+                }
+            }
+        }
+        if !not_yet_durable.is_empty() {
+            let mut pending = self
+                .pending_layout_jobs
+                .lock()
+                .map_err(|_| invalid("direct layout jobs poisoned"))?;
+            for job in not_yet_durable {
+                // A newer metadata after-image always wins. The old job is
+                // retained only when no later publication replaced it while
+                // this batch was resolving.
+                pending.entry(job.file).or_insert(job);
+            }
+        }
+        if mutations.is_empty() {
+            return Ok(());
+        }
+        let publish_started = Instant::now();
+        let outcome = self.publish_batch(&mutations);
+        let publish_ns = elapsed_ns(publish_started);
+        if let Ok(mut state) = self.writer.lock() {
+            state.audit.layout_publish_ns =
+                state.audit.layout_publish_ns.saturating_add(publish_ns);
+            if outcome.is_err() {
+                state.audit.layout_publish_failures =
+                    state.audit.layout_publish_failures.saturating_add(1);
+            }
+        }
+        outcome
     }
 
     pub fn root_snapshot(&self) -> io::Result<DirectMetadataRootSnapshot> {
@@ -653,8 +1322,13 @@ impl CxlDirectMetadataStore {
         let mut planned_dentries = HashMap::<DentryKey, DentryAllocation>::new();
         let mut reserved_slots = HashMap::<u64, DentryKey>::new();
         let mut published_inodes = HashSet::<FileId>::new();
+        let mut planned_inode_metadata = HashMap::<FileId, Metadata>::new();
         let mut dentry_writes = Vec::new();
         let mut inode_writes = Vec::new();
+        let mut layout_writes = Vec::<(u64, [u8; DIRECT_FILE_LAYOUT_ENTRY_BYTES as usize])>::new();
+        let mut planned_layout_roots = HashMap::<FileId, u64>::new();
+        let mut next_layout_offset = state.next_layout_offset;
+        let mut conditional_layout_writes = 0u64;
         for mutation in mutations {
             match mutation {
                 DirectMetadataMutation::Dentry { key, target } => {
@@ -677,10 +1351,11 @@ impl CxlDirectMetadataStore {
                         .or_else(|| state.dentries.get(key).copied())
                     {
                         Some(current) => DentryAllocation {
-                            generation: current
-                                .generation
-                                .checked_add(1)
-                                .ok_or_else(|| invalid("direct dentry generation exhausted"))?,
+                            // A dentry version is not visible until the root
+                            // publishes the same or a later sequence. This
+                            // lets unrelated readers retain the old complete
+                            // root while the writer prepares the next batch.
+                            generation: even,
                             target: *target,
                             ..current
                         },
@@ -707,7 +1382,7 @@ impl CxlDirectMetadataStore {
                             reserved_slots.insert(offset, key.clone());
                             DentryAllocation {
                                 offset,
-                                generation: 1,
+                                generation: even,
                                 target: *target,
                             }
                         }
@@ -767,10 +1442,160 @@ impl CxlDirectMetadataStore {
                     };
                     inode_writes.push((offset, record.encode_le()?));
                     published_inodes.insert(*file);
+                    planned_inode_metadata.insert(*file, metadata.clone());
+                    planned_layout_roots.insert(*file, *layout_root);
+                }
+                DirectMetadataMutation::InodeWithLayout {
+                    file,
+                    metadata,
+                    layout,
+                } => {
+                    file.validate()
+                        .map_err(|_| invalid("invalid direct inode mutation"))?;
+                    if file.home_authority != self.authority_id
+                        || metadata.ino != file.local_ino
+                        || matches!(
+                            metadata.home_authority,
+                            Some(authority) if authority != self.authority_id
+                        )
+                    {
+                        return Err(invalid("remote or mismatched inode is not direct-readable"));
+                    }
+                    let layout_root = match layout {
+                        Some(layout) => {
+                            let planned = plan_direct_file_layout(
+                                self.layout,
+                                state.root.segment_generation,
+                                even,
+                                next_layout_offset,
+                                layout,
+                            )
+                            .map_err(|error| {
+                                state.audit.capacity_failures =
+                                    state.audit.capacity_failures.saturating_add(1);
+                                error
+                            })?;
+                            next_layout_offset = planned.next_offset;
+                            layout_writes.extend(planned.writes);
+                            planned_layout_roots.insert(*file, planned.root_offset);
+                            planned.root_offset
+                        }
+                        None => {
+                            planned_layout_roots.insert(*file, 0);
+                            0
+                        }
+                    };
+                    let offset =
+                        inode_record_offset(self.layout, file.local_ino).map_err(|error| {
+                            state.audit.capacity_failures =
+                                state.audit.capacity_failures.saturating_add(1);
+                            error
+                        })?;
+                    let record = DirectInodeRecord {
+                        file_id: *file,
+                        version: even,
+                        metadata: DirectStatMetadata::from_metadata(metadata)?,
+                        file_version_ref: offset + 64,
+                        layout_root,
+                    };
+                    inode_writes.push((offset, record.encode_le()?));
+                    published_inodes.insert(*file);
+                    planned_inode_metadata.insert(*file, metadata.clone());
+                }
+                DirectMetadataMutation::InodeLayoutIfCurrent {
+                    file,
+                    metadata,
+                    layout,
+                } => {
+                    if state.inode_metadata.get(file) != Some(metadata) {
+                        state.audit.layout_jobs_stale =
+                            state.audit.layout_jobs_stale.saturating_add(1);
+                        continue;
+                    }
+                    file.validate()
+                        .map_err(|_| invalid("invalid direct inode mutation"))?;
+                    if file.home_authority != self.authority_id
+                        || metadata.ino != file.local_ino
+                        || matches!(
+                            metadata.home_authority,
+                            Some(authority) if authority != self.authority_id
+                        )
+                    {
+                        return Err(invalid("remote or mismatched inode is not direct-readable"));
+                    }
+                    let planned = plan_direct_file_layout(
+                        self.layout,
+                        state.root.segment_generation,
+                        even,
+                        next_layout_offset,
+                        layout,
+                    )
+                    .map_err(|error| {
+                        state.audit.capacity_failures =
+                            state.audit.capacity_failures.saturating_add(1);
+                        error
+                    })?;
+                    next_layout_offset = planned.next_offset;
+                    layout_writes.extend(planned.writes);
+                    planned_layout_roots.insert(*file, planned.root_offset);
+                    let offset =
+                        inode_record_offset(self.layout, file.local_ino).map_err(|error| {
+                            state.audit.capacity_failures =
+                                state.audit.capacity_failures.saturating_add(1);
+                            error
+                        })?;
+                    let record = DirectInodeRecord {
+                        file_id: *file,
+                        version: even,
+                        metadata: DirectStatMetadata::from_metadata(metadata)?,
+                        file_version_ref: offset + 64,
+                        layout_root: planned.root_offset,
+                    };
+                    inode_writes.push((offset, record.encode_le()?));
+                    published_inodes.insert(*file);
+                    planned_inode_metadata.insert(*file, metadata.clone());
+                    conditional_layout_writes = conditional_layout_writes.saturating_add(1);
                 }
             }
         }
 
+        if dentry_writes.is_empty() && inode_writes.is_empty() && layout_writes.is_empty() {
+            return Ok(());
+        }
+
+        // Prepare records with the future even publication sequence while
+        // the old RootAnchor remains readable. Readers reject a dentry or
+        // inode whose version is newer than their captured root. Therefore a
+        // torn/prepared after-image cannot leak into the old snapshot, and
+        // unrelated readers no longer fail globally for the duration of all
+        // record writes.
+        let record_prepare_started = Instant::now();
+        for (offset, bytes) in &layout_writes {
+            if let Err(error) = self.mapping.write(*offset, bytes) {
+                state.audit.publication_failures =
+                    state.audit.publication_failures.saturating_add(1);
+                return Err(error);
+            }
+        }
+        for (offset, bytes) in &inode_writes {
+            if let Err(error) = self.mapping.write(*offset, bytes) {
+                state.audit.publication_failures =
+                    state.audit.publication_failures.saturating_add(1);
+                return Err(error);
+            }
+        }
+        for (offset, bytes) in &dentry_writes {
+            if let Err(error) = self.mapping.write(*offset, bytes) {
+                state.audit.publication_failures =
+                    state.audit.publication_failures.saturating_add(1);
+                return Err(error);
+            }
+        }
+        let record_prepare_ns = elapsed_ns(record_prepare_started);
+
+        // Only the RootAnchor commit itself uses the odd sequence. The
+        // release of the final even word publishes every future-version
+        // record prepared above as one complete visibility cut.
         if self
             .mapping
             .compare_exchange_u64(
@@ -788,21 +1613,7 @@ impl CxlDirectMetadataStore {
                 "direct metadata RootAnchor changed",
             ));
         }
-
-        for (offset, bytes) in &inode_writes {
-            if let Err(error) = self.mapping.write(*offset, bytes) {
-                state.audit.publication_failures =
-                    state.audit.publication_failures.saturating_add(1);
-                return Err(error);
-            }
-        }
-        for (offset, bytes) in &dentry_writes {
-            if let Err(error) = self.mapping.write(*offset, bytes) {
-                state.audit.publication_failures =
-                    state.audit.publication_failures.saturating_add(1);
-                return Err(error);
-            }
-        }
+        let root_odd_started = Instant::now();
 
         let mut next_root = state.root;
         next_root.publication_sequence = even;
@@ -827,12 +1638,22 @@ impl CxlDirectMetadataStore {
             state.audit.publication_failures = state.audit.publication_failures.saturating_add(1);
             return Err(error);
         }
+        let root_odd_ns = elapsed_ns(root_odd_started);
 
         state.root = next_root;
         state.dentries.extend(planned_dentries);
         state.dentry_slots.extend(reserved_slots);
         state.inodes.extend(published_inodes);
+        state.inode_metadata.extend(planned_inode_metadata);
+        state.layout_roots.extend(planned_layout_roots);
+        state.next_layout_offset = next_layout_offset;
         state.audit.publication_batches = state.audit.publication_batches.saturating_add(1);
+        state.audit.record_prepare_ns = state
+            .audit
+            .record_prepare_ns
+            .saturating_add(record_prepare_ns);
+        state.audit.root_odd_ns = state.audit.root_odd_ns.saturating_add(root_odd_ns);
+        state.audit.root_odd_max_ns = state.audit.root_odd_max_ns.max(root_odd_ns);
         state.audit.dentry_writes = state
             .audit
             .dentry_writes
@@ -841,6 +1662,29 @@ impl CxlDirectMetadataStore {
             .audit
             .inode_writes
             .saturating_add(inode_writes.len() as u64);
+        state.audit.layout_roots = state.audit.layout_roots.saturating_add(
+            layout_writes
+                .iter()
+                .filter(|(_, bytes)| {
+                    u64::from_le_bytes(bytes[0..8].try_into().unwrap()) == FILE_LAYOUT_ROOT_MAGIC
+                })
+                .count() as u64,
+        );
+        state.audit.layout_entries = state.audit.layout_entries.saturating_add(
+            layout_writes
+                .iter()
+                .filter(|(_, bytes)| {
+                    u64::from_le_bytes(bytes[0..8].try_into().unwrap()) == FILE_LAYOUT_ENTRY_MAGIC
+                })
+                .count() as u64,
+        );
+        state.audit.layout_bytes_used = state
+            .next_layout_offset
+            .saturating_sub(self.layout.metadata_layout_offset);
+        state.audit.layout_publish_completions = state
+            .audit
+            .layout_publish_completions
+            .saturating_add(conditional_layout_writes);
         state.audit.dentry_high_water = state.root.dentry_high_water;
         Ok(())
     }
@@ -946,12 +1790,20 @@ impl CxlDirectMetadataStore {
             {
                 return Ok(None);
             }
+            let layout_root = self
+                .writer
+                .lock()
+                .map_err(|_| invalid("direct metadata publisher state poisoned"))?
+                .layout_roots
+                .get(&child)
+                .copied()
+                .unwrap_or(0);
             components.push(DirectPathComponent {
                 parent,
                 name: dentry.name.clone(),
                 child,
                 child_metadata: (index + 1 == path.len()).then(|| child_metadata.clone()),
-                layout_root: 0,
+                layout_root,
             });
         }
         self.register_path(&components)
@@ -961,6 +1813,7 @@ impl CxlDirectMetadataStore {
 impl MetadataPublicationSink for CxlDirectMetadataStore {
     fn publish_after_images(&self, batch: &MetadataPublicationBatch) -> io::Result<()> {
         let mut mutations = Vec::with_capacity(batch.dentries.len() + batch.inodes.len());
+        let mut layout_jobs = Vec::with_capacity(batch.inodes.len());
         for dentry in &batch.dentries {
             let parent = self.complete_file_id(&dentry.parent)?;
             if parent.home_authority != self.authority_id {
@@ -986,13 +1839,26 @@ impl MetadataPublicationSink for CxlDirectMetadataStore {
             if file.home_authority != self.authority_id {
                 continue;
             }
+            // Publish the current stat identity synchronously, but invalidate
+            // its layout pointer until background enrichment completes. This
+            // keeps create/write latency independent of descriptor arming;
+            // an immediate open observes a correct command fallback rather
+            // than a mixed metadata/layout generation.
             mutations.push(DirectMetadataMutation::Inode {
                 file,
                 metadata: metadata.clone(),
                 layout_root: 0,
             });
+            layout_jobs.push(DirectFileLayoutJob {
+                file,
+                metadata: metadata.clone(),
+            });
         }
-        self.publish_batch(&mutations)
+        self.publish_batch(&mutations)?;
+        for job in layout_jobs {
+            self.enqueue_layout_job(job);
+        }
+        Ok(())
     }
 
     fn fail_closed(&self) {
@@ -1027,6 +1893,13 @@ pub struct CxlDirectMetadataReader {
     root_loads: AtomicU64,
     dentry_cell_loads: AtomicU64,
     inode_record_loads: AtomicU64,
+    unstable_read_retries: AtomicU64,
+    unstable_read_recoveries: AtomicU64,
+    unstable_read_exhaustions: AtomicU64,
+    unstable_root_unavailable: AtomicU64,
+    unstable_dentry_decode: AtomicU64,
+    unstable_inode_decode: AtomicU64,
+    unstable_snapshot_changed: AtomicU64,
 }
 
 impl fmt::Debug for CxlDirectMetadataReader {
@@ -1066,6 +1939,13 @@ impl CxlDirectMetadataReader {
             root_loads: AtomicU64::new(0),
             dentry_cell_loads: AtomicU64::new(0),
             inode_record_loads: AtomicU64::new(0),
+            unstable_read_retries: AtomicU64::new(0),
+            unstable_read_recoveries: AtomicU64::new(0),
+            unstable_read_exhaustions: AtomicU64::new(0),
+            unstable_root_unavailable: AtomicU64::new(0),
+            unstable_dentry_decode: AtomicU64::new(0),
+            unstable_inode_decode: AtomicU64::new(0),
+            unstable_snapshot_changed: AtomicU64::new(0),
         })
     }
 
@@ -1075,6 +1955,13 @@ impl CxlDirectMetadataReader {
             root_loads: self.root_loads.load(Ordering::Relaxed),
             dentry_cell_loads: self.dentry_cell_loads.load(Ordering::Relaxed),
             inode_record_loads: self.inode_record_loads.load(Ordering::Relaxed),
+            unstable_read_retries: self.unstable_read_retries.load(Ordering::Relaxed),
+            unstable_read_recoveries: self.unstable_read_recoveries.load(Ordering::Relaxed),
+            unstable_read_exhaustions: self.unstable_read_exhaustions.load(Ordering::Relaxed),
+            unstable_root_unavailable: self.unstable_root_unavailable.load(Ordering::Relaxed),
+            unstable_dentry_decode: self.unstable_dentry_decode.load(Ordering::Relaxed),
+            unstable_inode_decode: self.unstable_inode_decode.load(Ordering::Relaxed),
+            unstable_snapshot_changed: self.unstable_snapshot_changed.load(Ordering::Relaxed),
         }
     }
 
@@ -1094,7 +1981,8 @@ impl CxlDirectMetadataReader {
             Some(names) if names.len() == hint.components.len() => names,
             _ => return Ok(DirectMetadataReadOutcome::Fallback),
         };
-        self.read_names(lane, &names, Some(hint))
+        self.read_names_record(lane, &names, Some(hint))
+            .and_then(|outcome| self.metadata_outcome(outcome))
     }
 
     /// Resolve a path without an RPC-provided location hint. Dentries occupy
@@ -1109,22 +1997,309 @@ impl CxlDirectMetadataReader {
             Some(names) => names,
             None => return Ok(DirectMetadataReadOutcome::Fallback),
         };
-        self.read_names(lane, &names, None)
+        self.read_names_record(lane, &names, None)
+            .and_then(|outcome| self.metadata_outcome(outcome))
     }
 
-    fn read_names(
+    pub fn read_cold_admitted(
+        &self,
+        admission: &crate::serving_transport::lane::DirectMetadataReadAdmission<'_>,
+        path: &str,
+    ) -> io::Result<DirectMetadataReadOutcome> {
+        let names = match direct_path_names(path) {
+            Some(names) => names,
+            None => return Ok(DirectMetadataReadOutcome::Fallback),
+        };
+        self.read_names_record_retrying(admission, &names, None)
+            .and_then(|outcome| self.metadata_outcome(outcome))
+    }
+
+    fn metadata_outcome(
+        &self,
+        outcome: DirectMetadataRecordOutcome,
+    ) -> io::Result<DirectMetadataReadOutcome> {
+        match outcome {
+            DirectMetadataRecordOutcome::Hit { record, .. } => Ok(DirectMetadataReadOutcome::Hit(
+                record
+                    .metadata
+                    .to_metadata(record.file_id, self.authority_id)?,
+            )),
+            DirectMetadataRecordOutcome::NotFound => Ok(DirectMetadataReadOutcome::NotFound),
+            DirectMetadataRecordOutcome::Retry(_) => Ok(DirectMetadataReadOutcome::Fallback),
+            DirectMetadataRecordOutcome::Fallback => Ok(DirectMetadataReadOutcome::Fallback),
+        }
+    }
+
+    /// Resolve an existing file and retain the lane admission as an OFD-wide
+    /// read epoch. No request identity, SQE, or CQE is allocated on success.
+    pub fn read_open_cold(
+        &self,
+        lane: &ClientLane,
+        path: &str,
+    ) -> io::Result<DirectFileOpenOutcome> {
+        let admission = lane
+            .enter_direct_metadata_read()
+            .map_err(|_| invalid("cannot enter direct open read epoch"))?;
+        let proof = match self.read_open_cold_admitted(&admission, path)? {
+            DirectFileOpenProofOutcome::Hit(proof) => proof,
+            DirectFileOpenProofOutcome::NotFound => {
+                return Ok(DirectFileOpenOutcome::NotFound);
+            }
+            DirectFileOpenProofOutcome::Fallback => {
+                return Ok(DirectFileOpenOutcome::Fallback);
+            }
+        };
+        let epoch = admission
+            .persist()
+            .map_err(|_| invalid("cannot retain direct open epoch"))?;
+        Ok(DirectFileOpenOutcome::Hit(DirectFileOpenView {
+            metadata: proof.metadata,
+            file_id: proof.file_id,
+            server_epoch: proof.server_epoch,
+            range_length: proof.range_length,
+            layout_epoch: proof.layout_epoch,
+            entries: proof.entries,
+            epoch,
+        }))
+    }
+
+    /// Resolve a complete file layout while the caller retains one short
+    /// admission.  The final RootAnchor + ServingGate validation includes the
+    /// layout loads, so a caller may publish a PROVISIONAL OFD pin and repeat
+    /// this proof before dropping the admission.
+    pub fn read_open_cold_admitted(
+        &self,
+        admission: &crate::serving_transport::lane::DirectMetadataReadAdmission<'_>,
+        path: &str,
+    ) -> io::Result<DirectFileOpenProofOutcome> {
+        let names = match direct_path_names(path) {
+            Some(names) => names,
+            None => return Ok(DirectFileOpenProofOutcome::Fallback),
+        };
+        let (record, proven_root) =
+            match self.read_names_record_retrying(admission, &names, None)? {
+                DirectMetadataRecordOutcome::Hit { record, root } => (record, root),
+                DirectMetadataRecordOutcome::NotFound => {
+                    return Ok(DirectFileOpenProofOutcome::NotFound);
+                }
+                DirectMetadataRecordOutcome::Retry(_) | DirectMetadataRecordOutcome::Fallback => {
+                    return Ok(DirectFileOpenProofOutcome::Fallback);
+                }
+            };
+
+        self.gate_loads.fetch_add(1, Ordering::Relaxed);
+        let gate_before = match self.gate.current() {
+            Ok(gate) if gate.state == ServingGateState::Serving => gate,
+            _ => return Ok(DirectFileOpenProofOutcome::Fallback),
+        };
+        self.root_loads.fetch_add(1, Ordering::Relaxed);
+        let root_before = match load_root(&self.mapping, self.layout)? {
+            Some(root) if root == proven_root => root,
+            _ => return Ok(DirectFileOpenProofOutcome::Fallback),
+        };
+
+        let inode_offset = match inode_record_offset(self.layout, record.file_id.local_ino) {
+            Ok(offset) => offset,
+            Err(_) => return Ok(DirectFileOpenProofOutcome::Fallback),
+        };
+        self.inode_record_loads.fetch_add(1, Ordering::Relaxed);
+        let current_record = match self
+            .mapping
+            .read(inode_offset, DIRECT_METADATA_INODE_BYTES as usize)
+            .and_then(|bytes| DirectInodeRecord::decode_le(&bytes, inode_offset))
+        {
+            Ok(current) if current == record => current,
+            _ => return Ok(DirectFileOpenProofOutcome::Fallback),
+        };
+        let (layout, layout_generation) =
+            match self.load_file_layout(root_before, current_record)? {
+                Some(layout) => layout,
+                None => return Ok(DirectFileOpenProofOutcome::Fallback),
+            };
+
+        self.root_loads.fetch_add(1, Ordering::Relaxed);
+        let root_after = match load_root(&self.mapping, self.layout)? {
+            Some(root) => root,
+            None => return Ok(DirectFileOpenProofOutcome::Fallback),
+        };
+        self.gate_loads.fetch_add(1, Ordering::Relaxed);
+        let gate_after = match self.gate.current() {
+            Ok(gate) => gate,
+            Err(_) => return Ok(DirectFileOpenProofOutcome::Fallback),
+        };
+        if root_after != root_before
+            || gate_after != gate_before
+            || gate_after.state != ServingGateState::Serving
+        {
+            return Ok(DirectFileOpenProofOutcome::Fallback);
+        }
+        let metadata = current_record
+            .metadata
+            .to_metadata(current_record.file_id, self.authority_id)?;
+        Ok(DirectFileOpenProofOutcome::Hit(DirectFileOpenProof {
+            metadata,
+            file_id: current_record.file_id,
+            metadata_segment_generation: root_before.segment_generation,
+            layout_generation,
+            server_epoch: layout.server_epoch,
+            range_length: layout.range_length,
+            layout_epoch: layout.layout_epoch,
+            entries: layout.entries,
+        }))
+    }
+
+    fn load_file_layout(
+        &self,
+        metadata_root: DirectMetadataRootSnapshot,
+        inode: DirectInodeRecord,
+    ) -> io::Result<Option<(DirectFileLayoutSnapshot, u64)>> {
+        let layout_offset = inode.layout_root;
+        let layout_end = self
+            .layout
+            .metadata_layout_offset
+            .checked_add(self.layout.metadata_layout_length)
+            .ok_or_else(|| invalid("direct layout range overflows"))?;
+        if layout_offset < self.layout.metadata_layout_offset
+            || !layout_offset.is_multiple_of(DIRECT_FILE_LAYOUT_ROOT_BYTES)
+            || layout_offset
+                .checked_add(DIRECT_FILE_LAYOUT_ROOT_BYTES)
+                .filter(|end| *end <= layout_end)
+                .is_none()
+        {
+            return Ok(None);
+        }
+        let root = match self
+            .mapping
+            .read(layout_offset, DIRECT_FILE_LAYOUT_ROOT_BYTES as usize)
+            .and_then(|bytes| DirectFileLayoutRoot::decode_le(&bytes))
+        {
+            Ok(root)
+                if root.file_id == inode.file_id
+                    && root.segment_generation == metadata_root.segment_generation
+                    && root.layout_generation <= metadata_root.publication_sequence =>
+            {
+                root
+            }
+            _ => return Ok(None),
+        };
+        let entry_bytes = u64::from(root.entry_count)
+            .checked_mul(DIRECT_FILE_LAYOUT_ENTRY_BYTES)
+            .ok_or_else(|| invalid("direct layout entries overflow"))?;
+        if root.entry_count != 0
+            && (root.entries_offset != layout_offset + DIRECT_FILE_LAYOUT_ROOT_BYTES
+                || root
+                    .entries_offset
+                    .checked_add(entry_bytes)
+                    .filter(|end| *end <= layout_end)
+                    .is_none())
+        {
+            return Ok(None);
+        }
+        let mut entries = Vec::with_capacity(root.entry_count as usize);
+        for index in 0..root.entry_count {
+            let offset = root
+                .entries_offset
+                .checked_add(u64::from(index) * DIRECT_FILE_LAYOUT_ENTRY_BYTES)
+                .ok_or_else(|| invalid("direct layout entry offset overflows"))?;
+            let entry = match self
+                .mapping
+                .read(offset, DIRECT_FILE_LAYOUT_ENTRY_BYTES as usize)
+                .and_then(|bytes| DirectFileLayoutEntry::decode_le(&bytes))
+            {
+                Ok(entry)
+                    if entry.segment_generation == root.segment_generation
+                        && entry.layout_generation == root.layout_generation
+                        && entry.file_id == root.file_id
+                        && entry.entry_index == index
+                        && entry.entry_count == root.entry_count
+                        && entry.entry.range.length == root.range_length =>
+                {
+                    entry
+                }
+                _ => return Ok(None),
+            };
+            entries.push(entry.entry);
+        }
+        Ok(Some((
+            DirectFileLayoutSnapshot {
+                file_id: root.file_id,
+                server_epoch: root.server_epoch,
+                layout_epoch: root.layout_epoch,
+                range_length: root.range_length,
+                entries,
+            },
+            root.layout_generation,
+        )))
+    }
+
+    fn read_names_record(
         &self,
         lane: &ClientLane,
         names: &[&[u8]],
         hint: Option<&DirectMetadataHint>,
-    ) -> io::Result<DirectMetadataReadOutcome> {
+    ) -> io::Result<DirectMetadataRecordOutcome> {
         let admission = lane
             .enter_direct_metadata_read()
             .map_err(|_| invalid("cannot enter direct metadata read admission"))?;
+        self.read_names_record_retrying(&admission, names, hint)
+    }
+
+    fn read_names_record_retrying(
+        &self,
+        admission: &crate::serving_transport::lane::DirectMetadataReadAdmission<'_>,
+        names: &[&[u8]],
+        hint: Option<&DirectMetadataHint>,
+    ) -> io::Result<DirectMetadataRecordOutcome> {
+        let mut retried = false;
+        for attempt in 0..MAX_STABLE_READ_ATTEMPTS {
+            match self.read_names_record_once(admission, names, hint)? {
+                DirectMetadataRecordOutcome::Retry(reason) => {
+                    retried = true;
+                    self.unstable_read_retries.fetch_add(1, Ordering::Relaxed);
+                    match reason {
+                        DirectMetadataRetryReason::RootUnavailable => {
+                            self.unstable_root_unavailable
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        DirectMetadataRetryReason::DentryDecode => {
+                            self.unstable_dentry_decode.fetch_add(1, Ordering::Relaxed);
+                        }
+                        DirectMetadataRetryReason::InodeDecode => {
+                            self.unstable_inode_decode.fetch_add(1, Ordering::Relaxed);
+                        }
+                        DirectMetadataRetryReason::SnapshotChanged => {
+                            self.unstable_snapshot_changed
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    if attempt + 1 != MAX_STABLE_READ_ATTEMPTS {
+                        std::thread::yield_now();
+                    }
+                }
+                outcome => {
+                    if retried {
+                        self.unstable_read_recoveries
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    return Ok(outcome);
+                }
+            }
+        }
+        self.unstable_read_exhaustions
+            .fetch_add(1, Ordering::Relaxed);
+        Ok(DirectMetadataRecordOutcome::Fallback)
+    }
+
+    fn read_names_record_once(
+        &self,
+        admission: &crate::serving_transport::lane::DirectMetadataReadAdmission<'_>,
+        names: &[&[u8]],
+        hint: Option<&DirectMetadataHint>,
+    ) -> io::Result<DirectMetadataRecordOutcome> {
         self.gate_loads.fetch_add(1, Ordering::Relaxed);
         let gate_before = match self.gate.current() {
             Ok(gate) if gate.state == ServingGateState::Serving => gate,
-            _ => return Ok(DirectMetadataReadOutcome::Fallback),
+            _ => return Ok(DirectMetadataRecordOutcome::Fallback),
         };
         self.root_loads.fetch_add(1, Ordering::Relaxed);
         let root_before = match load_root(&self.mapping, self.layout)? {
@@ -1139,7 +2314,12 @@ impl CxlDirectMetadataReader {
             {
                 root
             }
-            _ => return Ok(DirectMetadataReadOutcome::Fallback),
+            None => {
+                return Ok(DirectMetadataRecordOutcome::Retry(
+                    DirectMetadataRetryReason::RootUnavailable,
+                ));
+            }
+            Some(_) => return Ok(DirectMetadataRecordOutcome::Fallback),
         };
         admission
             .capture(root_before.grace_sequence)
@@ -1155,7 +2335,7 @@ impl CxlDirectMetadataReader {
                     let index = (reference.offset - self.layout.metadata_dentry_offset)
                         / DIRECT_METADATA_DENTRY_BYTES;
                     if index >= root_before.dentry_capacity {
-                        return Ok(DirectMetadataReadOutcome::Fallback);
+                        return Ok(DirectMetadataRecordOutcome::Fallback);
                     }
                     self.dentry_cell_loads.fetch_add(1, Ordering::Relaxed);
                     let bytes = self
@@ -1164,12 +2344,20 @@ impl CxlDirectMetadataReader {
                     match DirectDentryCell::decode_le(&bytes) {
                         Ok(cell)
                             if cell.segment_generation == root_before.segment_generation
+                                && cell.cell_generation > root_before.publication_sequence =>
+                        {
+                            return Ok(DirectMetadataRecordOutcome::Retry(
+                                DirectMetadataRetryReason::SnapshotChanged,
+                            ));
+                        }
+                        Ok(cell)
+                            if cell.segment_generation == root_before.segment_generation
                                 && cell.parent == current
                                 && cell.key_digest == expected_digest =>
                         {
                             cell
                         }
-                        _ => return Ok(DirectMetadataReadOutcome::Fallback),
+                        _ => return Ok(DirectMetadataRecordOutcome::Fallback),
                     }
                 }
                 None => {
@@ -1192,7 +2380,11 @@ impl CxlDirectMetadataReader {
                         }
                         let cell = match DirectDentryCell::decode_le(&bytes) {
                             Ok(cell) => cell,
-                            Err(_) => return Ok(DirectMetadataReadOutcome::Fallback),
+                            Err(_) => {
+                                return Ok(DirectMetadataRecordOutcome::Retry(
+                                    DirectMetadataRetryReason::DentryDecode,
+                                ));
+                            }
                         };
                         if cell.segment_generation != root_before.segment_generation {
                             // The current segment's writer also treats this
@@ -1202,31 +2394,36 @@ impl CxlDirectMetadataReader {
                             empty = true;
                             break;
                         }
+                        if cell.cell_generation > root_before.publication_sequence {
+                            return Ok(DirectMetadataRecordOutcome::Retry(
+                                DirectMetadataRetryReason::SnapshotChanged,
+                            ));
+                        }
                         if cell.parent == current && cell.key_digest == expected_digest {
                             found = Some(cell);
                             break;
                         }
                     }
                     if empty {
-                        preliminary = Some(DirectMetadataReadOutcome::NotFound);
+                        preliminary = Some(DirectMetadataRecordOutcome::NotFound);
                         break;
                     }
                     match found {
                         Some(cell) => cell,
-                        None => return Ok(DirectMetadataReadOutcome::Fallback),
+                        None => return Ok(DirectMetadataRecordOutcome::Fallback),
                     }
                 }
             };
             match cell.state {
                 DirectDentryState::Tombstone => {
-                    preliminary = Some(DirectMetadataReadOutcome::NotFound);
+                    preliminary = Some(DirectMetadataRecordOutcome::NotFound);
                     break;
                 }
-                DirectDentryState::Fallback => return Ok(DirectMetadataReadOutcome::Fallback),
+                DirectDentryState::Fallback => return Ok(DirectMetadataRecordOutcome::Fallback),
                 DirectDentryState::Present => {}
             }
             if cell.child.home_authority != self.authority_id || cell.child.validate().is_err() {
-                return Ok(DirectMetadataReadOutcome::Fallback);
+                return Ok(DirectMetadataRecordOutcome::Fallback);
             }
             current = cell.child;
         }
@@ -1235,37 +2432,57 @@ impl CxlDirectMetadataReader {
             self.inode_record_loads.fetch_add(1, Ordering::Relaxed);
             let inode_offset = match inode_record_offset(self.layout, current.local_ino) {
                 Ok(offset) => offset,
-                Err(_) => return Ok(DirectMetadataReadOutcome::Fallback),
+                Err(_) => return Ok(DirectMetadataRecordOutcome::Fallback),
             };
             let bytes = self
                 .mapping
                 .read(inode_offset, DIRECT_METADATA_INODE_BYTES as usize)?;
             let record = match DirectInodeRecord::decode_le(&bytes, inode_offset) {
-                Ok(record) if record.file_id == current => record,
-                _ => return Ok(DirectMetadataReadOutcome::Fallback),
+                Ok(record)
+                    if record.file_id == current
+                        && record.version <= root_before.publication_sequence =>
+                {
+                    record
+                }
+                _ => {
+                    return Ok(DirectMetadataRecordOutcome::Retry(
+                        DirectMetadataRetryReason::InodeDecode,
+                    ));
+                }
             };
-            preliminary = Some(DirectMetadataReadOutcome::Hit(
-                record.metadata.to_metadata(current, self.authority_id)?,
-            ));
+            preliminary = Some(DirectMetadataRecordOutcome::Hit {
+                record,
+                root: root_before,
+            });
         }
 
         self.root_loads.fetch_add(1, Ordering::Relaxed);
         let root_after = match load_root(&self.mapping, self.layout)? {
             Some(root) => root,
-            None => return Ok(DirectMetadataReadOutcome::Fallback),
+            None => {
+                return Ok(DirectMetadataRecordOutcome::Retry(
+                    DirectMetadataRetryReason::RootUnavailable,
+                ));
+            }
         };
         self.gate_loads.fetch_add(1, Ordering::Relaxed);
         let gate_after = match self.gate.current() {
             Ok(gate) => gate,
-            Err(_) => return Ok(DirectMetadataReadOutcome::Fallback),
+            Err(_) => {
+                return Ok(DirectMetadataRecordOutcome::Retry(
+                    DirectMetadataRetryReason::SnapshotChanged,
+                ));
+            }
         };
         if root_before != root_after
             || gate_before != gate_after
             || gate_after.state != ServingGateState::Serving
         {
-            return Ok(DirectMetadataReadOutcome::Fallback);
+            return Ok(DirectMetadataRecordOutcome::Retry(
+                DirectMetadataRetryReason::SnapshotChanged,
+            ));
         }
-        Ok(preliminary.unwrap_or(DirectMetadataReadOutcome::Fallback))
+        Ok(preliminary.unwrap_or(DirectMetadataRecordOutcome::Fallback))
     }
 }
 
@@ -1313,6 +2530,94 @@ fn direct_path_names(path: &str) -> Option<Vec<&[u8]>> {
     Some(result)
 }
 
+struct PlannedDirectFileLayout {
+    root_offset: u64,
+    next_offset: u64,
+    writes: Vec<(u64, [u8; DIRECT_FILE_LAYOUT_ENTRY_BYTES as usize])>,
+}
+
+fn plan_direct_file_layout(
+    geometry: ServingRegionLayout,
+    segment_generation: u64,
+    layout_generation: u64,
+    root_offset: u64,
+    snapshot: &DirectFileLayoutSnapshot,
+) -> io::Result<PlannedDirectFileLayout> {
+    snapshot
+        .file_id
+        .validate()
+        .map_err(|_| invalid("invalid direct layout snapshot FileId"))?;
+    if snapshot.server_epoch == 0
+        || snapshot.layout_epoch == 0
+        || snapshot.entries.len() > DIRECT_FILE_LAYOUT_MAX_RANGES
+        || ((snapshot.entries.is_empty()) != (snapshot.range_length == 0))
+        || !root_offset.is_multiple_of(DIRECT_FILE_LAYOUT_ROOT_BYTES)
+    {
+        return Err(invalid("invalid direct layout snapshot"));
+    }
+    let entry_count = u32::try_from(snapshot.entries.len())
+        .map_err(|_| invalid("direct layout entry count overflows"))?;
+    let entries_offset = if entry_count == 0 {
+        0
+    } else {
+        root_offset
+            .checked_add(DIRECT_FILE_LAYOUT_ROOT_BYTES)
+            .ok_or_else(|| invalid("direct layout entries offset overflows"))?
+    };
+    let next_offset = root_offset
+        .checked_add(DIRECT_FILE_LAYOUT_ROOT_BYTES)
+        .and_then(|offset| {
+            offset.checked_add(u64::from(entry_count) * DIRECT_FILE_LAYOUT_ENTRY_BYTES)
+        })
+        .ok_or_else(|| invalid("direct layout allocation overflows"))?;
+    let layout_end = geometry
+        .metadata_layout_offset
+        .checked_add(geometry.metadata_layout_length)
+        .ok_or_else(|| invalid("direct layout range overflows"))?;
+    if root_offset < geometry.metadata_layout_offset || next_offset > layout_end {
+        return Err(invalid("direct layout segment capacity exhausted"));
+    }
+
+    let root = DirectFileLayoutRoot {
+        segment_generation,
+        layout_generation,
+        file_id: snapshot.file_id,
+        server_epoch: snapshot.server_epoch,
+        layout_epoch: snapshot.layout_epoch,
+        range_length: snapshot.range_length,
+        entry_count,
+        entries_offset,
+    };
+    let mut writes = Vec::with_capacity(snapshot.entries.len() + 1);
+    for (index, entry) in snapshot.entries.iter().copied().enumerate() {
+        if entry.range.length != snapshot.range_length
+            || index != 0 && snapshot.entries[index - 1].range.start >= entry.range.start
+        {
+            return Err(invalid("direct layout entries are not canonical"));
+        }
+        let offset = entries_offset
+            .checked_add(index as u64 * DIRECT_FILE_LAYOUT_ENTRY_BYTES)
+            .ok_or_else(|| invalid("direct layout entry offset overflows"))?;
+        let record = DirectFileLayoutEntry {
+            segment_generation,
+            layout_generation,
+            file_id: snapshot.file_id,
+            entry_index: index as u32,
+            entry_count,
+            entry,
+        };
+        writes.push((offset, record.encode_le()?));
+    }
+    // The root is written after every entry but before the inode pointer that
+    // makes it reachable under the final RootAnchor publication.
+    writes.push((root_offset, root.encode_le()?));
+    Ok(PlannedDirectFileLayout {
+        root_offset,
+        next_offset,
+        writes,
+    })
+}
+
 fn validate_direct_metadata_geometry(layout: ServingRegionLayout) -> io::Result<()> {
     let segment_end = layout
         .metadata_segment_offset
@@ -1320,8 +2625,17 @@ fn validate_direct_metadata_geometry(layout: ServingRegionLayout) -> io::Result<
         .ok_or_else(|| invalid("direct metadata segment overflows"))?;
     if layout.metadata_anchor_offset != layout.metadata_segment_offset
         || layout.metadata_anchor_length < ROOT_PAYLOAD_RELATIVE + DIRECT_METADATA_ROOT_BYTES as u64
-        || layout.metadata_dentry_offset
+        || layout.direct_directory_catalog_offset
             != layout.metadata_anchor_offset + layout.metadata_anchor_length
+        || layout.direct_directory_catalog_length == 0
+        || layout.direct_mutation_arena_offset
+            != layout.direct_directory_catalog_offset + layout.direct_directory_catalog_length
+        || layout.direct_mutation_arena_length == 0
+        || layout.direct_durable_cursor_offset
+            != layout.direct_mutation_arena_offset + layout.direct_mutation_arena_length
+        || layout.direct_durable_cursor_length == 0
+        || layout.metadata_dentry_offset
+            != layout.direct_durable_cursor_offset + layout.direct_durable_cursor_length
         || layout.metadata_dentry_length == 0
         || !layout
             .metadata_dentry_length
@@ -1332,7 +2646,13 @@ fn validate_direct_metadata_geometry(layout: ServingRegionLayout) -> io::Result<
         || !layout
             .metadata_inode_length
             .is_multiple_of(DIRECT_METADATA_INODE_BYTES)
-        || layout.metadata_inode_offset + layout.metadata_inode_length != segment_end
+        || layout.metadata_layout_offset
+            != layout.metadata_inode_offset + layout.metadata_inode_length
+        || layout.metadata_layout_length == 0
+        || !layout
+            .metadata_layout_length
+            .is_multiple_of(DIRECT_FILE_LAYOUT_ENTRY_BYTES)
+        || layout.metadata_layout_offset + layout.metadata_layout_length != segment_end
         || segment_end != layout.data_pool_offset
     {
         return Err(invalid("invalid direct metadata geometry"));
@@ -1420,6 +2740,10 @@ fn decode_file_id(input: &[u8]) -> FileId {
         home_generation: u32::from_le_bytes(input[4..8].try_into().unwrap()),
         local_ino: u64::from_le_bytes(input[8..16].try_into().unwrap()),
     }
+}
+
+fn elapsed_ns(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
 fn invalid(message: &'static str) -> io::Error {

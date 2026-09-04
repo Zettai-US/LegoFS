@@ -1,10 +1,19 @@
 use std::collections::{HashMap, HashSet};
 use std::convert::TryInto;
 use std::fs::OpenOptions;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use badfs_common::fabric::fabric_checksum;
 use badfs_common::fabric_mapping::{FabricMapAccess, FabricRegionMapping};
+use badfs_common::lifecycle::{
+    LifecyclePhysicalRef, LifecyclePublicationGrant, LifecycleReadSnapshotEntry, LogicalRange,
+};
 use badfs_common::metadata::metadata::Metadata;
+use badfs_common::metadata::metadata_storage::{
+    MetadataDentryAfterImage, MetadataPublicationBatch, MetadataPublicationSink,
+};
 use badfs_common::serving_transport::abi::{
     CompletionDisposition, ServingCqe, ServingSqe, SERVING_CQE_BYTES, SERVING_SQE_BYTES,
 };
@@ -14,16 +23,24 @@ use badfs_common::serving_transport::bootstrap::{
 };
 use badfs_common::serving_transport::direct_metadata::{
     dentry_key_digest, inode_record_offset, CxlDirectMetadataReader, CxlDirectMetadataStore,
-    DirectDentryCell, DirectDentryRef, DirectDentryState, DirectDentryTarget, DirectInodeRecord,
-    DirectMetadataHint, DirectMetadataMutation, DirectMetadataReadOutcome,
-    DirectMetadataRootSnapshot, DirectMetadataRootState, DirectPathComponent, DirectStatMetadata,
-    DIRECT_METADATA_DENTRY_BYTES, DIRECT_METADATA_INODE_BYTES,
+    DirectDentryCell, DirectDentryRef, DirectDentryState, DirectDentryTarget,
+    DirectFileLayoutEntry, DirectFileLayoutResolver, DirectFileLayoutRoot,
+    DirectFileLayoutSnapshot, DirectFileOpenOutcome, DirectInodeRecord, DirectMetadataHint,
+    DirectMetadataMutation, DirectMetadataReadOutcome, DirectMetadataRootSnapshot,
+    DirectMetadataRootState, DirectPathComponent, DirectStatMetadata,
+    DIRECT_FILE_LAYOUT_ENTRY_BYTES, DIRECT_METADATA_DENTRY_BYTES, DIRECT_METADATA_INODE_BYTES,
+};
+use badfs_common::serving_transport::direct_mutation::DirectMutationGeometry;
+use badfs_common::serving_transport::direct_ofd::{
+    scan_active as scan_active_direct_ofd_pins, DirectOfdPinRecord, DirectOfdPinState,
+    DirectOfdPinTableHeader, DIRECT_OFD_PIN_HEADER_BYTES, DIRECT_OFD_PIN_RECORD_BYTES,
+    DIRECT_OFD_PIN_SLOTS,
 };
 use badfs_common::serving_transport::gate::{CxlServingGate, ServingGateState};
 use badfs_common::serving_transport::internal::{DentryKey, FileId};
 use badfs_common::serving_transport::lane::{
     AuthorityLane, ClientLane, LaneAuthorityTimingSnapshot, LaneCursorMode, LaneSequenceSnapshot,
-    ServingRegionOwner, ServingTransportError,
+    PersistenceHandoffPhase, PersistenceHandoffSnapshot, ServingRegionOwner, ServingTransportError,
 };
 use badfs_common::serving_transport::layout::{
     ServingRegionLayout, DEFAULT_LANE_DEPTH, DIRECT_METADATA_SEGMENT_MAX_BYTES, REQUEST_CELL_BYTES,
@@ -153,6 +170,239 @@ fn owned_cursor_fast_path_reads_only_peer_publication_words() {
     assert_eq!(authority.peer_publication_loads, 1);
     assert_eq!(authority.self_cursor_shared_loads, 0);
     assert_eq!(authority.capacity_refreshes, 0);
+}
+
+#[test]
+fn deferred_request_remains_the_next_request_in_both_cursor_modes() {
+    for mode in [LaneCursorMode::Owned, LaneCursorMode::LegacyShared] {
+        let fixture = Fixture::new_with_mode("deferred-request", mode);
+        fixture.client.submit(request(1, 101, 3), b"req").unwrap();
+        let first = fixture.authority.poll_request().unwrap().unwrap();
+        fixture.authority.defer_request(&first).unwrap();
+        let replayed = fixture.authority.poll_request().unwrap().unwrap();
+        assert_eq!(replayed, first);
+        fixture
+            .authority
+            .complete(&replayed, CompletionDisposition::Completed, 0, 2, b"ok")
+            .unwrap();
+        assert!(fixture.client.poll_completion().unwrap().is_some());
+    }
+}
+
+#[test]
+fn persistence_handoff_uses_owned_words_and_exact_generations() {
+    let fixture = Fixture::new("persistence-handoff");
+    assert_eq!(
+        fixture.client.persistence_handoff_snapshot().unwrap(),
+        PersistenceHandoffSnapshot::default()
+    );
+    assert_eq!(
+        fixture.authority.observe_persistence_handoff().unwrap(),
+        PersistenceHandoffPhase::Idle(0)
+    );
+
+    let generation = fixture.client.request_persistence_handoff().unwrap();
+    assert_eq!(generation, 1);
+    assert_eq!(
+        fixture.authority.observe_persistence_handoff().unwrap(),
+        PersistenceHandoffPhase::Requested(1)
+    );
+    assert_eq!(fixture.client.observe_persistence_grant(1).unwrap(), false);
+    assert_eq!(
+        fixture.client.request_persistence_handoff(),
+        Err(ServingTransportError::Protocol)
+    );
+    assert_eq!(
+        fixture.client.release_persistence_handoff(1),
+        Err(ServingTransportError::Protocol)
+    );
+    assert_eq!(
+        fixture.authority.grant_persistence_handoff(2),
+        Err(ServingTransportError::Protocol)
+    );
+
+    fixture
+        .authority
+        .grant_persistence_handoff(generation)
+        .unwrap();
+    assert!(fixture.client.observe_persistence_grant(1).unwrap());
+    assert_eq!(
+        fixture.authority.grant_persistence_handoff(1),
+        Err(ServingTransportError::Protocol)
+    );
+    fixture
+        .client
+        .release_persistence_handoff(generation)
+        .unwrap();
+    assert_eq!(
+        fixture.authority.observe_persistence_handoff().unwrap(),
+        PersistenceHandoffPhase::Idle(1)
+    );
+    assert_eq!(
+        fixture.client.release_persistence_handoff(1),
+        Err(ServingTransportError::Protocol)
+    );
+}
+
+#[test]
+fn persistence_handoff_cannot_start_or_grant_with_unbalanced_sq_cq() {
+    let fixture = Fixture::new("persistence-handoff-unbalanced");
+    fixture.client.submit(request(1, 101, 3), b"req").unwrap();
+    assert_eq!(
+        fixture.client.request_persistence_handoff(),
+        Err(ServingTransportError::Protocol)
+    );
+    let pending = fixture.authority.poll_request().unwrap().unwrap();
+    fixture
+        .authority
+        .complete(&pending, CompletionDisposition::Completed, 0, 2, b"ok")
+        .unwrap();
+    fixture.client.poll_completion().unwrap().unwrap();
+
+    let generation = fixture.client.request_persistence_handoff().unwrap();
+    fixture
+        .client
+        .mapping()
+        .store_u64(
+            fixture.layout.lane(0).unwrap().sq_producer_offset,
+            2,
+            std::sync::atomic::Ordering::Release,
+        )
+        .unwrap();
+    assert_eq!(
+        fixture.authority.grant_persistence_handoff(generation),
+        Err(ServingTransportError::Protocol)
+    );
+}
+
+#[test]
+fn persistence_handoff_rejects_malformed_wrap_and_stale_identity() {
+    for malformed in [
+        PersistenceHandoffSnapshot {
+            request_generation: 2,
+            release_generation: 0,
+            grant_generation: 0,
+        },
+        PersistenceHandoffSnapshot {
+            request_generation: 0,
+            release_generation: 0,
+            grant_generation: 1,
+        },
+        PersistenceHandoffSnapshot {
+            request_generation: 0,
+            release_generation: 1,
+            grant_generation: 0,
+        },
+    ] {
+        assert_eq!(malformed.phase(), Err(ServingTransportError::Protocol));
+    }
+
+    let wrap = Fixture::new("persistence-handoff-wrap");
+    let lane = wrap.layout.lane(0).unwrap();
+    for offset in [
+        lane.persist_request_generation_offset,
+        lane.persist_release_generation_offset,
+        lane.persist_grant_generation_offset,
+    ] {
+        wrap.client
+            .mapping()
+            .store_u64(offset, u64::MAX, std::sync::atomic::Ordering::Release)
+            .unwrap();
+    }
+    assert_eq!(
+        wrap.client.request_persistence_handoff(),
+        Err(ServingTransportError::Protocol)
+    );
+
+    let stale = Fixture::new("persistence-handoff-stale");
+    let lane = stale.layout.lane(0).unwrap();
+    stale
+        .client
+        .mapping()
+        .store_u64(
+            lane.descriptor_offset + 8,
+            8,
+            std::sync::atomic::Ordering::Release,
+        )
+        .unwrap();
+    assert_eq!(
+        stale.client.request_persistence_handoff(),
+        Err(ServingTransportError::GenerationMismatch)
+    );
+    assert_eq!(
+        stale.authority.observe_persistence_handoff(),
+        Err(ServingTransportError::GenerationMismatch)
+    );
+}
+
+#[test]
+fn persistence_handoff_rejects_non_client_fs_lane_roles() {
+    let path = std::env::temp_dir().join(format!(
+        "legofs-serving-persistence-role-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    let layout =
+        ServingRegionLayout::new(0, 1024 * 1024 * 1024, 64, DEFAULT_LANE_DEPTH, 4096).unwrap();
+    let file = OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    file.set_len(layout.region_length).unwrap();
+    drop(file);
+    let mapping = || {
+        Arc::new(
+            FabricRegionMapping::open(
+                &path,
+                layout.region_offset,
+                layout.region_length,
+                FabricMapAccess::ReadWrite,
+            )
+            .unwrap(),
+        )
+    };
+    let owner =
+        ServingRegionOwner::initialize(mapping(), layout, 3, layout.layout_digest()).unwrap();
+    let lane_id = layout.client_lane_count();
+    owner
+        .initialize_lane(lane_id, ServingLaneRole::AUTHORITY_INTERNAL, 17, 19)
+        .unwrap();
+    let client = ClientLane::open(
+        mapping(),
+        layout,
+        lane_id,
+        ServingLaneRole::AUTHORITY_INTERNAL,
+        3,
+        layout.layout_digest(),
+        17,
+        19,
+    )
+    .unwrap();
+    let authority = AuthorityLane::open(
+        mapping(),
+        layout,
+        lane_id,
+        ServingLaneRole::AUTHORITY_INTERNAL,
+        3,
+        layout.layout_digest(),
+        17,
+        19,
+    )
+    .unwrap();
+    assert_eq!(
+        client.request_persistence_handoff(),
+        Err(ServingTransportError::Protocol)
+    );
+    assert_eq!(
+        authority.observe_persistence_handoff(),
+        Err(ServingTransportError::Protocol)
+    );
+    drop(authority);
+    drop(client);
+    drop(owner);
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -308,6 +558,22 @@ fn layout_separates_writers_and_reserves_data_pool_after_serving_prefix() {
     );
     assert_eq!(layout.metadata_anchor_length, layout.protection_granularity);
     assert_eq!(
+        layout.direct_directory_catalog_offset,
+        layout.metadata_anchor_offset + layout.metadata_anchor_length
+    );
+    assert_eq!(
+        layout.direct_mutation_arena_offset,
+        layout.direct_directory_catalog_offset + layout.direct_directory_catalog_length
+    );
+    assert_eq!(
+        layout.direct_durable_cursor_offset,
+        layout.direct_mutation_arena_offset + layout.direct_mutation_arena_length
+    );
+    assert_eq!(
+        layout.metadata_dentry_offset,
+        layout.direct_durable_cursor_offset + layout.direct_durable_cursor_length
+    );
+    assert_eq!(
         layout.metadata_segment_offset + layout.metadata_segment_length,
         layout.data_pool_offset
     );
@@ -319,8 +585,24 @@ fn layout_separates_writers_and_reserves_data_pool_after_serving_prefix() {
         layout.metadata_dentry_offset + layout.metadata_dentry_length
             <= layout.metadata_inode_offset
     );
-    assert!(layout.metadata_inode_offset + layout.metadata_inode_length <= layout.data_pool_offset);
+    assert_eq!(
+        layout.metadata_inode_offset + layout.metadata_inode_length,
+        layout.metadata_layout_offset
+    );
+    assert_eq!(
+        layout.metadata_layout_offset + layout.metadata_layout_length,
+        layout.data_pool_offset
+    );
     assert_eq!(layout.txn_journal_offset % (2 * 1024 * 1024), 0);
+
+    let mutation = DirectMutationGeometry::new(layout).unwrap();
+    assert_eq!(mutation.lane_count, layout.client_lane_count());
+    assert_eq!(mutation.lane_stride, layout.protection_granularity);
+    for lane_id in 0..mutation.lane_count {
+        let lane = mutation.lane(lane_id).unwrap();
+        assert_eq!(lane.lane.offset % layout.protection_granularity, 0);
+        assert_eq!(lane.capacity(), 1813);
+    }
 
     let mut incompatible = layout;
     incompatible.txn_journal_length -= 2 * 1024 * 1024;
@@ -341,6 +623,36 @@ fn layout_separates_writers_and_reserves_data_pool_after_serving_prefix() {
     ranges.sort_unstable();
     for pair in ranges.windows(2) {
         assert!(pair[0].0 + pair[0].1 <= pair[1].0);
+    }
+}
+
+#[test]
+fn persistence_handoff_words_are_cacheline_disjoint_and_writer_owned() {
+    let layout = ServingRegionLayout::new(
+        0,
+        64 * 1024 * 1024 * 1024,
+        64,
+        DEFAULT_LANE_DEPTH,
+        2 * 1024 * 1024,
+    )
+    .unwrap();
+    assert_ne!(layout.layout_digest(), 0);
+    for lane_id in 0..layout.client_lane_count() {
+        let lane = layout.lane(lane_id).unwrap();
+        let offsets = [
+            lane.persist_request_generation_offset,
+            lane.persist_release_generation_offset,
+            lane.persist_grant_generation_offset,
+        ];
+        for left in 0..offsets.len() {
+            for right in left + 1..offsets.len() {
+                assert_ne!(offsets[left] / 64, offsets[right] / 64);
+            }
+        }
+        assert!(lane.persist_request_generation_offset >= lane.client_writer_offset);
+        assert!(lane.persist_release_generation_offset + 8 <= lane.client_writer_offset + 4096);
+        assert!(lane.persist_grant_generation_offset >= lane.authority_writer_offset);
+        assert!(lane.persist_grant_generation_offset + 8 <= lane.authority_writer_offset + 4096);
     }
 }
 
@@ -535,6 +847,85 @@ fn direct_metadata_records_are_fixed_width_little_endian_and_range_bound() {
     .is_err());
 }
 
+#[test]
+fn direct_file_layout_records_are_fixed_width_immutable_and_range_bound() {
+    let layout = ServingRegionLayout::new(
+        0,
+        64 * 1024 * 1024 * 1024,
+        10,
+        DEFAULT_LANE_DEPTH,
+        2 * 1024 * 1024,
+    )
+    .unwrap();
+    let file_id = FileId {
+        home_authority: 0,
+        home_generation: 12,
+        local_ino: 7,
+    };
+    let entries_offset = layout.metadata_layout_offset + 256;
+    let root = DirectFileLayoutRoot {
+        segment_generation: 3,
+        layout_generation: 9,
+        file_id,
+        server_epoch: 4,
+        layout_epoch: 11,
+        range_length: 4096,
+        entry_count: 1,
+        entries_offset,
+    };
+    let encoded_root = root.encode_le().unwrap();
+    assert_eq!(
+        DirectFileLayoutRoot::decode_le(&encoded_root).unwrap(),
+        root
+    );
+    let mut corrupt_root = encoded_root;
+    corrupt_root[240] = 1;
+    assert!(DirectFileLayoutRoot::decode_le(&corrupt_root).is_err());
+
+    let entry = DirectFileLayoutEntry {
+        segment_generation: 3,
+        layout_generation: 9,
+        file_id,
+        entry_index: 0,
+        entry_count: 1,
+        entry: LifecycleReadSnapshotEntry {
+            range: LogicalRange::new(0, 4096).unwrap(),
+            extent_id: 19,
+            extent_generation: 5,
+            layout_epoch: 11,
+            mapping_offset: 2 * 1024 * 1024,
+            mapping_length: 2 * 1024 * 1024,
+            data_length: 4096,
+            data_offset: 8192,
+            physical: LifecyclePhysicalRef::LegacyWindow {
+                window_id: 19,
+                block_index: 0,
+            },
+            checksum: 0,
+            publication: Some(LifecyclePublicationGrant {
+                mapping_offset: 4096,
+                mapping_length: 2 * 1024 * 1024,
+                descriptor_offset: 8192,
+            }),
+        },
+    };
+    let encoded_entry = entry.encode_le().unwrap();
+    assert_eq!(encoded_entry.len(), DIRECT_FILE_LAYOUT_ENTRY_BYTES as usize);
+    assert_eq!(
+        DirectFileLayoutEntry::decode_le(&encoded_entry).unwrap(),
+        entry
+    );
+    let mut corrupt_entry = encoded_entry;
+    corrupt_entry[255] = 1;
+    assert!(DirectFileLayoutEntry::decode_le(&corrupt_entry).is_err());
+
+    let mut outside = root;
+    outside.entries_offset = layout.metadata_layout_offset + layout.metadata_layout_length;
+    // The record codec proves its identity and shape; the mapped-reader must
+    // additionally reject refs outside the negotiated layout subrange.
+    assert!(outside.encode_le().is_ok());
+}
+
 fn local_file_id(local_ino: u64) -> FileId {
     FileId {
         home_authority: 0,
@@ -557,6 +948,44 @@ fn local_metadata(local_ino: u64, mode: u32, size: usize) -> Metadata {
         mtime: 12,
         ctime: 13,
         symlink_target: None,
+    }
+}
+
+#[derive(Debug)]
+struct FixedLayoutResolver {
+    file: FileId,
+    metadata: Metadata,
+    snapshot: DirectFileLayoutSnapshot,
+}
+
+#[derive(Debug)]
+struct GatedLayoutResolver {
+    ready: AtomicBool,
+    file: FileId,
+    metadata: Metadata,
+    snapshot: DirectFileLayoutSnapshot,
+}
+
+impl DirectFileLayoutResolver for GatedLayoutResolver {
+    fn resolve_layout(
+        &self,
+        file: FileId,
+        metadata: &Metadata,
+    ) -> std::io::Result<Option<DirectFileLayoutSnapshot>> {
+        Ok(
+            (self.ready.load(Ordering::Acquire) && file == self.file && metadata == &self.metadata)
+                .then(|| self.snapshot.clone()),
+        )
+    }
+}
+
+impl DirectFileLayoutResolver for FixedLayoutResolver {
+    fn resolve_layout(
+        &self,
+        file: FileId,
+        metadata: &Metadata,
+    ) -> std::io::Result<Option<DirectFileLayoutSnapshot>> {
+        Ok((file == self.file && metadata == &self.metadata).then(|| self.snapshot.clone()))
     }
 }
 
@@ -660,6 +1089,110 @@ fn direct_metadata_reader_hits_and_tombstones_under_stable_root() {
         fixture.client.direct_metadata_reader_state().unwrap(),
         (0, 0)
     );
+}
+
+#[test]
+fn direct_metadata_reader_retries_a_changed_root_before_fallback() {
+    let fixture = Fixture::new("direct-metadata-reader-root-retry");
+    let (_gate, store, reader, _hint) = initialize_direct_metadata(&fixture);
+    let root = store.root_snapshot().unwrap();
+    fixture
+        .client
+        .mapping()
+        .store_u64(
+            fixture.layout.metadata_anchor_offset,
+            root.publication_sequence + 1,
+            std::sync::atomic::Ordering::Release,
+        )
+        .unwrap();
+
+    let reader = Arc::new(reader);
+    let observer = Arc::clone(&reader);
+    let mapping = fixture.client.mapping_arc();
+    let anchor = fixture.layout.metadata_anchor_offset;
+    let publisher = std::thread::spawn(move || {
+        while observer.audit().unstable_read_retries == 0 {
+            std::thread::yield_now();
+        }
+        mapping
+            .store_u64(
+                anchor,
+                root.publication_sequence,
+                std::sync::atomic::Ordering::Release,
+            )
+            .unwrap();
+    });
+    assert!(matches!(
+        reader.read_cold(&fixture.client, "/dir/file").unwrap(),
+        DirectMetadataReadOutcome::Hit(_)
+    ));
+    publisher.join().unwrap();
+    let audit = reader.audit();
+    assert!(audit.unstable_read_retries > 0);
+    assert_eq!(audit.unstable_read_recoveries, 1);
+    assert_eq!(audit.unstable_read_exhaustions, 0);
+    assert_eq!(audit.unstable_root_unavailable, audit.unstable_read_retries);
+    assert_eq!(audit.unstable_dentry_decode, 0);
+    assert_eq!(audit.unstable_inode_decode, 0);
+    assert_eq!(audit.unstable_snapshot_changed, 0);
+}
+
+#[test]
+fn direct_metadata_reader_rejects_future_dentry_before_root_commit() {
+    let fixture = Fixture::new("direct-metadata-reader-future-dentry");
+    let (_gate, store, reader, hint) = initialize_direct_metadata(&fixture);
+    let root = store.root_snapshot().unwrap();
+    let offset = hint.components.last().unwrap().offset;
+    let bytes = fixture
+        .client
+        .mapping()
+        .read(offset, DIRECT_METADATA_DENTRY_BYTES as usize)
+        .unwrap();
+    let mut cell = DirectDentryCell::decode_le(&bytes).unwrap();
+    cell.cell_generation = root.publication_sequence + 2;
+    fixture
+        .client
+        .mapping()
+        .write(offset, &cell.encode_le().unwrap())
+        .unwrap();
+
+    assert_eq!(
+        reader.read(&fixture.client, "/dir/file", &hint).unwrap(),
+        DirectMetadataReadOutcome::Fallback
+    );
+    let audit = reader.audit();
+    assert!(audit.unstable_snapshot_changed > 0);
+    assert_eq!(audit.unstable_read_exhaustions, 1);
+    assert_eq!(audit.unstable_read_recoveries, 0);
+}
+
+#[test]
+fn direct_metadata_reader_rejects_future_inode_before_root_commit() {
+    let fixture = Fixture::new("direct-metadata-reader-future-inode");
+    let (_gate, store, reader, hint) = initialize_direct_metadata(&fixture);
+    let root = store.root_snapshot().unwrap();
+    let offset = inode_record_offset(fixture.layout, local_file_id(3).local_ino).unwrap();
+    let bytes = fixture
+        .client
+        .mapping()
+        .read(offset, DIRECT_METADATA_INODE_BYTES as usize)
+        .unwrap();
+    let mut inode = DirectInodeRecord::decode_le(&bytes, offset).unwrap();
+    inode.version = root.publication_sequence + 2;
+    fixture
+        .client
+        .mapping()
+        .write(offset, &inode.encode_le().unwrap())
+        .unwrap();
+
+    assert_eq!(
+        reader.read(&fixture.client, "/dir/file", &hint).unwrap(),
+        DirectMetadataReadOutcome::Fallback
+    );
+    let audit = reader.audit();
+    assert!(audit.unstable_inode_decode > 0);
+    assert_eq!(audit.unstable_read_exhaustions, 1);
+    assert_eq!(audit.unstable_read_recoveries, 0);
 }
 
 #[test]
@@ -805,6 +1338,628 @@ fn direct_metadata_read_admission_is_lane_owned_and_blocks_retirement() {
         .owner
         .retire_lane(0, ServingLaneRole::CLIENT_FS, 7, 9)
         .unwrap());
+}
+
+#[test]
+fn direct_ofd_pin_replaces_long_qsbr_epoch_and_releases_exact_slot() {
+    let fixture = Fixture::new("direct-ofd-pin-lifetime");
+    let admission = fixture.client.enter_direct_metadata_read().unwrap();
+    admission.capture(7).unwrap();
+    let provisional = fixture
+        .client
+        .publish_provisional_direct_ofd_pin(41, 73, local_file_id(9), 5, 11, 13, 17, 7)
+        .unwrap()
+        .unwrap();
+    assert_eq!(provisional.record.state, DirectOfdPinState::Provisional);
+    assert_eq!(
+        fixture.client.direct_metadata_reader_state().unwrap(),
+        (u64::MAX, 7)
+    );
+
+    // The provisional pin takes over lifetime protection before the short
+    // metadata admission exits.
+    drop(admission);
+    assert_eq!(
+        fixture.client.direct_metadata_reader_state().unwrap(),
+        (0, 0)
+    );
+    assert!(!fixture
+        .owner
+        .retire_lane(0, ServingLaneRole::CLIENT_FS, 7, 9)
+        .unwrap());
+    let live = fixture.client.commit_direct_ofd_pin(provisional).unwrap();
+    assert!(!fixture
+        .owner
+        .retire_lane(0, ServingLaneRole::CLIENT_FS, 7, 9)
+        .unwrap());
+    let lane = fixture.layout.lane(0).unwrap();
+    let active =
+        scan_active_direct_ofd_pins(fixture.client.mapping(), lane, 3, 0x1122_3344).unwrap();
+    assert_eq!(active.active, vec![live]);
+    fixture.client.release_direct_ofd_pin(live).unwrap();
+    assert!(
+        scan_active_direct_ofd_pins(fixture.client.mapping(), lane, 3, 0x1122_3344,)
+            .unwrap()
+            .active
+            .is_empty()
+    );
+    assert!(fixture
+        .owner
+        .retire_lane(0, ServingLaneRole::CLIENT_FS, 7, 9)
+        .unwrap());
+}
+
+#[test]
+fn direct_ofd_pin_header_and_record_are_fixed_width_little_endian() {
+    let header = DirectOfdPinTableHeader {
+        format_generation: 0x0102_0304,
+        lane_id: 0x0506_0708,
+        session_generation: 0x1112_1314_1516_1718,
+        lane_generation: 0x2122_2324_2526_2728,
+        layout_digest: 0x3132_3334_3536_3738,
+        table_sequence: 0x4244,
+    };
+    let encoded_header = header.encode_le().unwrap();
+    assert_eq!(encoded_header.len(), DIRECT_OFD_PIN_HEADER_BYTES);
+    assert_eq!(
+        &encoded_header[16..20],
+        &header.format_generation.to_le_bytes()
+    );
+    assert_eq!(&encoded_header[20..24], &header.lane_id.to_le_bytes());
+    assert_eq!(
+        &encoded_header[24..32],
+        &header.session_generation.to_le_bytes()
+    );
+    assert_eq!(
+        &encoded_header[32..40],
+        &header.lane_generation.to_le_bytes()
+    );
+    assert_eq!(&encoded_header[40..48], &header.layout_digest.to_le_bytes());
+    assert_eq!(
+        &encoded_header[48..56],
+        &header.table_sequence.to_le_bytes()
+    );
+    assert_eq!(
+        DirectOfdPinTableHeader::decode_le(&encoded_header).unwrap(),
+        header
+    );
+
+    let record = DirectOfdPinRecord {
+        record_sequence: 0x5254,
+        slot_generation: 0x6162_6364_6566_6768,
+        state: DirectOfdPinState::Live,
+        session_generation: header.session_generation,
+        lane_generation: header.lane_generation,
+        owner: 0x7172_7374_7576_7778,
+        ofd_id: 0x8182_8384_8586_8788,
+        file: FileId {
+            home_authority: 0x9192_9394,
+            home_generation: 0xa1a2_a3a4,
+            local_ino: 0xb1b2_b3b4_b5b6_b7b8,
+        },
+        metadata_segment_generation: 0xc1c2_c3c4_c5c6_c7c8,
+        layout_generation: 0xd1d2_d3d4_d5d6_d7d8,
+        server_epoch: 0xe1e2_e3e4_e5e6_e7e8,
+        layout_epoch: 0xf1f2_f3f4_f5f6_f7f8,
+        captured_grace_sequence: 0x0103_0507_090b_0d0f,
+    };
+    let encoded_record = record.encode_le().unwrap();
+    assert_eq!(encoded_record.len(), DIRECT_OFD_PIN_RECORD_BYTES);
+    assert_eq!(&encoded_record[0..8], &record.record_sequence.to_le_bytes());
+    assert_eq!(
+        &encoded_record[8..16],
+        &record.slot_generation.to_le_bytes()
+    );
+    assert_eq!(
+        &encoded_record[16..24],
+        &(record.state as u64).to_le_bytes()
+    );
+    assert_eq!(
+        &encoded_record[24..32],
+        &record.session_generation.to_le_bytes()
+    );
+    assert_eq!(
+        &encoded_record[32..40],
+        &record.lane_generation.to_le_bytes()
+    );
+    assert_eq!(&encoded_record[40..48], &record.owner.to_le_bytes());
+    assert_eq!(&encoded_record[48..56], &record.ofd_id.to_le_bytes());
+    assert_eq!(
+        &encoded_record[56..60],
+        &record.file.home_authority.to_le_bytes()
+    );
+    assert_eq!(
+        &encoded_record[60..64],
+        &record.file.home_generation.to_le_bytes()
+    );
+    assert_eq!(
+        &encoded_record[64..72],
+        &record.file.local_ino.to_le_bytes()
+    );
+    assert_eq!(
+        DirectOfdPinRecord::decode_le(&encoded_record).unwrap(),
+        record
+    );
+
+    let mut corrupt_header = encoded_header;
+    corrupt_header[40] ^= 1;
+    assert!(DirectOfdPinTableHeader::decode_le(&corrupt_header).is_err());
+
+    let mut corrupt_record = encoded_record;
+    corrupt_record[80] ^= 1;
+    assert!(DirectOfdPinRecord::decode_le(&corrupt_record).is_err());
+
+    // Recompute the checksum after installing an unknown state so this checks
+    // state decoding, rather than merely exercising checksum rejection.
+    let mut unknown_state = encoded_record;
+    unknown_state[16..24].copy_from_slice(&99u64.to_le_bytes());
+    let mut checked = [0u8; 96];
+    checked[0..8].copy_from_slice(&unknown_state[8..16]);
+    checked[8..96].copy_from_slice(&unknown_state[24..112]);
+    unknown_state[112..120].copy_from_slice(&fabric_checksum(&checked).to_le_bytes());
+    assert!(DirectOfdPinRecord::decode_le(&unknown_state).is_err());
+}
+
+#[test]
+fn direct_ofd_pin_geometry_occupies_only_reserved_client_header_bytes() {
+    for protection_granularity in [4096, 64 * 1024] {
+        // 76 lanes exercise all 56 cache colors even after production role
+        // separation. Constructing the layout performs no backing allocation.
+        let layout = ServingRegionLayout::new(
+            0,
+            2 * 1024 * 1024 * 1024,
+            76,
+            DEFAULT_LANE_DEPTH,
+            protection_granularity,
+        )
+        .unwrap();
+        let mut cache_colors = HashSet::new();
+        for lane_id in 0..layout.max_clients {
+            let lane = layout.lane(lane_id).unwrap();
+            let cache_color = lane.sq_producer_offset - lane.client_writer_offset;
+            cache_colors.insert(cache_color);
+            assert_eq!(
+                lane.direct_ofd_pin_header_offset,
+                lane.persist_release_generation_offset + 64
+            );
+            assert_eq!(
+                lane.direct_ofd_pin_records_offset,
+                lane.direct_ofd_pin_header_offset + DIRECT_OFD_PIN_HEADER_BYTES as u64
+            );
+            assert_eq!(
+                lane.direct_ofd_pin_records_offset
+                    + u64::from(DIRECT_OFD_PIN_SLOTS) * DIRECT_OFD_PIN_RECORD_BYTES as u64,
+                lane.sq_entries_offset
+            );
+            assert_eq!(
+                lane.sq_entries_offset - lane.direct_ofd_pin_header_offset,
+                3648
+            );
+            assert!(
+                lane.sq_entries_offset <= lane.client_writer_offset + lane.client_writer_length
+            );
+        }
+        assert_eq!(cache_colors.len(), 56);
+        assert_eq!(cache_colors.iter().copied().min(), Some(0));
+        assert_eq!(cache_colors.iter().copied().max(), Some(55 * 64));
+    }
+}
+
+#[test]
+fn direct_ofd_pin_table_is_bounded_and_reuse_cannot_aba_old_token() {
+    let fixture = Fixture::new("direct-ofd-pin-capacity");
+    let mut live = Vec::new();
+    for slot in 0..DIRECT_OFD_PIN_SLOTS {
+        let provisional = fixture
+            .client
+            .publish_provisional_direct_ofd_pin(
+                41,
+                u64::from(slot) + 1,
+                local_file_id(u64::from(slot) + 10),
+                5,
+                11,
+                13,
+                17,
+                7,
+            )
+            .unwrap()
+            .unwrap();
+        live.push(fixture.client.commit_direct_ofd_pin(provisional).unwrap());
+    }
+    assert!(fixture
+        .client
+        .publish_provisional_direct_ofd_pin(41, 999, local_file_id(999), 5, 11, 13, 17, 7)
+        .unwrap()
+        .is_none());
+
+    let old = live.remove(0);
+    fixture.client.release_direct_ofd_pin(old).unwrap();
+    let replacement = fixture
+        .client
+        .publish_provisional_direct_ofd_pin(41, 1000, local_file_id(1000), 5, 11, 13, 17, 7)
+        .unwrap()
+        .unwrap();
+    assert_eq!(replacement.slot_index, old.slot_index);
+    assert_eq!(
+        replacement.record.slot_generation,
+        old.record.slot_generation + 1
+    );
+    assert!(fixture.client.release_direct_ofd_pin(old).is_err());
+    fixture.client.abort_direct_ofd_pin(replacement).unwrap();
+    for token in live {
+        fixture.client.release_direct_ofd_pin(token).unwrap();
+    }
+
+    let lane = fixture.layout.lane(0).unwrap();
+    assert_eq!(
+        lane.direct_ofd_pin_records_offset
+            + u64::from(DIRECT_OFD_PIN_SLOTS) * DIRECT_OFD_PIN_RECORD_BYTES as u64,
+        lane.sq_entries_offset
+    );
+}
+
+#[test]
+fn direct_read_epoch_is_reference_counted_until_last_ofd_token_release() {
+    let fixture = Fixture::new("direct-read-epoch-refcount");
+    let first = fixture.client.enter_direct_metadata_read().unwrap();
+    first.capture(17).unwrap();
+    let first = first.persist().unwrap();
+
+    let second = fixture.client.enter_direct_metadata_read().unwrap();
+    second.capture(19).unwrap();
+    let second = second.persist().unwrap();
+    assert_eq!(
+        fixture.client.direct_metadata_reader_state().unwrap(),
+        (u64::MAX, 17)
+    );
+    assert!(!fixture
+        .owner
+        .retire_lane(0, ServingLaneRole::CLIENT_FS, 7, 9)
+        .unwrap());
+
+    fixture.client.release_direct_read_epoch(first).unwrap();
+    assert_eq!(
+        fixture.client.direct_metadata_reader_state().unwrap(),
+        (u64::MAX, 17)
+    );
+    fixture.client.release_direct_read_epoch(second).unwrap();
+    assert_eq!(
+        fixture.client.direct_metadata_reader_state().unwrap(),
+        (0, 0)
+    );
+}
+
+#[test]
+fn direct_ro_open_loads_immutable_layout_and_retains_epoch_without_command() {
+    let fixture = Fixture::new("direct-ro-open-layout");
+    let (_gate, store, reader, _) = initialize_direct_metadata(&fixture);
+    let file_id = local_file_id(40);
+    let metadata = local_metadata(40, libc::S_IFREG as u32 | 0o640, 3901);
+    let range = LogicalRange::new(0, 4096).unwrap();
+    let snapshot_entry = LifecycleReadSnapshotEntry {
+        range,
+        extent_id: 77,
+        extent_generation: 5,
+        layout_epoch: 12,
+        mapping_offset: 2 * 1024 * 1024,
+        mapping_length: 2 * 1024 * 1024,
+        data_length: 4096,
+        data_offset: 4096,
+        physical: LifecyclePhysicalRef::LegacyWindow {
+            window_id: 77,
+            block_index: 0,
+        },
+        checksum: 0,
+        publication: Some(LifecyclePublicationGrant {
+            mapping_offset: 4096,
+            mapping_length: 2 * 1024 * 1024,
+            descriptor_offset: 8192,
+        }),
+    };
+    store
+        .publish_batch(&[
+            DirectMetadataMutation::InodeWithLayout {
+                file: file_id,
+                metadata: metadata.clone(),
+                layout: Some(DirectFileLayoutSnapshot {
+                    file_id,
+                    server_epoch: 9,
+                    layout_epoch: 12,
+                    range_length: 4096,
+                    entries: vec![snapshot_entry],
+                }),
+            },
+            DirectMetadataMutation::Dentry {
+                key: DentryKey::new(local_file_id(1), b"open").unwrap(),
+                target: DirectDentryTarget::Present(file_id),
+            },
+        ])
+        .unwrap();
+
+    let view = match reader.read_open_cold(&fixture.client, "/open").unwrap() {
+        DirectFileOpenOutcome::Hit(view) => view,
+        other => panic!("unexpected direct open result: {:?}", other),
+    };
+    assert_eq!(view.metadata, metadata);
+    assert_eq!(view.file_id, file_id);
+    assert_eq!(view.range_length, 4096);
+    assert_eq!(view.entries, vec![snapshot_entry]);
+    assert_eq!(
+        fixture.client.direct_metadata_reader_state().unwrap(),
+        (u64::MAX, 1)
+    );
+    fixture
+        .client
+        .release_direct_read_epoch(view.epoch)
+        .unwrap();
+    assert_eq!(
+        fixture.client.direct_metadata_reader_state().unwrap(),
+        (0, 0)
+    );
+}
+
+#[test]
+fn layout_enrichment_waits_for_explicit_demand_and_publishes_one_batch() {
+    let fixture = Fixture::new("direct-layout-demand-enrichment");
+    let (_gate, store, reader, _) = initialize_direct_metadata(&fixture);
+    let store = Arc::new(store);
+    let file_id = local_file_id(40);
+    let metadata = local_metadata(40, libc::S_IFREG as u32 | 0o640, 3901);
+    let mut created = metadata.clone();
+    created.size = 0;
+    let range = LogicalRange::new(0, 4096).unwrap();
+    let snapshot_entry = LifecycleReadSnapshotEntry {
+        range,
+        extent_id: 77,
+        extent_generation: 5,
+        layout_epoch: 12,
+        mapping_offset: 2 * 1024 * 1024,
+        mapping_length: 2 * 1024 * 1024,
+        data_length: 4096,
+        data_offset: 4096,
+        physical: LifecyclePhysicalRef::LegacyWindow {
+            window_id: 77,
+            block_index: 0,
+        },
+        checksum: 0,
+        publication: Some(LifecyclePublicationGrant {
+            mapping_offset: 4096,
+            mapping_length: 2 * 1024 * 1024,
+            descriptor_offset: 8192,
+        }),
+    };
+    let snapshot = DirectFileLayoutSnapshot {
+        file_id,
+        server_epoch: 9,
+        layout_epoch: 12,
+        range_length: 4096,
+        entries: vec![snapshot_entry],
+    };
+    store
+        .install_layout_resolver(Arc::new(FixedLayoutResolver {
+            file: file_id,
+            metadata: metadata.clone(),
+            snapshot: snapshot.clone(),
+        }))
+        .unwrap();
+    store
+        .publish_after_images(&MetadataPublicationBatch {
+            dentries: vec![MetadataDentryAfterImage {
+                path: "/async".to_owned(),
+                parent: local_metadata(1, libc::S_IFDIR as u32 | 0o755, 0),
+                name: b"async".to_vec(),
+                child: Some(created.clone()),
+            }],
+            inodes: vec![created],
+        })
+        .unwrap();
+    store
+        .publish_after_images(&MetadataPublicationBatch {
+            dentries: Vec::new(),
+            inodes: vec![metadata.clone()],
+        })
+        .unwrap();
+
+    assert_eq!(store.audit().unwrap().layout_publish_completions, 0);
+    assert!(matches!(
+        reader.read_open_cold(&fixture.client, "/async").unwrap(),
+        DirectFileOpenOutcome::Fallback
+    ));
+    store.publish_pending_layouts().unwrap();
+
+    let audit = store.audit().unwrap();
+    assert_eq!(audit.layout_jobs_enqueued, 2);
+    assert_eq!(audit.layout_jobs_dropped, 0);
+    assert_eq!(audit.layout_jobs_coalesced, 1);
+    assert_eq!(audit.layout_job_batches, 1);
+    assert_eq!(audit.layout_jobs_resolved, 1);
+    assert_eq!(audit.layout_jobs_stale, 0);
+    assert_eq!(audit.layout_publish_completions, 1);
+    assert_eq!(audit.layout_publish_failures, 0);
+
+    let view = match reader.read_open_cold(&fixture.client, "/async").unwrap() {
+        DirectFileOpenOutcome::Hit(view) => view,
+        other => panic!("unexpected direct open result: {:?}", other),
+    };
+    assert_eq!(view.metadata, metadata);
+    assert_eq!(view.entries, snapshot.entries);
+    fixture
+        .client
+        .release_direct_read_epoch(view.epoch)
+        .unwrap();
+}
+
+#[test]
+fn layout_worker_retains_visible_job_until_durable_progress_event() {
+    let fixture = Fixture::new("direct-layout-durable-event");
+    let (_gate, store, reader, _) = initialize_direct_metadata(&fixture);
+    let store = Arc::new(store);
+    let file_id = local_file_id(43);
+    let metadata = local_metadata(43, libc::S_IFREG as u32 | 0o640, 3901);
+    let range = LogicalRange::new(0, 4096).unwrap();
+    let snapshot_entry = LifecycleReadSnapshotEntry {
+        range,
+        extent_id: 79,
+        extent_generation: 5,
+        layout_epoch: 13,
+        mapping_offset: 2 * 1024 * 1024,
+        mapping_length: 2 * 1024 * 1024,
+        data_length: 4096,
+        data_offset: 4096,
+        physical: LifecyclePhysicalRef::LegacyWindow {
+            window_id: 79,
+            block_index: 0,
+        },
+        checksum: 0,
+        publication: Some(LifecyclePublicationGrant {
+            mapping_offset: 4096,
+            mapping_length: 2 * 1024 * 1024,
+            descriptor_offset: 8192,
+        }),
+    };
+    let resolver = Arc::new(GatedLayoutResolver {
+        ready: AtomicBool::new(false),
+        file: file_id,
+        metadata: metadata.clone(),
+        snapshot: DirectFileLayoutSnapshot {
+            file_id,
+            server_epoch: 9,
+            layout_epoch: 13,
+            range_length: 4096,
+            entries: vec![snapshot_entry],
+        },
+    });
+    store.install_layout_resolver(resolver.clone()).unwrap();
+    let worker = store.spawn_layout_publisher().unwrap();
+    store
+        .publish_after_images(&MetadataPublicationBatch {
+            dentries: vec![MetadataDentryAfterImage {
+                path: "/durable-event".to_owned(),
+                parent: local_metadata(1, libc::S_IFDIR as u32 | 0o755, 0),
+                name: b"durable-event".to_vec(),
+                child: Some(metadata.clone()),
+            }],
+            inodes: vec![metadata.clone()],
+        })
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while store.audit().unwrap().layout_jobs_without_layout == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "layout worker did not consume V event"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(store.audit().unwrap().layout_publish_completions, 0);
+    assert!(matches!(
+        reader
+            .read_open_cold(&fixture.client, "/durable-event")
+            .unwrap(),
+        DirectFileOpenOutcome::Fallback
+    ));
+
+    resolver.ready.store(true, Ordering::Release);
+    store.notify_layout_progress().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while store.audit().unwrap().layout_publish_completions == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "layout worker did not consume D event"
+        );
+        std::thread::yield_now();
+    }
+    let view = match reader
+        .read_open_cold(&fixture.client, "/durable-event")
+        .unwrap()
+    {
+        DirectFileOpenOutcome::Hit(view) => view,
+        other => panic!("unexpected direct open result: {:?}", other),
+    };
+    assert_eq!(view.entries, vec![snapshot_entry]);
+    fixture
+        .client
+        .release_direct_read_epoch(view.epoch)
+        .unwrap();
+    assert!(store.audit().unwrap().layout_worker_runs >= 2);
+
+    drop(store);
+    worker.join().unwrap();
+}
+
+#[test]
+fn stale_layout_enrichment_cannot_overwrite_a_newer_inode() {
+    let fixture = Fixture::new("direct-layout-stale-enrichment");
+    let (_gate, store, reader, _) = initialize_direct_metadata(&fixture);
+    let file_id = local_file_id(41);
+    let old = local_metadata(41, libc::S_IFREG as u32 | 0o640, 3901);
+    let mut current = old.clone();
+    current.size = 4096;
+    current.mtime += 1;
+    current.ctime += 1;
+    let range = LogicalRange::new(0, 4096).unwrap();
+    store
+        .publish_batch(&[
+            DirectMetadataMutation::Dentry {
+                key: DentryKey::new(local_file_id(1), b"stale").unwrap(),
+                target: DirectDentryTarget::Present(file_id),
+            },
+            DirectMetadataMutation::Inode {
+                file: file_id,
+                metadata: old.clone(),
+                layout_root: 0,
+            },
+        ])
+        .unwrap();
+    store
+        .publish_batch(&[DirectMetadataMutation::Inode {
+            file: file_id,
+            metadata: current.clone(),
+            layout_root: 0,
+        }])
+        .unwrap();
+    store
+        .publish_batch(&[DirectMetadataMutation::InodeLayoutIfCurrent {
+            file: file_id,
+            metadata: old,
+            layout: DirectFileLayoutSnapshot {
+                file_id,
+                server_epoch: 9,
+                layout_epoch: 12,
+                range_length: 4096,
+                entries: vec![LifecycleReadSnapshotEntry {
+                    range,
+                    extent_id: 78,
+                    extent_generation: 5,
+                    layout_epoch: 12,
+                    mapping_offset: 2 * 1024 * 1024,
+                    mapping_length: 2 * 1024 * 1024,
+                    data_length: 4096,
+                    data_offset: 4096,
+                    physical: LifecyclePhysicalRef::LegacyWindow {
+                        window_id: 78,
+                        block_index: 0,
+                    },
+                    checksum: 0,
+                    publication: Some(LifecyclePublicationGrant {
+                        mapping_offset: 4096,
+                        mapping_length: 2 * 1024 * 1024,
+                        descriptor_offset: 8192,
+                    }),
+                }],
+            },
+        }])
+        .unwrap();
+
+    assert_eq!(store.audit().unwrap().layout_jobs_stale, 1);
+    assert_eq!(
+        reader.read_cold(&fixture.client, "/stale").unwrap(),
+        DirectMetadataReadOutcome::Hit(current)
+    );
+    assert!(matches!(
+        reader.read_open_cold(&fixture.client, "/stale").unwrap(),
+        DirectFileOpenOutcome::Fallback
+    ));
 }
 
 #[test]

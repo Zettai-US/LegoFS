@@ -144,6 +144,12 @@ pub enum MetaOp {
         ino: u64,
         metadata: Metadata,
     },
+    /// Durable allocator high-water reservation. Unused IDs in the interval
+    /// are never handed out again after WAL replay or checkpoint recovery.
+    ReserveInodes {
+        start: u64,
+        count: u32,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -152,6 +158,9 @@ pub struct MetadataSnapshot {
     pub covered_lsn: u64,
     pub entries: Vec<SnapshotEntry>,
     pub inode_states: Vec<Metadata>,
+    /// First never-issued local inode. This includes durable but not yet
+    /// consumed direct-mutation grants.
+    pub next_inode: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,7 +182,7 @@ pub struct WalRecord {
 const WAL_MAGIC: [u8; 8] = *b"BDFSWAL2";
 const WAL_VERSION: u16 = 3;
 const SNAPSHOT_MAGIC: [u8; 8] = *b"BDFSSNP2";
-const SNAPSHOT_VERSION: u16 = 3;
+const SNAPSHOT_VERSION: u16 = 4;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct WalEnvelope {
@@ -187,6 +196,40 @@ struct SnapshotEnvelope {
     magic: [u8; 8],
     version: u16,
     snapshot: MetadataSnapshot,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct V3SnapshotEnvelope {
+    magic: [u8; 8],
+    version: u16,
+    snapshot: V3MetadataSnapshot,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct V3MetadataSnapshot {
+    covered_lsn: u64,
+    entries: Vec<SnapshotEntry>,
+    inode_states: Vec<Metadata>,
+}
+
+impl V3MetadataSnapshot {
+    fn into_current(self) -> MetadataSnapshot {
+        let next_inode = self
+            .entries
+            .iter()
+            .map(|entry| entry.metadata.ino)
+            .chain(self.inode_states.iter().map(|metadata| metadata.ino))
+            .max()
+            .unwrap_or(1)
+            .saturating_add(1)
+            .max(2);
+        MetadataSnapshot {
+            covered_lsn: self.covered_lsn,
+            entries: self.entries,
+            inode_states: self.inode_states,
+            next_inode,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
@@ -234,6 +277,10 @@ impl PersistenceFaults {
 struct WalState {
     file: File,
     next_lsn: u64,
+    durable_lsn: u64,
+    pending_frames: Vec<u8>,
+    pending_records: u64,
+    pending_last_lsn: u64,
 }
 
 #[derive(Debug)]
@@ -245,6 +292,9 @@ pub struct WalWriter {
     persist_records: AtomicU64,
     persist_bytes: AtomicU64,
     persist_ns: AtomicU64,
+    deferred_appends: AtomicU64,
+    deferred_records: AtomicU64,
+    deferred_bytes: AtomicU64,
 }
 
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
@@ -253,6 +303,19 @@ pub struct WalTimingSnapshot {
     pub persist_records: u64,
     pub persist_bytes: u64,
     pub persist_ns: u64,
+    pub deferred_appends: u64,
+    pub deferred_records: u64,
+    pub deferred_bytes: u64,
+    pub pending_records: u64,
+    pub durable_lsn: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
+pub struct WalPersistResult {
+    pub durable_lsn: u64,
+    pub records: u64,
+    pub bytes: u64,
+    pub barrier: bool,
 }
 
 impl WalWriter {
@@ -308,6 +371,10 @@ impl WalWriter {
             state: Mutex::new(WalState {
                 file,
                 next_lsn: max_lsn.saturating_add(1).max(1),
+                durable_lsn: max_lsn,
+                pending_frames: Vec::new(),
+                pending_records: 0,
+                pending_last_lsn: max_lsn,
             }),
             path,
             faults,
@@ -315,6 +382,9 @@ impl WalWriter {
             persist_records: AtomicU64::new(0),
             persist_bytes: AtomicU64::new(0),
             persist_ns: AtomicU64::new(0),
+            deferred_appends: AtomicU64::new(0),
+            deferred_records: AtomicU64::new(0),
+            deferred_bytes: AtomicU64::new(0),
         })
     }
 
@@ -329,6 +399,22 @@ impl WalWriter {
     /// torn, unacknowledged group. A successful fsync durably covers the
     /// complete returned group.
     pub fn append_batch(&self, ops: &[MetaOp]) -> std::io::Result<Vec<WalRecord>> {
+        self.append_batch_with_durability(ops, true)
+    }
+
+    /// Reserve a continuous LSN interval and retain its framed records in the
+    /// authority process until a later durability cut. Runtime metadata may be
+    /// published after this succeeds, but recovery cannot observe the suffix
+    /// because no pending byte has been written to the WAL file yet.
+    pub fn append_batch_deferred(&self, ops: &[MetaOp]) -> std::io::Result<Vec<WalRecord>> {
+        self.append_batch_with_durability(ops, false)
+    }
+
+    fn append_batch_with_durability(
+        &self,
+        ops: &[MetaOp],
+        durable: bool,
+    ) -> std::io::Result<Vec<WalRecord>> {
         if ops.is_empty() {
             return Ok(Vec::new());
         }
@@ -355,8 +441,46 @@ impl WalWriter {
             frames.extend_from_slice(&encode_record(&record)?);
             records.push(record);
         }
+        let last_lsn = records.last().map(|record| record.lsn).unwrap_or(0);
+        if durable {
+            let mut durability_group =
+                Vec::with_capacity(state.pending_frames.len().saturating_add(frames.len()));
+            durability_group.extend_from_slice(&state.pending_frames);
+            durability_group.extend_from_slice(&frames);
+            let persisted_records = state.pending_records.saturating_add(ops.len() as u64);
+            self.persist_frames_locked(&mut state, &durability_group, persisted_records, last_lsn)?;
+            state.pending_frames.clear();
+            state.pending_records = 0;
+            state.pending_last_lsn = last_lsn;
+        } else {
+            state.pending_frames.extend_from_slice(&frames);
+            state.pending_records = state.pending_records.saturating_add(ops.len() as u64);
+            state.pending_last_lsn = last_lsn;
+            self.deferred_appends.fetch_add(1, Ordering::Relaxed);
+            self.deferred_records
+                .fetch_add(ops.len() as u64, Ordering::Relaxed);
+            self.deferred_bytes
+                .fetch_add(frames.len() as u64, Ordering::Relaxed);
+        }
+        state.next_lsn = next_lsn;
+        Ok(records)
+    }
+
+    fn persist_frames_locked(
+        &self,
+        state: &mut WalState,
+        frames: &[u8],
+        records: u64,
+        durable_lsn: u64,
+    ) -> std::io::Result<WalPersistResult> {
+        if frames.is_empty() {
+            return Ok(WalPersistResult {
+                durable_lsn: state.durable_lsn,
+                ..WalPersistResult::default()
+            });
+        }
         let start = state.file.metadata()?.len();
-        if let Err(error) = state.file.write_all(&frames) {
+        if let Err(error) = state.file.write_all(frames) {
             let _ = state.file.set_len(start);
             return Err(error);
         }
@@ -373,25 +497,59 @@ impl WalWriter {
             let _ = crate::backend::fsync_file(&state.file);
             return Err(error);
         }
+        let persist_ns = u64::try_from(persist_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         self.persist_barriers.fetch_add(1, Ordering::Relaxed);
-        self.persist_records
-            .fetch_add(ops.len() as u64, Ordering::Relaxed);
+        self.persist_records.fetch_add(records, Ordering::Relaxed);
         self.persist_bytes
             .fetch_add(frames.len() as u64, Ordering::Relaxed);
-        self.persist_ns.fetch_add(
-            u64::try_from(persist_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
-        state.next_lsn = next_lsn;
-        Ok(records)
+        self.persist_ns.fetch_add(persist_ns, Ordering::Relaxed);
+        state.durable_lsn = state.durable_lsn.max(durable_lsn);
+        Ok(WalPersistResult {
+            durable_lsn: state.durable_lsn,
+            records,
+            bytes: frames.len() as u64,
+            barrier: true,
+        })
+    }
+
+    /// Persist the complete in-memory suffix as one continuous authority WAL
+    /// prefix. The mutex excludes concurrent appenders, so the returned LSN
+    /// covers every earlier record and no later record is accidentally claimed.
+    pub fn persist_deferred(&self) -> std::io::Result<WalPersistResult> {
+        let mut state = self.state.lock().unwrap();
+        if state.pending_frames.is_empty() {
+            return Ok(WalPersistResult {
+                durable_lsn: state.durable_lsn,
+                ..WalPersistResult::default()
+            });
+        }
+        let frames = std::mem::take(&mut state.pending_frames);
+        let records = state.pending_records;
+        let durable_lsn = state.pending_last_lsn;
+        match self.persist_frames_locked(&mut state, &frames, records, durable_lsn) {
+            Ok(result) => {
+                state.pending_records = 0;
+                Ok(result)
+            }
+            Err(error) => {
+                state.pending_frames = frames;
+                Err(error)
+            }
+        }
     }
 
     pub fn timing_snapshot(&self) -> WalTimingSnapshot {
+        let state = self.state.lock().unwrap();
         WalTimingSnapshot {
             persist_barriers: self.persist_barriers.load(Ordering::Relaxed),
             persist_records: self.persist_records.load(Ordering::Relaxed),
             persist_bytes: self.persist_bytes.load(Ordering::Relaxed),
             persist_ns: self.persist_ns.load(Ordering::Relaxed),
+            deferred_appends: self.deferred_appends.load(Ordering::Relaxed),
+            deferred_records: self.deferred_records.load(Ordering::Relaxed),
+            deferred_bytes: self.deferred_bytes.load(Ordering::Relaxed),
+            pending_records: state.pending_records,
+            durable_lsn: state.durable_lsn,
         }
     }
 
@@ -400,6 +558,11 @@ impl WalWriter {
     /// inode before concurrent appenders can proceed.
     pub fn trim_prefix(&self, covered_lsn: u64) -> std::io::Result<()> {
         let mut state = self.state.lock().unwrap();
+        if state.pending_records != 0 {
+            return Err(std::io::Error::other(
+                "cannot trim metadata WAL with a volatile pending suffix",
+            ));
+        }
         let (records, _) = read_wal_internal(&self.path)?;
         let mut bytes = Vec::new();
         for record in records
@@ -499,6 +662,11 @@ pub fn read_snapshot<P: AsRef<Path>>(path: P) -> std::io::Result<Option<Metadata
     if let Ok(envelope) = bincode::deserialize::<SnapshotEnvelope>(&bytes) {
         if envelope.magic == SNAPSHOT_MAGIC && envelope.version == SNAPSHOT_VERSION {
             return Ok(Some(envelope.snapshot));
+        }
+    }
+    if let Ok(envelope) = bincode::deserialize::<V3SnapshotEnvelope>(&bytes) {
+        if envelope.magic == SNAPSHOT_MAGIC && envelope.version == 3 {
+            return Ok(Some(envelope.snapshot.into_current()));
         }
     }
     let legacy = bincode::deserialize::<LegacyMetadataSnapshot>(&bytes)
@@ -707,6 +875,7 @@ impl LegacyMetadataSnapshot {
                 .map(|entry| entry.metadata.clone())
                 .collect(),
             entries,
+            next_inode: next_ino,
         }
     }
 }
@@ -770,12 +939,103 @@ mod tests {
     }
 
     #[test]
+    fn deferred_wal_suffix_is_invisible_to_recovery_until_one_prefix_cut() {
+        let dir = tempdir();
+        let path = dir.join("deferred-wal");
+        let wal = WalWriter::open(&path).unwrap();
+        let records = wal
+            .append_batch_deferred(&[
+                MetaOp::Create {
+                    path: "/a".into(),
+                    metadata: Metadata::new_file(0o644, 0, 0, 1),
+                },
+                MetaOp::Create {
+                    path: "/b".into(),
+                    metadata: Metadata::new_file(0o644, 0, 0, 2),
+                },
+            ])
+            .unwrap();
+        assert_eq!(records.len(), 2);
+        assert!(read_wal(&path).unwrap().is_empty());
+        let before = wal.timing_snapshot();
+        assert_eq!(before.persist_barriers, 0);
+        assert_eq!(before.pending_records, 2);
+        assert_eq!(before.deferred_records, 2);
+
+        let cut = wal.persist_deferred().unwrap();
+        assert!(cut.barrier);
+        assert_eq!(cut.records, 2);
+        assert_eq!(cut.durable_lsn, records[1].lsn);
+        assert_eq!(read_wal(&path).unwrap().len(), 2);
+        let after = wal.timing_snapshot();
+        assert_eq!(after.persist_barriers, 1);
+        assert_eq!(after.persist_records, 2);
+        assert_eq!(after.pending_records, 0);
+        assert_eq!(after.durable_lsn, records[1].lsn);
+    }
+
+    #[test]
+    fn durable_append_closes_an_older_deferred_wal_suffix_in_one_barrier() {
+        let dir = tempdir();
+        let path = dir.join("mixed-wal");
+        let wal = WalWriter::open(&path).unwrap();
+        let deferred = wal
+            .append_batch_deferred(&[MetaOp::Create {
+                path: "/a".into(),
+                metadata: Metadata::new_file(0o644, 0, 0, 1),
+            }])
+            .unwrap();
+        let durable = wal
+            .append(&MetaOp::UpdateSize {
+                path: "/a".into(),
+                new_size: 7,
+            })
+            .unwrap();
+        assert_eq!(durable.lsn, deferred[0].lsn + 1);
+        assert_eq!(read_wal(&path).unwrap().len(), 2);
+        let timing = wal.timing_snapshot();
+        assert_eq!(timing.persist_barriers, 1);
+        assert_eq!(timing.persist_records, 2);
+        assert_eq!(timing.pending_records, 0);
+        assert_eq!(timing.durable_lsn, durable.lsn);
+    }
+
+    #[test]
+    fn failed_deferred_prefix_barrier_preserves_the_pending_suffix_without_advancing_d() {
+        let dir = tempdir();
+        let path = dir.join("failed-deferred-wal");
+        let faults = Arc::new(PersistenceFaults::default());
+        let wal = WalWriter::open_with_faults(&path, faults.clone()).unwrap();
+        let record = wal
+            .append_batch_deferred(&[MetaOp::Create {
+                path: "/pending".into(),
+                metadata: Metadata::new_file(0o644, 0, 0, 1),
+            }])
+            .unwrap()
+            .pop()
+            .unwrap();
+        faults.fail_next(PersistenceFaultPoint::WalFsync);
+
+        assert!(wal.persist_deferred().is_err());
+        assert!(read_wal(&path).unwrap().is_empty());
+        let failed = wal.timing_snapshot();
+        assert_eq!(failed.persist_barriers, 0);
+        assert_eq!(failed.pending_records, 1);
+        assert!(failed.durable_lsn < record.lsn);
+
+        let recovered = wal.persist_deferred().unwrap();
+        assert_eq!(recovered.durable_lsn, record.lsn);
+        assert_eq!(read_wal(&path).unwrap().len(), 1);
+    }
+
+    #[test]
     fn snapshot_roundtrip() {
         let dir = tempdir();
         let path = dir.join("snap.bin");
         let snap = MetadataSnapshot {
             covered_lsn: 7,
             inode_states: vec![],
+            next_inode: 8,
             entries: vec![SnapshotEntry {
                 path: "/".into(),
                 metadata: Metadata::new_dir(0o755, 0, 0, 7),

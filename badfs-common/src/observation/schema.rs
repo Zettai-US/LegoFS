@@ -3,7 +3,7 @@ use std::convert::TryInto;
 
 pub const ARENA_MAGIC: &[u8; 8] = b"LEGOFSO1";
 pub const SCHEMA_MAJOR: u16 = 1;
-pub const SCHEMA_MINOR: u16 = 0;
+pub const SCHEMA_MINOR: u16 = 2;
 pub const EVENT_RECORD_BYTES: usize = 64;
 pub const METRIC_SLOTS: usize = 384;
 pub const DEFAULT_PRODUCER_SLOTS: u16 = 8;
@@ -238,10 +238,19 @@ pub enum StageId {
     StartupControlOpen = 56,
     StartupListenerReady = 57,
     StartupLaneProvision = 58,
+    /// Full client interval from a successful SQ publication until the
+    /// matching, validated CQE is consumed. Poll and sleep stages are nested
+    /// diagnostics and must not be added to this parent interval.
+    TransportRemoteWait = 59,
+    /// Server-local parent interval from successful SQ observation to the
+    /// successful publication of the matching CQE.
+    AuthorityRequestService = 60,
+    /// Waiting for the authority's completion-publication admission guard.
+    CompletionPublicationWait = 61,
 }
 
 impl StageId {
-    pub const COUNT: usize = 58;
+    pub const COUNT: usize = 61;
 }
 
 #[repr(C)]

@@ -1,7 +1,10 @@
 pub mod cxl_serving;
 mod rpc;
 
-use crate::cxl_serving::{CxlServingClient, CxlServingEvidence, ServingClient};
+use crate::cxl_serving::{
+    with_observation_context, CxlServingClient, CxlServingEvidence, DirectCreateOutcome,
+    DirectUnlinkOutcome, ServingClient,
+};
 
 use badfs_common::backend::LifecyclePublicationDescriptor;
 use badfs_common::cred::Cred;
@@ -11,25 +14,32 @@ use badfs_common::fabric::{
     FabricPathStats, FabricRegionId, FabricSession, FABRIC_PROTOCOL_VERSION,
     FABRIC_STAGING_ALIGNMENT,
 };
-use badfs_common::fabric_mapping::{FabricMapAccess, FabricRegionMapping};
-use badfs_common::fs_ops::FIXED_READ_CONTROL_MAX_ITEMS;
-#[cfg(test)]
-use badfs_common::lifecycle::LIFECYCLE_DIRECT_ARENA_SLOT_BYTES;
+use badfs_common::fabric_mapping::{
+    FabricLocalPersistMechanism, FabricMapAccess, FabricMapProtection, FabricRegionMapping,
+};
+use badfs_common::fs_ops::{
+    fixed_request_close_prefix_len, FIXED_READ_CONTROL_MAX_ITEMS, LIFECYCLE_CLOSE_BATCH_MAX_ITEMS,
+};
 use badfs_common::lifecycle::{
     lifecycle_data_placement, lifecycle_direct_arena_slot_length_valid,
     lifecycle_direct_semantic_range_length_valid, lifecycle_remote_shard_file_id,
-    lifecycle_remote_shard_identity, LifecycleAudit, LifecycleDirectGrant,
-    LifecycleDirectWriteBatchItem, LifecycleDirtySpan, LifecycleFailpointSpec, LifecycleFileInfo,
-    LifecycleOperationIdGrant, LifecycleOperationResult, LifecycleOperationStatus,
-    LifecycleReadGrant, LifecycleReadSnapshotEntry, LifecycleReadSnapshotGrant,
-    LifecycleReadSnapshotRelease, LifecycleReserveRequest, LifecycleWritePrecondition,
-    LogicalRange, LIFECYCLE_DIRECT_ARENA_MAX_SLOTS, LIFECYCLE_NO_PAYLOAD_CHECKSUM,
-    LIFECYCLE_READ_BATCH_MAX, LIFECYCLE_READ_RELEASE_MAX,
+    lifecycle_remote_shard_identity, payload_persist_range_set_digest, HostPersistReceipt,
+    LifecycleAudit, LifecycleDirectGrant, LifecycleDirectWriteBatchItem, LifecycleDirtySpan,
+    LifecycleDurabilityProfile, LifecycleFailpointSpec, LifecycleFileInfo,
+    LifecycleMappingPlacement, LifecycleOperationIdGrant, LifecycleOperationResult,
+    LifecycleOperationStatus, LifecyclePhysicalRef, LifecycleReadGrant, LifecycleReadSnapshotEntry,
+    LifecycleReadSnapshotGrant, LifecycleReadSnapshotLease, LifecycleReadSnapshotRelease,
+    LifecycleReserveRequest, LifecycleWritePrecondition, LogicalRange, PayloadPersistTicket,
+    PayloadPersistenceOwner, LIFECYCLE_DIRECT_ARENA_MAX_SLOTS, LIFECYCLE_DIRECT_ARENA_SLOT_BYTES,
+    LIFECYCLE_NO_PAYLOAD_CHECKSUM, LIFECYCLE_READ_BATCH_MAX, LIFECYCLE_READ_RELEASE_MAX,
 };
 use badfs_common::locks::{LockKind, LockScope};
 use badfs_common::rpc::*;
 use badfs_common::serving_transport::bootstrap::{
     ServingBootstrapRequest, ServingLaneRole, SERVING_FORMAT_GENERATION,
+};
+use badfs_common::serving_transport::direct_metadata::{
+    DirectFileOpenProof, DirectPinnedFileOpenOutcome,
 };
 use badfs_common::serving_transport::layout::{ServingRegionLayout, DEFAULT_LANE_DEPTH};
 use badfs_common::serving_transport::recovery::{
@@ -82,8 +92,141 @@ const LIFECYCLE_MEDIUM_IO_MAX: usize = 64 * 1024;
 // granularities.
 const LIFECYCLE_WRITE_WINDOW_MAX_BYTES: usize = 32 * BLOCK_SIZE;
 const LIFECYCLE_WRITE_ARENA_REFILL_MAX_BYTES: usize = 16 * BLOCK_SIZE;
+const WRITER_HOST_PERSIST_QUEUE_DEPTH: usize = 64;
+// Bound each physical drain and receipt SQE cohort. Persistence is handed the
+// endpoint only at a quiescent syscall boundary: either a full cohort or an
+// operation such as fsync/unlink that must close outstanding dependencies.
+const WRITER_HOST_PERSIST_COHORT_MAX: usize = WRITER_HOST_PERSIST_QUEUE_DEPTH;
+const _: () = assert!(WRITER_HOST_PERSIST_COHORT_MAX <= WRITER_HOST_PERSIST_QUEUE_DEPTH);
 const DEFAULT_LIFECYCLE_READ_CACHE_ENTRIES: usize = 2048;
 static RPC_CONTEXT_TEMPLATE: OnceLock<tarpc::context::Context> = OnceLock::new();
+
+tokio::task_local! {
+    static APPLICATION_ADMISSION_ACTIVE: ();
+}
+
+#[derive(Debug, Default)]
+struct ApplicationAdmissionState {
+    active: u64,
+    closed: bool,
+    exclusive: bool,
+    failed: bool,
+}
+
+#[derive(Debug, Default)]
+struct ApplicationAdmission {
+    state: Mutex<ApplicationAdmissionState>,
+    changed: tokio::sync::Notify,
+}
+
+struct ApplicationAdmissionGuard<'a> {
+    admission: &'a ApplicationAdmission,
+    active: bool,
+}
+
+struct ApplicationExclusiveGuard<'a> {
+    admission: &'a ApplicationAdmission,
+    active: bool,
+}
+
+impl ApplicationAdmission {
+    async fn enter(&self) -> Result<ApplicationAdmissionGuard<'_>> {
+        loop {
+            let changed = self.changed.notified();
+            {
+                let mut state = self.state.lock().map_err(|_| Error::Io)?;
+                if state.failed {
+                    return Err(Error::Io);
+                }
+                if !state.closed {
+                    state.active = match state.active.checked_add(1) {
+                        Some(active) => active,
+                        None => {
+                            state.failed = true;
+                            state.closed = true;
+                            return Err(Error::Io);
+                        }
+                    };
+                    return Ok(ApplicationAdmissionGuard {
+                        admission: self,
+                        active: true,
+                    });
+                }
+            }
+            changed.await;
+        }
+    }
+
+    async fn close_excluding(&self, excluded_active: u64) -> Result<ApplicationExclusiveGuard<'_>> {
+        let guard = {
+            let mut state = self.state.lock().map_err(|_| Error::Io)?;
+            if state.failed || state.exclusive || excluded_active > state.active {
+                return Err(Error::Io);
+            }
+            state.closed = true;
+            state.exclusive = true;
+            ApplicationExclusiveGuard {
+                admission: self,
+                active: true,
+            }
+        };
+        loop {
+            let changed = self.changed.notified();
+            let active = self.state.lock().map_err(|_| Error::Io)?.active;
+            if active < excluded_active {
+                return Err(Error::Io);
+            }
+            if active == excluded_active {
+                return Ok(guard);
+            }
+            changed.await;
+        }
+    }
+}
+
+impl Drop for ApplicationAdmissionGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut state = self
+            .admission
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match state.active.checked_sub(1) {
+            Some(active) => state.active = active,
+            None => {
+                state.failed = true;
+                state.closed = true;
+            }
+        }
+        self.active = false;
+        drop(state);
+        self.admission.changed.notify_waiters();
+    }
+}
+
+impl Drop for ApplicationExclusiveGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut state = self
+            .admission
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !state.exclusive {
+            state.failed = true;
+        }
+        state.exclusive = false;
+        state.closed = state.failed;
+        self.active = false;
+        drop(state);
+        self.admission.changed.notify_waiters();
+    }
+}
 
 fn required_nonzero_env_u64(name: &str) -> Result<u64> {
     std::env::var(name)
@@ -132,10 +275,861 @@ struct LifecycleWriteArenaSlot {
 
 struct PendingLifecycleWrite {
     grant: LifecycleDirectGrant,
-    mapping: FabricRegionMapping,
+    mapping: LifecycleWriteMapping,
     facts: DirectDeviceFacts,
     dirty_spans: Vec<LifecycleDirtySpan>,
     zero_initialized: bool,
+}
+
+struct DeferredWriterHostPersist {
+    mapping: LifecycleWriteMapping,
+    grant: LifecycleDirectGrant,
+    facts: DirectDeviceFacts,
+    ranges: Vec<(u32, u32)>,
+}
+
+struct WriterHostPersistJob {
+    key: (usize, u64),
+    client: ServingClient,
+    receipt: HostPersistReceipt,
+    material: DeferredWriterHostPersist,
+    trace: Option<Arc<DirectMapTrace>>,
+    owner: u64,
+    map_alignment: u64,
+}
+
+struct WriterHostPersistCompletion {
+    keys: Vec<(usize, u64)>,
+    client: ServingClient,
+    receipts: Result<Vec<HostPersistReceipt>>,
+}
+
+enum WriterHostPersistMessage {
+    Job(WriterHostPersistJob),
+    Flush,
+}
+
+#[derive(Default)]
+struct WriterHostPersistProgress {
+    pending: HashMap<(usize, u64), usize>,
+    failed: HashSet<(usize, u64)>,
+}
+
+struct WriterHostPersistState {
+    persist_mechanism: FabricLocalPersistMechanism,
+    progress: Mutex<WriterHostPersistProgress>,
+    changed: tokio::sync::Notify,
+    next_completion_sequence: AtomicU64,
+    jobs_queued: AtomicU64,
+    jobs_completed: AtomicU64,
+    jobs_failed: AtomicU64,
+    local_persist_ns: AtomicU64,
+    receipt_submit_ns: AtomicU64,
+    queue_wait_ns: AtomicU64,
+    msync_persist_jobs: AtomicU64,
+    zicbom_persist_jobs: AtomicU64,
+    local_persist_ranges: AtomicU64,
+    local_persist_bytes: AtomicU64,
+    receipt_batches_submitted: AtomicU64,
+    receipt_items_submitted: AtomicU64,
+    quiescent_handoffs: AtomicU64,
+    authority_apply_wait_polls: AtomicU64,
+    authority_apply_wait_ns: AtomicU64,
+}
+
+impl WriterHostPersistState {
+    fn new(persist_mechanism: FabricLocalPersistMechanism) -> Self {
+        Self {
+            persist_mechanism,
+            progress: Mutex::new(WriterHostPersistProgress::default()),
+            changed: tokio::sync::Notify::new(),
+            next_completion_sequence: AtomicU64::new(1),
+            jobs_queued: AtomicU64::new(0),
+            jobs_completed: AtomicU64::new(0),
+            jobs_failed: AtomicU64::new(0),
+            local_persist_ns: AtomicU64::new(0),
+            receipt_submit_ns: AtomicU64::new(0),
+            queue_wait_ns: AtomicU64::new(0),
+            msync_persist_jobs: AtomicU64::new(0),
+            zicbom_persist_jobs: AtomicU64::new(0),
+            local_persist_ranges: AtomicU64::new(0),
+            local_persist_bytes: AtomicU64::new(0),
+            receipt_batches_submitted: AtomicU64::new(0),
+            receipt_items_submitted: AtomicU64::new(0),
+            quiescent_handoffs: AtomicU64::new(0),
+            authority_apply_wait_polls: AtomicU64::new(0),
+            authority_apply_wait_ns: AtomicU64::new(0),
+        }
+    }
+}
+
+impl WriterHostPersistState {
+    fn begin(&self, key: (usize, u64)) -> Result<u64> {
+        let sequence = self
+            .next_completion_sequence
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current.checked_add(1)
+            })
+            .map_err(|_| Error::NoSpace)?;
+        if sequence == 0 {
+            return Err(Error::NoSpace);
+        }
+        let mut progress = self.progress.lock().map_err(|_| Error::Io)?;
+        *progress.pending.entry(key).or_default() += 1;
+        self.jobs_queued.fetch_add(1, Ordering::Relaxed);
+        Ok(sequence)
+    }
+
+    fn finish(&self, key: (usize, u64), success: bool) {
+        let mut progress = self
+            .progress
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(pending) = progress.pending.get_mut(&key) {
+            *pending = pending.saturating_sub(1);
+            if *pending == 0 {
+                progress.pending.remove(&key);
+            }
+        }
+        if success {
+            self.jobs_completed.fetch_add(1, Ordering::Relaxed);
+        } else {
+            progress.failed.insert(key);
+            self.jobs_failed.fetch_add(1, Ordering::Relaxed);
+        }
+        drop(progress);
+        self.changed.notify_waiters();
+    }
+
+    async fn wait_all(&self) -> Result<()> {
+        loop {
+            let changed = self.changed.notified();
+            let status = {
+                let progress = self.progress.lock().map_err(|_| Error::Io)?;
+                if !progress.failed.is_empty() {
+                    Some(Err(Error::Io))
+                } else if progress.pending.is_empty() {
+                    Some(Ok(()))
+                } else {
+                    None
+                }
+            };
+            if let Some(status) = status {
+                return status;
+            }
+            changed.await;
+        }
+    }
+
+    fn pending_jobs(&self) -> Result<usize> {
+        let progress = self.progress.lock().map_err(|_| Error::Io)?;
+        Ok(progress.pending.values().copied().sum())
+    }
+}
+
+struct WriterHostPersistence {
+    sender: std::sync::mpsc::SyncSender<WriterHostPersistMessage>,
+    state: Arc<WriterHostPersistState>,
+}
+
+impl WriterHostPersistJob {
+    fn can_persist_with(&self, other: &Self) -> bool {
+        if self.key.0 != other.key.0
+            || self.receipt.provider_generation != other.receipt.provider_generation
+            || self.receipt.ticket.region_id != other.receipt.ticket.region_id
+        {
+            return false;
+        }
+        matches!(
+            (&self.material.mapping, &other.material.mapping),
+            (LifecycleWriteMapping::Packed(left), LifecycleWriteMapping::Packed(right))
+                if Arc::ptr_eq(left, right)
+        )
+    }
+
+    fn trace_event(&self, event: &str, result: &std::io::Result<()>) -> Result<()> {
+        let Some(trace) = &self.trace else {
+            return Ok(());
+        };
+        let (rc, raw_errno) = match result {
+            Ok(()) => (0, None),
+            Err(error) => (-1, error.raw_os_error()),
+        };
+        trace.append(
+            event,
+            self.owner,
+            self.material.grant.lease.op_id,
+            None,
+            self.material.grant.lease.extent_id,
+            self.material.grant.lease.extent_generation,
+            self.material.grant.mapping_offset,
+            self.material.grant.mapping_length,
+            "read_write",
+            self.map_alignment,
+            Some(self.material.facts.major),
+            Some(self.material.facts.minor),
+            Some(self.material.facts.file_type),
+            rc,
+            raw_errno,
+        )
+    }
+
+    fn run_batch(jobs: Vec<Self>, state: &WriterHostPersistState) -> WriterHostPersistCompletion {
+        let client = jobs[0].client.clone();
+        let keys = jobs.iter().map(|job| job.key).collect::<Vec<_>>();
+        let range_count = jobs
+            .iter()
+            .map(|job| job.material.ranges.len() as u64)
+            .sum::<u64>();
+        let range_bytes = jobs
+            .iter()
+            .flat_map(|job| job.material.ranges.iter())
+            .map(|(_, length)| u64::from(*length))
+            .sum::<u64>();
+        state
+            .local_persist_ranges
+            .fetch_add(range_count, Ordering::Relaxed);
+        state
+            .local_persist_bytes
+            .fetch_add(range_bytes, Ordering::Relaxed);
+        // Payload persistence depends only on the sealed immutable mapping,
+        // not on FileAuthority having materialized its publication marker.
+        // The caller has stopped issuing endpoint traffic at this explicit
+        // fsync/sync handoff. If authority A later fails, these bytes are only
+        // a durable orphan: no accepted receipt means D cannot name them.
+        let mut endpoint_handoff = client.begin_persistence_handoff().ok();
+        let persist_started = Instant::now();
+        match state.persist_mechanism {
+            FabricLocalPersistMechanism::Msync => {
+                state.msync_persist_jobs.fetch_add(1, Ordering::Relaxed);
+            }
+            FabricLocalPersistMechanism::RiscvZicbomDax { .. } => {
+                state.zicbom_persist_jobs.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let persistent_dax_mapping = state.persist_mechanism == FabricLocalPersistMechanism::Msync
+            || jobs
+                .iter()
+                .all(|job| job.material.facts.file_type == "character-device");
+        let persisted = if endpoint_handoff.is_none() {
+            Err(std::io::Error::from_raw_os_error(libc::EIO))
+        } else if !persistent_dax_mapping {
+            Err(std::io::Error::from_raw_os_error(libc::ENODEV))
+        } else {
+            match &jobs[0].material.mapping {
+                LifecycleWriteMapping::Packed(segment)
+                    if jobs.iter().all(|job| jobs[0].can_persist_with(job)) =>
+                {
+                    let mut ranges = Vec::new();
+                    let mut valid = Ok(());
+                    for job in &jobs {
+                        if let Err(error) = segment.validate_sealed(job.material.grant) {
+                            valid = Err(error);
+                            break;
+                        }
+                        ranges.extend_from_slice(&job.material.ranges);
+                    }
+                    ranges.sort_unstable();
+                    valid.and_then(|_| {
+                        segment
+                            .mapping
+                            .persist_local_ranges_with(&ranges, state.persist_mechanism)
+                    })
+                }
+                _ if jobs.len() == 1 => jobs[0].material.mapping.persist_writer_sealed_ranges(
+                    jobs[0].material.grant,
+                    &jobs[0].material.ranges,
+                    state.persist_mechanism,
+                ),
+                _ => Err(std::io::Error::from_raw_os_error(libc::EINVAL)),
+            }
+        };
+        state.local_persist_ns.fetch_add(
+            persist_started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            Ordering::Relaxed,
+        );
+
+        // Do not issue authority A from this blocking persistence worker.
+        // The async completion worker below submits durability evidence only
+        // and acknowledges this thread after the receipt CQE is consumed;
+        // semantic demand advances A independently.
+        let mut complete = persisted.is_ok();
+        let mut receipts = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            if job
+                .trace_event("writer_host_persisted", &persisted)
+                .is_err()
+            {
+                complete = false;
+            }
+            let grant = job.material.grant;
+            let facts = job.material.facts;
+            let trace = job.trace.clone();
+            let owner = job.owner;
+            let map_alignment = job.map_alignment;
+            let released = job.material.mapping.release_writer_persisted(grant);
+            let traced_release = trace.map_or(Ok(()), |trace| {
+                let (rc, raw_errno) = match &released {
+                    Ok(()) => (0, None),
+                    Err(error) => (-1, error.raw_os_error()),
+                };
+                trace.append(
+                    "drop",
+                    owner,
+                    grant.lease.op_id,
+                    None,
+                    grant.lease.extent_id,
+                    grant.lease.extent_generation,
+                    grant.mapping_offset,
+                    grant.mapping_length,
+                    "read_write",
+                    map_alignment,
+                    Some(facts.major),
+                    Some(facts.minor),
+                    Some(facts.file_type),
+                    rc,
+                    raw_errno,
+                )
+            });
+            if traced_release.is_err() || released.is_err() {
+                complete = false;
+            }
+            receipts.push(job.receipt);
+        }
+        let handoff_released = match endpoint_handoff.take() {
+            Some(handoff) => handoff.release().is_ok(),
+            None => false,
+        };
+        drop(endpoint_handoff);
+        if !handoff_released {
+            complete = false;
+        }
+        WriterHostPersistCompletion {
+            keys,
+            client,
+            receipts: if complete {
+                Ok(receipts)
+            } else {
+                Err(Error::Io)
+            },
+        }
+    }
+}
+
+impl WriterHostPersistence {
+    fn take_compatible_batch(
+        pending: &mut VecDeque<WriterHostPersistJob>,
+    ) -> Vec<WriterHostPersistJob> {
+        let Some(first) = pending.pop_front() else {
+            return Vec::new();
+        };
+        let mut jobs = Vec::with_capacity(WRITER_HOST_PERSIST_COHORT_MAX.min(pending.len() + 1));
+        jobs.push(first);
+        let mut index = 0usize;
+        while jobs.len() < WRITER_HOST_PERSIST_COHORT_MAX && index < pending.len() {
+            if jobs[0].can_persist_with(&pending[index]) {
+                jobs.push(
+                    pending
+                        .remove(index)
+                        .expect("writer persistence cohort index is valid"),
+                );
+            } else {
+                index += 1;
+            }
+        }
+        jobs
+    }
+
+    fn configured_mechanism() -> Result<FabricLocalPersistMechanism> {
+        match std::env::var("BADFS_WRITER_PERSIST_PROVIDER")
+            .unwrap_or_else(|_| "msync".to_owned())
+            .trim()
+            .to_ascii_lowercase()
+            .replace('_', "-")
+            .as_str()
+        {
+            "msync" => Ok(FabricLocalPersistMechanism::Msync),
+            "riscv-zicbom-dax" => {
+                FabricLocalPersistMechanism::riscv_zicbom_dax().map_err(|error| {
+                    log::error!("badfs: riscv-zicbom-dax provider unavailable: {error}");
+                    Error::NotSupported
+                })
+            }
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    fn start_with(persist_mechanism: FabricLocalPersistMechanism) -> Arc<Self> {
+        let state = Arc::new(WriterHostPersistState::new(persist_mechanism));
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<WriterHostPersistMessage>(
+            WRITER_HOST_PERSIST_QUEUE_DEPTH,
+        );
+        let (completed_sender, mut completed_receiver) = tokio::sync::mpsc::channel::<
+            WriterHostPersistCompletion,
+        >(WRITER_HOST_PERSIST_QUEUE_DEPTH);
+        // A device persistence fence is endpoint-wide. Do not let the next
+        // local persist overlap the previous receipt's SQ/CQ traffic on that
+        // same endpoint. The async receipt worker acknowledges only after the
+        // receipt completion has been consumed from the CXL lane.
+        let (receipt_ack_sender, receipt_ack_receiver) = std::sync::mpsc::sync_channel::<()>(1);
+        let persist_state = Arc::clone(&state);
+        std::thread::Builder::new()
+            .name("badfs-writer-persist".to_owned())
+            .spawn(move || {
+                let mut pending = VecDeque::new();
+                loop {
+                    let (flush, disconnected) = match receiver.recv() {
+                        Ok(WriterHostPersistMessage::Job(job)) => {
+                            pending.push_back(job);
+                            (false, false)
+                        }
+                        Ok(WriterHostPersistMessage::Flush) => (true, false),
+                        Err(_) => (true, true),
+                    };
+                    // The provider's final persistence-domain fence is scoped
+                    // to the client endpoint. It must not overlap this
+                    // process's serving or data traffic, so only an explicit
+                    // quiescent handoff is allowed. The async receipt worker
+                    // acknowledges only after the receipt CQE is consumed.
+                    while !pending.is_empty() && flush {
+                        let jobs = Self::take_compatible_batch(&mut pending);
+                        let failed_keys = jobs.iter().map(|job| job.key).collect::<Vec<_>>();
+                        let completion = WriterHostPersistJob::run_batch(jobs, &persist_state);
+                        if completed_sender.blocking_send(completion).is_err() {
+                            for key in failed_keys {
+                                persist_state.finish(key, false);
+                            }
+                            return;
+                        }
+                        if receipt_ack_receiver.recv().is_err() {
+                            return;
+                        }
+                    }
+                    if disconnected {
+                        break;
+                    }
+                }
+            })
+            .expect("start writer-host persistence worker");
+
+        let receipt_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            while let Some(completion) = completed_receiver.recv().await {
+                let WriterHostPersistCompletion {
+                    keys,
+                    client,
+                    receipts,
+                } = completion;
+                let started = Instant::now();
+                let success = match receipts {
+                    Ok(receipts) => {
+                        // Record local-D evidence independently of semantic
+                        // publication. V is already reachable through the CXL
+                        // overlay; read/conflict/fsync/sync/teardown barriers
+                        // advance A on demand. Making every physical cohort
+                        // force A would incorrectly couple persistence batch
+                        // size to namespace publication and recreate periodic
+                        // foreground authority stalls. Receipt-before-A is
+                        // safe:
+                        // until an authority publishes the matching durable
+                        // dependency it is only an unreachable durable orphan.
+                        let mut receipts_accepted = true;
+                        for receipt_batch in
+                            receipts.chunks(badfs_common::lifecycle::HOST_PERSIST_RECEIPT_BATCH_MAX)
+                        {
+                            receipt_state
+                                .receipt_batches_submitted
+                                .fetch_add(1, Ordering::Relaxed);
+                            receipt_state
+                                .receipt_items_submitted
+                                .fetch_add(receipt_batch.len() as u64, Ordering::Relaxed);
+                            if !matches!(
+                                client
+                                    .lifecycle_payload_persist_receipts(
+                                        tarpc::context::current(),
+                                        receipt_batch.to_vec(),
+                                    )
+                                    .await,
+                                Ok(Ok(()))
+                            ) {
+                                receipts_accepted = false;
+                                break;
+                            }
+                        }
+                        receipts_accepted
+                    }
+                    Err(_) => false,
+                };
+                receipt_state.receipt_submit_ns.fetch_add(
+                    started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                    Ordering::Relaxed,
+                );
+                if !success {
+                    log::warn!(
+                        "badfs: writer-host persistence receipt failed server={} file={}",
+                        keys[0].0,
+                        keys[0].1
+                    );
+                }
+                for key in keys {
+                    receipt_state.finish(key, success);
+                }
+                if receipt_ack_sender.send(()).is_err() {
+                    break;
+                }
+            }
+        });
+        Arc::new(Self { sender, state })
+    }
+
+    fn start() -> Arc<Self> {
+        Self::start_with(FabricLocalPersistMechanism::Msync)
+    }
+
+    async fn enqueue(&self, job: WriterHostPersistJob) -> Result<bool> {
+        let key = job.key;
+        let mut message = WriterHostPersistMessage::Job(job);
+        let queue_started = Instant::now();
+        loop {
+            match self.sender.try_send(message) {
+                Ok(()) => {
+                    self.state.queue_wait_ns.fetch_add(
+                        queue_started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                        Ordering::Relaxed,
+                    );
+                    return Ok(self.state.pending_jobs()? >= WRITER_HOST_PERSIST_COHORT_MAX);
+                }
+                Err(std::sync::mpsc::TrySendError::Full(returned)) => {
+                    message = returned;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                    self.state.finish(key, false);
+                    return Err(Error::Io);
+                }
+            }
+        }
+    }
+
+    async fn request_flush(&self) -> Result<()> {
+        let mut message = WriterHostPersistMessage::Flush;
+        loop {
+            match self.sender.try_send(message) {
+                Ok(()) => return Ok(()),
+                Err(std::sync::mpsc::TrySendError::Full(returned)) => {
+                    message = returned;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                    return Err(Error::Io);
+                }
+            }
+        }
+    }
+
+    async fn wait_all(&self) -> Result<()> {
+        if self.state.pending_jobs()? == 0 {
+            return Ok(());
+        }
+        self.state
+            .quiescent_handoffs
+            .fetch_add(1, Ordering::Relaxed);
+        self.request_flush().await?;
+        self.state.wait_all().await
+    }
+}
+
+#[derive(Clone)]
+struct LifecycleFinalClose {
+    owner: u64,
+    ofd_id: u64,
+    path: String,
+}
+
+const LIFECYCLE_WRITE_SEGMENT_CACHE_ENTRIES: usize = 64;
+
+#[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
+struct LifecycleWriteSegmentKey {
+    region_id: FabricRegionId,
+    segment_id: u64,
+    segment_generation: u64,
+}
+
+#[derive(Default)]
+struct LifecycleWriteSegmentCells {
+    writable: BTreeSet<u32>,
+    sealed_for_persistence: BTreeSet<u32>,
+}
+
+struct CachedLifecycleWriteSegment {
+    key: LifecycleWriteSegmentKey,
+    mapping_offset: u64,
+    mapping_length: u64,
+    mapping: FabricRegionMapping,
+    facts: DirectDeviceFacts,
+    cells: Mutex<LifecycleWriteSegmentCells>,
+}
+
+impl CachedLifecycleWriteSegment {
+    fn activate(&self, grant: LifecycleDirectGrant) -> std::io::Result<()> {
+        let LifecyclePhysicalRef::SmallCell(reference) = grant.physical else {
+            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        };
+        if self.key.region_id != grant.region_id
+            || self.key.segment_id != reference.segment_id
+            || self.key.segment_generation != reference.segment_generation
+            || self.mapping_offset != grant.mapping_offset
+            || self.mapping_length != grant.mapping_length
+        {
+            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        let mut cells = self
+            .cells
+            .lock()
+            .map_err(|_| std::io::Error::from_raw_os_error(libc::EIO))?;
+        if cells.writable.contains(&reference.cell_index)
+            || cells.sealed_for_persistence.contains(&reference.cell_index)
+        {
+            return Err(std::io::Error::from_raw_os_error(libc::EBUSY));
+        }
+        // device-DAX exposes the provider's mmap alignment as its protection
+        // granule (2 MiB on the QEMU/BI platform). CXL does not promise that a
+        // 4 KiB subpage can be independently mprotect(2)'d. Segments are
+        // owner-exclusive, while LifecycleWriteMapping below enforces the
+        // exact 4 KiB software view. Change hardware protection only on the
+        // inactive -> active transition.
+        if cells.writable.is_empty() {
+            self.mapping.protect_range(
+                self.mapping_offset,
+                self.mapping_length as usize,
+                FabricMapProtection::ReadWrite,
+            )?;
+        }
+        cells.writable.insert(reference.cell_index);
+        Ok(())
+    }
+
+    fn deactivate(&self, grant: LifecycleDirectGrant) -> std::io::Result<()> {
+        let LifecyclePhysicalRef::SmallCell(reference) = grant.physical else {
+            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        };
+        let mut cells = self
+            .cells
+            .lock()
+            .map_err(|_| std::io::Error::from_raw_os_error(libc::EIO))?;
+        if !cells.writable.remove(&reference.cell_index) {
+            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        if cells.writable.is_empty() && cells.sealed_for_persistence.is_empty() {
+            if let Err(error) = self.mapping.protect_range(
+                self.mapping_offset,
+                self.mapping_length as usize,
+                FabricMapProtection::None,
+            ) {
+                cells.writable.insert(reference.cell_index);
+                return Err(error);
+            }
+        } else {
+            std::sync::atomic::fence(Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    fn seal_for_persistence(&self, grant: LifecycleDirectGrant) -> std::io::Result<()> {
+        let LifecyclePhysicalRef::SmallCell(reference) = grant.physical else {
+            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        };
+        let mut cells = self
+            .cells
+            .lock()
+            .map_err(|_| std::io::Error::from_raw_os_error(libc::EIO))?;
+        if !cells.writable.remove(&reference.cell_index)
+            || !cells.sealed_for_persistence.insert(reference.cell_index)
+        {
+            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        // Device-DAX protection is segment-granular on this platform. The
+        // trusted client admission set, not a private per-cell PTE, excludes
+        // further writes. If no peer cell is writable, make the whole segment
+        // read-only while the persistence worker retains it.
+        if cells.writable.is_empty() {
+            if let Err(error) = self.mapping.protect_range(
+                self.mapping_offset,
+                self.mapping_length as usize,
+                FabricMapProtection::ReadOnly,
+            ) {
+                cells.sealed_for_persistence.remove(&reference.cell_index);
+                cells.writable.insert(reference.cell_index);
+                return Err(error);
+            }
+        } else {
+            std::sync::atomic::fence(Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn validate_sealed(&self, grant: LifecycleDirectGrant) -> std::io::Result<()> {
+        let LifecyclePhysicalRef::SmallCell(reference) = grant.physical else {
+            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        };
+        if self.key.region_id != grant.region_id
+            || self.key.segment_id != reference.segment_id
+            || self.key.segment_generation != reference.segment_generation
+            || self.mapping_offset != grant.mapping_offset
+            || self.mapping_length != grant.mapping_length
+            || !self
+                .cells
+                .lock()
+                .map_err(|_| std::io::Error::from_raw_os_error(libc::EIO))?
+                .sealed_for_persistence
+                .contains(&reference.cell_index)
+        {
+            return Err(std::io::Error::from_raw_os_error(libc::EACCES));
+        }
+        Ok(())
+    }
+
+    fn release_persisted(&self, grant: LifecycleDirectGrant) -> std::io::Result<()> {
+        let LifecyclePhysicalRef::SmallCell(reference) = grant.physical else {
+            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        };
+        let mut cells = self
+            .cells
+            .lock()
+            .map_err(|_| std::io::Error::from_raw_os_error(libc::EIO))?;
+        if !cells.sealed_for_persistence.remove(&reference.cell_index) {
+            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        if cells.writable.is_empty() && cells.sealed_for_persistence.is_empty() {
+            self.mapping.protect_range(
+                self.mapping_offset,
+                self.mapping_length as usize,
+                FabricMapProtection::None,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+enum LifecycleWriteMapping {
+    Dynamic(FabricRegionMapping),
+    Packed(Arc<CachedLifecycleWriteSegment>),
+}
+
+impl LifecycleWriteMapping {
+    fn mapping(&self) -> &FabricRegionMapping {
+        match self {
+            Self::Dynamic(mapping) => mapping,
+            Self::Packed(segment) => &segment.mapping,
+        }
+    }
+
+    fn validate_grant_range(
+        &self,
+        grant: LifecycleDirectGrant,
+        absolute_offset: u64,
+        length: usize,
+    ) -> std::io::Result<()> {
+        let start = grant
+            .mapping_offset
+            .checked_add(u64::from(grant.data_offset))
+            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+        let end = start
+            .checked_add(u64::from(grant.data_length))
+            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+        let requested_end = absolute_offset
+            .checked_add(length as u64)
+            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+        if absolute_offset < start || requested_end > end {
+            return Err(std::io::Error::from_raw_os_error(libc::EACCES));
+        }
+        if let Self::Packed(segment) = self {
+            let LifecyclePhysicalRef::SmallCell(reference) = grant.physical else {
+                return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+            };
+            if segment.key.region_id != grant.region_id
+                || segment.key.segment_id != reference.segment_id
+                || segment.key.segment_generation != reference.segment_generation
+                || !segment
+                    .cells
+                    .lock()
+                    .map_err(|_| std::io::Error::from_raw_os_error(libc::EIO))?
+                    .writable
+                    .contains(&reference.cell_index)
+            {
+                return Err(std::io::Error::from_raw_os_error(libc::EACCES));
+            }
+        }
+        Ok(())
+    }
+
+    fn write(
+        &self,
+        grant: LifecycleDirectGrant,
+        absolute_offset: u64,
+        data: &[u8],
+    ) -> std::io::Result<()> {
+        self.validate_grant_range(grant, absolute_offset, data.len())?;
+        self.mapping().write(absolute_offset, data)
+    }
+
+    fn zero(
+        &self,
+        grant: LifecycleDirectGrant,
+        absolute_offset: u64,
+        length: usize,
+    ) -> std::io::Result<()> {
+        self.validate_grant_range(grant, absolute_offset, length)?;
+        self.mapping().zero(absolute_offset, length)
+    }
+
+    fn persist_local_ranges(
+        &self,
+        grant: LifecycleDirectGrant,
+        ranges: &[(u32, u32)],
+    ) -> std::io::Result<()> {
+        for &(offset, length) in ranges {
+            let absolute = grant
+                .mapping_offset
+                .checked_add(u64::from(offset))
+                .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+            self.validate_grant_range(grant, absolute, length as usize)?;
+        }
+        self.mapping().persist_local_ranges(ranges)
+    }
+
+    fn seal_for_writer_host_persistence(&self, grant: LifecycleDirectGrant) -> std::io::Result<()> {
+        match self {
+            Self::Dynamic(mapping) => mapping.protect_range(
+                grant.mapping_offset,
+                grant.mapping_length as usize,
+                FabricMapProtection::ReadOnly,
+            ),
+            Self::Packed(segment) => segment.seal_for_persistence(grant),
+        }
+    }
+
+    fn persist_writer_sealed_ranges(
+        &self,
+        grant: LifecycleDirectGrant,
+        ranges: &[(u32, u32)],
+        mechanism: FabricLocalPersistMechanism,
+    ) -> std::io::Result<()> {
+        match self {
+            Self::Dynamic(mapping) => mapping.persist_local_ranges_with(ranges, mechanism),
+            Self::Packed(segment) => {
+                segment.validate_sealed(grant)?;
+                segment.mapping.persist_local_ranges_with(ranges, mechanism)
+            }
+        }
+    }
+
+    fn release_writer_persisted(self, grant: LifecycleDirectGrant) -> std::io::Result<()> {
+        match self {
+            Self::Dynamic(mapping) => mapping.unmap(),
+            Self::Packed(segment) => segment.release_persisted(grant),
+        }
+    }
 }
 
 struct CachedPublicationMapping {
@@ -196,12 +1190,23 @@ struct CachedLifecycleReadSnapshot {
     /// The server validates this subset on release before accounting trusted
     /// direct reads; merely receiving layout metadata is not counted as I/O.
     mapped_ranges: BTreeSet<LogicalRange>,
+    /// Server-issued snapshots require a release command. A direct-open
+    /// snapshot is protected by the lane OFD epoch and retires locally.
+    authority_managed: bool,
 }
 
+#[derive(Clone)]
 struct PreparedLifecycleReadSnapshotClose {
     grant: LifecycleReadSnapshotGrant,
     mapped_ranges: Vec<LogicalRange>,
     completed: bool,
+}
+
+#[derive(Clone)]
+struct DeferredLifecycleReadClose {
+    ofd_id: u64,
+    file_id: u64,
+    prepared: PreparedLifecycleReadSnapshotClose,
 }
 
 #[derive(Default)]
@@ -509,6 +1514,17 @@ pub struct BadfsConfig {
     pub lifecycle_direct_read_required: bool,
     pub lifecycle_coherent_publication: bool,
     pub lifecycle_coherent_read_cache: bool,
+    pub lifecycle_packed_small_segments: bool,
+    /// Provider-gated ordering between coherent writer seal, V publication,
+    /// and the authority's later D cut. The client must honor the same profile
+    /// as the authority; otherwise NO_WRITEBACK silently becomes one global
+    /// persistence fence per close.
+    pub lifecycle_durability_profile: LifecycleDurabilityProfile,
+    pub payload_persistence_owner: PayloadPersistenceOwner,
+    /// Batch clean read-only lifecycle closes by authority. This is a
+    /// measurement selector, not an alternate transport: both settings use
+    /// the CXL serving lane.
+    pub lifecycle_close_batching: bool,
     pub lifecycle_read_cache_entries: usize,
     /// Owner-private direct-write slots obtained per server and semantic
     /// size-class refill. Zero disables the arena fast path.
@@ -738,6 +1754,29 @@ impl BadfsConfig {
             env_bool_checked("BADFS_LIFECYCLE_COHERENT_READ_CACHE", false)?;
         let lifecycle_coherent_publication = lifecycle_coherent_read_cache
             || env_bool_checked("BADFS_LIFECYCLE_COHERENT_PUBLICATION", false)?;
+        let lifecycle_packed_small_segments =
+            env_bool_checked("BADFS_LIFECYCLE_PACKED_SMALL_SEGMENTS", false)?;
+        let lifecycle_durability_profile = match std::env::var("BADFS_LIFECYCLE_DURABILITY_PROFILE")
+            .unwrap_or_else(|_| "d_before_v".to_owned())
+            .trim()
+            .to_ascii_lowercase()
+            .replace('-', "_")
+            .as_str()
+        {
+            "d_before_v" => LifecycleDurabilityProfile::DBeforeV,
+            "coherent_seal_no_writeback" => LifecycleDurabilityProfile::CoherentSealNoWriteback,
+            "coherent_seal_needs_writeback" => {
+                LifecycleDurabilityProfile::CoherentSealNeedsWriteback
+            }
+            _ => return Err(Error::Invalid),
+        };
+        let payload_persistence_owner = std::env::var("BADFS_PAYLOAD_PERSISTENCE_OWNER")
+            .ok()
+            .map(|value| PayloadPersistenceOwner::parse(&value))
+            .transpose()?
+            .unwrap_or_else(|| PayloadPersistenceOwner::default_for(lifecycle_durability_profile));
+        payload_persistence_owner.validate_for(lifecycle_durability_profile)?;
+        let lifecycle_close_batching = env_bool_checked("BADFS_LIFECYCLE_CLOSE_BATCH", true)?;
         if (lifecycle_direct_read_required || lifecycle_coherent_publication)
             && !fabric_mmap_enabled
         {
@@ -747,6 +1786,13 @@ impl BadfsConfig {
             || lifecycle_direct_read_required
             || lifecycle_coherent_publication)
             && fabric_mmap_enabled;
+        if lifecycle_durability_profile != LifecycleDurabilityProfile::DBeforeV
+            && (!lifecycle_direct_final
+                || !lifecycle_direct_read
+                || !lifecycle_coherent_publication)
+        {
+            return Err(Error::NotSupported);
+        }
         let lifecycle_device = std::env::var("BADFS_LIFECYCLE_DEVICE")
             .ok()
             .map(|path| path.trim().to_owned())
@@ -792,6 +1838,11 @@ impl BadfsConfig {
         if lifecycle_write_arena_slots > LIFECYCLE_DIRECT_ARENA_MAX_SLOTS
             || (lifecycle_write_arena_slots != 0
                 && (!lifecycle_direct_final || lifecycle_devices.iter().any(Option::is_none)))
+            || (lifecycle_packed_small_segments
+                && (lifecycle_write_arena_slots == 0
+                    || !lifecycle_direct_final
+                    || !lifecycle_direct_read
+                    || !lifecycle_coherent_publication))
         {
             return Err(Error::Invalid);
         }
@@ -856,6 +1907,10 @@ impl BadfsConfig {
             lifecycle_direct_read_required,
             lifecycle_coherent_publication,
             lifecycle_coherent_read_cache,
+            lifecycle_packed_small_segments,
+            lifecycle_durability_profile,
+            payload_persistence_owner,
+            lifecycle_close_batching,
             lifecycle_read_cache_entries,
             lifecycle_write_arena_slots,
             lifecycle_devices,
@@ -934,6 +1989,28 @@ impl BadfsConfig {
                 // coherent-publication contract. The server advertises it
                 // dynamically after the runtime store is installed.
                 capabilities = capabilities | FabricCapabilities::DIRECT_METADATA_READ;
+            }
+            if self.lifecycle_packed_small_segments && lifecycle_device.is_some() {
+                capabilities = capabilities | FabricCapabilities::PACKED_SMALL_SEGMENTS;
+            }
+            if self.lifecycle_durability_profile
+                == LifecycleDurabilityProfile::CoherentSealNoWriteback
+                && lifecycle_device.is_some()
+            {
+                capabilities = capabilities
+                    | match self.payload_persistence_owner {
+                        PayloadPersistenceOwner::AuthorityBiAcquire => {
+                            FabricCapabilities::AUTHORITY_BI_PERSIST
+                        }
+                        PayloadPersistenceOwner::WriterReceipt => {
+                            FabricCapabilities::WRITER_PERSIST_RECEIPT
+                        }
+                        PayloadPersistenceOwner::PlacementRouted => {
+                            FabricCapabilities::AUTHORITY_BI_PERSIST
+                                | FabricCapabilities::WRITER_PERSIST_RECEIPT
+                        }
+                        PayloadPersistenceOwner::WriterBeforeVisibility => FabricCapabilities::NONE,
+                    };
             }
             if self.staged_io && self.fabric_device.is_some() {
                 capabilities = capabilities | FabricCapabilities::STAGED_IO;
@@ -1098,6 +2175,7 @@ pub struct PosixPathStats {
     pub open_ops: u64,
     pub realpath_ops: u64,
     pub read_ops: u64,
+    pub read_ns: u64,
     pub read_bytes: u64,
     pub read_size_le_4k_ops: u64,
     pub read_size_4k_to_64k_ops: u64,
@@ -1105,6 +2183,7 @@ pub struct PosixPathStats {
     pub read_size_gt_1m_ops: u64,
     pub read_max_bytes: u64,
     pub write_ops: u64,
+    pub write_ns: u64,
     pub write_bytes: u64,
     pub write_size_le_4k_ops: u64,
     pub write_size_4k_to_64k_ops: u64,
@@ -1116,6 +2195,15 @@ pub struct PosixPathStats {
     pub rename_ops: u64,
     pub truncate_ops: u64,
     pub unlink_ops: u64,
+    pub direct_ro_open_attempts: u64,
+    pub direct_ro_open_hits: u64,
+    pub direct_ro_open_fallbacks: u64,
+    pub direct_ro_layout_roots_loaded: u64,
+    pub direct_ro_layout_entries_loaded: u64,
+    pub direct_ro_open_commands_elided: u64,
+    pub direct_ro_close_commands_elided: u64,
+    pub direct_ro_epoch_acquires: u64,
+    pub direct_ro_epoch_releases: u64,
     pub direct_read_cache_hits: u64,
     pub direct_read_cache_misses: u64,
     pub direct_read_cache_cold_bypasses: u64,
@@ -1158,6 +2246,27 @@ pub struct PosixPathStats {
     pub lifecycle_write_arena_commit_ns: u64,
     pub lifecycle_write_arena_release_rpcs: u64,
     pub lifecycle_write_arena_release_ns: u64,
+    pub writer_host_persist_jobs_queued: u64,
+    pub writer_host_persist_jobs_completed: u64,
+    pub writer_host_persist_jobs_failed: u64,
+    pub writer_host_local_persist_ns: u64,
+    pub writer_host_receipt_submit_ns: u64,
+    pub writer_host_queue_wait_ns: u64,
+    pub writer_host_msync_persist_jobs: u64,
+    pub writer_host_zicbom_persist_jobs: u64,
+    pub writer_host_local_persist_ranges: u64,
+    pub writer_host_local_persist_bytes: u64,
+    pub writer_host_receipt_batches_submitted: u64,
+    pub writer_host_receipt_items_submitted: u64,
+    pub writer_host_quiescent_handoffs: u64,
+    pub writer_host_authority_apply_wait_polls: u64,
+    pub writer_host_authority_apply_wait_ns: u64,
+    pub small_segment_cache_hits: u64,
+    pub small_segment_dynamic_mmap_calls: u64,
+    pub small_segment_dynamic_mmap_ns: u64,
+    pub small_segment_mapped_owner_segments: u64,
+    pub small_segment_protection_calls: u64,
+    pub small_segment_protection_ns: u64,
 }
 
 /// Exhaustive disposition totals for syscalls observed by one BadFS client.
@@ -1250,6 +2359,7 @@ struct PosixPathCounters {
     open_ops: AtomicU64,
     realpath_ops: AtomicU64,
     read_ops: AtomicU64,
+    read_ns: AtomicU64,
     read_bytes: AtomicU64,
     read_size_le_4k_ops: AtomicU64,
     read_size_4k_to_64k_ops: AtomicU64,
@@ -1257,6 +2367,7 @@ struct PosixPathCounters {
     read_size_gt_1m_ops: AtomicU64,
     read_max_bytes: AtomicU64,
     write_ops: AtomicU64,
+    write_ns: AtomicU64,
     write_bytes: AtomicU64,
     write_size_le_4k_ops: AtomicU64,
     write_size_4k_to_64k_ops: AtomicU64,
@@ -1268,6 +2379,15 @@ struct PosixPathCounters {
     rename_ops: AtomicU64,
     truncate_ops: AtomicU64,
     unlink_ops: AtomicU64,
+    direct_ro_open_attempts: AtomicU64,
+    direct_ro_open_hits: AtomicU64,
+    direct_ro_open_fallbacks: AtomicU64,
+    direct_ro_layout_roots_loaded: AtomicU64,
+    direct_ro_layout_entries_loaded: AtomicU64,
+    direct_ro_open_commands_elided: AtomicU64,
+    direct_ro_close_commands_elided: AtomicU64,
+    direct_ro_epoch_acquires: AtomicU64,
+    direct_ro_epoch_releases: AtomicU64,
     direct_read_cache_hits: AtomicU64,
     direct_read_cache_misses: AtomicU64,
     direct_read_cache_cold_bypasses: AtomicU64,
@@ -1310,6 +2430,12 @@ struct PosixPathCounters {
     lifecycle_write_arena_commit_ns: AtomicU64,
     lifecycle_write_arena_release_rpcs: AtomicU64,
     lifecycle_write_arena_release_ns: AtomicU64,
+    small_segment_cache_hits: AtomicU64,
+    small_segment_dynamic_mmap_calls: AtomicU64,
+    small_segment_dynamic_mmap_ns: AtomicU64,
+    small_segment_mapped_owner_segments: AtomicU64,
+    small_segment_protection_calls: AtomicU64,
+    small_segment_protection_ns: AtomicU64,
 }
 
 impl PosixPathCounters {
@@ -1351,8 +2477,12 @@ impl PosixPathCounters {
         maximum.fetch_max(bytes, Ordering::Relaxed);
     }
 
-    fn record_read(&self, result: &Result<c_long>) {
+    fn record_read(&self, result: &Result<c_long>, started: Instant) {
         Self::add(&self.read_ops, 1);
+        Self::add(
+            &self.read_ns,
+            started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+        );
         if let Ok(bytes) = result {
             let bytes = u64::try_from((*bytes).max(0)).unwrap_or(0);
             Self::add(&self.read_bytes, bytes);
@@ -1367,8 +2497,12 @@ impl PosixPathCounters {
         }
     }
 
-    fn record_write(&self, result: &Result<c_long>) {
+    fn record_write(&self, result: &Result<c_long>, started: Instant) {
         Self::add(&self.write_ops, 1);
+        Self::add(
+            &self.write_ns,
+            started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+        );
         if let Ok(bytes) = result {
             let bytes = u64::try_from((*bytes).max(0)).unwrap_or(0);
             Self::add(&self.write_bytes, bytes);
@@ -1401,6 +2535,30 @@ impl PosixPathCounters {
 
     fn record_unlink(&self) {
         Self::add(&self.unlink_ops, 1);
+    }
+
+    fn record_direct_ro_open_attempt(&self) {
+        Self::add(&self.direct_ro_open_attempts, 1);
+    }
+
+    fn record_direct_ro_open_hit(&self, entries: usize) {
+        Self::add(&self.direct_ro_open_hits, 1);
+        Self::add(&self.direct_ro_layout_roots_loaded, 1);
+        Self::add(&self.direct_ro_layout_entries_loaded, entries as u64);
+        Self::add(&self.direct_ro_open_commands_elided, 1);
+        Self::add(&self.direct_ro_epoch_acquires, 1);
+    }
+
+    fn record_direct_ro_open_fallback(&self) {
+        Self::add(&self.direct_ro_open_fallbacks, 1);
+    }
+
+    fn record_direct_ro_close_elided(&self) {
+        Self::add(&self.direct_ro_close_commands_elided, 1);
+    }
+
+    fn record_direct_ro_epoch_release(&self) {
+        Self::add(&self.direct_ro_epoch_releases, 1);
     }
 
     fn record_direct_read_cache_hit(&self) {
@@ -1561,12 +2719,37 @@ impl PosixPathCounters {
         );
     }
 
+    fn record_small_segment_cache_hit(&self) {
+        Self::add(&self.small_segment_cache_hits, 1);
+    }
+
+    fn record_small_segment_dynamic_mmap(&self, started: Instant) {
+        Self::record_rpc(
+            &self.small_segment_dynamic_mmap_calls,
+            &self.small_segment_dynamic_mmap_ns,
+            started,
+        );
+    }
+
+    fn record_small_segment_mapped_owner_segment(&self) {
+        Self::add(&self.small_segment_mapped_owner_segments, 1);
+    }
+
+    fn record_small_segment_protection(&self, started: Instant) {
+        Self::record_rpc(
+            &self.small_segment_protection_calls,
+            &self.small_segment_protection_ns,
+            started,
+        );
+    }
+
     fn snapshot(&self) -> PosixPathStats {
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         PosixPathStats {
             open_ops: load(&self.open_ops),
             realpath_ops: load(&self.realpath_ops),
             read_ops: load(&self.read_ops),
+            read_ns: load(&self.read_ns),
             read_bytes: load(&self.read_bytes),
             read_size_le_4k_ops: load(&self.read_size_le_4k_ops),
             read_size_4k_to_64k_ops: load(&self.read_size_4k_to_64k_ops),
@@ -1574,6 +2757,7 @@ impl PosixPathCounters {
             read_size_gt_1m_ops: load(&self.read_size_gt_1m_ops),
             read_max_bytes: load(&self.read_max_bytes),
             write_ops: load(&self.write_ops),
+            write_ns: load(&self.write_ns),
             write_bytes: load(&self.write_bytes),
             write_size_le_4k_ops: load(&self.write_size_le_4k_ops),
             write_size_4k_to_64k_ops: load(&self.write_size_4k_to_64k_ops),
@@ -1585,6 +2769,15 @@ impl PosixPathCounters {
             rename_ops: load(&self.rename_ops),
             truncate_ops: load(&self.truncate_ops),
             unlink_ops: load(&self.unlink_ops),
+            direct_ro_open_attempts: load(&self.direct_ro_open_attempts),
+            direct_ro_open_hits: load(&self.direct_ro_open_hits),
+            direct_ro_open_fallbacks: load(&self.direct_ro_open_fallbacks),
+            direct_ro_layout_roots_loaded: load(&self.direct_ro_layout_roots_loaded),
+            direct_ro_layout_entries_loaded: load(&self.direct_ro_layout_entries_loaded),
+            direct_ro_open_commands_elided: load(&self.direct_ro_open_commands_elided),
+            direct_ro_close_commands_elided: load(&self.direct_ro_close_commands_elided),
+            direct_ro_epoch_acquires: load(&self.direct_ro_epoch_acquires),
+            direct_ro_epoch_releases: load(&self.direct_ro_epoch_releases),
             direct_read_cache_hits: load(&self.direct_read_cache_hits),
             direct_read_cache_misses: load(&self.direct_read_cache_misses),
             direct_read_cache_cold_bypasses: load(&self.direct_read_cache_cold_bypasses),
@@ -1627,6 +2820,27 @@ impl PosixPathCounters {
             lifecycle_write_arena_commit_ns: load(&self.lifecycle_write_arena_commit_ns),
             lifecycle_write_arena_release_rpcs: load(&self.lifecycle_write_arena_release_rpcs),
             lifecycle_write_arena_release_ns: load(&self.lifecycle_write_arena_release_ns),
+            writer_host_persist_jobs_queued: 0,
+            writer_host_persist_jobs_completed: 0,
+            writer_host_persist_jobs_failed: 0,
+            writer_host_local_persist_ns: 0,
+            writer_host_receipt_submit_ns: 0,
+            writer_host_queue_wait_ns: 0,
+            writer_host_msync_persist_jobs: 0,
+            writer_host_zicbom_persist_jobs: 0,
+            writer_host_local_persist_ranges: 0,
+            writer_host_local_persist_bytes: 0,
+            writer_host_receipt_batches_submitted: 0,
+            writer_host_receipt_items_submitted: 0,
+            writer_host_quiescent_handoffs: 0,
+            writer_host_authority_apply_wait_polls: 0,
+            writer_host_authority_apply_wait_ns: 0,
+            small_segment_cache_hits: load(&self.small_segment_cache_hits),
+            small_segment_dynamic_mmap_calls: load(&self.small_segment_dynamic_mmap_calls),
+            small_segment_dynamic_mmap_ns: load(&self.small_segment_dynamic_mmap_ns),
+            small_segment_mapped_owner_segments: load(&self.small_segment_mapped_owner_segments),
+            small_segment_protection_calls: load(&self.small_segment_protection_calls),
+            small_segment_protection_ns: load(&self.small_segment_protection_ns),
         }
     }
 }
@@ -1642,6 +2856,8 @@ pub struct BadfsClient {
     lifecycle_write_arenas: Vec<tokio::sync::Mutex<LifecycleWriteArena>>,
     lifecycle_write_windows:
         tokio::sync::Mutex<HashMap<LifecycleWriteWindowKey, PendingLifecycleWrite>>,
+    lifecycle_write_segment_cache:
+        Mutex<HashMap<LifecycleWriteSegmentKey, Arc<CachedLifecycleWriteSegment>>>,
     /// Lazily materialized non-home data identities. Payload never crosses
     /// this control path; the set only suppresses repeated idempotent ensure
     /// RPCs within one client process.
@@ -1650,17 +2866,26 @@ pub struct BadfsClient {
     lifecycle_direct_read_regions: Vec<Option<Arc<CachedLifecycleDataRegion>>>,
     lifecycle_direct_read_required: bool,
     lifecycle_coherent_read_cache: bool,
+    lifecycle_durability_profile: LifecycleDurabilityProfile,
+    payload_persistence_owner: PayloadPersistenceOwner,
+    writer_host_persistence: Option<Arc<WriterHostPersistence>>,
     lifecycle_read_cache_entries: usize,
     lifecycle_publication_mappings: Vec<Mutex<Option<Arc<CachedPublicationMapping>>>>,
     lifecycle_read_cache: Mutex<LifecycleReadCache>,
     lifecycle_read_snapshots: Mutex<HashMap<(usize, u64), CachedLifecycleReadSnapshot>>,
     lifecycle_read_snapshot_bypass: Mutex<HashSet<(usize, u64)>>,
     lifecycle_read_snapshot_gate: tokio::sync::Mutex<()>,
+    lifecycle_close_batching: bool,
+    /// Clean, lock-free read closes waiting for one bounded CXL batch. Items
+    /// are grouped by authority and removed only after a replay-safe reply.
+    deferred_lifecycle_read_closes:
+        tokio::sync::Mutex<HashMap<usize, VecDeque<DeferredLifecycleReadClose>>>,
     cxl_map_alignment: u64,
     cxl_direct_trace: Option<Arc<DirectMapTrace>>,
     fabric_counters: FabricPathCounters,
     posix_counters: PosixPathCounters,
     syscall_counters: SyscallDispositionCounters,
+    application_admission: ApplicationAdmission,
     observer: ObserverHandle,
     base_path: String,
     fd_table: HashmapFDTable,
@@ -1812,6 +3037,13 @@ pub fn root_syscall_family(num: c_long, flags: c_long) -> RootSyscallFamily {
     RootSyscallFamily::Other
 }
 
+fn unlinkat_removes_directory(flags: c_int) -> Result<bool> {
+    if flags & !libc::AT_REMOVEDIR != 0 {
+        return Err(Error::Invalid);
+    }
+    Ok(flags & libc::AT_REMOVEDIR != 0)
+}
+
 fn syscall_observation_result(result: &Result<c_long>) -> ObservationResult {
     match result {
         Ok(_) => ObservationResult::Success,
@@ -1938,7 +3170,7 @@ impl BadfsClient {
                         || config.lifecycle_direct_read_required
                         || config.lifecycle_coherent_read_cache =>
                 {
-                    return Err(error)
+                    return Err(error);
                 }
                 Err(_) => {
                     log::warn!("badfs: direct mapping trace initialization failed");
@@ -2030,7 +3262,9 @@ impl BadfsClient {
                         );
                         Error::Io
                     })?;
-                    clients.push(ServingClient::Cxl(Arc::new(client)));
+                    clients.push(ServingClient::Cxl(Arc::new(
+                        client.with_observer(observer.clone()),
+                    )));
                     sessions.push(session);
                 }
                 (clients, sessions)
@@ -2119,6 +3353,46 @@ impl BadfsClient {
             );
             return Err(Error::NotSupported);
         }
+        if config.lifecycle_packed_small_segments
+            && fabric_sessions.iter().any(|session| {
+                !session
+                    .capabilities
+                    .contains(FabricCapabilities::PACKED_SMALL_SEGMENTS)
+            })
+        {
+            log::warn!(
+                "badfs: packed small segments were requested but layout-v7 capability was not negotiated"
+            );
+            return Err(Error::NotSupported);
+        }
+        if config.lifecycle_durability_profile
+            == LifecycleDurabilityProfile::CoherentSealNoWriteback
+        {
+            let required = match config.payload_persistence_owner {
+                PayloadPersistenceOwner::AuthorityBiAcquire => {
+                    FabricCapabilities::AUTHORITY_BI_PERSIST
+                }
+                PayloadPersistenceOwner::WriterReceipt => {
+                    FabricCapabilities::WRITER_PERSIST_RECEIPT
+                }
+                PayloadPersistenceOwner::PlacementRouted => {
+                    FabricCapabilities::AUTHORITY_BI_PERSIST
+                        | FabricCapabilities::WRITER_PERSIST_RECEIPT
+                }
+                PayloadPersistenceOwner::WriterBeforeVisibility => {
+                    return Err(Error::NotSupported);
+                }
+            };
+            if fabric_sessions
+                .iter()
+                .any(|session| !session.capabilities.contains(required))
+            {
+                log::warn!(
+                    "badfs: requested payload persistence owner was not negotiated by every authority"
+                );
+                return Err(Error::NotSupported);
+            }
+        }
         let require_read_region =
             config.lifecycle_direct_read_required || config.lifecycle_coherent_read_cache;
         let mut lifecycle_direct_read_regions = Vec::with_capacity(fabric_sessions.len());
@@ -2158,6 +3432,17 @@ impl BadfsClient {
         let lifecycle_write_arenas = (0..fabric_sessions.len())
             .map(|_| tokio::sync::Mutex::new(HashMap::new()))
             .collect();
+        let writer_host_persistence = if matches!(
+            config.payload_persistence_owner,
+            PayloadPersistenceOwner::WriterReceipt | PayloadPersistenceOwner::PlacementRouted
+        ) && result.iter().all(ServingClient::fused_open_enabled)
+        {
+            Some(WriterHostPersistence::start_with(
+                WriterHostPersistence::configured_mechanism()?,
+            ))
+        } else {
+            None
+        };
 
         let distributor: Box<dyn Distributor> = match std::env::var("BADFS_DISTRIBUTOR")
             .unwrap_or_default()
@@ -2203,22 +3488,29 @@ impl BadfsClient {
             lifecycle_write_arena_slots: config.lifecycle_write_arena_slots,
             lifecycle_write_arenas,
             lifecycle_write_windows: tokio::sync::Mutex::new(HashMap::new()),
+            lifecycle_write_segment_cache: Mutex::new(HashMap::new()),
             lifecycle_data_shards: tokio::sync::Mutex::new(HashSet::new()),
             lifecycle_direct_read_devices,
             lifecycle_direct_read_regions,
             lifecycle_direct_read_required: config.lifecycle_direct_read_required,
             lifecycle_coherent_read_cache: config.lifecycle_coherent_read_cache,
+            lifecycle_durability_profile: config.lifecycle_durability_profile,
+            payload_persistence_owner: config.payload_persistence_owner,
+            writer_host_persistence,
             lifecycle_read_cache_entries: config.lifecycle_read_cache_entries,
             lifecycle_publication_mappings,
             lifecycle_read_cache: Mutex::new(LifecycleReadCache::default()),
             lifecycle_read_snapshots: Mutex::new(HashMap::new()),
             lifecycle_read_snapshot_bypass: Mutex::new(HashSet::new()),
             lifecycle_read_snapshot_gate: tokio::sync::Mutex::new(()),
+            lifecycle_close_batching: config.lifecycle_close_batching,
+            deferred_lifecycle_read_closes: tokio::sync::Mutex::new(HashMap::new()),
             cxl_map_alignment: config.cxl_map_alignment,
             cxl_direct_trace,
             fabric_counters: FabricPathCounters::default(),
             posix_counters: PosixPathCounters::default(),
             syscall_counters: SyscallDispositionCounters::default(),
+            application_admission: ApplicationAdmission::default(),
             observer,
             base_path: config.base_path.to_owned(),
             fd_table: HashmapFDTable::new(),
@@ -2340,7 +3632,43 @@ impl BadfsClient {
     }
 
     pub fn posix_path_stats(&self) -> PosixPathStats {
-        self.posix_counters.snapshot()
+        let mut stats = self.posix_counters.snapshot();
+        if let Some(worker) = &self.writer_host_persistence {
+            stats.writer_host_persist_jobs_queued =
+                worker.state.jobs_queued.load(Ordering::Relaxed);
+            stats.writer_host_persist_jobs_completed =
+                worker.state.jobs_completed.load(Ordering::Relaxed);
+            stats.writer_host_persist_jobs_failed =
+                worker.state.jobs_failed.load(Ordering::Relaxed);
+            stats.writer_host_local_persist_ns =
+                worker.state.local_persist_ns.load(Ordering::Relaxed);
+            stats.writer_host_receipt_submit_ns =
+                worker.state.receipt_submit_ns.load(Ordering::Relaxed);
+            stats.writer_host_queue_wait_ns = worker.state.queue_wait_ns.load(Ordering::Relaxed);
+            stats.writer_host_msync_persist_jobs =
+                worker.state.msync_persist_jobs.load(Ordering::Relaxed);
+            stats.writer_host_zicbom_persist_jobs =
+                worker.state.zicbom_persist_jobs.load(Ordering::Relaxed);
+            stats.writer_host_local_persist_ranges =
+                worker.state.local_persist_ranges.load(Ordering::Relaxed);
+            stats.writer_host_local_persist_bytes =
+                worker.state.local_persist_bytes.load(Ordering::Relaxed);
+            stats.writer_host_receipt_batches_submitted = worker
+                .state
+                .receipt_batches_submitted
+                .load(Ordering::Relaxed);
+            stats.writer_host_receipt_items_submitted =
+                worker.state.receipt_items_submitted.load(Ordering::Relaxed);
+            stats.writer_host_quiescent_handoffs =
+                worker.state.quiescent_handoffs.load(Ordering::Relaxed);
+            stats.writer_host_authority_apply_wait_polls = worker
+                .state
+                .authority_apply_wait_polls
+                .load(Ordering::Relaxed);
+            stats.writer_host_authority_apply_wait_ns =
+                worker.state.authority_apply_wait_ns.load(Ordering::Relaxed);
+        }
+        stats
     }
 
     pub fn syscall_disposition_summary(&self) -> SyscallDispositionSummary {
@@ -2735,8 +4063,57 @@ impl BadfsClient {
         &self,
         path: &str,
         grant: LifecycleDirectGrant,
-    ) -> Result<(FabricRegionMapping, DirectDeviceFacts)> {
+    ) -> Result<(LifecycleWriteMapping, DirectDeviceFacts)> {
         let op_id = grant.lease.op_id;
+        let packed_key = match grant.physical {
+            LifecyclePhysicalRef::SmallCell(reference) => Some(LifecycleWriteSegmentKey {
+                region_id: grant.region_id,
+                segment_id: reference.segment_id,
+                segment_generation: reference.segment_generation,
+            }),
+            LifecyclePhysicalRef::LegacyWindow { .. } => None,
+        };
+        if let Some(key) = packed_key {
+            if let Some(segment) = self
+                .lifecycle_write_segment_cache
+                .lock()
+                .map_err(|_| Error::Io)?
+                .get(&key)
+                .cloned()
+            {
+                self.posix_counters.record_small_segment_cache_hit();
+                let protect_started = Instant::now();
+                let activated = segment.activate(grant);
+                self.posix_counters
+                    .record_small_segment_protection(protect_started);
+                self.trace_direct_map_event(
+                    "protect_cell",
+                    op_id,
+                    grant,
+                    Some(segment.facts),
+                    &activated,
+                )?;
+                activated.map_err(|error| {
+                    log::warn!(
+                        "badfs: packed write-cell activation failed segment={} cell={} errno={:?}: {}",
+                        key.segment_id,
+                        match grant.physical {
+                            LifecyclePhysicalRef::SmallCell(reference) => reference.cell_index,
+                            LifecyclePhysicalRef::LegacyWindow { .. } => 0,
+                        },
+                        error.raw_os_error(),
+                        error,
+                    );
+                    Error::Io
+                })?;
+                self.trace_direct_map_event("view", op_id, grant, Some(segment.facts), &Ok(()))?;
+                return Ok((
+                    LifecycleWriteMapping::Packed(segment.clone()),
+                    segment.facts,
+                ));
+            }
+        }
+        let packed_mmap_started = packed_key.map(|_| Instant::now());
         let mut options = OpenOptions::new();
         options.read(true).write(true);
         let file = match options.open(path) {
@@ -2816,18 +4193,107 @@ impl BadfsClient {
                 return Err(Error::Io);
             }
         };
+        if let Some(started) = packed_mmap_started {
+            self.posix_counters
+                .record_small_segment_dynamic_mmap(started);
+        }
         self.trace_direct_map_event("mmap", op_id, grant, Some(facts), &Ok(()))?;
-        Ok((mapping, facts))
+        let Some(key) = packed_key else {
+            return Ok((LifecycleWriteMapping::Dynamic(mapping), facts));
+        };
+        let protect_started = Instant::now();
+        let protected = mapping.protect_range(
+            grant.mapping_offset,
+            grant.mapping_length as usize,
+            FabricMapProtection::None,
+        );
+        self.posix_counters
+            .record_small_segment_protection(protect_started);
+        self.trace_direct_map_event("protect_segment", op_id, grant, Some(facts), &protected)?;
+        protected.map_err(|error| {
+            log::warn!(
+                "badfs: packed write-segment protection failed segment={} errno={:?}: {}",
+                key.segment_id,
+                error.raw_os_error(),
+                error,
+            );
+            Error::Io
+        })?;
+        let candidate = Arc::new(CachedLifecycleWriteSegment {
+            key,
+            mapping_offset: grant.mapping_offset,
+            mapping_length: grant.mapping_length,
+            mapping,
+            facts,
+            cells: Mutex::new(LifecycleWriteSegmentCells::default()),
+        });
+        let (segment, installed) = {
+            let mut cache = self
+                .lifecycle_write_segment_cache
+                .lock()
+                .map_err(|_| Error::Io)?;
+            if let Some(existing) = cache.get(&key).cloned() {
+                (existing, false)
+            } else {
+                if cache.len() >= LIFECYCLE_WRITE_SEGMENT_CACHE_ENTRIES {
+                    let victim = cache
+                        .iter()
+                        .filter(|(_, segment)| {
+                            Arc::strong_count(segment) == 1
+                                && segment
+                                    .cells
+                                    .lock()
+                                    .map(|cells| {
+                                        cells.writable.is_empty()
+                                            && cells.sealed_for_persistence.is_empty()
+                                    })
+                                    .unwrap_or(false)
+                        })
+                        .min_by_key(|(key, _)| (key.segment_id, key.segment_generation))
+                        .map(|(key, _)| *key)
+                        .ok_or(Error::NoSpace)?;
+                    cache.remove(&victim);
+                }
+                cache.insert(key, candidate.clone());
+                (candidate, true)
+            }
+        };
+        if installed {
+            self.posix_counters
+                .record_small_segment_mapped_owner_segment();
+        }
+        let protect_started = Instant::now();
+        let activated = segment.activate(grant);
+        self.posix_counters
+            .record_small_segment_protection(protect_started);
+        self.trace_direct_map_event("protect_cell", op_id, grant, Some(facts), &activated)?;
+        activated.map_err(|error| {
+            log::warn!(
+                "badfs: packed write-cell activation failed segment={} cell={} errno={:?}: {}",
+                key.segment_id,
+                match grant.physical {
+                    LifecyclePhysicalRef::SmallCell(reference) => reference.cell_index,
+                    LifecyclePhysicalRef::LegacyWindow { .. } => 0,
+                },
+                error.raw_os_error(),
+                error,
+            );
+            Error::Io
+        })?;
+        Ok((LifecycleWriteMapping::Packed(segment), facts))
     }
 
     fn drop_lifecycle_direct_mapping(
         &self,
-        mapping: FabricRegionMapping,
+        mapping: LifecycleWriteMapping,
         grant: LifecycleDirectGrant,
         facts: DirectDeviceFacts,
     ) -> Result<()> {
         let op_id = grant.lease.op_id;
-        let result = mapping.unmap();
+        let result = match mapping {
+            LifecycleWriteMapping::Dynamic(mapping) => mapping.unmap(),
+            LifecycleWriteMapping::Packed(segment) => segment.deactivate(grant),
+        };
         self.trace_direct_map_event("drop", op_id, grant, Some(facts), &result)?;
         result.map_err(|_| Error::Io)
     }
@@ -3038,6 +4504,8 @@ impl BadfsClient {
         if grant.checksum == LIFECYCLE_NO_PAYLOAD_CHECKSUM {
             let absolute_offset = grant
                 .mapping_offset
+                .checked_add(u64::from(grant.data_offset))
+                .ok_or(Error::Invalid)?
                 .checked_add(read_offset as u64)
                 .ok_or(Error::Invalid)?;
             mapping
@@ -3045,7 +4513,10 @@ impl BadfsClient {
                 .map_err(|_| Error::Io)
         } else {
             mapping
-                .read(grant.mapping_offset, grant.data_length as usize)
+                .read(
+                    grant.mapping_offset + u64::from(grant.data_offset),
+                    grant.data_length as usize,
+                )
                 .map_err(|_| Error::Io)
                 .and_then(|full| {
                     if fabric_checksum(&full) != grant.checksum {
@@ -3312,14 +4783,15 @@ impl BadfsClient {
                         if grant.lease != lease
                             || Some(grant.region_id) != session.selected_region
                             || grant.data_length != range.length
-                            || grant.mapping_length < u64::from(grant.data_length)
-                            || !grant.mapping_offset.is_multiple_of(self.cxl_map_alignment)
-                            || !grant.mapping_length.is_multiple_of(self.cxl_map_alignment)
-                            || grant
-                                .mapping_offset
-                                .checked_add(grant.mapping_length)
-                                .filter(|end| *end <= session.region_size)
-                                .is_none()
+                            || (LifecycleMappingPlacement {
+                                mapping_offset: grant.mapping_offset,
+                                mapping_length: grant.mapping_length,
+                                data_offset: grant.data_offset,
+                                data_length: grant.data_length,
+                                physical: grant.physical,
+                            })
+                            .validate(self.cxl_map_alignment, session.region_size)
+                            .is_err()
                         {
                             return Err(Error::Io);
                         }
@@ -3327,9 +4799,13 @@ impl BadfsClient {
                             Ok((mapping, facts)) => {
                                 let write_offset = grant
                                     .mapping_offset
+                                    .checked_add(u64::from(grant.data_offset))
+                                    .ok_or(Error::Invalid)?
                                     .checked_add(u64::from(dirty_offset))
                                     .ok_or(Error::Invalid)?;
-                                mapping.write(write_offset, data).map_err(|_| Error::Io)?;
+                                mapping
+                                    .write(grant, write_offset, data)
+                                    .map_err(|_| Error::Io)?;
                                 // Drop is the trusted software fence required by
                                 // the direct-final contract. No writable mapping
                                 // is held across the seal RPC.
@@ -3551,19 +5027,21 @@ impl BadfsClient {
         grant: LifecycleDirectGrant,
     ) -> Result<()> {
         let session = self.fabric_sessions.get(server_id).ok_or(Error::Invalid)?;
+        let placement = LifecycleMappingPlacement {
+            mapping_offset: grant.mapping_offset,
+            mapping_length: grant.mapping_length,
+            data_offset: grant.data_offset,
+            data_length: grant.data_length,
+            physical: grant.physical,
+        };
         let invalid = !lifecycle_direct_arena_slot_length_valid(slot_length)
             || grant.lease.owner != self.owner
             || Some(grant.region_id) != session.selected_region
             || grant.data_length != slot_length
             || grant.lease.range.length != slot_length
-            || grant.mapping_length < u64::from(grant.data_length)
-            || !grant.mapping_offset.is_multiple_of(self.cxl_map_alignment)
-            || !grant.mapping_length.is_multiple_of(self.cxl_map_alignment)
-            || grant
-                .mapping_offset
-                .checked_add(grant.mapping_length)
-                .filter(|end| *end <= session.region_size)
-                .is_none();
+            || placement
+                .validate(self.cxl_map_alignment, session.region_size)
+                .is_err();
         if invalid {
             log::warn!(
                 "badfs: invalid arena grant server={} slot={} owner={}/{} region_match={} data_length={} lease_length={} offset={} mapping_length={} alignment={} region_size={}",
@@ -3582,6 +5060,22 @@ impl BadfsClient {
             return Err(Error::Io);
         }
         Ok(())
+    }
+
+    fn lifecycle_read_placement_valid(
+        &self,
+        session: &FabricSession,
+        grant: LifecycleReadGrant,
+    ) -> bool {
+        LifecycleMappingPlacement {
+            mapping_offset: grant.mapping_offset,
+            mapping_length: grant.mapping_length,
+            data_offset: grant.data_offset,
+            data_length: grant.data_length,
+            physical: grant.physical,
+        }
+        .validate(self.cxl_map_alignment, session.region_size)
+        .is_ok()
     }
 
     async fn take_lifecycle_write_arena_slot(
@@ -3789,11 +5283,13 @@ impl BadfsClient {
                 let write_offset = pending
                     .grant
                     .mapping_offset
+                    .checked_add(u64::from(pending.grant.data_offset))
+                    .ok_or(Error::Invalid)?
                     .checked_add(u64::from(dirty_offset))
                     .ok_or(Error::Invalid)?;
                 pending
                     .mapping
-                    .write(write_offset, data)
+                    .write(pending.grant, write_offset, data)
                     .map_err(|_| Error::Io)?;
                 Self::merge_lifecycle_dirty_span(
                     &mut pending.dirty_spans,
@@ -3863,11 +5359,17 @@ impl BadfsClient {
             );
             let write_offset = grant
                 .mapping_offset
+                .checked_add(u64::from(grant.data_offset))
+                .ok_or(Error::Invalid)?
                 .checked_add(u64::from(dirty_offset))
                 .ok_or(Error::Invalid)?;
             if needs_zero_base
                 && mapping
-                    .zero(grant.mapping_offset, range.length as usize)
+                    .zero(
+                        grant,
+                        grant.mapping_offset + u64::from(grant.data_offset),
+                        range.length as usize,
+                    )
                     .is_err()
             {
                 let unmapped = self.drop_lifecycle_direct_mapping(mapping, grant, facts);
@@ -3878,7 +5380,7 @@ impl BadfsClient {
                 }
                 return Err(Error::Io);
             }
-            let initialized = mapping.write(write_offset, data);
+            let initialized = mapping.write(grant, write_offset, data);
             if initialized.is_err() {
                 let unmapped = self.drop_lifecycle_direct_mapping(mapping, grant, facts);
                 if unmapped.is_ok() {
@@ -3910,12 +5412,242 @@ impl BadfsClient {
         }
     }
 
-    async fn flush_lifecycle_write_window(
+    /// Seal the exact IO500 small-file shape into the command-free mutation
+    /// overlay. Eligibility is intentionally narrow: one home authority, one
+    /// 4 KiB logical range, and one merged dirty span. Every other shape keeps
+    /// the existing lifecycle command path unchanged.
+    async fn try_direct_finalize_small_file(
+        &self,
+        server_id: usize,
+        file_id: u64,
+        ofd_id: u64,
+        final_size: usize,
+    ) -> Result<bool> {
+        if final_size == 0 || final_size > LIFECYCLE_DIRECT_ARENA_SLOT_BYTES as usize {
+            return Ok(false);
+        }
+        let client = self.clients.get(server_id).ok_or(Error::Invalid)?;
+        if !client.has_direct_mutation_ofd(file_id, self.owner, ofd_id) {
+            return Ok(false);
+        }
+
+        // Full writer ownership is an explicit profile. Placement routing
+        // seals and unmaps packed cells here; FileAuthority later closes the
+        // exact packed dependency, while legacy windows still use receipts.
+        let writer_receipt =
+            self.payload_persistence_owner == PayloadPersistenceOwner::WriterReceipt;
+        let writer_persisted =
+            self.payload_persistence_owner == PayloadPersistenceOwner::WriterBeforeVisibility;
+        let (range, pending) = {
+            let mut windows = self.lifecycle_write_windows.lock().await;
+            let mut keys = windows
+                .keys()
+                .filter(|(candidate_server, candidate_file, _)| {
+                    *candidate_server == server_id && *candidate_file == file_id
+                })
+                .copied();
+            let Some(key) = keys.next() else {
+                return Ok(false);
+            };
+            if keys.next().is_some()
+                || key.2.start != 0
+                || key.2.length != LIFECYCLE_DIRECT_ARENA_SLOT_BYTES
+            {
+                return Ok(false);
+            }
+            let candidate = windows.get(&key).ok_or(Error::Io)?;
+            let [dirty_span] = candidate.dirty_spans.as_slice() else {
+                return Ok(false);
+            };
+            if dirty_span
+                .offset
+                .checked_add(dirty_span.length)
+                .filter(|end| dirty_span.length != 0 && *end <= key.2.length)
+                .is_none()
+            {
+                return Err(Error::Invalid);
+            }
+            let persist_ranges = Self::lifecycle_local_persist_ranges(
+                key.2.length,
+                &candidate.dirty_spans,
+                candidate.zero_initialized,
+            )?
+            .into_iter()
+            .map(|(offset, length)| {
+                candidate
+                    .grant
+                    .data_offset
+                    .checked_add(offset)
+                    .map(|offset| (offset, length))
+                    .ok_or(Error::Invalid)
+            })
+            .collect::<Result<Vec<_>>>()?;
+            if writer_persisted {
+                candidate
+                    .mapping
+                    .persist_local_ranges(candidate.grant, &persist_ranges)
+                    .map_err(|_| Error::Io)?;
+                self.trace_direct_map_event(
+                    "persisted",
+                    candidate.grant.lease.op_id,
+                    candidate.grant,
+                    Some(candidate.facts),
+                    &Ok(()),
+                )?;
+            } else if writer_receipt {
+                candidate
+                    .mapping
+                    .seal_for_writer_host_persistence(candidate.grant)
+                    .map_err(|_| Error::Io)?;
+            } else {
+                // The provider contract makes these stores coherent across
+                // initiators after seal ordering; it does not make them
+                // durable. Holding the window lock rejects concurrent writers
+                // while this release orders every payload store before the
+                // mapping is revoked and the FileVersion reaches V.
+                std::sync::atomic::fence(Ordering::Release);
+            }
+            let pending = windows.remove(&key).ok_or(Error::Io)?;
+            (key.2, pending)
+        };
+
+        let dirty_span = *pending.dirty_spans.first().ok_or(Error::Io)?;
+        let grant = pending.grant;
+        let zero_initialized = pending.zero_initialized;
+        let facts = pending.facts;
+        let persist_ranges = Self::lifecycle_local_persist_ranges(
+            range.length,
+            &pending.dirty_spans,
+            zero_initialized,
+        )?
+        .into_iter()
+        .map(|(offset, length)| {
+            grant
+                .data_offset
+                .checked_add(offset)
+                .map(|offset| (offset, length))
+                .ok_or(Error::Invalid)
+        })
+        .collect::<Result<Vec<_>>>()?;
+        let mut writer_material = if writer_receipt {
+            Some(DeferredWriterHostPersist {
+                mapping: pending.mapping,
+                grant,
+                facts,
+                ranges: persist_ranges,
+            })
+        } else {
+            self.drop_lifecycle_direct_mapping(pending.mapping, grant, facts)?;
+            None
+        };
+        if !writer_persisted {
+            self.trace_direct_map_event(
+                "coherent_sealed",
+                grant.lease.op_id,
+                grant,
+                Some(facts),
+                &Ok(()),
+            )?;
+        }
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|duration| duration.as_secs() as i64)
+            .unwrap_or(0);
+        let publication_identity = match client.direct_finalize_small_file(
+            file_id,
+            self.owner,
+            ofd_id,
+            grant,
+            range,
+            dirty_span,
+            final_size,
+            now,
+            now,
+            zero_initialized,
+            writer_persisted,
+        ) {
+            Ok(Some(identity)) => identity,
+            Ok(None) | Err(_) => {
+                if let Some(material) = writer_material.take() {
+                    let _ = material.mapping.release_writer_persisted(material.grant);
+                }
+                return Err(Error::Io);
+            }
+        };
+        if let Some(material) = writer_material {
+            let (range_set_digest, range_bytes) =
+                payload_persist_range_set_digest(material.grant.mapping_length, &material.ranges)?;
+            let worker = self.writer_host_persistence.as_ref().ok_or(Error::Io)?;
+            let key = (server_id, file_id);
+            let completion_sequence = worker.state.begin(key)?;
+            let session = self.fabric_sessions.get(server_id).ok_or(Error::Invalid)?;
+            let receipt = HostPersistReceipt::new(
+                PayloadPersistTicket {
+                    authority_id: u32::try_from(server_id).map_err(|_| Error::Invalid)?,
+                    region_id: material.grant.region_id,
+                    allocation_generation: material.grant.lease.lease_epoch,
+                    writer_domain_id: self.owner,
+                    writer_session_generation: client
+                        .cxl_session_generation()
+                        .ok_or(Error::Invalid)?,
+                    file_id,
+                    publication_identity,
+                    op_id: material.grant.lease.op_id,
+                    extent_id: material.grant.lease.extent_id,
+                    extent_generation: material.grant.lease.extent_generation,
+                    mapping_offset: material.grant.mapping_offset,
+                    mapping_length: material.grant.mapping_length,
+                    data_offset: material.grant.data_offset,
+                    data_length: material.grant.data_length,
+                    range_count: u32::try_from(material.ranges.len())
+                        .map_err(|_| Error::Invalid)?,
+                    range_bytes,
+                    range_set_digest,
+                },
+                session.lease_epoch,
+                completion_sequence,
+            );
+            let receipt = match receipt {
+                Ok(receipt) => receipt,
+                Err(error) => {
+                    worker.state.finish(key, false);
+                    let _ = material.mapping.release_writer_persisted(material.grant);
+                    return Err(error);
+                }
+            };
+            let cohort_full = worker
+                .enqueue(WriterHostPersistJob {
+                    key,
+                    client: client.clone(),
+                    receipt,
+                    material,
+                    trace: self.cxl_direct_trace.clone(),
+                    owner: self.owner,
+                    map_alignment: self.cxl_map_alignment,
+                })
+                .await?;
+            if cohort_full {
+                self.quiesce_writer_host_persistence().await?;
+            }
+        }
+        Ok(true)
+    }
+
+    async fn flush_lifecycle_write_window_inner(
         &self,
         server_id: usize,
         file_id: u64,
         requested_size: Option<usize>,
-    ) -> Result<bool> {
+        final_close: Option<&LifecycleFinalClose>,
+    ) -> Result<(bool, bool)> {
+        let defer_payload = self.lifecycle_durability_profile
+            == LifecycleDurabilityProfile::CoherentSealNoWriteback
+            && matches!(
+                self.payload_persistence_owner,
+                PayloadPersistenceOwner::AuthorityBiAcquire
+                    | PayloadPersistenceOwner::WriterReceipt
+                    | PayloadPersistenceOwner::PlacementRouted
+            );
         let mut pending = {
             let mut windows = self.lifecycle_write_windows.lock().await;
             let keys = windows
@@ -3926,43 +5658,88 @@ impl BadfsClient {
                 .copied()
                 .collect::<Vec<_>>();
             if keys.is_empty() {
-                return Ok(false);
+                return Ok((false, false));
             }
 
-            // A write syscall has already acknowledged every byte in this
-            // window. Keep the candidates reachable until every local DAX
-            // persistence fence succeeds. If one fence fails, the next
-            // write/fsync/close retries the complete window instead of losing
-            // earlier successful writes and continuing from an empty cache.
-            // Holding the map lock also prevents a concurrent writer from
-            // changing a candidate between its fence and extraction.
+            // D_BEFORE_V and NEEDS_WRITEBACK persist every candidate here.
+            // NO_WRITEBACK publishes an exact dependency for both physical
+            // classes; its closure owner is selected from the placement after
+            // publication.
             for key in &keys {
                 let item = windows.get(key).ok_or(Error::Io)?;
-                let ranges = Self::lifecycle_local_persist_ranges(
-                    key.2.length,
-                    &item.dirty_spans,
-                    item.zero_initialized,
-                )?;
-                if let Err(error) = item.mapping.persist_local_ranges(&ranges) {
-                    log::warn!(
-                        "badfs: direct write-window persist failed server={} file={} range={}:{}: {}",
-                        server_id,
-                        file_id,
-                        key.2.start,
+                let writer_persisted = !defer_payload;
+                if writer_persisted {
+                    let ranges = Self::lifecycle_local_persist_ranges(
                         key.2.length,
-                        error
-                    );
-                    return Err(Error::Io);
+                        &item.dirty_spans,
+                        item.zero_initialized,
+                    )?;
+                    let ranges = ranges
+                        .into_iter()
+                        .map(|(offset, length)| {
+                            item.grant
+                                .data_offset
+                                .checked_add(offset)
+                                .map(|offset| (offset, length))
+                                .ok_or(Error::Invalid)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    if let Err(error) = item.mapping.persist_local_ranges(item.grant, &ranges) {
+                        log::warn!(
+                            "badfs: direct write-window persist failed server={} file={} range={}:{}: {}",
+                            server_id,
+                            file_id,
+                            key.2.start,
+                            key.2.length,
+                            error
+                        );
+                        return Err(Error::Io);
+                    }
+                } else if self
+                    .payload_persistence_owner
+                    .uses_writer_receipt_for(item.grant.physical)
+                {
+                    if let Err(error) = item.mapping.seal_for_writer_host_persistence(item.grant) {
+                        log::warn!(
+                            "badfs: direct write-window seal failed server={} file={} range={}:{}: {}",
+                            server_id,
+                            file_id,
+                            key.2.start,
+                            key.2.length,
+                            error
+                        );
+                        return Err(Error::Io);
+                    }
+                } else if !self
+                    .payload_persistence_owner
+                    .uses_authority_persist_for(item.grant.physical)
+                {
+                    // Every V-before-D payload needs exactly one closure
+                    // owner.  Failing here is safer than accidentally
+                    // dropping a writable mapping without either retaining
+                    // it for a writer receipt or publishing an authority
+                    // dependency.
+                    return Err(Error::Invalid);
                 }
             }
+            if defer_payload {
+                // The validated provider contract makes the stores coherent
+                // after seal ordering. Writer-owned ranges have already been
+                // made read-only and stay mapped for their receipt worker;
+                // authority-owned ranges remain WRITABLE in the local cell
+                // state until the release fence, then are deactivated below.
+                std::sync::atomic::fence(Ordering::Release);
+            }
 
-            // This marker is emitted only when direct-map tracing is
-            // explicitly enabled. It proves that persistence completed before
-            // any candidate is removed from the retryable window or unmapped.
             for key in &keys {
                 let item = windows.get(key).ok_or(Error::Io)?;
+                let writer_persisted = !defer_payload;
                 self.trace_direct_map_event(
-                    "persisted",
+                    if writer_persisted {
+                        "persisted"
+                    } else {
+                        "coherent_sealed"
+                    },
                     item.grant.lease.op_id,
                     item.grant,
                     Some(item.facts),
@@ -3978,7 +5755,9 @@ impl BadfsClient {
 
         let mut visible_size = requested_size;
         let mut items = Vec::with_capacity(pending.len());
+        let mut deferred_materials = Vec::with_capacity(pending.len());
         for ((_, _, range), pending) in pending {
+            let writer_persisted = !defer_payload;
             if let Some(size) = visible_size.as_mut() {
                 for span in &pending.dirty_spans {
                     let end = range
@@ -3990,17 +5769,60 @@ impl BadfsClient {
                     *size = (*size).max(end);
                 }
             }
-            if let Err(error) =
-                self.drop_lifecycle_direct_mapping(pending.mapping, pending.grant, pending.facts)
-            {
-                log::warn!(
-                    "badfs: direct write-window unmap failed server={} file={} range={}:{}",
-                    server_id,
-                    file_id,
-                    range.start,
-                    range.length
-                );
-                return Err(error);
+            if writer_persisted {
+                if let Err(error) = self.drop_lifecycle_direct_mapping(
+                    pending.mapping,
+                    pending.grant,
+                    pending.facts,
+                ) {
+                    log::warn!(
+                        "badfs: direct write-window unmap failed server={} file={} range={}:{}",
+                        server_id,
+                        file_id,
+                        range.start,
+                        range.length
+                    );
+                    return Err(error);
+                }
+                deferred_materials.push(None);
+            } else {
+                let ranges = Self::lifecycle_local_persist_ranges(
+                    range.length,
+                    &pending.dirty_spans,
+                    pending.zero_initialized,
+                )?
+                .into_iter()
+                .map(|(offset, length)| {
+                    pending
+                        .grant
+                        .data_offset
+                        .checked_add(offset)
+                        .map(|offset| (offset, length))
+                        .ok_or(Error::Invalid)
+                })
+                .collect::<Result<Vec<_>>>()?;
+                if self
+                    .payload_persistence_owner
+                    .uses_writer_receipt_for(pending.grant.physical)
+                {
+                    deferred_materials.push(Some(DeferredWriterHostPersist {
+                        mapping: pending.mapping,
+                        grant: pending.grant,
+                        facts: pending.facts,
+                        ranges,
+                    }));
+                } else {
+                    // No writable mapping may survive V. Unmapping does not
+                    // fabricate persistence: dirty ownership remains in the
+                    // coherent endpoint cache until FileAuthority acquires
+                    // these exact ranges through BI and closes D.
+                    self.drop_lifecycle_direct_mapping(
+                        pending.mapping,
+                        pending.grant,
+                        pending.facts,
+                    )?;
+                    deferred_materials.push(None);
+                }
             }
             items.push(LifecycleDirectWriteBatchItem {
                 arena_lease: pending.grant.lease,
@@ -4013,12 +5835,13 @@ impl BadfsClient {
                     failpoint: None,
                 },
                 dirty_spans: pending.dirty_spans,
-                writer_persisted: true,
+                writer_persisted,
                 zero_initialized: pending.zero_initialized,
             });
         }
 
         let client = self.clients.get(server_id).ok_or(Error::Invalid)?;
+        let fabric_session = self.fabric_sessions.get(server_id).ok_or(Error::Invalid)?;
         let cred = self.cred();
         let mut chunk_ranges = Vec::new();
         let mut cursor = 0usize;
@@ -4047,26 +5870,59 @@ impl BadfsClient {
             cursor = end;
         }
         let chunk_count = chunk_ranges.len();
+        let fuse_final_close = final_close.is_some_and(|close| {
+            chunk_count == 1
+                && client.lifecycle_commit_direct_write_arena_batch_and_close_fits(
+                    &cred,
+                    close.owner,
+                    close.ofd_id,
+                    &close.path,
+                    file_id,
+                    visible_size,
+                    &items,
+                )
+        });
+        let mut close_completed = false;
         for (index, range) in chunk_ranges.into_iter().enumerate() {
-            let chunk = &items[range];
+            let chunk_start = range.start;
+            let chunk = &items[range.clone()];
             let publish_size = if index + 1 == chunk_count {
                 visible_size
             } else {
                 None
             };
             let mut last_error = Error::Io;
-            let mut completed = false;
+            let mut completed_results = None;
             for _ in 0..2 {
                 let started = Instant::now();
-                let result = client
-                    .lifecycle_commit_direct_write_arena_batch(
-                        self.context(),
-                        cred.clone(),
-                        file_id,
-                        publish_size,
-                        chunk.to_vec(),
-                    )
-                    .await;
+                let fuse_this_close = fuse_final_close && index + 1 == chunk_count;
+                let result = match (fuse_this_close, final_close) {
+                    (true, Some(close)) => {
+                        client
+                            .lifecycle_commit_direct_write_arena_batch_and_close(
+                                self.context(),
+                                cred.clone(),
+                                close.owner,
+                                close.ofd_id,
+                                close.path.clone(),
+                                file_id,
+                                publish_size,
+                                chunk.to_vec(),
+                            )
+                            .await
+                    }
+                    _ => {
+                        client
+                            .lifecycle_commit_direct_write_arena_batch(
+                                self.context(),
+                                cred.clone(),
+                                file_id,
+                                publish_size,
+                                chunk.to_vec(),
+                            )
+                            .await
+                    }
+                };
                 self.posix_counters
                     .record_lifecycle_write_arena_commit_rpc(started);
                 match result {
@@ -4076,7 +5932,8 @@ impl BadfsClient {
                                 result.status == LifecycleOperationStatus::Success
                             }) =>
                     {
-                        completed = true;
+                        completed_results = Some(results);
+                        close_completed = fuse_this_close;
                         break;
                     }
                     Ok(Ok(_)) => last_error = Error::Io,
@@ -4084,7 +5941,7 @@ impl BadfsClient {
                     Err(_) => last_error = Error::Io,
                 }
             }
-            if !completed {
+            let Some(results) = completed_results else {
                 log::warn!(
                     "badfs: direct write-window commit failed server={} file={} items={}: {:?}",
                     server_id,
@@ -4093,9 +5950,94 @@ impl BadfsClient {
                     last_error
                 );
                 return Err(last_error);
+            };
+            for (local_index, result) in results.into_iter().enumerate() {
+                let material_index = chunk_start.checked_add(local_index).ok_or(Error::Invalid)?;
+                let Some(material) = deferred_materials
+                    .get_mut(material_index)
+                    .ok_or(Error::Invalid)?
+                    .take()
+                else {
+                    continue;
+                };
+                if result.file_id != file_id
+                    || result.op_id != material.grant.lease.op_id
+                    || result.extent_id != material.grant.lease.extent_id
+                    || result.extent_generation != material.grant.lease.extent_generation
+                    || result.layout_epoch == 0
+                {
+                    return Err(Error::Io);
+                }
+                let (range_set_digest, range_bytes) = payload_persist_range_set_digest(
+                    material.grant.mapping_length,
+                    &material.ranges,
+                )?;
+                let worker = self.writer_host_persistence.as_ref().ok_or(Error::Io)?;
+                let key = (server_id, file_id);
+                let completion_sequence = worker.state.begin(key)?;
+                let receipt = match HostPersistReceipt::new(
+                    PayloadPersistTicket {
+                        authority_id: u32::try_from(server_id).map_err(|_| Error::Invalid)?,
+                        region_id: material.grant.region_id,
+                        allocation_generation: material.grant.lease.lease_epoch,
+                        writer_domain_id: self.owner,
+                        writer_session_generation: client
+                            .cxl_session_generation()
+                            .ok_or(Error::Invalid)?,
+                        file_id,
+                        publication_identity:
+                            badfs_common::lifecycle::PayloadPublicationIdentity::LayoutEpoch(
+                                result.layout_epoch,
+                            ),
+                        op_id: result.op_id,
+                        extent_id: result.extent_id,
+                        extent_generation: result.extent_generation,
+                        mapping_offset: material.grant.mapping_offset,
+                        mapping_length: material.grant.mapping_length,
+                        data_offset: material.grant.data_offset,
+                        data_length: material.grant.data_length,
+                        range_count: u32::try_from(material.ranges.len())
+                            .map_err(|_| Error::Invalid)?,
+                        range_bytes,
+                        range_set_digest,
+                    },
+                    fabric_session.lease_epoch,
+                    completion_sequence,
+                ) {
+                    Ok(receipt) => receipt,
+                    Err(error) => {
+                        worker.state.finish(key, false);
+                        return Err(error);
+                    }
+                };
+                let cohort_full = worker
+                    .enqueue(WriterHostPersistJob {
+                        key,
+                        client: client.clone(),
+                        receipt,
+                        material,
+                        trace: self.cxl_direct_trace.clone(),
+                        owner: self.owner,
+                        map_alignment: self.cxl_map_alignment,
+                    })
+                    .await?;
+                if cohort_full {
+                    self.quiesce_writer_host_persistence().await?;
+                }
             }
         }
-        Ok(true)
+        Ok((true, close_completed))
+    }
+
+    async fn flush_lifecycle_write_window(
+        &self,
+        server_id: usize,
+        file_id: u64,
+        requested_size: Option<usize>,
+    ) -> Result<bool> {
+        self.flush_lifecycle_write_window_inner(server_id, file_id, requested_size, None)
+            .await
+            .map(|(flushed, _)| flushed)
     }
 
     /// Drain every data-server window for one namespace inode. With one
@@ -4237,7 +6179,11 @@ impl BadfsClient {
             padded[start..start + data.len()].copy_from_slice(data);
             &padded
         };
-        if let Err(error) = mapping.write(grant.mapping_offset, payload) {
+        if let Err(error) = mapping.write(
+            grant,
+            grant.mapping_offset + u64::from(grant.data_offset),
+            payload,
+        ) {
             let unmapped = self.drop_lifecycle_direct_mapping(mapping, grant, facts);
             if unmapped.is_ok() {
                 let _ = self
@@ -4313,6 +6259,26 @@ impl BadfsClient {
         // an fd still open; an error remains fail-closed and owner teardown
         // quarantines any uncertain arena lease.
         let mut graceful = self.flush_all_lifecycle_write_windows().await.is_ok();
+        if let Some(worker) = &self.writer_host_persistence {
+            let persisted = match self.application_admission.close_excluding(0).await {
+                Ok(exclusive) => {
+                    let persisted = worker.wait_all().await;
+                    drop(exclusive);
+                    persisted
+                }
+                Err(error) => Err(error),
+            };
+            if persisted.is_err() {
+                graceful = false;
+            }
+        }
+        if self
+            .flush_all_deferred_lifecycle_read_closes()
+            .await
+            .is_err()
+        {
+            graceful = false;
+        }
         let mut read_unmaps_complete = true;
         let cached_reads = match self.lifecycle_read_cache.lock() {
             Ok(mut cache) => cache.drain(),
@@ -4476,6 +6442,131 @@ impl BadfsClient {
             completed,
         };
         (Some(prepared), first_error)
+    }
+
+    fn deferred_close_wire_item(close: &DeferredLifecycleReadClose) -> LifecycleCloseBatchItem {
+        LifecycleCloseBatchItem {
+            ofd_id: close.ofd_id,
+            file_id: close.file_id,
+            read_snapshot: LifecycleReadSnapshotClose {
+                lease: close.prepared.grant.lease,
+                mapped_ranges: close.prepared.mapped_ranges.clone(),
+                completed: close.prepared.completed,
+            },
+        }
+    }
+
+    async fn enqueue_deferred_lifecycle_read_close(
+        &self,
+        server_id: usize,
+        close: DeferredLifecycleReadClose,
+    ) -> Result<()> {
+        let should_flush = {
+            let mut queues = self.deferred_lifecycle_read_closes.lock().await;
+            let queue = queues.entry(server_id).or_default();
+            queue.push_back(close);
+            queue.len() >= LIFECYCLE_CLOSE_BATCH_MAX_ITEMS
+        };
+        if should_flush {
+            self.flush_deferred_lifecycle_read_closes(server_id, false)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Flush complete fixed-cell batches, or all remaining entries at a
+    /// graceful boundary. Removed entries are restored in original order on
+    /// any transport, semantic or validation failure, making full replay the
+    /// only retry protocol needed after a lost response.
+    async fn flush_deferred_lifecycle_read_closes(
+        &self,
+        server_id: usize,
+        force: bool,
+    ) -> Result<()> {
+        let client = self.clients.get(server_id).ok_or(Error::Invalid)?;
+        loop {
+            let batch = {
+                let mut queues = self.deferred_lifecycle_read_closes.lock().await;
+                let Some(queue) = queues.get_mut(&server_id) else {
+                    return Ok(());
+                };
+                if queue.is_empty() || (!force && queue.len() < LIFECYCLE_CLOSE_BATCH_MAX_ITEMS) {
+                    return Ok(());
+                }
+                let candidates = queue
+                    .iter()
+                    .take(LIFECYCLE_CLOSE_BATCH_MAX_ITEMS)
+                    .map(Self::deferred_close_wire_item)
+                    .collect::<Vec<_>>();
+                let prefix = fixed_request_close_prefix_len(&self.cred(), self.owner, &candidates);
+                if prefix == 0 {
+                    return Err(Error::Invalid);
+                }
+                (0..prefix)
+                    .filter_map(|_| queue.pop_front())
+                    .collect::<Vec<_>>()
+            };
+            let wire_items = batch
+                .iter()
+                .map(Self::deferred_close_wire_item)
+                .collect::<Vec<_>>();
+            let started = Instant::now();
+            let response = client
+                .close_lifecycle_paths(self.context(), self.cred(), self.owner, wire_items)
+                .await;
+            self.posix_counters
+                .record_direct_read_release_rpc(started, batch.len());
+            self.posix_counters
+                .record_direct_read_snapshot_release(started);
+            let results = match response {
+                Ok(Ok(results)) if results.len() == batch.len() => results,
+                Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {
+                    let mut queues = self.deferred_lifecycle_read_closes.lock().await;
+                    let queue = queues.entry(server_id).or_default();
+                    for close in batch.into_iter().rev() {
+                        queue.push_front(close);
+                    }
+                    return Err(Error::Io);
+                }
+            };
+            let valid = batch.iter().zip(&results).all(|(close, result)| {
+                result
+                    .read_snapshot_release
+                    .as_ref()
+                    .is_some_and(|released| {
+                        Self::validate_lifecycle_read_snapshot_release_replayable(
+                            &close.prepared.grant,
+                            &close.prepared.mapped_ranges,
+                            close.prepared.completed,
+                            released,
+                        )
+                        .is_ok()
+                    })
+            });
+            if !valid {
+                let mut queues = self.deferred_lifecycle_read_closes.lock().await;
+                let queue = queues.entry(server_id).or_default();
+                for close in batch.into_iter().rev() {
+                    queue.push_front(close);
+                }
+                return Err(Error::Io);
+            }
+        }
+    }
+
+    async fn flush_all_deferred_lifecycle_read_closes(&self) -> Result<()> {
+        let server_ids = {
+            let queues = self.deferred_lifecycle_read_closes.lock().await;
+            queues
+                .iter()
+                .filter_map(|(server_id, queue)| (!queue.is_empty()).then_some(*server_id))
+                .collect::<Vec<_>>()
+        };
+        for server_id in server_ids {
+            self.flush_deferred_lifecycle_read_closes(server_id, true)
+                .await?;
+        }
+        Ok(())
     }
 
     async fn release_cached_reads_for_logical_file(
@@ -5196,6 +7287,7 @@ impl BadfsClient {
         a4: c_long,
         a5: c_long,
     ) -> Result<c_long> {
+        let application_admission = self.application_admission.enter().await?;
         let scope = self.observer.scope(
             context,
             ObservationKey {
@@ -5205,7 +7297,13 @@ impl BadfsClient {
             },
         );
         let badfs_target = self.syscall_targets_badfs(num, a0, a1, a2, a3, a4, a5);
-        let result = self.syscall_inner(num, a0, a1, a2, a3, a4, a5).await;
+        let result = APPLICATION_ADMISSION_ACTIVE
+            .scope(
+                (),
+                with_observation_context(context, self.syscall_inner(num, a0, a1, a2, a3, a4, a5)),
+            )
+            .await;
+        drop(application_admission);
         let disposition = match (badfs_target, &result) {
             (true, Ok(_)) => SyscallDisposition::Handled,
             (true, Err(Error::ForwardToKernel)) => SyscallDisposition::ForbiddenBadfsForward,
@@ -5285,11 +7383,16 @@ impl BadfsClient {
             return self.unlink_at(self.convert_cstr_to_path(a0 as _)?).await;
         }
         if num == libc::SYS_unlinkat as c_long {
+            let flags = a2 as c_int;
             let path = self.convert_cstr_to_path_at(a0 as _, a1 as _)?;
-            return self.unlink_at(&path).await;
+            return if unlinkat_removes_directory(flags)? {
+                self.rmdir_at(&path).await
+            } else {
+                self.unlink_at(&path).await
+            };
         }
         if Self::is_syscall(num, Self::legacy_sys_rmdir()) {
-            return self.unlink_at(self.convert_cstr_to_path(a0 as _)?).await;
+            return self.rmdir_at(self.convert_cstr_to_path(a0 as _)?).await;
         }
         if Self::is_syscall(num, Self::legacy_sys_mkdir()) {
             return self
@@ -5530,6 +7633,66 @@ impl BadfsClient {
         self.statfs("/", buf).await
     }
 
+    /// Direct open deliberately avoids authority OpenSet state. The first
+    /// operation requiring server ownership materializes the exact LIVE CXL
+    /// pin by FileId; no path lookup is permitted because rename/unlink may
+    /// already have detached the name. The operation is idempotent for one
+    /// (owner, OFD) identity.
+    async fn materialize_direct_ofd_pin_if_needed(&self, fd: c_long) -> Result<()> {
+        if !self.track_open_set {
+            return Ok(());
+        }
+        let file = self.fd_table.get(fd).ok_or(Error::ForwardToKernel)?;
+        let (needs_pin, direct_pin, path, identity) = file.access_ref(|open| {
+            (
+                (open.has_direct_ofd_pin() || open.has_direct_read_epoch())
+                    && !open.has_authority_lock_state(),
+                open.direct_ofd_pin(),
+                open.path().to_owned(),
+                open.identity(),
+            )
+        });
+        if !needs_pin {
+            return Ok(());
+        }
+        let identity = identity.ok_or(Error::Io)?;
+        if let Some(pin) = direct_pin {
+            self.clients[identity.server_id]
+                .materialize_direct_ofd_pin(pin)
+                .await
+                .map_err(|_| Error::Io)??;
+            let taken = file.access_mut(|open| open.take_direct_ofd_pin());
+            if taken != Some(pin) {
+                return Err(Error::Io);
+            }
+            if self.clients[identity.server_id]
+                .release_direct_ofd_pin(pin)
+                .is_err()
+            {
+                let _ = file.access_mut(|open| open.install_direct_ofd_pin(pin));
+                return Err(Error::Io);
+            }
+            file.access_mut(|open| open.mark_authority_lock_state());
+            return Ok(());
+        }
+
+        // Transitional compatibility for opens carrying the retired long
+        // direct-read epoch instead of the FileId-bound OFD pin.
+        self.clients[identity.server_id]
+            .open_path(
+                self.context(),
+                self.cred(),
+                self.owner,
+                identity.ofd_id,
+                path,
+                Some(identity.file_id),
+            )
+            .await
+            .map_err(|_| Error::Io)??;
+        file.access_mut(|open| open.mark_authority_lock_state());
+        Ok(())
+    }
+
     async fn flock(&self, fd: c_long, op: c_int) -> Result<c_long> {
         let file = self.fd_table.get(fd).ok_or(Error::ForwardToKernel)?;
         let (path, identity) = file.access_ref(|open| (open.path().to_owned(), open.identity()));
@@ -5541,7 +7704,9 @@ impl BadfsClient {
             _ => return Err(Error::Invalid),
         };
         if self.posix_data_path == PosixDataPath::Lifecycle && self.track_open_set {
+            self.materialize_direct_ofd_pin_if_needed(fd).await?;
             let identity = identity.ok_or(Error::Io)?;
+            file.access_mut(|open| open.mark_authority_lock_state());
             self.clients[identity.server_id]
                 .lock_acquire_by_inode(
                     self.context(),
@@ -5590,6 +7755,9 @@ impl BadfsClient {
             _ => return Err(Error::NotSupported),
         }
         let (path, identity) = file.access_ref(|open| (open.path().to_owned(), open.identity()));
+        if self.posix_data_path == PosixDataPath::Lifecycle && self.track_open_set {
+            self.materialize_direct_ofd_pin_if_needed(fd).await?;
+        }
         let lock_ptr = arg as *mut libc::flock;
         let mut lock = unsafe { std::ptr::read_unaligned(lock_ptr) };
         let kind = match lock.l_type as i32 {
@@ -5610,6 +7778,7 @@ impl BadfsClient {
                 let nonblock = cmd == libc::F_SETLK;
                 if self.posix_data_path == PosixDataPath::Lifecycle && self.track_open_set {
                     let identity = identity.ok_or(Error::Io)?;
+                    file.access_mut(|open| open.mark_authority_lock_state());
                     self.clients[identity.server_id]
                         .lock_acquire_by_inode(
                             self.context(),
@@ -5700,6 +7869,7 @@ impl BadfsClient {
 
     async fn rename(&self, from: &str, to: &str, flags: u32) -> Result<c_long> {
         self.posix_counters.record_rename();
+        self.quiesce_writer_host_persistence().await?;
         let host = self.distributor.locate_data(from);
         let destination_host = self.distributor.locate_data(to);
         let txn_id = self.txnlog.as_ref().and_then(|log| {
@@ -5801,6 +7971,7 @@ impl BadfsClient {
         if new_size < 0 {
             return Err(Error::Invalid);
         }
+        self.quiesce_writer_host_persistence().await?;
         let host = self.distributor.locate_data(path);
         if self.posix_data_path == PosixDataPath::Lifecycle && self.clients.len() > 1 {
             let (_, metadata, _) = self.lifecycle_metadata(path).await?;
@@ -5843,7 +8014,9 @@ impl BadfsClient {
         if !writable {
             return Err(Error::Errno(libc::EBADF));
         }
+        self.quiesce_writer_host_persistence().await?;
         if self.posix_data_path == PosixDataPath::Lifecycle && self.track_open_set {
+            self.materialize_direct_ofd_pin_if_needed(fd).await?;
             let identity = identity.ok_or(Error::Io)?;
             let metadata = self.clients[identity.server_id]
                 .read_metadata_by_inode(self.context(), identity.file_id)
@@ -5883,6 +8056,7 @@ impl BadfsClient {
         let file = self.fd_table.get(fd).ok_or(Error::ForwardToKernel)?;
         let (path, identity) = file.access_ref(|open| (open.path().to_owned(), open.identity()));
         if self.posix_data_path == PosixDataPath::Lifecycle && self.track_open_set {
+            self.materialize_direct_ofd_pin_if_needed(fd).await?;
             let identity = identity.ok_or(Error::Io)?;
             self.clients[identity.server_id]
                 .chmod_by_inode(
@@ -5913,6 +8087,7 @@ impl BadfsClient {
         let file = self.fd_table.get(fd).ok_or(Error::ForwardToKernel)?;
         let (path, identity) = file.access_ref(|open| (open.path().to_owned(), open.identity()));
         if self.posix_data_path == PosixDataPath::Lifecycle && self.track_open_set {
+            self.materialize_direct_ofd_pin_if_needed(fd).await?;
             let identity = identity.ok_or(Error::Io)?;
             self.clients[identity.server_id]
                 .chown_by_inode(
@@ -5995,6 +8170,14 @@ impl BadfsClient {
         }
         if lifecycle_fd_identity {
             if let Some(identity) = identity {
+                if self.writer_host_persistence.is_some() {
+                    // `wait_file` hands the quiescent endpoint to the local-D
+                    // worker. Its async completion submits the exact receipt
+                    // on the same SPSC lane. The following metadata read is a
+                    // demand barrier that materializes the relevant A prefix;
+                    // physical cohort completion itself never forces A.
+                    self.quiesce_writer_host_persistence().await?;
+                }
                 let started = Instant::now();
                 let readback = self.clients[identity.server_id]
                     .read_metadata_by_inode(self.context(), identity.file_id)
@@ -6010,6 +8193,10 @@ impl BadfsClient {
                             .await?;
                     }
                 }
+                self.clients[identity.server_id]
+                    .lifecycle_wait_durable(self.context(), Some(identity.file_id))
+                    .await
+                    .map_err(|_| Error::Io)??;
             }
             // Refreshing the size here is a coherence read, not a durability
             // flush: another writer may have published a larger EOF while
@@ -6024,17 +8211,25 @@ impl BadfsClient {
         Ok(0)
     }
 
-    /// Lifecycle publication is already synchronous: payload persistence and
-    /// the durable commit both precede publication, while namespace mutations
-    /// append and fsync their WAL record before returning.  Therefore sync(2)
-    /// needs no second data flush.  An authoritative audit on every server is
-    /// the completion fence and rejects any incomplete lifecycle operation.
+    /// Flush every local write window, then capture and wait each authority's
+    /// continuous visible prefix. This remains a no-op under D-before-V and
+    /// is the explicit dependency-closure boundary under coherent V-before-D.
     async fn sync_filesystem(&self) -> Result<c_long> {
         self.posix_counters.record_sync();
         if self.posix_data_path != PosixDataPath::Lifecycle {
             return Err(Error::NotSupported);
         }
         self.flush_all_lifecycle_write_windows().await?;
+        self.quiesce_writer_host_persistence().await?;
+        let durable = futures::future::join_all(
+            self.clients
+                .iter()
+                .map(|client| client.lifecycle_wait_durable(self.context(), None)),
+        )
+        .await;
+        for result in durable {
+            result.map_err(|_| Error::Io)??;
+        }
         let audits = self.lifecycle_audits().await?;
         if audits
             .iter()
@@ -6043,6 +8238,27 @@ impl BadfsClient {
             return Err(Error::Io);
         }
         Ok(0)
+    }
+
+    /// Hand the process's CXL endpoint to the writer-D worker at a syscall
+    /// boundary where the calling thread will issue no serving or data access
+    /// until every receipt CQE has been consumed.
+    async fn quiesce_writer_host_persistence(&self) -> Result<()> {
+        if let Some(worker) = &self.writer_host_persistence {
+            let excluded_active = if APPLICATION_ADMISSION_ACTIVE.try_with(|_| ()).is_ok() {
+                1
+            } else {
+                0
+            };
+            let exclusive = self
+                .application_admission
+                .close_excluding(excluded_active)
+                .await?;
+            let result = worker.wait_all().await;
+            drop(exclusive);
+            result?;
+        }
+        Ok(())
     }
 
     async fn mkdir(&self, path: &str, mode: mode_t) -> Result<c_long> {
@@ -6113,51 +8329,229 @@ impl BadfsClient {
         if !last_ofd_reference {
             return Ok(0);
         }
-        let (is_file, dirty_size, metadata_host_id, file_path, identity) =
-            fd_wrapper.access_ref(|file| {
-                (
-                    {
-                        match file {
-                            SomethingOpen::OpenFile(_) => true,
-                            SomethingOpen::OpenDir(_) => false,
-                        }
-                    },
-                    file.dirty_size(),
-                    self.distributor.locate_data(file.path()),
-                    file.path().to_owned(),
-                    file.identity(),
-                )
-            });
+        let (
+            is_file,
+            dirty_size,
+            metadata_host_id,
+            file_path,
+            identity,
+            authority_lock_state,
+            mut direct_read_epoch,
+            mut direct_ofd_pin,
+        ) = fd_wrapper.access_mut(|file| {
+            (
+                {
+                    match file {
+                        SomethingOpen::OpenFile(_) => true,
+                        SomethingOpen::OpenDir(_) => false,
+                    }
+                },
+                file.dirty_size(),
+                self.distributor.locate_data(file.path()),
+                file.path().to_owned(),
+                file.identity(),
+                file.has_authority_lock_state(),
+                file.take_direct_read_epoch(),
+                file.take_direct_ofd_pin(),
+            )
+        });
         let mut close_error = None;
         let lifecycle_fd_identity = self.posix_data_path == PosixDataPath::Lifecycle
             && self.lifecycle_fd_identity_enabled();
+
+        // A command-free direct RO open owns a FileId-specific CXL pin rather
+        // than a lane-wide reader epoch. Local mappings disappear before the
+        // last alias publishes LIVE -> RELEASED; close itself allocates no
+        // request id and submits no SQE.
+        if is_file && direct_ofd_pin.is_some() && !authority_lock_state {
+            if dirty_size.is_some() {
+                close_error = Some(Error::Io);
+            }
+            match identity {
+                Some(identity) => {
+                    if let Err(error) = self
+                        .release_cached_reads_for_logical_file(identity.server_id, identity.file_id)
+                        .await
+                    {
+                        close_error.get_or_insert(error);
+                    }
+                    let pin = direct_ofd_pin.take().ok_or(Error::Io)?;
+                    match self.clients[identity.server_id].release_direct_ofd_pin(pin) {
+                        Ok(()) => self.posix_counters.record_direct_ro_epoch_release(),
+                        Err(_) => {
+                            close_error.get_or_insert(Error::Io);
+                        }
+                    }
+                }
+                None => {
+                    close_error.get_or_insert(Error::Io);
+                }
+            }
+            self.posix_counters.record_direct_ro_close_elided();
+            return match close_error {
+                Some(error) => Err(error),
+                None => Ok(0),
+            };
+        }
+
+        // A command-free direct RO open never installed an authority OpenSet
+        // pin. On its last OFD alias, local mappings and the synthetic
+        // snapshot must disappear before the lane epoch becomes inactive.
+        // No SQE is needed unless a later advisory-lock operation explicitly
+        // materialized authority state.
+        if is_file && direct_read_epoch.is_some() && !authority_lock_state {
+            if dirty_size.is_some() {
+                close_error = Some(Error::Io);
+            }
+            match identity {
+                Some(identity) => {
+                    if let Err(error) = self
+                        .release_cached_reads_for_logical_file(identity.server_id, identity.file_id)
+                        .await
+                    {
+                        close_error.get_or_insert(error);
+                    }
+                    let token = direct_read_epoch.take().ok_or(Error::Io)?;
+                    match self.clients[identity.server_id].release_direct_read_epoch(token) {
+                        Ok(()) => self.posix_counters.record_direct_ro_epoch_release(),
+                        Err(_) => {
+                            close_error.get_or_insert(Error::Io);
+                        }
+                    }
+                }
+                None => {
+                    close_error.get_or_insert(Error::Io);
+                }
+            }
+            self.posix_counters.record_direct_ro_close_elided();
+            return match close_error {
+                Some(error) => Err(error),
+                None => Ok(0),
+            };
+        }
+
+        // A direct-created OFD already owns a provisional authority pin. Its
+        // eligible last close publishes either a WriterRelease (empty file) or
+        // a sealed 4 KiB FileVersion directly in CXL shared memory. No SQE or
+        // request_id is allocated on either success path.
+        if is_file
+            && lifecycle_fd_identity
+            && self.track_open_set
+            && direct_read_epoch.is_none()
+            && direct_ofd_pin.is_none()
+            && !authority_lock_state
+        {
+            if let Some(identity) = identity.filter(|identity| {
+                self.clients[identity.server_id].has_direct_mutation_ofd(
+                    identity.file_id,
+                    self.owner,
+                    identity.ofd_id,
+                )
+            }) {
+                if dirty_size.is_none() && identity.visible_size == 0 {
+                    return match self.clients[identity.server_id].direct_release_empty_file(
+                        identity.file_id,
+                        self.owner,
+                        identity.ofd_id,
+                    ) {
+                        Ok(true) => Ok(0),
+                        Ok(false) => Err(Error::Io),
+                        Err(_) => Err(Error::Io),
+                    };
+                }
+                if let Some(final_size) = dirty_size {
+                    if self
+                        .try_direct_finalize_small_file(
+                            identity.server_id,
+                            identity.file_id,
+                            identity.ofd_id,
+                            final_size,
+                        )
+                        .await?
+                    {
+                        return Ok(0);
+                    }
+                }
+            }
+        }
         let fused_single_authority_candidate = is_file
             && lifecycle_fd_identity
             && self.track_open_set
             && self.lifecycle_coherent_read_cache
+            && direct_read_epoch.is_none()
+            && direct_ofd_pin.is_none()
+            && !authority_lock_state
+            && self.clients.len() == 1
+            && identity.is_some_and(|identity| {
+                identity.server_id == 0 && self.clients[0].fused_open_enabled()
+            });
+        let fused_write_close_candidate = is_file
+            && lifecycle_fd_identity
+            && self.track_open_set
+            && direct_read_epoch.is_none()
+            && direct_ofd_pin.is_none()
+            && !authority_lock_state
             && self.clients.len() == 1
             && identity.is_some_and(|identity| {
                 identity.server_id == 0 && self.clients[0].fused_open_enabled()
             });
         let mut fused_single_authority_close = false;
+        let mut fused_write_close = false;
         if is_file {
             let mut prepared_snapshot_close = None;
+            let mut snapshot_prepare_failed = false;
+            if fused_single_authority_candidate {
+                if let Some(identity) = identity {
+                    let (prepared, local_error) = self
+                        .prepare_single_authority_read_close(identity.server_id, identity.file_id)
+                        .await;
+                    prepared_snapshot_close = prepared;
+                    fused_single_authority_close = prepared_snapshot_close.is_some();
+                    if let Some(error) = local_error {
+                        snapshot_prepare_failed = true;
+                        close_error.get_or_insert(error);
+                    }
+                }
+            }
+            let can_fuse_write_close = fused_write_close_candidate
+                && prepared_snapshot_close.is_none()
+                && !snapshot_prepare_failed;
             let window_flushed = if lifecycle_fd_identity {
                 match identity {
-                    Some(identity) => match self
-                        .flush_lifecycle_logical_file(
-                            identity.server_id,
-                            identity.file_id,
-                            dirty_size,
-                        )
-                        .await
-                    {
-                        Ok(flushed) => flushed,
-                        Err(error) => {
-                            close_error = Some(error);
-                            false
+                    Some(identity) => {
+                        let flush = if can_fuse_write_close {
+                            let final_close = LifecycleFinalClose {
+                                owner: self.owner,
+                                ofd_id: identity.ofd_id,
+                                path: file_path.clone(),
+                            };
+                            self.flush_lifecycle_write_window_inner(
+                                identity.server_id,
+                                identity.file_id,
+                                dirty_size,
+                                Some(&final_close),
+                            )
+                            .await
+                        } else {
+                            self.flush_lifecycle_logical_file(
+                                identity.server_id,
+                                identity.file_id,
+                                dirty_size,
+                            )
+                            .await
+                            .map(|flushed| (flushed, false))
+                        };
+                        match flush {
+                            Ok((flushed, close_completed)) => {
+                                fused_write_close = close_completed;
+                                flushed
+                            }
+                            Err(error) => {
+                                close_error = Some(error);
+                                false
+                            }
                         }
-                    },
+                    }
                     None => false,
                 }
             } else {
@@ -6214,77 +8608,93 @@ impl BadfsClient {
                     };
                 }
             }
-            if fused_single_authority_candidate {
-                if let Some(identity) = identity {
-                    let (prepared, local_error) = self
-                        .prepare_single_authority_read_close(identity.server_id, identity.file_id)
-                        .await;
-                    prepared_snapshot_close = prepared;
-                    fused_single_authority_close = prepared_snapshot_close.is_some();
-                    if let Some(error) = local_error {
-                        close_error.get_or_insert(error);
-                    }
-                }
-            }
             if self.track_open_set {
                 let cred = self.cred();
                 let owner = self.owner;
                 if lifecycle_fd_identity {
                     if let Some(identity) = identity {
-                        if fused_single_authority_close {
-                            let snapshot_started =
-                                prepared_snapshot_close.as_ref().map(|_| Instant::now());
-                            let read_snapshot = prepared_snapshot_close.as_ref().map(|prepared| {
-                                LifecycleReadSnapshotClose {
-                                    lease: prepared.grant.lease,
-                                    mapped_ranges: prepared.mapped_ranges.clone(),
-                                    completed: prepared.completed,
-                                }
-                            });
-                            let result = self.clients[identity.server_id]
-                                .close_lifecycle_path(
-                                    self.context(),
-                                    cred,
-                                    owner,
-                                    identity.ofd_id,
-                                    file_path.clone(),
-                                    Some(identity.file_id),
-                                    read_snapshot,
-                                )
-                                .await;
-                            if let Some(started) = snapshot_started {
-                                self.posix_counters
-                                    .record_direct_read_release_rpc(started, 1);
-                                self.posix_counters
-                                    .record_direct_read_snapshot_release(started);
-                            }
-                            match result {
-                                Ok(Ok(result)) => match (
-                                    prepared_snapshot_close.as_ref(),
-                                    result.read_snapshot_release.as_ref(),
-                                ) {
-                                    (Some(prepared), Some(released)) => {
-                                        if let Err(error) =
-                                            Self::validate_lifecycle_read_snapshot_release(
-                                                &prepared.grant,
-                                                &prepared.mapped_ranges,
-                                                prepared.completed,
-                                                released,
-                                            )
-                                        {
-                                            close_error.get_or_insert(error);
-                                        }
-                                    }
-                                    (None, None) => {}
-                                    _ => {
-                                        close_error.get_or_insert(Error::Io);
-                                    }
-                                },
-                                Ok(Err(error)) => {
+                        if fused_write_close {
+                            // The authority released this OFD only after the
+                            // final data/FileVersion publication succeeded.
+                        } else if fused_single_authority_close {
+                            let batchable = self.lifecycle_close_batching
+                                && dirty_size.is_none()
+                                && !authority_lock_state
+                                && close_error.is_none()
+                                && prepared_snapshot_close
+                                    .as_ref()
+                                    .is_some_and(|prepared| prepared.completed);
+                            if batchable {
+                                let prepared = prepared_snapshot_close.take().ok_or(Error::Io)?;
+                                if let Err(error) = self
+                                    .enqueue_deferred_lifecycle_read_close(
+                                        identity.server_id,
+                                        DeferredLifecycleReadClose {
+                                            ofd_id: identity.ofd_id,
+                                            file_id: identity.file_id,
+                                            prepared,
+                                        },
+                                    )
+                                    .await
+                                {
                                     close_error.get_or_insert(error);
                                 }
-                                Err(_) => {
-                                    close_error.get_or_insert(Error::Io);
+                            } else {
+                                let snapshot_started =
+                                    prepared_snapshot_close.as_ref().map(|_| Instant::now());
+                                let read_snapshot =
+                                    prepared_snapshot_close.as_ref().map(|prepared| {
+                                        LifecycleReadSnapshotClose {
+                                            lease: prepared.grant.lease,
+                                            mapped_ranges: prepared.mapped_ranges.clone(),
+                                            completed: prepared.completed,
+                                        }
+                                    });
+                                let result = self.clients[identity.server_id]
+                                    .close_lifecycle_path(
+                                        self.context(),
+                                        cred,
+                                        owner,
+                                        identity.ofd_id,
+                                        file_path.clone(),
+                                        Some(identity.file_id),
+                                        read_snapshot,
+                                    )
+                                    .await;
+                                if let Some(started) = snapshot_started {
+                                    self.posix_counters
+                                        .record_direct_read_release_rpc(started, 1);
+                                    self.posix_counters
+                                        .record_direct_read_snapshot_release(started);
+                                }
+                                match result {
+                                    Ok(Ok(result)) => match (
+                                        prepared_snapshot_close.as_ref(),
+                                        result.read_snapshot_release.as_ref(),
+                                    ) {
+                                        (Some(prepared), Some(released)) => {
+                                            if let Err(error) =
+                                                Self::validate_lifecycle_read_snapshot_release(
+                                                    &prepared.grant,
+                                                    &prepared.mapped_ranges,
+                                                    prepared.completed,
+                                                    released,
+                                                )
+                                            {
+                                                close_error.get_or_insert(error);
+                                            }
+                                        }
+                                        (None, None) => {}
+                                        _ => {
+                                            close_error.get_or_insert(Error::Io);
+                                        }
+                                    },
+                                    Ok(Err(error)) => {
+                                        close_error.get_or_insert(error);
+                                    }
+                                    Err(_) => {
+                                        close_error.get_or_insert(Error::Io);
+                                    }
                                 }
                             }
                         } else {
@@ -6332,6 +8742,36 @@ impl BadfsClient {
                     }
                 }
             }
+            if let Some(token) = direct_read_epoch.take() {
+                match identity {
+                    Some(identity) => {
+                        match self.clients[identity.server_id].release_direct_read_epoch(token) {
+                            Ok(()) => self.posix_counters.record_direct_ro_epoch_release(),
+                            Err(_) => {
+                                close_error.get_or_insert(Error::Io);
+                            }
+                        }
+                    }
+                    None => {
+                        close_error.get_or_insert(Error::Io);
+                    }
+                }
+            }
+            if let Some(pin) = direct_ofd_pin.take() {
+                match identity {
+                    Some(identity) => {
+                        match self.clients[identity.server_id].release_direct_ofd_pin(pin) {
+                            Ok(()) => self.posix_counters.record_direct_ro_epoch_release(),
+                            Err(_) => {
+                                close_error.get_or_insert(Error::Io);
+                            }
+                        }
+                    }
+                    None => {
+                        close_error.get_or_insert(Error::Io);
+                    }
+                }
+            }
         }
         match close_error {
             Some(error) => Err(error),
@@ -6343,14 +8783,181 @@ impl BadfsClient {
         self.posix_counters.record_open();
         let mut path = path.to_owned();
         let mut symlink_count = 0usize;
+        // O_RDWR descriptors are readable too.  IO500 commonly opens an
+        // existing file O_RDWR before reading it; limiting the piggyback to
+        // O_RDONLY forces the first read to issue a redundant snapshot RPC
+        // after the fused metadata/OFD command has already completed.
         let acquire_read_snapshot = self.posix_data_path == PosixDataPath::Lifecycle
             && self.lifecycle_coherent_read_cache
-            && (flags & libc::O_ACCMODE) == libc::O_RDONLY;
+            && (flags & libc::O_ACCMODE) != libc::O_WRONLY;
         let provisional_ofd_id = if self.posix_data_path == PosixDataPath::Lifecycle {
             Some(self.allocate_ofd_id()?)
         } else {
             None
         };
+        let create_metadata = if flags & libc::O_CREAT != 0 {
+            let time = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .expect("failed to get time")
+                .as_secs() as i64;
+            let mut metadata =
+                Metadata::new_file(mode & 0o7777, self.cred.uid, self.cred.gid, time);
+            metadata.mode = (mode & 0o7777) | libc::S_IFREG;
+            Some((metadata, flags & libc::O_EXCL != 0))
+        } else {
+            None
+        };
+        let mut direct_create_fell_back = false;
+        if self.posix_data_path == PosixDataPath::Lifecycle
+            && self.lifecycle_coherent_read_cache
+            && self.track_open_set
+            && flags & (libc::O_DIRECTORY | libc::O_PATH) == 0
+        {
+            if let Some((metadata, _)) = &create_metadata {
+                let server_id = self.distributor.locate_data(&path);
+                let ofd_id = provisional_ofd_id.ok_or(Error::Io)?;
+                match self.clients[server_id].direct_create(&path, metadata, self.owner, ofd_id) {
+                    Ok(DirectCreateOutcome::Created(created)) => {
+                        if created.file.home_authority != server_id as u32
+                            || created.file.local_ino != created.metadata.ino
+                        {
+                            return Err(Error::Io);
+                        }
+                        let identity = OpenFileIdentity {
+                            server_id,
+                            file_id: created.file.local_ino,
+                            ofd_id,
+                            visible_size: 0,
+                            range_length: 0,
+                        };
+                        return Ok(self.fd_table.add(SomethingOpen::OpenFile(
+                            OpenFile::new_with_identity(&path, flags, Some(identity)),
+                        )));
+                    }
+                    Ok(
+                        DirectCreateOutcome::Existing
+                        | DirectCreateOutcome::Fallback
+                        | DirectCreateOutcome::MembershipChanging
+                        | DirectCreateOutcome::LeaseRevoked,
+                    )
+                    | Err(crate::cxl_serving::ServingCallError::Unsupported) => {
+                        direct_create_fell_back = true;
+                    }
+                    Err(_) => return Err(Error::Io),
+                }
+            }
+        }
+        if direct_create_fell_back {
+            // A clean single-participant handoff revokes the old producer
+            // before an authority command can publish against that parent.
+            // Flush this process's sealed payload cohort before issuing the
+            // first slow command: otherwise the authority can wait for a
+            // receipt that is still queued behind this blocked syscall. A
+            // successful direct create never reaches this boundary.
+            self.quiesce_writer_host_persistence().await?;
+        }
+        // Existing O_RDWR descriptors use the same command-free metadata
+        // proof as O_RDONLY. Their first mutation performs the FileId-bound
+        // LIVE-pin handoff to OpenSet before the data operation is issued.
+        let access_mode = flags & libc::O_ACCMODE;
+        let direct_open_candidate = self.posix_data_path == PosixDataPath::Lifecycle
+            && self.lifecycle_coherent_read_cache
+            && matches!(access_mode, libc::O_RDONLY | libc::O_RDWR)
+            && flags
+                & (libc::O_CREAT
+                    | libc::O_TRUNC
+                    | libc::O_APPEND
+                    | libc::O_DIRECTORY
+                    | libc::O_PATH)
+                == 0;
+        if direct_open_candidate {
+            self.posix_counters.record_direct_ro_open_attempt();
+            let server_id = self.distributor.locate_data(&path);
+            let ofd_id = provisional_ofd_id.ok_or(Error::Io)?;
+            let direct = self.clients[server_id]
+                .direct_open_ro(path.clone(), self.owner, ofd_id)
+                .await
+                .unwrap_or(DirectPinnedFileOpenOutcome::Fallback);
+            match direct {
+                DirectPinnedFileOpenOutcome::Hit(view)
+                    if view.proof.file_id.home_authority == server_id as u32
+                        && view.proof.file_id.local_ino == view.proof.metadata.ino
+                        && view.proof.metadata.get_file_type() == FileType::Regular
+                        && view.proof.metadata.nlink != 0 =>
+                {
+                    let requested_access = libc::R_OK as u32
+                        | if access_mode == libc::O_RDWR {
+                            libc::W_OK as u32
+                        } else {
+                            0
+                        };
+                    if !self.cred.check_access(
+                        view.proof.metadata.mode,
+                        view.proof.metadata.uid,
+                        view.proof.metadata.gid,
+                        requested_access,
+                    ) {
+                        let _ = self.clients[server_id].abort_direct_ofd_pin(view.pin);
+                        return Err(Error::PermissionDenied);
+                    }
+                    if self
+                        .install_direct_open_snapshot(server_id, ofd_id, &view.proof)
+                        .await
+                        .is_ok()
+                    {
+                        let layout_entries = view.proof.entries.len();
+                        let identity = OpenFileIdentity {
+                            server_id,
+                            file_id: view.proof.file_id.local_ino,
+                            ofd_id,
+                            visible_size: view.proof.metadata.size,
+                            range_length: view.proof.range_length,
+                        };
+                        let mut open = SomethingOpen::OpenFile(OpenFile::new_with_identity(
+                            &path,
+                            flags,
+                            Some(identity),
+                        ));
+                        let live_pin = match self.clients[server_id].commit_direct_ofd_pin(view.pin)
+                        {
+                            Ok(pin) => pin,
+                            Err(_) => {
+                                let _ = self
+                                    .release_cached_reads_for_logical_file(
+                                        identity.server_id,
+                                        identity.file_id,
+                                    )
+                                    .await;
+                                return Err(Error::Io);
+                            }
+                        };
+                        if let Err(pin) = open.install_direct_ofd_pin(live_pin) {
+                            let _ = self
+                                .release_cached_reads_for_logical_file(
+                                    identity.server_id,
+                                    identity.file_id,
+                                )
+                                .await;
+                            let _ = self.clients[identity.server_id].release_direct_ofd_pin(pin);
+                            return Err(Error::Io);
+                        }
+                        self.posix_counters
+                            .record_direct_ro_open_hit(layout_entries);
+                        return Ok(self.fd_table.add(open));
+                    }
+                    let _ = self.clients[server_id].abort_direct_ofd_pin(view.pin);
+                    self.posix_counters.record_direct_ro_open_fallback();
+                }
+                DirectPinnedFileOpenOutcome::Hit(view) => {
+                    let _ = self.clients[server_id].abort_direct_ofd_pin(view.pin);
+                    self.posix_counters.record_direct_ro_open_fallback();
+                }
+                DirectPinnedFileOpenOutcome::NotFound => return Err(Error::NotFound),
+                DirectPinnedFileOpenOutcome::Fallback => {
+                    self.posix_counters.record_direct_ro_open_fallback();
+                }
+            }
+        }
         let result: Option<(Metadata, u32, bool)> = loop {
             let server_id = self.distributor.locate_data(&path);
             let client = &self.clients[server_id];
@@ -6360,7 +8967,8 @@ impl BadfsClient {
                     path.clone(),
                     provisional_ofd_id.ok_or(Error::Io)?,
                     acquire_read_snapshot,
-                    flags & (libc::O_DIRECTORY | libc::O_CREAT) == 0,
+                    self.track_open_set && flags & libc::O_DIRECTORY == 0,
+                    create_metadata.clone(),
                 )
                 .await?
                 .map(|(view, open_pinned)| (view.metadata, view.range_length, open_pinned))
@@ -6400,13 +9008,8 @@ impl BadfsClient {
                 other => break other,
             }
         };
-        let time = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .expect("failed to get time")
-            .as_secs() as i64;
         return match result {
             None => {
-                let _metadata = Metadata::new_file(mode, self.cred.uid, self.cred.gid, time);
                 if flags & libc::O_CREAT == 0 {
                     return Err(Error::NotFound);
                 }
@@ -6913,6 +9516,7 @@ impl BadfsClient {
     }
 
     async fn read_by_fd(&self, fd: c_long, buf: *mut u8, count: usize) -> Result<c_long> {
+        let started = Instant::now();
         let file = self.fd_table.get(fd).ok_or(Error::ForwardToKernel)?;
         let (path, offset, readable, identity, dirty_size) = file.access_ref(|file| {
             (
@@ -6960,7 +9564,7 @@ impl BadfsClient {
             self.read_at(&path, offset, buf).await
         };
         if lifecycle_fd_identity {
-            self.posix_counters.record_read(&result);
+            self.posix_counters.record_read(&result, started);
         }
         match result {
             Ok(len) => {
@@ -6997,6 +9601,7 @@ impl BadfsClient {
         count: usize,
         offset: i64,
     ) -> Result<c_long> {
+        let started = Instant::now();
         if offset < 0 {
             return Err(Error::Invalid);
         }
@@ -7042,7 +9647,7 @@ impl BadfsClient {
             self.read_at(&path, offset as usize, buf).await
         };
         if lifecycle_fd_identity {
-            self.posix_counters.record_read(&result);
+            self.posix_counters.record_read(&result, started);
         }
         match result {
             Ok(len) => {
@@ -7067,6 +9672,7 @@ impl BadfsClient {
     }
 
     async fn write_by_fd(&self, fd: c_long, buf: *const u8, count: usize) -> Result<c_long> {
+        let started = Instant::now();
         let file = self.fd_table.get(fd).ok_or(Error::ForwardToKernel)?;
         let (path, offset, writable, identity) = file.access_ref(|file| {
             (
@@ -7078,6 +9684,9 @@ impl BadfsClient {
         });
         if !writable {
             return Err(Error::Errno(libc::EBADF));
+        }
+        if count != 0 {
+            self.materialize_direct_ofd_pin_if_needed(fd).await?;
         }
         let buf = unsafe {
             // this is safe because we do not change buf
@@ -7118,7 +9727,7 @@ impl BadfsClient {
             self.write_at(&path, offset, buf).await
         };
         if lifecycle_fd_identity {
-            self.posix_counters.record_write(&result);
+            self.posix_counters.record_write(&result, started);
         }
         let len = result?;
         file.access_mut(|file| {
@@ -7138,6 +9747,7 @@ impl BadfsClient {
         count: usize,
         offset: i64,
     ) -> Result<c_long> {
+        let started = Instant::now();
         if offset < 0 {
             return Err(Error::Invalid);
         }
@@ -7146,6 +9756,9 @@ impl BadfsClient {
             file.access_ref(|file| (file.path().to_owned(), file.is_writable(), file.identity()));
         if !writable {
             return Err(Error::Errno(libc::EBADF));
+        }
+        if count != 0 {
+            self.materialize_direct_ofd_pin_if_needed(fd).await?;
         }
         let buf = unsafe { std::slice::from_raw_parts_mut(buf as *mut u8, count) };
         let lifecycle_fd_identity = self.posix_data_path == PosixDataPath::Lifecycle
@@ -7178,7 +9791,7 @@ impl BadfsClient {
             self.write_at(&path, offset as usize, buf).await
         };
         if lifecycle_fd_identity {
-            self.posix_counters.record_write(&result);
+            self.posix_counters.record_write(&result, started);
         }
         let len = result?;
         file.access_mut(|file| {
@@ -7292,22 +9905,41 @@ impl BadfsClient {
         ofd_id: u64,
         acquire_read_snapshot: bool,
         allow_fused_open: bool,
+        create: Option<(Metadata, bool)>,
     ) -> Result<Option<(LifecycleMetadataView, bool)>> {
         let client = self.clients.get(server_id).ok_or(Error::Invalid)?;
         let started = Instant::now();
         let fused = allow_fused_open && client.fused_open_enabled();
         let opened = if fused {
-            client
-                .open_lifecycle_path(
-                    self.context(),
-                    self.cred(),
-                    self.owner,
-                    ofd_id,
-                    path.clone(),
-                    acquire_read_snapshot,
-                )
-                .await
-                .map(|result| result.map(|view| view.map(|view| (view.view, view.open_pinned))))
+            match create {
+                Some((metadata, exclusive)) => {
+                    client
+                        .open_or_create_lifecycle_path(
+                            self.context(),
+                            self.cred(),
+                            self.owner,
+                            ofd_id,
+                            path.clone(),
+                            metadata,
+                            exclusive,
+                            acquire_read_snapshot,
+                        )
+                        .await
+                }
+                None => {
+                    client
+                        .open_lifecycle_path(
+                            self.context(),
+                            self.cred(),
+                            self.owner,
+                            ofd_id,
+                            path.clone(),
+                            acquire_read_snapshot,
+                        )
+                        .await
+                }
+            }
+            .map(|result| result.map(|view| view.map(|view| (view.view, view.open_pinned))))
         } else {
             client
                 .read_lifecycle_metadata(self.context(), path.clone(), acquire_read_snapshot)
@@ -7586,12 +10218,7 @@ impl BadfsClient {
             || grant.lease.range != range
             || Some(grant.region_id) != session.selected_region
             || grant.data_length != range.length
-            || grant.mapping_length < u64::from(grant.data_length)
-            || grant
-                .mapping_offset
-                .checked_add(grant.mapping_length)
-                .filter(|end| *end <= session.region_size)
-                .is_none()
+            || !self.lifecycle_read_placement_valid(session, grant)
         {
             return Err(Error::Io);
         }
@@ -7682,12 +10309,7 @@ impl BadfsClient {
                 || grant.lease.range != range
                 || Some(grant.region_id) != session.selected_region
                 || grant.data_length != range.length
-                || grant.mapping_length < u64::from(grant.data_length)
-                || grant
-                    .mapping_offset
-                    .checked_add(grant.mapping_length)
-                    .filter(|end| *end <= session.region_size)
-                    .is_none()
+                || !self.lifecycle_read_placement_valid(session, grant)
                 || grant.publication.is_none()
             {
                 return Err(Error::Io);
@@ -7783,6 +10405,8 @@ impl BadfsClient {
             mapping_offset: entry.mapping_offset,
             mapping_length: entry.mapping_length,
             data_length: entry.data_length,
+            data_offset: entry.data_offset,
+            physical: entry.physical,
             checksum: entry.checksum,
             publication: entry.publication,
         }
@@ -7805,6 +10429,13 @@ impl BadfsClient {
         }
         let mut entries = BTreeMap::new();
         for entry in &grant.entries {
+            let placement = LifecycleMappingPlacement {
+                mapping_offset: entry.mapping_offset,
+                mapping_length: entry.mapping_length,
+                data_offset: entry.data_offset,
+                data_length: entry.data_length,
+                physical: entry.physical,
+            };
             if entry.range.length == 0
                 || entry
                     .range
@@ -7814,12 +10445,9 @@ impl BadfsClient {
                 || entry.data_length != entry.range.length
                 || entry.extent_id == 0
                 || entry.extent_generation == 0
-                || entry.mapping_length < u64::from(entry.data_length)
-                || entry
-                    .mapping_offset
-                    .checked_add(entry.mapping_length)
-                    .filter(|end| *end <= session.region_size)
-                    .is_none()
+                || placement
+                    .validate(self.cxl_map_alignment, session.region_size)
+                    .is_err()
                 || entry.publication.is_none()
                 || entries.insert(entry.range, *entry).is_some()
             {
@@ -7876,6 +10504,75 @@ impl BadfsClient {
         Ok(())
     }
 
+    fn validate_lifecycle_read_snapshot_release_replayable(
+        grant: &LifecycleReadSnapshotGrant,
+        mapped_ranges: &[LogicalRange],
+        completed: bool,
+        released: &LifecycleReadSnapshotRelease,
+    ) -> Result<()> {
+        let mapped_bytes = mapped_ranges
+            .iter()
+            .map(|range| u64::from(range.length))
+            .sum::<u64>();
+        if released.lease != grant.lease
+            || released.completed != completed
+            || released.range_count as usize != grant.entries.len()
+            || released.mapped_range_count as usize != mapped_ranges.len()
+            || released.mapped_bytes != mapped_bytes
+        {
+            return Err(Error::Io);
+        }
+        Ok(())
+    }
+
+    async fn install_direct_open_snapshot(
+        &self,
+        server_id: usize,
+        ofd_id: u64,
+        view: &DirectFileOpenProof,
+    ) -> Result<()> {
+        if self
+            .lifecycle_read_snapshots
+            .lock()
+            .map_err(|_| Error::Io)?
+            .contains_key(&(server_id, view.file_id.local_ino))
+        {
+            self.release_cached_reads_for_file(server_id, view.file_id.local_ino)
+                .await?;
+        }
+        let region_id = self
+            .fabric_sessions
+            .get(server_id)
+            .and_then(|session| session.selected_region)
+            .ok_or(Error::Io)?;
+        let grant = LifecycleReadSnapshotGrant {
+            lease: LifecycleReadSnapshotLease {
+                read_snapshot_id: ofd_id,
+                owner: self.owner,
+                server_epoch: view.server_epoch,
+                file_id: view.file_id.local_ino,
+                layout_epoch: view.layout_epoch,
+            },
+            region_id,
+            entries: view.entries.clone(),
+        };
+        let entries =
+            self.validate_lifecycle_read_snapshot_grant(server_id, view.file_id.local_ino, &grant)?;
+        self.lifecycle_read_snapshots
+            .lock()
+            .map_err(|_| Error::Io)?
+            .insert(
+                (server_id, view.file_id.local_ino),
+                CachedLifecycleReadSnapshot {
+                    grant,
+                    entries,
+                    mapped_ranges: BTreeSet::new(),
+                    authority_managed: false,
+                },
+            );
+        Ok(())
+    }
+
     async fn install_lifecycle_read_snapshot(
         &self,
         server_id: usize,
@@ -7917,6 +10614,7 @@ impl BadfsClient {
                     grant,
                     entries,
                     mapped_ranges: BTreeSet::new(),
+                    authority_managed: true,
                 },
             );
         Ok(())
@@ -7986,6 +10684,7 @@ impl BadfsClient {
                     grant,
                     entries,
                     mapped_ranges: BTreeSet::new(),
+                    authority_managed: true,
                 },
             );
         Ok(true)
@@ -8005,6 +10704,9 @@ impl BadfsClient {
         let Some(snapshot) = snapshot else {
             return Ok(());
         };
+        if !snapshot.authority_managed {
+            return Ok(());
+        }
         let mapped_ranges = snapshot.mapped_ranges.into_iter().collect::<Vec<_>>();
         self.release_lifecycle_read_snapshot_grant(
             server_id,
@@ -8232,12 +10934,7 @@ impl BadfsClient {
                     || grant.lease.range != *range
                     || Some(grant.region_id) != session.selected_region
                     || grant.data_length != range.length
-                    || grant.mapping_length < u64::from(grant.data_length)
-                    || grant
-                        .mapping_offset
-                        .checked_add(grant.mapping_length)
-                        .filter(|end| *end <= session.region_size)
-                        .is_none()
+                    || !self.lifecycle_read_placement_valid(session, grant)
                     || grant.publication.is_none()
                 {
                     build_error = Some(Error::Io);
@@ -8669,11 +11366,12 @@ impl BadfsClient {
     }
 
     pub async fn read_at(&self, path: &str, offset: usize, buf: &mut [u8]) -> Result<c_long> {
+        let started = Instant::now();
         let result = match self.posix_data_path {
             PosixDataPath::Legacy => self.read_at_legacy(path, offset, buf).await,
             PosixDataPath::Lifecycle => self.read_at_lifecycle(path, offset, buf).await,
         };
-        self.posix_counters.record_read(&result);
+        self.posix_counters.record_read(&result, started);
         result
     }
 
@@ -8772,11 +11470,12 @@ impl BadfsClient {
     }
 
     pub async fn write_at(&self, path: &str, offset: usize, buf: &mut [u8]) -> Result<c_long> {
+        let started = Instant::now();
         let result = match self.posix_data_path {
             PosixDataPath::Legacy => self.write_at_legacy(path, offset, buf).await,
             PosixDataPath::Lifecycle => self.write_at_lifecycle(path, offset, buf).await,
         };
-        self.posix_counters.record_write(&result);
+        self.posix_counters.record_write(&result, started);
         result
     }
 
@@ -9342,19 +12041,59 @@ fn access_pieces_for(
 
 impl BadfsClient {
     pub async fn unlink_at(&self, path: &str) -> Result<c_long> {
+        self.remove_at(path, false).await
+    }
+
+    pub async fn rmdir_at(&self, path: &str) -> Result<c_long> {
+        self.remove_at(path, true).await
+    }
+
+    async fn remove_at(&self, path: &str, remove_directory: bool) -> Result<c_long> {
         self.posix_counters.record_unlink();
+        self.quiesce_writer_host_persistence().await?;
         let cred = self.cred();
         let txn_id = self
             .txnlog
             .as_ref()
             .and_then(|log| log.begin(TxnOp::UnlinkAll { path: path.into() }).ok());
         let host = self.distributor.locate_data(path);
+        // The first command-free unlink profile is single-authority only.
+        // Multi-server data-shard cleanup stays on the existing CXL command
+        // path until its participant record is part of the shared ABI.
+        if !remove_directory
+            && self.posix_data_path == PosixDataPath::Lifecycle
+            && self.clients.len() == 1
+        {
+            match self.clients[host].direct_unlink(path, self.owner) {
+                Ok(DirectUnlinkOutcome::Removed) => {
+                    if let (Some(log), Some(id)) = (&self.txnlog, txn_id) {
+                        let _ = log.commit(id);
+                    }
+                    return Ok(0);
+                }
+                Ok(DirectUnlinkOutcome::NotFound) => return Err(Error::NotFound),
+                Ok(
+                    DirectUnlinkOutcome::Fallback
+                    | DirectUnlinkOutcome::MembershipChanging
+                    | DirectUnlinkOutcome::LeaseRevoked,
+                )
+                | Err(crate::cxl_serving::ServingCallError::Unsupported) => {}
+                Err(_) => return Err(Error::Io),
+            }
+        }
         if self.posix_data_path == PosixDataPath::Lifecycle {
             let metadata = self.clients[host]
                 .read_metadata(self.context(), path.to_owned())
                 .await
                 .map_err(|_| Error::Io)?
                 .ok_or(Error::NotFound)?;
+            if metadata.is_dir() != remove_directory {
+                return Err(if remove_directory {
+                    Error::NotDir
+                } else {
+                    Error::IsDir
+                });
+            }
             if metadata.is_dir() {
                 // Directories are replicated so every file-home server can
                 // validate parent permissions locally. Check every shard
@@ -9528,6 +12267,102 @@ fn ambiguous_staged_action(phase: StagedRpcPhase) -> AmbiguousStagedAction {
 mod test {
     use super::*;
 
+    #[tokio::test]
+    async fn application_admission_closes_after_peers_and_reopens_after_exclusive_work() {
+        let admission = Arc::new(ApplicationAdmission::default());
+        let current = admission.enter().await.unwrap();
+        let peer = admission.enter().await.unwrap();
+        let exclusive_acquired = Arc::new(tokio::sync::Notify::new());
+        let release_exclusive = Arc::new(tokio::sync::Notify::new());
+        let exclusive_task = {
+            let admission = Arc::clone(&admission);
+            let exclusive_acquired = Arc::clone(&exclusive_acquired);
+            let release_exclusive = Arc::clone(&release_exclusive);
+            tokio::spawn(async move {
+                let exclusive = admission.close_excluding(1).await.unwrap();
+                exclusive_acquired.notify_one();
+                release_exclusive.notified().await;
+                drop(exclusive);
+            })
+        };
+        loop {
+            if admission.state.lock().unwrap().closed {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        let late_entered = Arc::new(tokio::sync::Notify::new());
+        let release_late = Arc::new(tokio::sync::Notify::new());
+        let late_task = {
+            let admission = Arc::clone(&admission);
+            let late_entered = Arc::clone(&late_entered);
+            let release_late = Arc::clone(&release_late);
+            tokio::spawn(async move {
+                let guard = admission.enter().await.unwrap();
+                late_entered.notify_one();
+                release_late.notified().await;
+                drop(guard);
+            })
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), exclusive_acquired.notified())
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), late_entered.notified())
+                .await
+                .is_err()
+        );
+
+        drop(peer);
+        tokio::time::timeout(Duration::from_secs(1), exclusive_acquired.notified())
+            .await
+            .unwrap();
+        assert!(matches!(admission.close_excluding(1).await, Err(Error::Io)));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), late_entered.notified())
+                .await
+                .is_err()
+        );
+
+        release_exclusive.notify_one();
+        tokio::time::timeout(Duration::from_secs(1), late_entered.notified())
+            .await
+            .unwrap();
+        release_late.notify_one();
+        late_task.await.unwrap();
+        exclusive_task.await.unwrap();
+        drop(current);
+        let state = admission.state.lock().unwrap();
+        assert_eq!(state.active, 0);
+        assert!(!state.closed);
+        assert!(!state.exclusive);
+        assert!(!state.failed);
+    }
+
+    #[test]
+    fn packed_segment_mapping_counters_preserve_calls_and_elapsed_time() {
+        let counters = PosixPathCounters::default();
+        counters.record_small_segment_cache_hit();
+        let mmap_started = Instant::now();
+        std::thread::sleep(Duration::from_millis(1));
+        counters.record_small_segment_dynamic_mmap(mmap_started);
+        counters.record_small_segment_mapped_owner_segment();
+        let protection_started = Instant::now();
+        std::thread::sleep(Duration::from_millis(1));
+        counters.record_small_segment_protection(protection_started);
+
+        let snapshot = counters.snapshot();
+        assert_eq!(snapshot.small_segment_cache_hits, 1);
+        assert_eq!(snapshot.small_segment_dynamic_mmap_calls, 1);
+        assert!(snapshot.small_segment_dynamic_mmap_ns > 0);
+        assert_eq!(snapshot.small_segment_mapped_owner_segments, 1);
+        assert_eq!(snapshot.small_segment_protection_calls, 1);
+        assert!(snapshot.small_segment_protection_ns > 0);
+    }
+
     #[test]
     fn observation_root_classification_is_path_free_and_stable() {
         assert_eq!(
@@ -9554,6 +12389,20 @@ mod test {
             root_syscall_family(libc::SYS_write as c_long, 0),
             RootSyscallFamily::Write
         );
+    }
+
+    #[test]
+    fn unlinkat_flags_select_exact_posix_remove_operation() {
+        assert!(!unlinkat_removes_directory(0).unwrap());
+        assert!(unlinkat_removes_directory(libc::AT_REMOVEDIR).unwrap());
+        assert!(matches!(
+            unlinkat_removes_directory(libc::AT_SYMLINK_NOFOLLOW),
+            Err(Error::Invalid)
+        ));
+        assert!(matches!(
+            unlinkat_removes_directory(libc::AT_REMOVEDIR | libc::AT_SYMLINK_NOFOLLOW),
+            Err(Error::Invalid)
+        ));
     }
 
     #[test]
@@ -9707,6 +12556,12 @@ mod test {
             lifecycle_direct_final: false,
             lifecycle_direct_read: false,
             lifecycle_coherent_read_cache: false,
+            lifecycle_packed_small_segments: false,
+            lifecycle_small_segment_count: 0,
+            lifecycle_durability_profile:
+                badfs_common::lifecycle::LifecycleDurabilityProfile::DBeforeV,
+            payload_persistence_owner:
+                badfs_common::lifecycle::PayloadPersistenceOwner::WriterBeforeVisibility,
             lifecycle_device: None,
             lifecycle_region_size: 0,
             lifecycle_pool_offset: 0,
@@ -9753,22 +12608,29 @@ mod test {
             lifecycle_write_arena_slots: 0,
             lifecycle_write_arenas: vec![tokio::sync::Mutex::new(HashMap::new())],
             lifecycle_write_windows: tokio::sync::Mutex::new(HashMap::new()),
+            lifecycle_write_segment_cache: Mutex::new(HashMap::new()),
             lifecycle_data_shards: tokio::sync::Mutex::new(HashSet::new()),
             lifecycle_direct_read_devices: vec![None],
             lifecycle_direct_read_regions: vec![None],
             lifecycle_direct_read_required: false,
             lifecycle_coherent_read_cache: false,
+            lifecycle_durability_profile: LifecycleDurabilityProfile::DBeforeV,
+            payload_persistence_owner: PayloadPersistenceOwner::WriterBeforeVisibility,
+            writer_host_persistence: None,
             lifecycle_read_cache_entries: 512,
             lifecycle_publication_mappings: vec![Mutex::new(None)],
             lifecycle_read_cache: Mutex::new(LifecycleReadCache::default()),
             lifecycle_read_snapshots: Mutex::new(HashMap::new()),
             lifecycle_read_snapshot_bypass: Mutex::new(HashSet::new()),
             lifecycle_read_snapshot_gate: tokio::sync::Mutex::new(()),
+            lifecycle_close_batching: false,
+            deferred_lifecycle_read_closes: tokio::sync::Mutex::new(HashMap::new()),
             cxl_map_alignment: 4096,
             cxl_direct_trace: None,
             fabric_counters: FabricPathCounters::default(),
             posix_counters: PosixPathCounters::default(),
             syscall_counters: SyscallDispositionCounters::default(),
+            application_admission: ApplicationAdmission::default(),
             observer: ObserverHandle::off(),
             base_path: "/contract".to_owned(),
             fd_table: HashmapFDTable::new(),
@@ -9893,6 +12755,12 @@ mod test {
             lifecycle_direct_final: true,
             lifecycle_direct_read: true,
             lifecycle_coherent_read_cache: true,
+            lifecycle_packed_small_segments: false,
+            lifecycle_small_segment_count: 0,
+            lifecycle_durability_profile:
+                badfs_common::lifecycle::LifecycleDurabilityProfile::DBeforeV,
+            payload_persistence_owner:
+                badfs_common::lifecycle::PayloadPersistenceOwner::WriterBeforeVisibility,
             lifecycle_device: Some(pool.display().to_string()),
             lifecycle_region_size: CxlPoolGeometry::new_coherent_publication_aligned(
                 1,
@@ -9989,22 +12857,29 @@ mod test {
                 lifecycle_write_arena_slots: 0,
                 lifecycle_write_arenas: vec![tokio::sync::Mutex::new(HashMap::new())],
                 lifecycle_write_windows: tokio::sync::Mutex::new(HashMap::new()),
+                lifecycle_write_segment_cache: Mutex::new(HashMap::new()),
                 lifecycle_data_shards: tokio::sync::Mutex::new(HashSet::new()),
                 lifecycle_direct_read_devices: vec![Some(pool.display().to_string())],
                 lifecycle_direct_read_regions: vec![None],
                 lifecycle_direct_read_required: false,
                 lifecycle_coherent_read_cache: true,
+                lifecycle_durability_profile: LifecycleDurabilityProfile::DBeforeV,
+                payload_persistence_owner: PayloadPersistenceOwner::WriterBeforeVisibility,
+                writer_host_persistence: None,
                 lifecycle_read_cache_entries: 8,
                 lifecycle_publication_mappings: vec![Mutex::new(None)],
                 lifecycle_read_cache: Mutex::new(LifecycleReadCache::default()),
                 lifecycle_read_snapshots: Mutex::new(HashMap::new()),
                 lifecycle_read_snapshot_bypass: Mutex::new(HashSet::new()),
                 lifecycle_read_snapshot_gate: tokio::sync::Mutex::new(()),
+                lifecycle_close_batching: false,
+                deferred_lifecycle_read_closes: tokio::sync::Mutex::new(HashMap::new()),
                 cxl_map_alignment: 4096,
                 cxl_direct_trace: None,
                 fabric_counters: FabricPathCounters::default(),
                 posix_counters: PosixPathCounters::default(),
                 syscall_counters: SyscallDispositionCounters::default(),
+                application_admission: ApplicationAdmission::default(),
                 observer: ObserverHandle::off(),
                 base_path: "/contract".to_owned(),
                 fd_table: HashmapFDTable::new(),
@@ -10088,6 +12963,12 @@ mod test {
             lifecycle_direct_final: true,
             lifecycle_direct_read: true,
             lifecycle_coherent_read_cache: coherent_read_cache,
+            lifecycle_packed_small_segments: false,
+            lifecycle_small_segment_count: 0,
+            lifecycle_durability_profile:
+                badfs_common::lifecycle::LifecycleDurabilityProfile::DBeforeV,
+            payload_persistence_owner:
+                badfs_common::lifecycle::PayloadPersistenceOwner::WriterBeforeVisibility,
             lifecycle_device: Some(pool.display().to_string()),
             lifecycle_region_size: if coherent_read_cache {
                 CxlPoolGeometry::new_coherent_publication_aligned(1, max_extents, 4096)
@@ -10180,22 +13061,29 @@ mod test {
             lifecycle_write_arena_slots: 0,
             lifecycle_write_arenas: vec![tokio::sync::Mutex::new(HashMap::new())],
             lifecycle_write_windows: tokio::sync::Mutex::new(HashMap::new()),
+            lifecycle_write_segment_cache: Mutex::new(HashMap::new()),
             lifecycle_data_shards: tokio::sync::Mutex::new(HashSet::new()),
             lifecycle_direct_read_devices: vec![Some(pool.display().to_string())],
             lifecycle_direct_read_regions: vec![None],
             lifecycle_direct_read_required: false,
             lifecycle_coherent_read_cache: coherent_read_cache,
+            lifecycle_durability_profile: LifecycleDurabilityProfile::DBeforeV,
+            payload_persistence_owner: PayloadPersistenceOwner::WriterBeforeVisibility,
+            writer_host_persistence: None,
             lifecycle_read_cache_entries: 512,
             lifecycle_publication_mappings: vec![Mutex::new(None)],
             lifecycle_read_cache: Mutex::new(LifecycleReadCache::default()),
             lifecycle_read_snapshots: Mutex::new(HashMap::new()),
             lifecycle_read_snapshot_bypass: Mutex::new(HashSet::new()),
             lifecycle_read_snapshot_gate: tokio::sync::Mutex::new(()),
+            lifecycle_close_batching: false,
+            deferred_lifecycle_read_closes: tokio::sync::Mutex::new(HashMap::new()),
             cxl_map_alignment: 4096,
             cxl_direct_trace: None,
             fabric_counters: FabricPathCounters::default(),
             posix_counters: PosixPathCounters::default(),
             syscall_counters: SyscallDispositionCounters::default(),
+            application_admission: ApplicationAdmission::default(),
             observer: ObserverHandle::off(),
             base_path: "/contract".to_owned(),
             fd_table: HashmapFDTable::new(),
@@ -10257,6 +13145,12 @@ mod test {
             lifecycle_direct_final: false,
             lifecycle_direct_read: false,
             lifecycle_coherent_read_cache: false,
+            lifecycle_packed_small_segments: false,
+            lifecycle_small_segment_count: 0,
+            lifecycle_durability_profile:
+                badfs_common::lifecycle::LifecycleDurabilityProfile::DBeforeV,
+            payload_persistence_owner:
+                badfs_common::lifecycle::PayloadPersistenceOwner::WriterBeforeVisibility,
             lifecycle_device: None,
             lifecycle_region_size: 0,
             lifecycle_pool_offset: 0,
@@ -10334,22 +13228,29 @@ mod test {
                 lifecycle_write_arena_slots: 0,
                 lifecycle_write_arenas: vec![tokio::sync::Mutex::new(HashMap::new())],
                 lifecycle_write_windows: tokio::sync::Mutex::new(HashMap::new()),
+                lifecycle_write_segment_cache: Mutex::new(HashMap::new()),
                 lifecycle_data_shards: tokio::sync::Mutex::new(HashSet::new()),
                 lifecycle_direct_read_devices: vec![None],
                 lifecycle_direct_read_regions: vec![None],
                 lifecycle_direct_read_required: false,
                 lifecycle_coherent_read_cache: false,
+                lifecycle_durability_profile: LifecycleDurabilityProfile::DBeforeV,
+                payload_persistence_owner: PayloadPersistenceOwner::WriterBeforeVisibility,
+                writer_host_persistence: None,
                 lifecycle_read_cache_entries: 512,
                 lifecycle_publication_mappings: vec![Mutex::new(None)],
                 lifecycle_read_cache: Mutex::new(LifecycleReadCache::default()),
                 lifecycle_read_snapshots: Mutex::new(HashMap::new()),
                 lifecycle_read_snapshot_bypass: Mutex::new(HashSet::new()),
                 lifecycle_read_snapshot_gate: tokio::sync::Mutex::new(()),
+                lifecycle_close_batching: false,
+                deferred_lifecycle_read_closes: tokio::sync::Mutex::new(HashMap::new()),
                 cxl_map_alignment: 4096,
                 cxl_direct_trace: None,
                 fabric_counters: FabricPathCounters::default(),
                 posix_counters: PosixPathCounters::default(),
                 syscall_counters: SyscallDispositionCounters::default(),
+                application_admission: ApplicationAdmission::default(),
                 observer: ObserverHandle::off(),
                 base_path: "/contract".to_owned(),
                 fd_table: HashmapFDTable::new(),
@@ -10417,6 +13318,12 @@ mod test {
                 lifecycle_direct_final: direct,
                 lifecycle_direct_read: direct,
                 lifecycle_coherent_read_cache: direct,
+                lifecycle_packed_small_segments: false,
+                lifecycle_small_segment_count: 0,
+                lifecycle_durability_profile:
+                    badfs_common::lifecycle::LifecycleDurabilityProfile::DBeforeV,
+                payload_persistence_owner:
+                    badfs_common::lifecycle::PayloadPersistenceOwner::WriterBeforeVisibility,
                 lifecycle_device: direct.then(|| pool.display().to_string()),
                 lifecycle_region_size: if direct { 2 * partition_size } else { 0 },
                 lifecycle_pool_offset: if direct {
@@ -10533,6 +13440,7 @@ mod test {
                 tokio::sync::Mutex::new(HashMap::new()),
             ],
             lifecycle_write_windows: tokio::sync::Mutex::new(HashMap::new()),
+            lifecycle_write_segment_cache: Mutex::new(HashMap::new()),
             lifecycle_data_shards: tokio::sync::Mutex::new(HashSet::new()),
             lifecycle_direct_read_devices: if direct {
                 pools
@@ -10545,17 +13453,23 @@ mod test {
             lifecycle_direct_read_regions: vec![None, None],
             lifecycle_direct_read_required: false,
             lifecycle_coherent_read_cache: direct,
+            lifecycle_durability_profile: LifecycleDurabilityProfile::DBeforeV,
+            payload_persistence_owner: PayloadPersistenceOwner::WriterBeforeVisibility,
+            writer_host_persistence: None,
             lifecycle_read_cache_entries: 512,
             lifecycle_publication_mappings: vec![Mutex::new(None), Mutex::new(None)],
             lifecycle_read_cache: Mutex::new(LifecycleReadCache::default()),
             lifecycle_read_snapshots: Mutex::new(HashMap::new()),
             lifecycle_read_snapshot_bypass: Mutex::new(HashSet::new()),
             lifecycle_read_snapshot_gate: tokio::sync::Mutex::new(()),
+            lifecycle_close_batching: false,
+            deferred_lifecycle_read_closes: tokio::sync::Mutex::new(HashMap::new()),
             cxl_map_alignment: 4096,
             cxl_direct_trace: None,
             fabric_counters: FabricPathCounters::default(),
             posix_counters: PosixPathCounters::default(),
             syscall_counters: SyscallDispositionCounters::default(),
+            application_admission: ApplicationAdmission::default(),
             observer: ObserverHandle::off(),
             base_path: "/contract".to_owned(),
             fd_table: HashmapFDTable::new(),
@@ -10573,6 +13487,518 @@ mod test {
             ],
         };
         (client, server_tasks, root)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cxl_syscall_create_write_and_last_close_publish_without_per_file_commands() {
+        use badfs_common::backend::CxlPoolGeometry;
+        use badfs_common::serving_transport::direct_metadata::{
+            CxlDirectMetadataReader, CxlDirectMetadataStore,
+        };
+        use badfs_common::serving_transport::internal::FileId;
+        use badfs_common::serving_transport::lane::ClientLane;
+        use badfs_server::cxl_serving::CxlServingAuthority;
+        use badfs_server::direct_mutation::{DirectMutationCoordinator, DirectMutationService};
+        use badfs_server::{BadfsServer, ServerConfig};
+
+        const FORMAT_GENERATION: u32 = 10;
+        const SESSION_GENERATION: u64 = 7;
+        const LANE_GENERATION: u64 = 9;
+
+        let root = std::env::temp_dir().join(format!(
+            "badfs-client-cxl-direct-syscall-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let serving_path = root.join("serving.region");
+        let lifecycle_path = root.join("lifecycle.pool");
+        let layout =
+            ServingRegionLayout::new(0, 128 * 1024 * 1024, 2, DEFAULT_LANE_DEPTH, 4096).unwrap();
+        let serving_file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&serving_path)
+            .unwrap();
+        serving_file.set_len(layout.region_length).unwrap();
+        drop(serving_file);
+
+        let owner_mapping = Arc::new(
+            FabricRegionMapping::open(
+                &serving_path,
+                0,
+                layout.region_length,
+                FabricMapAccess::ReadWrite,
+            )
+            .unwrap(),
+        );
+        let authority = CxlServingAuthority::initialize_transport_only(
+            Arc::clone(&owner_mapping),
+            layout,
+            FORMAT_GENERATION,
+            0,
+            1,
+            1,
+            1,
+            2,
+        )
+        .unwrap();
+        authority.publish_genesis_serving().unwrap();
+
+        let max_extents = 128;
+        let pool_bytes = CxlPoolGeometry::new_coherent_publication_aligned(1, max_extents, 4096)
+            .unwrap()
+            .required_bytes as u64;
+        let lifecycle_file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&lifecycle_path)
+            .unwrap();
+        lifecycle_file.set_len(pool_bytes).unwrap();
+        drop(lifecycle_file);
+        let lifecycle_region = FabricRegionId::derive_from_local_path(&lifecycle_path).unwrap();
+        let mut config = ServerConfig::memory_for_test();
+        config.data_dir = Some(root.join("metadata"));
+        config.wal_enabled = true;
+        config.lifecycle_blob = true;
+        config.lifecycle_direct_final = true;
+        config.lifecycle_direct_read = true;
+        config.lifecycle_coherent_read_cache = true;
+        config.lifecycle_durability_profile = LifecycleDurabilityProfile::CoherentSealNoWriteback;
+        config.payload_persistence_owner =
+            badfs_common::lifecycle::PayloadPersistenceOwner::WriterReceipt;
+        config.lifecycle_device = Some(lifecycle_path.display().to_string());
+        config.lifecycle_region_size = pool_bytes;
+        config.lifecycle_pool_size = pool_bytes;
+        config.lifecycle_max_extents = max_extents;
+        config.lifecycle_clean_free_pool = true;
+        config.fabric_region_id = Some(lifecycle_region);
+        config.fabric_region_size = pool_bytes;
+        config.cxl_map_alignment = 4096;
+        let server = BadfsServer::new(&config);
+        let direct_store = Arc::new(
+            CxlDirectMetadataStore::initialize(
+                Arc::clone(&owner_mapping),
+                layout,
+                0,
+                FORMAT_GENERATION,
+                1,
+                FileId {
+                    home_authority: 0,
+                    home_generation: FORMAT_GENERATION,
+                    local_ino: 1,
+                },
+            )
+            .unwrap(),
+        );
+        server
+            .install_direct_metadata_store_for_integration(direct_store)
+            .unwrap();
+        let coordinator = DirectMutationCoordinator::open(
+            Arc::clone(&owner_mapping),
+            layout,
+            0,
+            FORMAT_GENERATION,
+        )
+        .unwrap();
+        let direct_service =
+            DirectMutationService::new_command_free(Arc::clone(&coordinator), server.clone());
+        authority
+            .install_direct_mutation_service(Arc::clone(&direct_service))
+            .unwrap();
+        let connection = server.for_connection_for_test();
+        let owner = make_owner_id().max(1);
+        let requested_capabilities = FabricCapabilities::LIFECYCLE_BLOB
+            | FabricCapabilities::LIFECYCLE_NAMESPACE_RECOVERY
+            | FabricCapabilities::SHARED_REGION
+            | FabricCapabilities::LIFECYCLE_DIRECT_FINAL
+            | FabricCapabilities::LIFECYCLE_DIRECT_READ
+            | FabricCapabilities::LIFECYCLE_COHERENT_PUBLICATION
+            | FabricCapabilities::DIRECT_METADATA_READ
+            | FabricCapabilities::WRITER_PERSIST_RECEIPT;
+        let session = BadfsService::connect_fabric(
+            connection.clone(),
+            BadfsClient::new_context(),
+            FabricEndpoint {
+                protocol_version: FABRIC_PROTOCOL_VERSION,
+                owner,
+                kind: FabricKind::Cxl,
+                supported_region_ids: vec![lifecycle_region],
+                capabilities: requested_capabilities,
+            },
+        )
+        .await;
+        assert!(session.capabilities.contains(requested_capabilities));
+        validate_lifecycle_direct_partitions(std::slice::from_ref(&session)).unwrap();
+
+        authority
+            .register_lane(
+                0,
+                ServingLaneRole::CLIENT_FS,
+                SESSION_GENERATION,
+                LANE_GENERATION,
+                connection,
+            )
+            .unwrap();
+        let progress = authority.spawn_progress();
+
+        let client_mapping = Arc::new(
+            FabricRegionMapping::open(
+                &serving_path,
+                0,
+                layout.region_length,
+                FabricMapAccess::ReadWrite,
+            )
+            .unwrap(),
+        );
+        let direct_reader = CxlDirectMetadataReader::open(
+            Arc::clone(&client_mapping),
+            layout,
+            0,
+            FORMAT_GENERATION,
+        )
+        .unwrap();
+        let client_lane = ClientLane::open(
+            client_mapping,
+            layout,
+            0,
+            ServingLaneRole::CLIENT_FS,
+            FORMAT_GENERATION,
+            layout.layout_digest(),
+            SESSION_GENERATION,
+            LANE_GENERATION,
+        )
+        .unwrap();
+        let cxl = Arc::new(CxlServingClient::from_lane_with_direct_metadata_for_test(
+            client_lane,
+            direct_reader,
+            64,
+        ));
+        let client = BadfsClient {
+            clients: vec![ServingClient::Cxl(Arc::clone(&cxl))],
+            fabric_sessions: vec![session],
+            fabric_staging_mappings: vec![None],
+            lifecycle_direct_devices: vec![Some(lifecycle_path.display().to_string())],
+            lifecycle_direct_required: false,
+            lifecycle_write_arena_slots: 8,
+            lifecycle_write_arenas: vec![tokio::sync::Mutex::new(HashMap::new())],
+            lifecycle_write_windows: tokio::sync::Mutex::new(HashMap::new()),
+            lifecycle_write_segment_cache: Mutex::new(HashMap::new()),
+            lifecycle_data_shards: tokio::sync::Mutex::new(HashSet::new()),
+            lifecycle_direct_read_devices: vec![Some(lifecycle_path.display().to_string())],
+            lifecycle_direct_read_regions: vec![None],
+            lifecycle_direct_read_required: false,
+            lifecycle_coherent_read_cache: true,
+            lifecycle_durability_profile: LifecycleDurabilityProfile::CoherentSealNoWriteback,
+            payload_persistence_owner: PayloadPersistenceOwner::WriterReceipt,
+            writer_host_persistence: Some(WriterHostPersistence::start()),
+            lifecycle_read_cache_entries: 64,
+            lifecycle_publication_mappings: vec![Mutex::new(None)],
+            lifecycle_read_cache: Mutex::new(LifecycleReadCache::default()),
+            lifecycle_read_snapshots: Mutex::new(HashMap::new()),
+            lifecycle_read_snapshot_bypass: Mutex::new(HashSet::new()),
+            lifecycle_read_snapshot_gate: tokio::sync::Mutex::new(()),
+            lifecycle_close_batching: false,
+            deferred_lifecycle_read_closes: tokio::sync::Mutex::new(HashMap::new()),
+            cxl_map_alignment: 4096,
+            cxl_direct_trace: None,
+            fabric_counters: FabricPathCounters::default(),
+            posix_counters: PosixPathCounters::default(),
+            syscall_counters: SyscallDispositionCounters::default(),
+            application_admission: ApplicationAdmission::default(),
+            observer: ObserverHandle::off(),
+            base_path: "/contract".to_owned(),
+            fd_table: HashmapFDTable::new(),
+            distributor: Box::new(SimpleHashDistributor::new(1)),
+            cred: Cred::root(),
+            owner,
+            next_ofd_id: AtomicU64::new(1),
+            txnlog: None,
+            fsync_on_close: false,
+            track_open_set: true,
+            posix_data_path: PosixDataPath::Lifecycle,
+            lifecycle_operation_ids: vec![tokio::sync::Mutex::new(
+                LifecycleOperationIdCursor::default(),
+            )],
+        };
+
+        let fd = client
+            .open_at("/alpha", libc::O_CREAT | libc::O_RDWR, 0o640)
+            .await
+            .unwrap();
+        let payload = vec![0x5a; 3901];
+        assert_eq!(
+            client
+                .write_by_fd(fd, payload.as_ptr(), payload.len())
+                .await
+                .unwrap(),
+            payload.len() as c_long
+        );
+        let before_close = cxl.evidence(0).unwrap();
+        let worker = client.writer_host_persistence.as_ref().unwrap();
+        client.close(fd).await.unwrap();
+        let after_close = cxl.evidence(0).unwrap();
+        assert!(after_close.sqe_submitted >= before_close.sqe_submitted);
+        assert!(after_close.cqe_consumed >= before_close.cqe_consumed);
+        assert_eq!(
+            after_close.dispatches_by_opcode.get(
+                &badfs_common::fs_ops::opcode::LIFECYCLE_COMMIT_DIRECT_WRITE_ARENA_BATCH_AND_CLOSE
+            ),
+            None
+        );
+        assert!(BadfsService::read_dirents(
+            server.clone(),
+            BadfsClient::new_context(),
+            "/".to_owned(),
+        )
+        .await
+        .data
+        .is_empty());
+        assert!(!coordinator.lane_visible_prefix_applied(0).unwrap());
+        let before_readdir = cxl.evidence(0).unwrap();
+        let direct_dirents = client.clients[0]
+            .read_dirents(BadfsClient::new_context(), "/".to_owned())
+            .await
+            .unwrap();
+        let mut direct_dirents: DirEntries = direct_dirents.data.into();
+        assert!(direct_dirents
+            .iter()
+            .any(|(file_type, name)| file_type == FileType::Regular && name == "alpha"));
+        let after_readdir = cxl.evidence(0).unwrap();
+        assert_eq!(
+            after_readdir.sqe_submitted,
+            before_readdir.sqe_submitted + 1
+        );
+        assert_eq!(
+            after_readdir
+                .dispatches_by_opcode
+                .get(&badfs_common::fs_ops::opcode::READ_DIRENTS),
+            Some(&1)
+        );
+        assert!(
+            !coordinator.lane_visible_prefix_applied(0).unwrap(),
+            "readdir must merge the CXL overlay instead of materializing it"
+        );
+        assert!(BadfsService::read_dirents(
+            server.clone(),
+            BadfsClient::new_context(),
+            "/".to_owned(),
+        )
+        .await
+        .data
+        .is_empty());
+        // A normal close publishes V but does not force D. The explicit flush
+        // gives the persistence worker a quiescent endpoint handoff. Its
+        // asynchronous completion submits the receipt but deliberately does
+        // not force A: persistence batching and semantic publication are
+        // independent. A later read/conflict/fsync/sync boundary applies the
+        // exact continuous prefix on demand.
+        let before_worker_receipt = cxl.evidence(0).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            client.quiesce_writer_host_persistence(),
+        )
+        .await
+        .expect("writer cohort must make bounded receipt progress")
+        .unwrap();
+        let after_worker_receipt = cxl.evidence(0).unwrap();
+        assert_eq!(after_worker_receipt.persistence_handoff_requests, 1);
+        assert_eq!(after_worker_receipt.persistence_handoff_grants, 1);
+        assert_eq!(after_worker_receipt.persistence_handoff_releases, 1);
+        assert_eq!(
+            after_worker_receipt.persistence_handoff.request_generation,
+            after_worker_receipt.persistence_handoff.release_generation
+        );
+        assert_eq!(
+            after_worker_receipt.persistence_handoff.release_generation,
+            after_worker_receipt.persistence_handoff.grant_generation
+        );
+        assert_eq!(worker.state.msync_persist_jobs.load(Ordering::Acquire), 1);
+        assert_eq!(
+            after_worker_receipt.sqe_submitted,
+            before_worker_receipt.sqe_submitted + 1,
+            "one receipt SQE is the complete cohort control path"
+        );
+        assert!(BadfsService::read_metadata(
+            server.clone(),
+            BadfsClient::new_context(),
+            "/alpha".to_owned(),
+        )
+        .await
+        .is_none());
+        assert_eq!(coordinator.pending_durable(0), None);
+        let materialized = client.clients[0]
+            .read_metadata(BadfsClient::new_context(), "/alpha".to_owned())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(materialized.size, payload.len());
+        assert_eq!(
+            coordinator.pending_durable(0),
+            None,
+            "a direct overlay read must not turn receipt completion into A"
+        );
+        client.clients[0]
+            .lifecycle_wait_durable(BadfsClient::new_context(), Some(materialized.ino))
+            .await
+            .unwrap()
+            .unwrap();
+        let authority_materialized = BadfsService::read_metadata(
+            server.clone(),
+            BadfsClient::new_context(),
+            "/alpha".to_owned(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(authority_materialized.size, payload.len());
+        assert_eq!(coordinator.pending_durable(0), None);
+        let audit = client.clients[0]
+            .lifecycle_audit(BadfsClient::new_context())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            audit.visibility_durability.provider_profile,
+            LifecycleDurabilityProfile::CoherentSealNoWriteback
+        );
+        assert_eq!(audit.writer_persisted_direct_items, 0);
+        assert_eq!(audit.coherent_acquire_ops, 0);
+        assert_eq!(audit.payload_persist_ops, 0);
+        assert_eq!(audit.host_persist_receipts_accepted, 1);
+        let worker = client.writer_host_persistence.as_ref().unwrap();
+        assert_eq!(worker.state.jobs_queued.load(Ordering::Relaxed), 1);
+        assert_eq!(worker.state.jobs_completed.load(Ordering::Relaxed), 1);
+        assert_eq!(worker.state.msync_persist_jobs.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            worker
+                .state
+                .receipt_batches_submitted
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            worker.state.receipt_items_submitted.load(Ordering::Relaxed),
+            1
+        );
+
+        let before_empty = cxl.evidence(0).unwrap();
+        let empty_fd = client
+            .open_at("/empty", libc::O_CREAT | libc::O_RDWR, 0o640)
+            .await
+            .unwrap();
+        client.close(empty_fd).await.unwrap();
+        let after_empty = cxl.evidence(0).unwrap();
+        assert_eq!(after_empty.sqe_submitted, before_empty.sqe_submitted);
+        assert_eq!(after_empty.cqe_consumed, before_empty.cqe_consumed);
+        // Production authority progress may already have consumed part of the
+        // prefix while the client was completing persistence handoff; this
+        // deterministic sweep closes whatever remains.
+        direct_service.progress_visible_prefixes().await.unwrap();
+        client.clients[0]
+            .lifecycle_wait_durable(BadfsClient::new_context(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(coordinator.pending_durable(0), None);
+
+        let before_stat = cxl.evidence(0).unwrap();
+        let metadata = client.clients[0]
+            .read_metadata(BadfsClient::new_context(), "/alpha".to_owned())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(metadata.size, payload.len());
+        let after_stat = cxl.evidence(0).unwrap();
+        assert_eq!(after_stat.sqe_submitted, before_stat.sqe_submitted);
+
+        let before_direct_reopen = cxl.evidence(0).unwrap();
+        let reopened = client.open_at("/alpha", libc::O_RDWR, 0).await.unwrap();
+        let after_direct_reopen = cxl.evidence(0).unwrap();
+        assert_eq!(
+            after_direct_reopen.sqe_submitted, before_direct_reopen.sqe_submitted,
+            "existing O_RDWR open must publish only a CXL OFD pin"
+        );
+        assert!(client
+            .fd_table
+            .get(reopened)
+            .unwrap()
+            .access_ref(|open| open.has_direct_ofd_pin()));
+        client
+            .materialize_direct_ofd_pin_if_needed(reopened)
+            .await
+            .unwrap();
+        let after_materialize = cxl.evidence(0).unwrap();
+        assert_eq!(
+            after_materialize.sqe_submitted,
+            after_direct_reopen.sqe_submitted + 1
+        );
+        assert_eq!(
+            after_materialize
+                .dispatches_by_opcode
+                .get(&badfs_common::fs_ops::opcode::MATERIALIZE_DIRECT_OFD_PIN),
+            Some(&1)
+        );
+        client.close(reopened).await.unwrap();
+
+        // A shared-file IO500 phase races O_CREAT without O_EXCL from many
+        // ranks. Once one lane has published the dentry, a peer must switch
+        // from create to the existing-open command. Replaying the directory
+        // lease and retrying create forever used to exhaust the bounded retry
+        // count and surface a spurious EIO.
+        let before_shared_create = cxl.evidence(0).unwrap();
+        let open_or_create_before = before_shared_create
+            .dispatches_by_opcode
+            .get(&badfs_common::fs_ops::opcode::OPEN_OR_CREATE_LIFECYCLE_PATH)
+            .copied()
+            .unwrap_or(0);
+        let open_before = before_shared_create
+            .dispatches_by_opcode
+            .get(&badfs_common::fs_ops::opcode::OPEN_LIFECYCLE_PATH)
+            .copied()
+            .unwrap_or(0);
+        let shared_fd = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.open_at("/alpha", libc::O_CREAT | libc::O_RDWR, 0o640),
+        )
+        .await
+        .expect("shared O_CREAT must not loop on an existing direct dentry")
+        .unwrap();
+        let after_shared_create = cxl.evidence(0).unwrap();
+        assert_eq!(
+            after_shared_create.sqe_submitted,
+            before_shared_create.sqe_submitted + 2,
+            "the fallback enters open-or-create once, then Existing must issue exactly one CXL open"
+        );
+        assert_eq!(
+            after_shared_create
+                .dispatches_by_opcode
+                .get(&badfs_common::fs_ops::opcode::OPEN_OR_CREATE_LIFECYCLE_PATH),
+            Some(&(open_or_create_before + 1)),
+            "the shared open must add only one open-or-create request"
+        );
+        assert_eq!(
+            after_shared_create
+                .dispatches_by_opcode
+                .get(&badfs_common::fs_ops::opcode::OPEN_LIFECYCLE_PATH),
+            Some(&(open_before + 1)),
+            "Existing must transition to exactly one existing-open request"
+        );
+        client.close(shared_fd).await.unwrap();
+
+        progress.abort();
+        drop(client);
+        drop(direct_service);
+        drop(coordinator);
+        drop(server);
+        drop(authority);
+        drop(owner_mapping);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(target_os = "linux")]
@@ -10741,6 +14167,62 @@ mod test {
                 .sum::<usize>(),
             0
         );
+
+        client.shutdown().await;
+        drop(client);
+        for task in server_tasks {
+            tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn lifecycle_read_write_open_piggybacks_snapshot_before_first_read() {
+        let (client, server_tasks, root) = posix_lifecycle_multiserver_client(true).await;
+        let path = (0..10_000)
+            .map(|index| format!("/open-rdwr-snapshot-{index}"))
+            .find(|path| client.distributor.locate_data(path) == 0)
+            .unwrap();
+        let payload = b"a readable O_RDWR fd must not need a second snapshot command";
+        let writer = client
+            .open_at(&path, libc::O_CREAT | libc::O_RDWR, 0o644)
+            .await
+            .unwrap();
+        assert_eq!(
+            client
+                .write_by_fd(writer, payload.as_ptr(), payload.len())
+                .await
+                .unwrap(),
+            payload.len() as c_long
+        );
+        client.close(writer).await.unwrap();
+
+        let before = client.posix_path_stats();
+        let reader = client.open_at(&path, libc::O_RDWR, 0).await.unwrap();
+        let opened = client.posix_path_stats();
+        assert_eq!(
+            opened.direct_read_snapshot_acquire_rpcs,
+            before.direct_read_snapshot_acquire_rpcs + 1
+        );
+
+        let mut output = vec![0; payload.len()];
+        assert_eq!(
+            client
+                .read_by_fd(reader, output.as_mut_ptr(), output.len())
+                .await
+                .unwrap(),
+            output.len() as c_long
+        );
+        assert_eq!(output, payload);
+        assert_eq!(
+            client.posix_path_stats().direct_read_snapshot_acquire_rpcs,
+            opened.direct_read_snapshot_acquire_rpcs
+        );
+        client.close(reader).await.unwrap();
 
         client.shutdown().await;
         drop(client);
@@ -12542,8 +16024,10 @@ mod test {
         let posix_stats = client.posix_path_stats();
         assert_eq!(posix_stats.open_ops, 1);
         assert_eq!(posix_stats.write_ops, 3);
+        assert!(posix_stats.write_ns > 0);
         assert_eq!(posix_stats.write_bytes, 11);
         assert_eq!(posix_stats.read_ops, 2);
+        assert!(posix_stats.read_ns > 0);
         assert_eq!(posix_stats.read_bytes, 13);
         assert_eq!(posix_stats.sync_ops, 1);
         assert_eq!(posix_stats.close_ops, 0);

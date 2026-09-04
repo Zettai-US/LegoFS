@@ -27,6 +27,7 @@ use crate::range_persist::{
     MappedPersistRegion, MsyncRangePersistProvider, RangePersistAdmission,
     RangePersistDeviceIdentity, RangePersistProvider, RangePersistPurpose, RangePersistRequest,
 };
+use crate::small_segment::{SmallCellRef, SmallSegmentGeometry, SMALL_CELL_BYTES};
 
 pub const CXL_EXTENT_PAGE_SIZE: usize = 4096;
 pub const CXL_EXTENT_DESCRIPTOR_BYTES: usize = 32;
@@ -38,6 +39,7 @@ const CXL_ALIGNED_LAYOUT_VERSION: u32 = 3;
 const CXL_CLEAN_ALIGNED_LAYOUT_VERSION: u32 = 4;
 const CXL_COHERENT_PUBLICATION_LAYOUT_VERSION: u32 = 5;
 const CXL_VARIABLE_COHERENT_PUBLICATION_LAYOUT_VERSION: u32 = 6;
+const CXL_PACKED_SMALL_SEGMENT_LAYOUT_VERSION: u32 = 7;
 
 fn is_aligned_layout(version: u32) -> bool {
     matches!(
@@ -46,6 +48,7 @@ fn is_aligned_layout(version: u32) -> bool {
             | CXL_CLEAN_ALIGNED_LAYOUT_VERSION
             | CXL_COHERENT_PUBLICATION_LAYOUT_VERSION
             | CXL_VARIABLE_COHERENT_PUBLICATION_LAYOUT_VERSION
+            | CXL_PACKED_SMALL_SEGMENT_LAYOUT_VERSION
     )
 }
 
@@ -55,18 +58,28 @@ fn has_clean_free_extents(version: u32) -> bool {
         CXL_CLEAN_ALIGNED_LAYOUT_VERSION
             | CXL_COHERENT_PUBLICATION_LAYOUT_VERSION
             | CXL_VARIABLE_COHERENT_PUBLICATION_LAYOUT_VERSION
+            | CXL_PACKED_SMALL_SEGMENT_LAYOUT_VERSION
     )
 }
 
 fn has_coherent_publication(version: u32) -> bool {
     matches!(
         version,
-        CXL_COHERENT_PUBLICATION_LAYOUT_VERSION | CXL_VARIABLE_COHERENT_PUBLICATION_LAYOUT_VERSION
+        CXL_COHERENT_PUBLICATION_LAYOUT_VERSION
+            | CXL_VARIABLE_COHERENT_PUBLICATION_LAYOUT_VERSION
+            | CXL_PACKED_SMALL_SEGMENT_LAYOUT_VERSION
     )
 }
 
 fn has_variable_extents(version: u32) -> bool {
-    version == CXL_VARIABLE_COHERENT_PUBLICATION_LAYOUT_VERSION
+    matches!(
+        version,
+        CXL_VARIABLE_COHERENT_PUBLICATION_LAYOUT_VERSION | CXL_PACKED_SMALL_SEGMENT_LAYOUT_VERSION
+    )
+}
+
+fn has_packed_small_segments(version: u32) -> bool {
+    version == CXL_PACKED_SMALL_SEGMENT_LAYOUT_VERSION
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -82,6 +95,14 @@ pub struct CxlPoolGeometry {
     pub slot_size: usize,
     pub publication_descriptor_offset: usize,
     pub publication_descriptor_count: usize,
+    /// Layout-v7-only deterministic small-segment geometry. Existing layouts
+    /// keep these fields zero and begin general data at `header_bytes`.
+    pub small_segment_count: usize,
+    pub small_segment_bytes: usize,
+    pub small_cell_count: usize,
+    pub small_area_offset: usize,
+    pub small_area_bytes: usize,
+    pub general_data_offset: usize,
 }
 
 /// Exact page-aligned physical range owned by one backend block.
@@ -101,6 +122,15 @@ pub struct BackendDirectMapping {
 pub struct BackendCoherentRange {
     pub window_id: u64,
     pub block_index: usize,
+    pub offset: usize,
+    pub length: usize,
+}
+
+/// One exact byte interval inside a packed small cell. `offset` is relative
+/// to the 4 KiB cell, never to the segment or whole region.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct BackendSmallRange {
+    pub reference: SmallCellRef,
     pub offset: usize,
     pub length: usize,
 }
@@ -190,6 +220,12 @@ impl CxlPoolGeometry {
             slot_size: 0,
             publication_descriptor_offset: 0,
             publication_descriptor_count: 0,
+            small_segment_count: 0,
+            small_segment_bytes: 0,
+            small_cell_count: 0,
+            small_area_offset: 0,
+            small_area_bytes: 0,
+            general_data_offset: header_bytes,
         })
     }
 
@@ -295,6 +331,125 @@ impl CxlPoolGeometry {
             map_alignment,
             CXL_VARIABLE_COHERENT_PUBLICATION_LAYOUT_VERSION,
         )
+    }
+
+    /// Layout v7 divides one fixed pool partition into deterministic packed
+    /// small segments and a conventional variable-extent area. Physical
+    /// descriptors cover only general extents; coherent publication records
+    /// cover every small cell followed by every general descriptor.
+    pub fn new_packed_small_segments_for_pool(
+        pool_size: u64,
+        max_general_extents: usize,
+        requested_small_segments: Option<u32>,
+        map_alignment: usize,
+    ) -> std::io::Result<Self> {
+        let max_general_extents_u32 = u32::try_from(max_general_extents).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "layout-v7 general extent count exceeds u32",
+            )
+        })?;
+        let geometry = SmallSegmentGeometry::new(
+            pool_size,
+            max_general_extents_u32,
+            requested_small_segments,
+            map_alignment as u64,
+        )
+        .map_err(|error| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid layout-v7 packed small-segment geometry: {error}"),
+            )
+        })?;
+        let to_usize = |value: u64, field: &str| {
+            usize::try_from(value).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("layout-v7 {field} does not fit usize"),
+                )
+            })
+        };
+        let header_bytes = to_usize(geometry.header_bytes, "header size")?;
+        let data_bytes = to_usize(geometry.general_area_bytes, "general data size")?;
+        let required_bytes = to_usize(geometry.pool_partition_length, "pool size")?;
+        let publication_descriptor_count = to_usize(
+            geometry.publication_descriptor_count,
+            "publication descriptor count",
+        )?;
+        Ok(Self {
+            layout_version: CXL_PACKED_SMALL_SEGMENT_LAYOUT_VERSION,
+            descriptor_count: max_general_extents,
+            header_bytes,
+            data_bytes,
+            logical_data_bytes: data_bytes,
+            required_bytes,
+            map_alignment,
+            logical_block_size: BLOCK_SIZE,
+            slot_size: 0,
+            publication_descriptor_offset: to_usize(
+                geometry.publication_descriptor_offset,
+                "publication descriptor offset",
+            )?,
+            publication_descriptor_count,
+            small_segment_count: geometry.small_segment_count as usize,
+            small_segment_bytes: to_usize(geometry.segment_bytes, "small segment size")?,
+            small_cell_count: to_usize(geometry.small_cell_count, "small cell count")?,
+            small_area_offset: to_usize(geometry.small_area_offset, "small area offset")?,
+            small_area_bytes: to_usize(geometry.small_area_bytes, "small area size")?,
+            general_data_offset: to_usize(geometry.general_area_offset, "general area offset")?,
+        })
+    }
+
+    pub fn small_segment_geometry(&self) -> Option<SmallSegmentGeometry> {
+        if self.layout_version != CXL_PACKED_SMALL_SEGMENT_LAYOUT_VERSION {
+            return None;
+        }
+        Some(SmallSegmentGeometry {
+            pool_partition_length: self.required_bytes as u64,
+            map_alignment: self.map_alignment as u64,
+            segment_bytes: self.small_segment_bytes as u64,
+            cell_bytes: SMALL_CELL_BYTES,
+            cells_per_segment: u32::try_from(self.small_segment_bytes / SMALL_CELL_BYTES as usize)
+                .ok()?,
+            small_segment_count: u32::try_from(self.small_segment_count).ok()?,
+            small_cell_count: self.small_cell_count as u64,
+            general_descriptor_count: u32::try_from(self.descriptor_count).ok()?,
+            publication_descriptor_count: self.publication_descriptor_count as u64,
+            physical_descriptor_offset: CXL_SUPERBLOCK_BYTES as u64,
+            publication_descriptor_offset: self.publication_descriptor_offset as u64,
+            header_bytes: self.header_bytes as u64,
+            small_area_offset: self.small_area_offset as u64,
+            small_area_bytes: self.small_area_bytes as u64,
+            general_area_offset: self.general_data_offset as u64,
+            general_area_bytes: self.data_bytes as u64,
+        })
+    }
+
+    pub fn format_checksum(&self) -> u64 {
+        let fields = [
+            self.layout_version as u64,
+            self.descriptor_count as u64,
+            self.header_bytes as u64,
+            self.data_bytes as u64,
+            self.logical_data_bytes as u64,
+            self.required_bytes as u64,
+            self.map_alignment as u64,
+            self.logical_block_size as u64,
+            self.slot_size as u64,
+            self.publication_descriptor_offset as u64,
+            self.publication_descriptor_count as u64,
+            self.small_segment_count as u64,
+            self.small_segment_bytes as u64,
+            self.small_cell_count as u64,
+            self.small_area_offset as u64,
+            self.small_area_bytes as u64,
+            self.general_data_offset as u64,
+        ];
+        fields.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, value| {
+            value.to_le_bytes().iter().fold(hash, |inner, byte| {
+                (inner ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+            })
+        })
     }
 
     fn new_aligned_with_version(
@@ -441,8 +596,90 @@ impl CxlPoolGeometry {
             slot_size,
             publication_descriptor_offset,
             publication_descriptor_count,
+            small_segment_count: 0,
+            small_segment_bytes: 0,
+            small_cell_count: 0,
+            small_area_offset: 0,
+            small_area_bytes: 0,
+            general_data_offset: header_bytes,
         })
     }
+}
+
+/// Evidence class accepted for a one-time layout-v7 format operation. The
+/// functional model proves the software protocol only; it is deliberately not
+/// physical-hardware evidence.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum CxlFreshProvisioningEvidence {
+    FunctionalModelOnly,
+}
+
+/// Exact, one-start authorization to format a provisioned-fresh layout-v7
+/// authority partition. A zero header is never sufficient authorization.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct CxlFreshPoolAuthorization {
+    pub evidence: CxlFreshProvisioningEvidence,
+    pub provisioner_generation: u64,
+    pub region_size: u64,
+    pub pool_offset: u64,
+    pub pool_size: u64,
+    pub layout_version: u32,
+    pub format_checksum: u64,
+}
+
+impl CxlFreshPoolAuthorization {
+    pub fn functional_model_only(
+        provisioner_generation: u64,
+        region_size: u64,
+        pool_offset: u64,
+        pool_size: u64,
+        geometry: &CxlPoolGeometry,
+    ) -> std::io::Result<Self> {
+        if provisioner_generation == 0
+            || region_size == 0
+            || pool_size == 0
+            || pool_offset
+                .checked_add(pool_size)
+                .is_none_or(|end| end > region_size)
+            || geometry.layout_version != CXL_PACKED_SMALL_SEGMENT_LAYOUT_VERSION
+            || geometry.required_bytes as u64 != pool_size
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid layout-v7 fresh provisioning authorization",
+            ));
+        }
+        Ok(Self {
+            evidence: CxlFreshProvisioningEvidence::FunctionalModelOnly,
+            provisioner_generation,
+            region_size,
+            pool_offset,
+            pool_size,
+            layout_version: geometry.layout_version,
+            format_checksum: geometry.format_checksum(),
+        })
+    }
+
+    fn matches(
+        &self,
+        region_size: u64,
+        pool_offset: u64,
+        pool_size: u64,
+        geometry: &CxlPoolGeometry,
+    ) -> bool {
+        self.provisioner_generation != 0
+            && self.region_size == region_size
+            && self.pool_offset == pool_offset
+            && self.pool_size == pool_size
+            && self.layout_version == geometry.layout_version
+            && self.format_checksum == geometry.format_checksum()
+    }
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum CxlPoolOpenIntent {
+    OpenExisting,
+    FormatProvisionedFresh(CxlFreshPoolAuthorization),
 }
 
 fn align_up_checked(value: usize, alignment: usize) -> std::io::Result<usize> {
@@ -483,6 +720,9 @@ pub trait BlockBackend: Send + Sync {
     fn persist_stats(&self) -> BackendPersistStats {
         BackendPersistStats::default()
     }
+    fn startup_stats(&self) -> BackendStartupStats {
+        BackendStartupStats::default()
+    }
     /// Install the serving-layer quiescence boundary used immediately before
     /// a physical range-persistence operation. Non-CXL backends do not expose
     /// such an operation to the shared serving region.
@@ -494,6 +734,74 @@ pub trait BlockBackend: Send + Sync {
     }
     fn allocated_bytes(&self) -> u64 {
         0
+    }
+
+    fn packed_small_geometry(&self) -> Option<SmallSegmentGeometry> {
+        None
+    }
+
+    fn packed_small_segment_mapping(
+        &self,
+        _reference: SmallCellRef,
+    ) -> Option<BackendDirectMapping> {
+        None
+    }
+
+    fn packed_small_publication_mapping(
+        &self,
+        _reference: SmallCellRef,
+    ) -> Option<BackendPublicationMapping> {
+        None
+    }
+
+    fn acquire_packed_small_ranges(&self, _ranges: &[BackendSmallRange]) -> Result<(), Error> {
+        Err(Error::NotSupported)
+    }
+
+    fn persist_packed_small_ranges(&self, _ranges: &[BackendSmallRange]) -> Result<(), Error> {
+        Err(Error::NotSupported)
+    }
+
+    fn read_packed_small_range(
+        &self,
+        _reference: SmallCellRef,
+        _offset: usize,
+        _length: usize,
+    ) -> Result<Vec<u8>, Error> {
+        Err(Error::NotSupported)
+    }
+
+    fn write_packed_small_range(
+        &self,
+        _reference: SmallCellRef,
+        _offset: usize,
+        _data: &[u8],
+    ) -> Result<(), Error> {
+        Err(Error::NotSupported)
+    }
+
+    fn zero_packed_small_range(
+        &self,
+        reference: SmallCellRef,
+        offset: usize,
+        length: usize,
+    ) -> Result<(), Error> {
+        if length == 0 {
+            return Err(Error::Invalid);
+        }
+        self.write_packed_small_range(reference, offset, &vec![0; length])
+    }
+
+    fn write_packed_small_publication(
+        &self,
+        _reference: SmallCellRef,
+        _descriptor: LifecyclePublicationDescriptor,
+    ) -> Result<(), Error> {
+        Err(Error::NotSupported)
+    }
+
+    fn sanitize_packed_small_segment(&self, _segment_id: u64) -> Result<(), Error> {
+        Err(Error::NotSupported)
     }
 
     /// Durable window identities currently owned by this backend. Persistent
@@ -706,8 +1014,19 @@ pub trait BlockBackend: Send + Sync {
         Ok(())
     }
     /// Clear all coherent publication records before restart reconstruction.
+    /// Implementations must limit this to publication slots reachable from
+    /// recovered live general extents; it is not a capacity-sized table scan.
     fn reset_lifecycle_publications(&self) -> Result<(), Error> {
         Ok(())
+    }
+    /// Clear the recovered packed-small publication slots named by durable
+    /// lifecycle state. Non-packed backends accept only an empty set.
+    fn reset_packed_small_publications(&self, references: &[SmallCellRef]) -> Result<(), Error> {
+        if references.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::NotSupported)
+        }
     }
     /// Byte offset of this block within the fabric device, when applicable.
     fn device_offset(&self, window_id: u64, block_index: usize) -> u64;
@@ -1364,6 +1683,8 @@ pub struct CxlDaxBackend {
     persist_payload_bytes: AtomicU64,
     persist_allocator_barriers: AtomicU64,
     persist_allocator_bytes: AtomicU64,
+    fresh_format_scan_bytes: AtomicU64,
+    publication_slots_reset: AtomicU64,
     failed: AtomicBool,
     state: Mutex<CxlState>,
 }
@@ -1409,6 +1730,15 @@ pub struct BackendPersistStats {
     pub allocator_bytes: u64,
 }
 
+/// Work performed while opening and reconstructing a backend. These counters
+/// are separate from request-path persistence counters so startup complexity
+/// remains directly gateable.
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
+pub struct BackendStartupStats {
+    pub fresh_format_scan_bytes: u64,
+    pub publication_slots_reset: u64,
+}
+
 const CXL_MAGIC: u32 = 0xBADF_5C01u32;
 const CXL_SUPER_WINDOW_BLOCKS: usize = 8;
 const CXL_SUPER_MAX_WINDOWS: usize = 12;
@@ -1427,6 +1757,13 @@ const CXL_SUPER_LOGICAL_DATA_BYTES: usize = 96;
 const CXL_SUPER_PUBLICATION_DESCRIPTOR_OFFSET: usize = 104;
 const CXL_SUPER_PUBLICATION_DESCRIPTOR_SIZE: usize = 112;
 const CXL_SUPER_PUBLICATION_DESCRIPTOR_COUNT: usize = 120;
+const CXL_SUPER_SMALL_SEGMENT_COUNT: usize = 128;
+const CXL_SUPER_SMALL_SEGMENT_BYTES: usize = 136;
+const CXL_SUPER_SMALL_CELL_COUNT: usize = 144;
+const CXL_SUPER_SMALL_AREA_OFFSET: usize = 152;
+const CXL_SUPER_SMALL_AREA_BYTES: usize = 160;
+const CXL_SUPER_GENERAL_DATA_OFFSET: usize = 168;
+const CXL_SUPER_FORMAT_CHECKSUM: usize = 176;
 
 unsafe impl Send for CxlDaxBackend {}
 unsafe impl Sync for CxlDaxBackend {}
@@ -1449,6 +1786,7 @@ impl CxlDaxBackend {
             window_size_blocks,
             max_windows,
             geometry,
+            None,
             Arc::new(MsyncRangePersistProvider::new(
                 None,
                 CXL_EXTENT_PAGE_SIZE as u64,
@@ -1476,6 +1814,7 @@ impl CxlDaxBackend {
             window_size_blocks,
             max_windows,
             geometry,
+            None,
             persist_provider,
         )
     }
@@ -1503,6 +1842,7 @@ impl CxlDaxBackend {
             window_size_blocks,
             max_windows,
             geometry,
+            None,
             persist_provider,
         )
     }
@@ -1530,6 +1870,7 @@ impl CxlDaxBackend {
             window_size_blocks,
             max_windows,
             geometry,
+            None,
             persist_provider,
         )
     }
@@ -1565,6 +1906,7 @@ impl CxlDaxBackend {
             window_size_blocks,
             max_windows,
             geometry,
+            None,
             persist_provider,
         )
     }
@@ -1605,6 +1947,55 @@ impl CxlDaxBackend {
             window_size_blocks,
             max_windows,
             geometry,
+            None,
+            persist_provider,
+        )
+    }
+
+    /// Open layout v7 inside one authority partition. The complete mapping is
+    /// still the negotiated shared CXL region; all returned offsets are
+    /// absolute within that region.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_packed_coherent_publication_at(
+        device_path: &str,
+        region_size: u64,
+        pool_offset: u64,
+        pool_size: u64,
+        max_general_extents: usize,
+        requested_small_segments: Option<u32>,
+        map_alignment: usize,
+        open_intent: CxlPoolOpenIntent,
+        persist_provider: Arc<dyn RangePersistProvider>,
+    ) -> std::io::Result<Self> {
+        if region_size == 0 || pool_size == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "partitioned layout-v7 pool requires non-zero region and pool sizes",
+            ));
+        }
+        let geometry = CxlPoolGeometry::new_packed_small_segments_for_pool(
+            pool_size,
+            max_general_extents,
+            requested_small_segments,
+            map_alignment,
+        )?;
+        if let CxlPoolOpenIntent::FormatProvisionedFresh(authorization) = &open_intent {
+            if !authorization.matches(region_size, pool_offset, pool_size, &geometry) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "layout-v7 fresh provisioning authorization does not match the exact region, partition, or geometry",
+                ));
+            }
+        }
+        Self::open_with_geometry(
+            device_path,
+            region_size,
+            pool_offset,
+            pool_size,
+            1,
+            max_general_extents,
+            geometry,
+            Some(open_intent),
             persist_provider,
         )
     }
@@ -1617,6 +2008,7 @@ impl CxlDaxBackend {
         window_size_blocks: usize,
         max_windows: usize,
         geometry: CxlPoolGeometry,
+        open_intent: Option<CxlPoolOpenIntent>,
         persist_provider: Arc<dyn RangePersistProvider>,
     ) -> std::io::Result<Self> {
         let pool_offset = usize::try_from(pool_offset).map_err(|_| {
@@ -1772,6 +2164,8 @@ impl CxlDaxBackend {
             persist_payload_bytes: AtomicU64::new(0),
             persist_allocator_barriers: AtomicU64::new(0),
             persist_allocator_bytes: AtomicU64::new(0),
+            fresh_format_scan_bytes: AtomicU64::new(0),
+            publication_slots_reset: AtomicU64::new(0),
             failed: AtomicBool::new(false),
             state: Mutex::new(CxlState {
                 allocator,
@@ -1781,7 +2175,7 @@ impl CxlDaxBackend {
             }),
         };
 
-        let initialized = backend.load_or_init_header()?;
+        let initialized = backend.load_or_init_header(open_intent.as_ref())?;
         if initialized {
             backend
                 .persist_bytes(
@@ -1838,11 +2232,36 @@ impl CxlDaxBackend {
         );
     }
 
-    fn load_or_init_header(&self) -> std::io::Result<bool> {
+    fn load_or_init_header(
+        &self,
+        open_intent: Option<&CxlPoolOpenIntent>,
+    ) -> std::io::Result<bool> {
         let magic = unsafe { self.read_u32(0) };
         let version = unsafe { self.read_u32(4) };
         if magic == 0 && version == 0 {
-            if is_aligned_layout(self.geometry.layout_version) {
+            if has_packed_small_segments(self.geometry.layout_version) {
+                match open_intent {
+                    Some(CxlPoolOpenIntent::FormatProvisionedFresh(_)) => {}
+                    Some(CxlPoolOpenIntent::OpenExisting) | None => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "zero layout-v7 header requires exact fresh provisioning authorization",
+                        ));
+                    }
+                }
+                let superblock = unsafe {
+                    std::slice::from_raw_parts(
+                        self.map_ptr.add(self.pool_offset),
+                        CXL_SUPERBLOCK_BYTES,
+                    )
+                };
+                if superblock.iter().any(|byte| *byte != 0) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "provisioned-fresh layout-v7 superblock is not fully zeroed",
+                    ));
+                }
+            } else if is_aligned_layout(self.geometry.layout_version) {
                 // Only the superblock and descriptor table are format-owned
                 // metadata.  The rest of header_bytes is alignment padding;
                 // reading it is unnecessary and can be very expensive on a
@@ -1891,6 +2310,10 @@ impl CxlDaxBackend {
                 let metadata = unsafe {
                     std::slice::from_raw_parts(self.map_ptr.add(self.pool_offset), metadata_bytes)
                 };
+                self.fresh_format_scan_bytes.fetch_add(
+                    metadata_bytes.saturating_sub(CXL_SUPERBLOCK_BYTES) as u64,
+                    Ordering::Relaxed,
+                );
                 if metadata.iter().any(|byte| *byte != 0) {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
@@ -1944,9 +2367,45 @@ impl CxlDaxBackend {
                         CXL_SUPER_PUBLICATION_DESCRIPTOR_COUNT,
                         self.geometry.publication_descriptor_count as u64,
                     );
+                    if has_packed_small_segments(self.geometry.layout_version) {
+                        self.write_u64(
+                            CXL_SUPER_SMALL_SEGMENT_COUNT,
+                            self.geometry.small_segment_count as u64,
+                        );
+                        self.write_u64(
+                            CXL_SUPER_SMALL_SEGMENT_BYTES,
+                            self.geometry.small_segment_bytes as u64,
+                        );
+                        self.write_u64(
+                            CXL_SUPER_SMALL_CELL_COUNT,
+                            self.geometry.small_cell_count as u64,
+                        );
+                        self.write_u64(
+                            CXL_SUPER_SMALL_AREA_OFFSET,
+                            self.geometry.small_area_offset as u64,
+                        );
+                        self.write_u64(
+                            CXL_SUPER_SMALL_AREA_BYTES,
+                            self.geometry.small_area_bytes as u64,
+                        );
+                        self.write_u64(
+                            CXL_SUPER_GENERAL_DATA_OFFSET,
+                            self.geometry.general_data_offset as u64,
+                        );
+                        self.write_u64(CXL_SUPER_FORMAT_CHECKSUM, self.geometry.format_checksum());
+                    }
                 }
             }
             return Ok(true);
+        }
+        if matches!(
+            open_intent,
+            Some(CxlPoolOpenIntent::FormatProvisionedFresh(_))
+        ) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "fresh provisioning authorization cannot open an existing layout-v7 pool",
+            ));
         }
         if magic != CXL_MAGIC {
             return Err(std::io::Error::new(
@@ -1997,6 +2456,17 @@ impl CxlDaxBackend {
             unsafe { self.read_u64(CXL_SUPER_PUBLICATION_DESCRIPTOR_SIZE) as usize };
         let saved_publication_descriptor_count =
             unsafe { self.read_u64(CXL_SUPER_PUBLICATION_DESCRIPTOR_COUNT) as usize };
+        let saved_small_segment_count =
+            unsafe { self.read_u64(CXL_SUPER_SMALL_SEGMENT_COUNT) as usize };
+        let saved_small_segment_bytes =
+            unsafe { self.read_u64(CXL_SUPER_SMALL_SEGMENT_BYTES) as usize };
+        let saved_small_cell_count = unsafe { self.read_u64(CXL_SUPER_SMALL_CELL_COUNT) as usize };
+        let saved_small_area_offset =
+            unsafe { self.read_u64(CXL_SUPER_SMALL_AREA_OFFSET) as usize };
+        let saved_small_area_bytes = unsafe { self.read_u64(CXL_SUPER_SMALL_AREA_BYTES) as usize };
+        let saved_general_data_offset =
+            unsafe { self.read_u64(CXL_SUPER_GENERAL_DATA_OFFSET) as usize };
+        let saved_format_checksum = unsafe { self.read_u64(CXL_SUPER_FORMAT_CHECKSUM) };
         if saved_page_size != CXL_EXTENT_PAGE_SIZE
             || saved_descriptor_size != CXL_EXTENT_DESCRIPTOR_BYTES
             || saved_descriptor_count != self.geometry.descriptor_count
@@ -2016,7 +2486,15 @@ impl CxlDaxBackend {
                             CXL_PUBLICATION_DESCRIPTOR_BYTES
                         } else {
                             0
-                        }))
+                        }
+                    || (has_packed_small_segments(self.geometry.layout_version)
+                        && (saved_small_segment_count != self.geometry.small_segment_count
+                            || saved_small_segment_bytes != self.geometry.small_segment_bytes
+                            || saved_small_cell_count != self.geometry.small_cell_count
+                            || saved_small_area_offset != self.geometry.small_area_offset
+                            || saved_small_area_bytes != self.geometry.small_area_bytes
+                            || saved_general_data_offset != self.geometry.general_data_offset
+                            || saved_format_checksum != self.geometry.format_checksum()))))
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -2197,6 +2675,26 @@ impl CxlDaxBackend {
         self.pool_offset.checked_add(relative)
     }
 
+    fn general_publication_slot(&self, descriptor_slot: usize) -> Option<usize> {
+        if descriptor_slot >= self.geometry.descriptor_count {
+            return None;
+        }
+        self.geometry
+            .small_cell_count
+            .checked_add(descriptor_slot)
+            .filter(|slot| *slot < self.geometry.publication_descriptor_count)
+    }
+
+    fn small_publication_slot(&self, reference: SmallCellRef) -> Option<usize> {
+        let geometry = self.geometry.small_segment_geometry()?;
+        geometry.validate_ref(reference).ok()?;
+        usize::try_from(reference.segment_id)
+            .ok()?
+            .checked_mul(geometry.cells_per_segment as usize)?
+            .checked_add(reference.cell_index as usize)
+            .filter(|slot| *slot < self.geometry.small_cell_count)
+    }
+
     /// Replace one cache-line descriptor using a sequence counter. The
     /// lifecycle lock serializes semantic writers; the CAS also makes this
     /// primitive safe against maintenance/reset callers.
@@ -2275,11 +2773,12 @@ impl CxlDaxBackend {
             }
         }
         sequence.store(odd.wrapping_add(1), Ordering::Release);
+        self.publication_slots_reset.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
     fn data_page_offset(&self, start_page: usize) -> usize {
-        self.pool_offset + self.geometry.header_bytes + start_page * CXL_EXTENT_PAGE_SIZE
+        self.pool_offset + self.geometry.general_data_offset + start_page * CXL_EXTENT_PAGE_SIZE
     }
 
     fn extent_for(state: &CxlState, window_id: u64, block_index: usize) -> Option<CxlBlockExtent> {
@@ -2465,6 +2964,121 @@ impl CxlDaxBackend {
 
     pub fn geometry(&self) -> CxlPoolGeometry {
         self.geometry
+    }
+
+    pub fn packed_small_segment_mapping(
+        &self,
+        reference: SmallCellRef,
+    ) -> Option<BackendDirectMapping> {
+        self.ensure_healthy().ok()?;
+        let geometry = self.geometry.small_segment_geometry()?;
+        geometry.validate_ref(reference).ok()?;
+        let relative = usize::try_from(geometry.segment_offset(reference.segment_id).ok()?).ok()?;
+        let offset = self.pool_offset.checked_add(relative)?;
+        let length = usize::try_from(geometry.segment_bytes).ok()?;
+        let pool_end = self.pool_offset.checked_add(self.pool_len)?;
+        if offset.checked_add(length)? > pool_end {
+            return None;
+        }
+        if !offset.is_multiple_of(self.geometry.map_alignment)
+            || !length.is_multiple_of(self.geometry.map_alignment)
+        {
+            return None;
+        }
+        Some(BackendDirectMapping {
+            offset: offset as u64,
+            length: length as u64,
+        })
+    }
+
+    fn packed_small_cell_offset(&self, reference: SmallCellRef) -> Result<usize, Error> {
+        let geometry = self
+            .geometry
+            .small_segment_geometry()
+            .ok_or(Error::NotSupported)?;
+        geometry
+            .validate_ref(reference)
+            .map_err(|_| Error::Invalid)?;
+        let relative = usize::try_from(
+            geometry
+                .cell_offset(reference.segment_id, reference.cell_index)
+                .map_err(|_| Error::Invalid)?,
+        )
+        .map_err(|_| Error::Invalid)?;
+        let absolute = self
+            .pool_offset
+            .checked_add(relative)
+            .ok_or(Error::Invalid)?;
+        let end = absolute
+            .checked_add(CXL_EXTENT_PAGE_SIZE)
+            .ok_or(Error::Invalid)?;
+        if end
+            > self
+                .pool_offset
+                .checked_add(self.pool_len)
+                .ok_or(Error::Invalid)?
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(absolute)
+    }
+
+    fn packed_small_physical_ranges(
+        &self,
+        ranges: &[BackendSmallRange],
+        alignment: usize,
+    ) -> Result<Vec<(usize, usize)>, Error> {
+        self.ensure_healthy()?;
+        if ranges.is_empty() || alignment == 0 || !alignment.is_power_of_two() {
+            return Err(Error::Invalid);
+        }
+        let mut physical = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            let end = range
+                .offset
+                .checked_add(range.length)
+                .ok_or(Error::Invalid)?;
+            if range.length == 0 || end > CXL_EXTENT_PAGE_SIZE {
+                return Err(Error::Invalid);
+            }
+            let cell_start = self.packed_small_cell_offset(range.reference)?;
+            let requested_start = cell_start.checked_add(range.offset).ok_or(Error::Invalid)?;
+            let requested_end = requested_start
+                .checked_add(range.length)
+                .ok_or(Error::Invalid)?;
+            let effective_start = requested_start / alignment * alignment;
+            let effective_end =
+                align_up_checked(requested_end, alignment).map_err(|_| Error::Invalid)?;
+            let segment = self
+                .packed_small_segment_mapping(range.reference)
+                .ok_or(Error::Invalid)?;
+            let segment_start = usize::try_from(segment.offset).map_err(|_| Error::Invalid)?;
+            let segment_end = segment_start
+                .checked_add(usize::try_from(segment.length).map_err(|_| Error::Invalid)?)
+                .ok_or(Error::Invalid)?;
+            if effective_start < segment_start
+                || effective_end > segment_end
+                || effective_end > self.map_len
+            {
+                return Err(Error::Invalid);
+            }
+            physical.push((effective_start, effective_end));
+        }
+        physical.sort_unstable();
+        let mut merged = Vec::<(usize, usize)>::with_capacity(physical.len());
+        for (start, end) in physical {
+            if let Some((_, previous_end)) = merged.last_mut() {
+                if start <= *previous_end {
+                    *previous_end = (*previous_end).max(end);
+                    continue;
+                }
+            }
+            merged.push((start, end));
+        }
+        Ok(merged
+            .into_iter()
+            .map(|(start, end)| (start, end - start))
+            .collect())
     }
 
     pub fn pool_offset(&self) -> u64 {
@@ -2996,6 +3610,13 @@ impl BlockBackend for CxlDaxBackend {
         }
     }
 
+    fn startup_stats(&self) -> BackendStartupStats {
+        BackendStartupStats {
+            fresh_format_scan_bytes: self.fresh_format_scan_bytes.load(Ordering::Relaxed),
+            publication_slots_reset: self.publication_slots_reset.load(Ordering::Relaxed),
+        }
+    }
+
     fn install_range_persist_admission(
         &self,
         admission: Arc<dyn RangePersistAdmission>,
@@ -3010,6 +3631,181 @@ impl BlockBackend for CxlDaxBackend {
 
     fn allocated_bytes(&self) -> u64 {
         self.space_usage().allocated_bytes
+    }
+
+    fn packed_small_geometry(&self) -> Option<SmallSegmentGeometry> {
+        self.geometry.small_segment_geometry()
+    }
+
+    fn packed_small_segment_mapping(
+        &self,
+        reference: SmallCellRef,
+    ) -> Option<BackendDirectMapping> {
+        CxlDaxBackend::packed_small_segment_mapping(self, reference)
+    }
+
+    fn packed_small_publication_mapping(
+        &self,
+        reference: SmallCellRef,
+    ) -> Option<BackendPublicationMapping> {
+        self.ensure_healthy().ok()?;
+        let slot = self.small_publication_slot(reference)?;
+        let descriptor_offset = u64::try_from(self.publication_descriptor_offset(slot)?).ok()?;
+        let mapping = BackendDirectMapping {
+            offset: u64::try_from(self.pool_offset).ok()?,
+            length: u64::try_from(self.geometry.header_bytes).ok()?,
+        };
+        mapping
+            .offset
+            .checked_add(mapping.length)
+            .filter(|end| *end <= self.map_len as u64)?;
+        Some(BackendPublicationMapping {
+            mapping,
+            descriptor_offset,
+        })
+    }
+
+    fn acquire_packed_small_ranges(&self, ranges: &[BackendSmallRange]) -> Result<(), Error> {
+        const CACHE_LINE_BYTES: usize = 64;
+        let physical = self.packed_small_physical_ranges(ranges, CACHE_LINE_BYTES)?;
+        for (start, length) in physical {
+            let end = start.checked_add(length).ok_or(Error::Invalid)?;
+            let mut line = start;
+            while line < end {
+                unsafe {
+                    std::ptr::read_volatile(self.map_ptr.add(line));
+                }
+                line += CACHE_LINE_BYTES;
+            }
+        }
+        fence(Ordering::Acquire);
+        Ok(())
+    }
+
+    fn persist_packed_small_ranges(&self, ranges: &[BackendSmallRange]) -> Result<(), Error> {
+        let alignment = usize::try_from(self.persist_provider.request_alignment())
+            .map_err(|_| Error::Invalid)?;
+        let physical = self.packed_small_physical_ranges(ranges, alignment)?;
+        for (offset, length) in physical {
+            self.persist_bytes(offset, length, RangePersistPurpose::Payload, false)?;
+        }
+        Ok(())
+    }
+
+    fn read_packed_small_range(
+        &self,
+        reference: SmallCellRef,
+        offset: usize,
+        length: usize,
+    ) -> Result<Vec<u8>, Error> {
+        self.ensure_healthy()?;
+        let end = offset.checked_add(length).ok_or(Error::Invalid)?;
+        if length == 0 || end > CXL_EXTENT_PAGE_SIZE {
+            return Err(Error::Invalid);
+        }
+        let start = self
+            .packed_small_cell_offset(reference)?
+            .checked_add(offset)
+            .ok_or(Error::Invalid)?;
+        let end = start.checked_add(length).ok_or(Error::Invalid)?;
+        if end > self.map_len {
+            return Err(Error::Invalid);
+        }
+        Ok(unsafe { std::slice::from_raw_parts(self.map_ptr.add(start), length) }.to_vec())
+    }
+
+    fn write_packed_small_range(
+        &self,
+        reference: SmallCellRef,
+        offset: usize,
+        data: &[u8],
+    ) -> Result<(), Error> {
+        self.ensure_healthy()?;
+        let end = offset.checked_add(data.len()).ok_or(Error::Invalid)?;
+        if data.is_empty() || end > CXL_EXTENT_PAGE_SIZE {
+            return Err(Error::Invalid);
+        }
+        let start = self
+            .packed_small_cell_offset(reference)?
+            .checked_add(offset)
+            .ok_or(Error::Invalid)?;
+        let end = start.checked_add(data.len()).ok_or(Error::Invalid)?;
+        if end > self.map_len {
+            return Err(Error::Invalid);
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), self.map_ptr.add(start), data.len());
+        }
+        Ok(())
+    }
+
+    fn zero_packed_small_range(
+        &self,
+        reference: SmallCellRef,
+        offset: usize,
+        length: usize,
+    ) -> Result<(), Error> {
+        self.ensure_healthy()?;
+        let end = offset.checked_add(length).ok_or(Error::Invalid)?;
+        if length == 0 || end > CXL_EXTENT_PAGE_SIZE {
+            return Err(Error::Invalid);
+        }
+        let start = self
+            .packed_small_cell_offset(reference)?
+            .checked_add(offset)
+            .ok_or(Error::Invalid)?;
+        let end = start.checked_add(length).ok_or(Error::Invalid)?;
+        if end > self.map_len {
+            return Err(Error::Invalid);
+        }
+        unsafe {
+            std::ptr::write_bytes(self.map_ptr.add(start), 0, length);
+        }
+        Ok(())
+    }
+
+    fn write_packed_small_publication(
+        &self,
+        reference: SmallCellRef,
+        descriptor: LifecyclePublicationDescriptor,
+    ) -> Result<(), Error> {
+        self.ensure_healthy()?;
+        let slot = self
+            .small_publication_slot(reference)
+            .ok_or(Error::Invalid)?;
+        self.write_publication_slot(slot, descriptor)
+    }
+
+    fn sanitize_packed_small_segment(&self, segment_id: u64) -> Result<(), Error> {
+        self.ensure_healthy()?;
+        let geometry = self
+            .geometry
+            .small_segment_geometry()
+            .ok_or(Error::NotSupported)?;
+        let relative = usize::try_from(
+            geometry
+                .segment_offset(segment_id)
+                .map_err(|_| Error::Invalid)?,
+        )
+        .map_err(|_| Error::Invalid)?;
+        let offset = self
+            .pool_offset
+            .checked_add(relative)
+            .ok_or(Error::Invalid)?;
+        let length = usize::try_from(geometry.segment_bytes).map_err(|_| Error::Invalid)?;
+        let end = offset.checked_add(length).ok_or(Error::Invalid)?;
+        if end
+            > self
+                .pool_offset
+                .checked_add(self.pool_len)
+                .ok_or(Error::Invalid)?
+        {
+            return Err(Error::Invalid);
+        }
+        unsafe {
+            std::ptr::write_bytes(self.map_ptr.add(offset), 0, length);
+        }
+        self.persist_bytes(offset, length, RangePersistPurpose::Sanitize, true)
     }
 
     fn live_window_ids(&self) -> Vec<u64> {
@@ -3432,8 +4228,9 @@ impl BlockBackend for CxlDaxBackend {
         }
         let state = self.state.lock().ok()?;
         let extent = Self::extent_for(&state, extent_id, 0)?;
+        let publication_slot = self.general_publication_slot(extent.descriptor_slot)?;
         let descriptor_offset =
-            u64::try_from(self.publication_descriptor_offset(extent.descriptor_slot)?).ok()?;
+            u64::try_from(self.publication_descriptor_offset(publication_slot)?).ok()?;
         let mapping = BackendDirectMapping {
             offset: u64::try_from(self.pool_offset).ok()?,
             length: u64::try_from(self.geometry.header_bytes).ok()?,
@@ -3458,7 +4255,10 @@ impl BlockBackend for CxlDaxBackend {
         }
         let state = self.state.lock().map_err(|_| Error::Io)?;
         let extent = Self::extent_for(&state, descriptor.extent_id, 0).ok_or(Error::NotFound)?;
-        self.write_publication_slot(extent.descriptor_slot, descriptor)
+        let publication_slot = self
+            .general_publication_slot(extent.descriptor_slot)
+            .ok_or(Error::Io)?;
+        self.write_publication_slot(publication_slot, descriptor)
     }
 
     fn reset_lifecycle_publications(&self) -> Result<(), Error> {
@@ -3466,7 +4266,39 @@ impl BlockBackend for CxlDaxBackend {
         if !has_coherent_publication(self.geometry.layout_version) {
             return Ok(());
         }
-        for slot in 0..self.geometry.publication_descriptor_count {
+        let slots = {
+            let state = self.state.lock().map_err(|_| Error::Io)?;
+            state
+                .windows
+                .values()
+                .flat_map(|extents| extents.iter())
+                .map(|extent| {
+                    self.general_publication_slot(extent.descriptor_slot)
+                        .ok_or(Error::Io)
+                })
+                .collect::<Result<HashSet<_>, _>>()?
+        };
+        for slot in slots {
+            self.reset_publication_slot(slot)?;
+        }
+        Ok(())
+    }
+
+    fn reset_packed_small_publications(&self, references: &[SmallCellRef]) -> Result<(), Error> {
+        self.ensure_healthy()?;
+        if !has_packed_small_segments(self.geometry.layout_version) {
+            return if references.is_empty() {
+                Ok(())
+            } else {
+                Err(Error::NotSupported)
+            };
+        }
+        let slots = references
+            .iter()
+            .copied()
+            .map(|reference| self.small_publication_slot(reference).ok_or(Error::Invalid))
+            .collect::<Result<HashSet<_>, _>>()?;
+        for slot in slots {
             self.reset_publication_slot(slot)?;
         }
         Ok(())
@@ -4024,6 +4856,33 @@ fn timestamp_ns() -> u64 {
 mod tests {
     use super::*;
 
+    fn functional_v7_intent(
+        region_size: u64,
+        pool_offset: u64,
+        pool_size: u64,
+        max_general_extents: usize,
+        small_segments: u32,
+        map_alignment: usize,
+    ) -> CxlPoolOpenIntent {
+        let geometry = CxlPoolGeometry::new_packed_small_segments_for_pool(
+            pool_size,
+            max_general_extents,
+            Some(small_segments),
+            map_alignment,
+        )
+        .unwrap();
+        CxlPoolOpenIntent::FormatProvisionedFresh(
+            CxlFreshPoolAuthorization::functional_model_only(
+                1,
+                region_size,
+                pool_offset,
+                pool_size,
+                &geometry,
+            )
+            .unwrap(),
+        )
+    }
+
     #[derive(Clone)]
     struct RecordingPersistProvider {
         calls: Arc<Mutex<Vec<RangePersistPurpose>>>,
@@ -4305,6 +5164,323 @@ mod tests {
         assert_eq!(geometry.descriptor_count, max_extents);
         assert_eq!(geometry.data_bytes, data_bytes);
         assert_eq!(geometry.required_bytes, pool_size);
+    }
+
+    #[test]
+    fn cxl_v7_geometry_separates_packed_cells_from_general_extents() {
+        let pool_size = 256 * 1024 * 1024u64;
+        let map_alignment = 2 * 1024 * 1024;
+        let geometry = CxlPoolGeometry::new_packed_small_segments_for_pool(
+            pool_size,
+            4096,
+            Some(32),
+            map_alignment,
+        )
+        .unwrap();
+        assert_eq!(
+            geometry.layout_version,
+            CXL_PACKED_SMALL_SEGMENT_LAYOUT_VERSION
+        );
+        assert_eq!(geometry.descriptor_count, 4096);
+        assert_eq!(geometry.small_segment_count, 32);
+        assert_eq!(geometry.small_segment_bytes, map_alignment);
+        assert_eq!(geometry.small_cell_count, 32 * 512);
+        assert_eq!(
+            geometry.publication_descriptor_count,
+            geometry.small_cell_count + geometry.descriptor_count
+        );
+        assert_eq!(geometry.small_area_offset, geometry.header_bytes);
+        assert_eq!(geometry.small_area_bytes, 64 * 1024 * 1024);
+        assert_eq!(
+            geometry.general_data_offset,
+            geometry.small_area_offset + geometry.small_area_bytes
+        );
+        assert_eq!(geometry.required_bytes, pool_size as usize);
+        assert_eq!(
+            geometry.general_data_offset + geometry.data_bytes,
+            pool_size as usize
+        );
+        assert!(geometry
+            .publication_descriptor_offset
+            .checked_add(geometry.publication_descriptor_count * CXL_PUBLICATION_DESCRIPTOR_BYTES)
+            .is_some_and(|end| end <= geometry.header_bytes));
+    }
+
+    #[test]
+    fn cxl_v7_fresh_format_requires_exact_provisioning_authorization() {
+        let dir = tempdir();
+        let pool = dir.join("packed-v7-authorized.pool");
+        let pool_size = 64 * 1024 * 1024u64;
+        let map_alignment = 2 * 1024 * 1024;
+        let geometry = CxlPoolGeometry::new_packed_small_segments_for_pool(
+            pool_size,
+            128,
+            Some(4),
+            map_alignment,
+        )
+        .unwrap();
+
+        let existing_only = CxlDaxBackend::open_packed_coherent_publication_at(
+            pool.to_str().unwrap(),
+            pool_size,
+            0,
+            pool_size,
+            128,
+            Some(4),
+            map_alignment,
+            CxlPoolOpenIntent::OpenExisting,
+            Arc::new(RecordingPersistProvider::successful()),
+        )
+        .err()
+        .expect("zero header must not imply fresh provisioning");
+        assert!(existing_only
+            .to_string()
+            .contains("fresh provisioning authorization"));
+
+        let mut wrong =
+            CxlFreshPoolAuthorization::functional_model_only(7, pool_size, 0, pool_size, &geometry)
+                .unwrap();
+        wrong.pool_size -= 4096;
+        let wrong_error = CxlDaxBackend::open_packed_coherent_publication_at(
+            pool.to_str().unwrap(),
+            pool_size,
+            0,
+            pool_size,
+            128,
+            Some(4),
+            map_alignment,
+            CxlPoolOpenIntent::FormatProvisionedFresh(wrong),
+            Arc::new(RecordingPersistProvider::successful()),
+        )
+        .err()
+        .expect("authorization for another range must be rejected");
+        assert!(wrong_error
+            .to_string()
+            .contains("authorization does not match"));
+
+        OpenOptions::new()
+            .write(true)
+            .open(&pool)
+            .unwrap()
+            .write_all_at(&[0xa5], 64)
+            .unwrap();
+        let torn =
+            CxlFreshPoolAuthorization::functional_model_only(8, pool_size, 0, pool_size, &geometry)
+                .unwrap();
+        let torn_error = CxlDaxBackend::open_packed_coherent_publication_at(
+            pool.to_str().unwrap(),
+            pool_size,
+            0,
+            pool_size,
+            128,
+            Some(4),
+            map_alignment,
+            CxlPoolOpenIntent::FormatProvisionedFresh(torn),
+            Arc::new(RecordingPersistProvider::successful()),
+        )
+        .err()
+        .expect("nonzero torn superblock must not be overwritten");
+        assert!(torn_error
+            .to_string()
+            .contains("superblock is not fully zeroed"));
+    }
+
+    #[test]
+    fn cxl_v7_fresh_start_work_does_not_scale_with_publication_capacity() {
+        let dir = tempdir();
+        let pool = dir.join("packed-v7-capacity-independent.pool");
+        let pool_size = 6 * 1024 * 1024 * 1024u64;
+        let map_alignment = 2 * 1024 * 1024;
+        let max_general_extents = 32_760;
+        let geometry = CxlPoolGeometry::new_packed_small_segments_for_pool(
+            pool_size,
+            max_general_extents,
+            Some(2_048),
+            map_alignment,
+        )
+        .unwrap();
+        assert!(geometry.publication_descriptor_count > 1_000_000);
+        let authorization =
+            CxlFreshPoolAuthorization::functional_model_only(1, pool_size, 0, pool_size, &geometry)
+                .unwrap();
+        let backend = CxlDaxBackend::open_packed_coherent_publication_at(
+            pool.to_str().unwrap(),
+            pool_size,
+            0,
+            pool_size,
+            max_general_extents,
+            Some(2_048),
+            map_alignment,
+            CxlPoolOpenIntent::FormatProvisionedFresh(authorization),
+            Arc::new(RecordingPersistProvider::successful()),
+        )
+        .unwrap();
+        let startup = backend.startup_stats();
+        assert_eq!(startup.fresh_format_scan_bytes, 0);
+        assert_eq!(startup.publication_slots_reset, 0);
+    }
+
+    #[test]
+    fn cxl_v7_open_reopen_and_small_mapping_do_not_allocate_general_extent() {
+        let dir = tempdir();
+        let pool = dir.join("packed-v7.pool");
+        let pool_size = 64 * 1024 * 1024u64;
+        let map_alignment = 2 * 1024 * 1024;
+        let provider = RecordingPersistProvider::successful();
+        let open = |intent| {
+            CxlDaxBackend::open_packed_coherent_publication_at(
+                pool.to_str().unwrap(),
+                pool_size,
+                0,
+                pool_size,
+                128,
+                Some(4),
+                map_alignment,
+                intent,
+                Arc::new(provider.clone()),
+            )
+            .unwrap()
+        };
+
+        {
+            let backend = open(functional_v7_intent(
+                pool_size,
+                0,
+                pool_size,
+                128,
+                4,
+                map_alignment,
+            ));
+            assert_eq!(
+                backend.layout_version(),
+                CXL_PACKED_SMALL_SEGMENT_LAYOUT_VERSION
+            );
+            provider.take_calls();
+            provider.take_requests();
+            let reference = SmallCellRef {
+                segment_id: 1,
+                segment_generation: 7,
+                cell_index: 9,
+                cell_generation: 11,
+            };
+            let mapping = backend.packed_small_segment_mapping(reference).unwrap();
+            assert_eq!(mapping.length, map_alignment as u64);
+            assert_eq!(
+                mapping.offset,
+                (backend.geometry().small_area_offset + map_alignment) as u64
+            );
+            assert!(provider.take_calls().is_empty());
+
+            backend.try_reserve_block(1, 0, 0, 4096).unwrap();
+            let general = backend.direct_mapping(1, 0).unwrap();
+            assert!(general.offset >= backend.geometry().general_data_offset as u64);
+            assert!(mapping.offset + mapping.length <= general.offset);
+        }
+        let reopened = open(CxlPoolOpenIntent::OpenExisting);
+        assert_eq!(reopened.geometry().small_segment_count, 4);
+        drop(reopened);
+        assert!(CxlDaxBackend::open_variable_coherent_publication_at(
+            pool.to_str().unwrap(),
+            pool_size,
+            0,
+            pool_size,
+            1,
+            128,
+            map_alignment,
+            Arc::new(RecordingPersistProvider::successful()),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn cxl_v7_adjacent_small_cells_share_one_payload_barrier() {
+        let dir = tempdir();
+        let pool = dir.join("packed-v7-persist.pool");
+        let pool_size = 64 * 1024 * 1024u64;
+        let provider = RecordingPersistProvider::successful();
+        let backend = CxlDaxBackend::open_packed_coherent_publication_at(
+            pool.to_str().unwrap(),
+            pool_size,
+            0,
+            pool_size,
+            128,
+            Some(4),
+            2 * 1024 * 1024,
+            functional_v7_intent(pool_size, 0, pool_size, 128, 4, 2 * 1024 * 1024),
+            Arc::new(provider.clone()),
+        )
+        .unwrap();
+        provider.take_calls();
+        provider.take_requests();
+        let stats_before = backend.persist_stats();
+        let reference = |cell_index| SmallCellRef {
+            segment_id: 0,
+            segment_generation: 1,
+            cell_index,
+            cell_generation: 1,
+        };
+        backend
+            .persist_packed_small_ranges(&[
+                BackendSmallRange {
+                    reference: reference(0),
+                    offset: 0,
+                    length: 3901,
+                },
+                BackendSmallRange {
+                    reference: reference(1),
+                    offset: 0,
+                    length: 3901,
+                },
+            ])
+            .unwrap();
+        assert_eq!(provider.take_calls(), vec![RangePersistPurpose::Payload]);
+        let requests = provider.take_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].2, 2 * 4096);
+        let stats = backend.persist_stats();
+        assert_eq!(stats.payload_barriers - stats_before.payload_barriers, 1);
+        assert_eq!(stats.allocator_barriers, stats_before.allocator_barriers);
+    }
+
+    #[test]
+    fn cxl_v7_reopen_rejects_changed_durable_geometry() {
+        let dir = tempdir();
+        let pool = dir.join("packed-v7-corrupt.pool");
+        let pool_size = 64 * 1024 * 1024u64;
+        {
+            CxlDaxBackend::open_packed_coherent_publication_at(
+                pool.to_str().unwrap(),
+                pool_size,
+                0,
+                pool_size,
+                128,
+                Some(4),
+                2 * 1024 * 1024,
+                functional_v7_intent(pool_size, 0, pool_size, 128, 4, 2 * 1024 * 1024),
+                Arc::new(RecordingPersistProvider::successful()),
+            )
+            .unwrap();
+        }
+        OpenOptions::new()
+            .write(true)
+            .open(&pool)
+            .unwrap()
+            .write_at(&5u64.to_le_bytes(), CXL_SUPER_SMALL_SEGMENT_COUNT as u64)
+            .unwrap();
+        let error = CxlDaxBackend::open_packed_coherent_publication_at(
+            pool.to_str().unwrap(),
+            pool_size,
+            0,
+            pool_size,
+            128,
+            Some(4),
+            2 * 1024 * 1024,
+            CxlPoolOpenIntent::OpenExisting,
+            Arc::new(RecordingPersistProvider::successful()),
+        )
+        .err()
+        .expect("changed durable geometry must fail closed");
+        assert!(error.to_string().contains("geometry does not match"));
     }
 
     #[test]

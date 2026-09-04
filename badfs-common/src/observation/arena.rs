@@ -59,7 +59,7 @@ const RAMFS_MAGIC: u64 = 0x8584_58f6;
 const ROOT_METRIC_COUNT: usize = ComponentId::COUNT * 14;
 const SEMANTIC_METRIC_BASE: usize = ROOT_METRIC_COUNT;
 const STAGE_METRIC_BASE: usize = ROOT_METRIC_COUNT * 2;
-const SCHEMA_DIGEST_V1: u64 = 0xb564_0c61_c8e3_8775;
+const SCHEMA_DIGEST_V1: u64 = 0x942b_9f1d_7697_46ec;
 
 const fn align_up(value: usize, alignment: usize) -> usize {
     (value + alignment - 1) & !(alignment - 1)
@@ -345,8 +345,11 @@ impl MappedArena {
         self.atomic_add(base, 1);
         self.atomic_xor(base + 8, hashes[0]);
         self.atomic_xor(base + 16, hashes[1]);
-        self.atomic_add(base + 24, hashes[0]);
-        self.atomic_add(base + 32, hashes[1]);
+        // A commutative multiset digest needs arithmetic modulo 2^64.
+        // Saturation would collapse almost every non-trivial workload to
+        // u64::MAX and could no longer distinguish unequal request sets.
+        self.atomic_wrapping_add(base + 24, hashes[0]);
+        self.atomic_wrapping_add(base + 32, hashes[1]);
     }
 
     pub(crate) fn mark_invalid(&self, reason_flag: u64) {
@@ -492,6 +495,10 @@ impl MappedArena {
             .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |current| {
                 Some(current.saturating_add(value))
             });
+    }
+
+    fn atomic_wrapping_add(&self, offset: usize, value: u64) {
+        self.atomic(offset).fetch_add(value, Ordering::AcqRel);
     }
 
     fn atomic_saturating_sub(&self, offset: usize, value: u64) {
