@@ -13,7 +13,9 @@ use badfs_common::rpc::BadfsService;
 use badfs_common::rpc::CxlMetadataResponse;
 use tarpc::context::Context;
 
-use crate::direct_mutation::{DirectMutationLaneIdentity, DirectMutationService};
+use crate::direct_mutation::{
+    DirectMutationGrantOutcome, DirectMutationLaneIdentity, DirectMutationService,
+};
 use crate::BadfsServer;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -414,176 +416,208 @@ impl CxlFsDispatcher {
                 metadata,
                 exclusive,
                 acquire_read_snapshot,
+                exhausted_direct_mutation,
             } => {
                 let direct_metadata = server.direct_metadata_enabled_for_connection();
-                let direct_mutation_lease = if direct_metadata {
+                let direct_mutation_grant = if direct_metadata {
                     match &self.direct_mutation {
-                        Some((service, lane)) => service
-                            .try_grant_directory(*lane, cred.clone(), path.clone())
-                            .await
-                            .and_then(|lease| lease.encode_le().ok().map(Vec::from)),
-                        None => None,
-                    }
-                } else {
-                    None
-                };
-                if let Some(direct_mutation_lease) = direct_mutation_lease {
-                    FsResponse::LifecycleOpenResultWithHint(CxlMetadataResponse {
-                        result: Ok(None),
-                        direct_metadata_hint: None,
-                        direct_mutation_lease: Some(direct_mutation_lease),
-                        direct_mutation_retry: true,
-                    })
-                } else {
-                    let (result, retry_without_lease) = if let Some((service, _)) =
-                        &self.direct_mutation
-                    {
-                        let mutation_barrier = match service
-                            .begin_open_or_create_mutation_barrier(cred.clone(), path.clone())
+                        Some((service, lane)) => match service
+                            .try_grant_directory_for_open(
+                                *lane,
+                                cred.clone(),
+                                path.clone(),
+                                exhausted_direct_mutation,
+                            )
                             .await
                         {
-                            Ok(barrier) => barrier,
+                            Ok(outcome) => outcome,
                             Err(error) => {
                                 log::error!(
-                                    "BADFS_DIRECT_OPEN_FAILED stage=parent-mutation-barrier path={:?} error={}",
+                                    "BADFS_DIRECT_OPEN_FAILED stage=directory-grant path={:?} exhausted={:?} error={}",
                                     path,
+                                    exhausted_direct_mutation,
                                     error,
                                 );
                                 return Err(DispatchError::DirectMutation);
                             }
-                        };
-                        if let Some(barrier) = mutation_barrier {
-                            // Adding a base dentry invalidates the old
-                            // overlay's NotFound result, so successful
-                            // open-or-create retires the captured lease.
-                            // Semantic failure reopens the unchanged view.
-                            let result = server
-                                .clone()
-                                .open_or_create_lifecycle_path(
-                                    cred.clone(),
-                                    owner,
-                                    ofd_id,
-                                    path.clone(),
-                                    metadata.clone(),
-                                    exclusive,
-                                    acquire_read_snapshot,
-                                )
-                                .await;
-                            let closed = if result.is_ok() {
-                                service.finish_clean_mutation_barrier(barrier).await
-                            } else {
-                                service.abort_clean_mutation_barrier(barrier)
-                            };
-                            if let Err(error) = closed {
-                                log::error!(
-                                    "BADFS_DIRECT_OPEN_FAILED stage=finish-parent-mutation-barrier path={:?} error={}",
-                                    path,
-                                    error,
-                                );
-                                return Err(DispatchError::DirectMutation);
-                            }
-                            (result, false)
-                        } else {
-                            // A live direct OFD prevents safe lease revoke.
-                            // Under a read barrier we may open an existing
-                            // dentry, but we must not create a new base dentry
-                            // that the still-live producer cannot observe.
-                            let read_barrier = match service
-                                .begin_open_or_create_barrier(cred.clone(), path.clone())
+                        },
+                        None => DirectMutationGrantOutcome::Unavailable,
+                    }
+                } else {
+                    DirectMutationGrantOutcome::Unavailable
+                };
+                match direct_mutation_grant {
+                    DirectMutationGrantOutcome::Granted(lease) => {
+                        let direct_mutation_lease = lease
+                            .encode_le()
+                            .map(Vec::from)
+                            .map_err(|_| DispatchError::DirectMutation)?;
+                        FsResponse::LifecycleOpenResultWithHint(CxlMetadataResponse {
+                            result: Ok(None),
+                            direct_metadata_hint: None,
+                            direct_mutation_lease: Some(direct_mutation_lease),
+                            direct_mutation_retry: true,
+                        })
+                    }
+                    DirectMutationGrantOutcome::Retry => {
+                        FsResponse::LifecycleOpenResultWithHint(CxlMetadataResponse {
+                            result: Ok(None),
+                            direct_metadata_hint: None,
+                            direct_mutation_lease: None,
+                            direct_mutation_retry: true,
+                        })
+                    }
+                    DirectMutationGrantOutcome::Unavailable => {
+                        let (result, retry_without_lease) = if let Some((service, _)) =
+                            &self.direct_mutation
+                        {
+                            let mutation_barrier = match service
+                                .begin_open_or_create_mutation_barrier(cred.clone(), path.clone())
                                 .await
                             {
                                 Ok(barrier) => barrier,
                                 Err(error) => {
                                     log::error!(
+                                    "BADFS_DIRECT_OPEN_FAILED stage=parent-mutation-barrier path={:?} error={}",
+                                    path,
+                                    error,
+                                );
+                                    return Err(DispatchError::DirectMutation);
+                                }
+                            };
+                            if let Some(barrier) = mutation_barrier {
+                                // Adding a base dentry invalidates the old
+                                // overlay's NotFound result, so successful
+                                // open-or-create retires the captured lease.
+                                // Semantic failure reopens the unchanged view.
+                                let result = server
+                                    .clone()
+                                    .open_or_create_lifecycle_path(
+                                        cred.clone(),
+                                        owner,
+                                        ofd_id,
+                                        path.clone(),
+                                        metadata.clone(),
+                                        exclusive,
+                                        acquire_read_snapshot,
+                                    )
+                                    .await;
+                                let closed = if result.is_ok() {
+                                    service.finish_clean_mutation_barrier(barrier).await
+                                } else {
+                                    service.abort_clean_mutation_barrier(barrier)
+                                };
+                                if let Err(error) = closed {
+                                    log::error!(
+                                    "BADFS_DIRECT_OPEN_FAILED stage=finish-parent-mutation-barrier path={:?} error={}",
+                                    path,
+                                    error,
+                                );
+                                    return Err(DispatchError::DirectMutation);
+                                }
+                                (result, false)
+                            } else {
+                                // A live direct OFD prevents safe lease revoke.
+                                // Under a read barrier we may open an existing
+                                // dentry, but we must not create a new base dentry
+                                // that the still-live producer cannot observe.
+                                let read_barrier = match service
+                                    .begin_open_or_create_barrier(cred.clone(), path.clone())
+                                    .await
+                                {
+                                    Ok(barrier) => barrier,
+                                    Err(error) => {
+                                        log::error!(
                                         "BADFS_DIRECT_OPEN_FAILED stage=parent-read-barrier path={:?} error={}",
                                         path,
                                         error,
                                     );
-                                    return Err(DispatchError::DirectMutation);
-                                }
-                            };
-                            let existing = server
-                                .clone()
-                                .open_lifecycle_path(
-                                    cred.clone(),
-                                    owner,
-                                    ofd_id,
-                                    path.clone(),
-                                    acquire_read_snapshot,
-                                )
-                                .await;
-                            if let Err(error) = service.finish_read_barrier(read_barrier) {
-                                log::error!(
+                                        return Err(DispatchError::DirectMutation);
+                                    }
+                                };
+                                let existing = server
+                                    .clone()
+                                    .open_lifecycle_path(
+                                        cred.clone(),
+                                        owner,
+                                        ofd_id,
+                                        path.clone(),
+                                        acquire_read_snapshot,
+                                    )
+                                    .await;
+                                if let Err(error) = service.finish_read_barrier(read_barrier) {
+                                    log::error!(
                                     "BADFS_DIRECT_OPEN_FAILED stage=finish-parent-read-barrier path={:?} error={}",
                                     path,
                                     error,
                                 );
-                                return Err(DispatchError::DirectMutation);
-                            }
-                            match existing {
-                                Ok(Some(view)) if exclusive => {
-                                    if view.open_pinned
-                                        && server
-                                            .clone()
-                                            .close_path_identity(
-                                                cred.clone(),
-                                                owner,
-                                                ofd_id,
-                                                path.clone(),
-                                                Some(view.view.metadata.ino),
-                                            )
-                                            .await
-                                            .is_err()
-                                    {
-                                        (Err(badfs_common::error::Error::Io), false)
-                                    } else {
-                                        (Err(badfs_common::error::Error::Exists), false)
-                                    }
+                                    return Err(DispatchError::DirectMutation);
                                 }
-                                Ok(Some(view)) => (Ok(Some(view)), false),
-                                // Complete this CQ request and let the client
-                                // resubmit. Waiting here is a circular
-                                // dependency when the caller owns the only
-                                // lease capable of publishing the name.
-                                Ok(None) => (Ok(None), true),
-                                Err(error) => (Err(error), false),
+                                match existing {
+                                    Ok(Some(view)) if exclusive => {
+                                        if view.open_pinned
+                                            && server
+                                                .clone()
+                                                .close_path_identity(
+                                                    cred.clone(),
+                                                    owner,
+                                                    ofd_id,
+                                                    path.clone(),
+                                                    Some(view.view.metadata.ino),
+                                                )
+                                                .await
+                                                .is_err()
+                                        {
+                                            (Err(badfs_common::error::Error::Io), false)
+                                        } else {
+                                            (Err(badfs_common::error::Error::Exists), false)
+                                        }
+                                    }
+                                    Ok(Some(view)) => (Ok(Some(view)), false),
+                                    // Complete this CQ request and let the client
+                                    // resubmit. Waiting here is a circular
+                                    // dependency when the caller owns the only
+                                    // lease capable of publishing the name.
+                                    Ok(None) => (Ok(None), true),
+                                    Err(error) => (Err(error), false),
+                                }
                             }
-                        }
-                    } else {
-                        (
-                            server
-                                .clone()
-                                .open_or_create_lifecycle_path(
-                                    cred,
-                                    owner,
-                                    ofd_id,
-                                    path.clone(),
-                                    metadata,
-                                    exclusive,
-                                    acquire_read_snapshot,
-                                )
-                                .await,
-                            false,
-                        )
-                    };
-                    if let Err(error) = &result {
-                        log::error!(
+                        } else {
+                            (
+                                server
+                                    .clone()
+                                    .open_or_create_lifecycle_path(
+                                        cred,
+                                        owner,
+                                        ofd_id,
+                                        path.clone(),
+                                        metadata,
+                                        exclusive,
+                                        acquire_read_snapshot,
+                                    )
+                                    .await,
+                                false,
+                            )
+                        };
+                        if let Err(error) = &result {
+                            log::error!(
                             "BADFS_DIRECT_OPEN_FAILED stage=authoritative-open path={:?} error={:?}",
                             path,
                             error,
                         );
-                    }
-                    if !direct_metadata {
-                        FsResponse::LifecycleOpenResult(result)
-                    } else {
-                        let direct_metadata_hint =
-                            direct_hint(&server, &path, matches!(&result, Ok(Some(_))), false);
-                        FsResponse::LifecycleOpenResultWithHint(CxlMetadataResponse {
-                            result,
-                            direct_metadata_hint,
-                            direct_mutation_lease: None,
-                            direct_mutation_retry: retry_without_lease,
-                        })
+                        }
+                        if !direct_metadata {
+                            FsResponse::LifecycleOpenResult(result)
+                        } else {
+                            let direct_metadata_hint =
+                                direct_hint(&server, &path, matches!(&result, Ok(Some(_))), false);
+                            FsResponse::LifecycleOpenResultWithHint(CxlMetadataResponse {
+                                result,
+                                direct_metadata_hint,
+                                direct_mutation_lease: None,
+                                direct_mutation_retry: retry_without_lease,
+                            })
+                        }
                     }
                 }
             }
@@ -714,12 +748,10 @@ impl CxlFsDispatcher {
                 file_id,
                 new_file_size,
                 items,
-            } => FsResponse::OperationResultsResult(
+            } => FsResponse::DirectWriteOutcomesResult(
                 match new_file_size.map(usize::try_from).transpose() {
                     Ok(new_file_size) => {
-                        BadfsService::lifecycle_commit_direct_write_arena_batch(
-                            server,
-                            context,
+                        server.commit_direct_write_outcomes(
                             cred,
                             file_id,
                             new_file_size,
@@ -747,9 +779,7 @@ impl CxlFsDispatcher {
                     match new_file_size.map(usize::try_from).transpose() {
                         Ok(new_file_size) => {
                             let committed =
-                                BadfsService::lifecycle_commit_direct_write_arena_batch(
-                                    server.clone(),
-                                    context,
+                                server.commit_direct_write_outcomes(
                                     cred.clone(),
                                     file_id,
                                     new_file_size,
@@ -790,7 +820,7 @@ impl CxlFsDispatcher {
                         Err(_) => Err(badfs_common::error::Error::Invalid),
                     }
                 };
-                FsResponse::OperationResultsResult(result)
+                FsResponse::DirectWriteOutcomesResult(result)
             }
             FsOp::LifecycleReleaseDirectWriteArena { leases } => FsResponse::UsizeResult(
                 BadfsService::lifecycle_release_direct_write_arena(server, context, leases).await,
@@ -940,6 +970,8 @@ impl CxlFsDispatcher {
                 owner,
                 never_mapped_arena_op_ids,
             } => {
+                let started = std::time::Instant::now();
+                let attestations = never_mapped_arena_op_ids.len();
                 let direct = match &self.direct_mutation {
                     Some((service, lane)) => {
                         service.close_requester_dependencies(*lane, owner).await
@@ -952,10 +984,19 @@ impl CxlFsDispatcher {
                         .release_owner_by_op_ids(owner, never_mapped_arena_op_ids)
                         .await
                     {
-                        Ok(()) => server.wait_clean_owner_durable_prefix().await,
-                        Err(error) => Err(error),
+                        Ok(()) => server.wait_clean_owner_durable_prefix().await.map_err(|error| {
+                            eprintln!("BADFS_OWNER_RELEASE_FAILED stage=durable owner={} attestations={} elapsed_ns={} error={:?}", owner, attestations, started.elapsed().as_nanos(), error);
+                            error
+                        }),
+                        Err(error) => {
+                            eprintln!("BADFS_OWNER_RELEASE_FAILED stage=lifecycle owner={} attestations={} elapsed_ns={} error={:?}", owner, attestations, started.elapsed().as_nanos(), error);
+                            Err(error)
+                        },
                     },
-                    Err(_) => Err(badfs_common::error::Error::Io),
+                    Err(error) => {
+                        eprintln!("BADFS_OWNER_RELEASE_FAILED stage=direct owner={} attestations={} elapsed_ns={} error={:?}", owner, attestations, started.elapsed().as_nanos(), error);
+                        Err(badfs_common::error::Error::Io)
+                    },
                 })
             }
             FsOp::Readlink { path } => {
@@ -1392,6 +1433,7 @@ mod tests {
                 metadata: Metadata::new_file(0o640, 0, 0, 20),
                 exclusive: false,
                 acquire_read_snapshot: false,
+                exhausted_direct_mutation: None,
             })
             .await
             .unwrap();
@@ -1469,6 +1511,7 @@ mod tests {
                 metadata: Metadata::new_file(0o640, 0, 0, 20),
                 exclusive: false,
                 acquire_read_snapshot: false,
+                exhausted_direct_mutation: None,
             }),
         )
         .await
@@ -1539,6 +1582,7 @@ mod tests {
                 metadata: Metadata::new_file(0o640, 0, 0, 20),
                 exclusive: false,
                 acquire_read_snapshot: false,
+                exhausted_direct_mutation: None,
             })
             .await
             .unwrap();
@@ -1566,6 +1610,7 @@ mod tests {
                 metadata: Metadata::new_file(0o640, 0, 0, 20),
                 exclusive: false,
                 acquire_read_snapshot: false,
+                exhausted_direct_mutation: None,
             }),
         )
         .await
@@ -1654,6 +1699,7 @@ mod tests {
         // With the provisional OFD closed, remove may materialize the
         // captured prefix, mutate the authoritative namespace, and retire
         // the complete old overlay.  The old writer cannot resurrect alpha.
+        let durable_before_remove = service.coordinator().counters().records_durable;
         let remove = FsOp::RemoveMetadata {
             cred: Cred::root(),
             path: "/alpha".to_owned(),
@@ -1699,10 +1745,9 @@ mod tests {
         assert_eq!(
             service.coordinator().publication_lane_ids(),
             vec![replacement_lease.lane_id],
-            "the drainer must stop polling the revoked A>D lane while retaining it for teardown"
+            "the drainer must stop polling the detached old publication generation"
         );
-        assert_eq!(
-            service
+        let teardown_progress = service
                 .close_requester_dependencies(
                     DirectMutationLaneIdentity {
                         lane_id: 0,
@@ -1712,9 +1757,12 @@ mod tests {
                     7,
                 )
                 .await
-                .unwrap(),
-            1,
-            "clean teardown must close D before reusing a revoked lane"
+                .unwrap();
+        assert!(teardown_progress <= 1);
+        assert_eq!(
+            service.coordinator().counters().records_durable,
+            durable_before_remove + 1,
+            "remove's reaper or teardown must observe the one closed D record before reuse"
         );
         assert_eq!(
             service.coordinator().active_lane_ids(),

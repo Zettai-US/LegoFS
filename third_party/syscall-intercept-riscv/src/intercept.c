@@ -552,8 +552,10 @@ intercept(void)
 	unsigned manifest_sites = 0;
 	unsigned fallback_objects = 0;
 	unsigned runtime_capstone_calls = 0;
+	unsigned stackless_native_sites = 0;
 	unsigned long runtime_disassembled_bytes = 0;
 	for (unsigned i = 0; i < objs_count; ++i) {
+		stackless_native_sites += objs[i].stackless_native_sites;
 		if (objs[i].uses_fixed_manifest)
 			manifest_sites += objs[i].count;
 		else {
@@ -568,9 +570,9 @@ intercept(void)
 	int telemetry_size = snprintf(telemetry, sizeof(telemetry),
 		"LEGOFS_SYSCALL_PATCH_MANIFEST applied_sites=%u "
 		"runtime_capstone_calls=%u runtime_disassembled_bytes=%lu "
-		"fallback_objects=%u\n",
+		"fallback_objects=%u stackless_native_sites=%u\n",
 		manifest_sites, runtime_capstone_calls,
-		runtime_disassembled_bytes, fallback_objects);
+		runtime_disassembled_bytes, fallback_objects, stackless_native_sites);
 	if (telemetry_size > 0)
 		syscall_no_intercept(SYS_write, STDERR_FILENO, telemetry,
 			(size_t)telemetry_size);

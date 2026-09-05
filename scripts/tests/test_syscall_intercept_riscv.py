@@ -114,6 +114,24 @@ def write_executable(path: Path, body: str) -> None:
 
 
 class SyscallInterceptRiscvContractTest(unittest.TestCase):
+    def test_stackless_exit_exact_bytes_and_both_discovery_paths(self) -> None:
+        cc = shutil.which("cc")
+        if cc is None:
+            self.skipTest("host C compiler unavailable")
+        with tempfile.TemporaryDirectory(prefix="sysint-stackless-test-") as temp:
+            binary = Path(temp) / "stackless-test"
+            subprocess.run([
+                cc, "-std=c11", "-Wall", "-Wextra", "-Werror",
+                "-I" + str(VENDORED_SOURCE / "src"),
+                str(PROBE_DIR / "stackless_exit_test.c"), "-o", str(binary),
+            ], check=True, capture_output=True, text=True)
+            result = subprocess.run([str(binary)], check=True, capture_output=True, text=True)
+            self.assertIn("stackless_exit_recognizer=PASS", result.stdout)
+        discovery = (VENDORED_SOURCE / "src" / "intercept_desc.c").read_text()
+        self.assertIn("keep_stackless_exit_native(desc, patch->syscall_addr)", discovery)
+        self.assertIn("keep_stackless_exit_native(desc, code - SYSCALL_INS_SIZE)", discovery)
+        self.assertIn("fixed syscall patch manifest site bytes mismatch", discovery)
+
     def test_source_lock_pins_alpha_unito_commit(self) -> None:
         self.assertTrue(LOCK.is_file(), f"missing lock file: {LOCK}")
         self.assertEqual(

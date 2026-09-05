@@ -1,0 +1,4 @@
+TLA_VERSION=1.7.2
+TLA_URL=https://github.com/tlaplus/tlaplus/releases/download/v1.7.2/tla2tools.jar
+TLA_SHA256=fa18543e44ed5974a85bd2c60c0dc16620ae117680ea8e693d2691999ed90b22
+TLA_BYTES=2274255

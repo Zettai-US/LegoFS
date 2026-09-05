@@ -5,7 +5,8 @@ use std::cell::{Cell, RefCell};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Instant;
 
 use ctor::{ctor, dtor};
 use once_cell::sync::{Lazy, OnceCell};
@@ -23,8 +24,187 @@ use badfs_common::observation::{
 
 static LOGGER_INITED: OnceCell<()> = OnceCell::new();
 static STRICT_LIFECYCLE_DIRECT: OnceCell<bool> = OnceCell::new();
+static INTERCEPT_STARTED: OnceCell<Instant> = OnceCell::new();
 static TASK_COUNT: AtomicUsize = AtomicUsize::new(0);
+static FIRST_BADFS_ERROR: FirstBadfsErrorLatch = FirstBadfsErrorLatch::new();
+static FIRST_BADFS_NON_NOT_FOUND_ERROR: FirstBadfsErrorLatch = FirstBadfsErrorLatch::new();
+static FIRST_BADFS_MUTATION_ERROR: FirstBadfsErrorLatch = FirstBadfsErrorLatch::new();
 const STRICT_LIFECYCLE_INIT_TOKEN: &str = "BADFS_STRICT_LIFECYCLE_DIRECT_INIT_FAILED";
+
+struct FirstBadfsErrorLatch {
+    claimed: AtomicBool,
+}
+
+impl FirstBadfsErrorLatch {
+    const fn new() -> Self {
+        Self {
+            claimed: AtomicBool::new(false),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record(
+        &self,
+        syscall: c_long,
+        errno: c_long,
+        elapsed_ns: u64,
+        pid: u32,
+        tid: u64,
+        mpi_rank: Option<u32>,
+        stage: &str,
+    ) -> Option<String> {
+        self.record_detailed(
+            "LEGOFS_FIRST_BADFS_SYSCALL_ERROR",
+            syscall,
+            errno,
+            elapsed_ns,
+            pid,
+            tid,
+            mpi_rank,
+            stage,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_detailed(
+        &self,
+        token: &str,
+        syscall: c_long,
+        errno: c_long,
+        elapsed_ns: u64,
+        pid: u32,
+        tid: u64,
+        mpi_rank: Option<u32>,
+        stage: &str,
+        error: Option<Error>,
+    ) -> Option<String> {
+        self.claimed
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .ok()?;
+        let rank = mpi_rank
+            .map(|rank| rank.to_string())
+            .unwrap_or_else(|| "unset".to_owned());
+        let stage = stage
+            .bytes()
+            .take(64)
+            .map(|byte| {
+                if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') {
+                    char::from(byte)
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>();
+        let detail = error
+            .map(|error| format!(" error={error:?}"))
+            .unwrap_or_default();
+        Some(format!(
+            "{token} syscall={syscall} errno={errno} elapsed_ns={elapsed_ns} pid={pid} tid={tid} mpi_rank={rank} stage={stage}{detail}\n"
+        ))
+    }
+}
+
+fn write_stderr(message: &str) {
+    let mut remaining = message.as_bytes();
+    while !remaining.is_empty() {
+        let written = unsafe {
+            libc::write(
+                libc::STDERR_FILENO,
+                remaining.as_ptr().cast(),
+                remaining.len(),
+            )
+        };
+        if written <= 0 {
+            break;
+        }
+        remaining = &remaining[written as usize..];
+    }
+}
+
+fn report_first_badfs_error(syscall: c_long, errno: c_long) {
+    let elapsed_ns = INTERCEPT_STARTED
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_nanos()
+        .min(u64::MAX as u128) as u64;
+    let stage = std::env::var("IO500_STAGE").unwrap_or_else(|_| "unknown".to_owned());
+    let Some(message) = FIRST_BADFS_ERROR.record(
+        syscall,
+        errno,
+        elapsed_ns,
+        std::process::id(),
+        current_tid(),
+        mpi_rank_from_env(),
+        &stage,
+    ) else {
+        return;
+    };
+    write_stderr(&message);
+}
+
+fn is_mutating_syscall(syscall: c_long, a2: c_long) -> bool {
+    syscall == libc::SYS_mkdirat
+        || syscall == libc::SYS_unlinkat
+        || syscall == libc::SYS_renameat2
+        || syscall == libc::SYS_write
+        || syscall == libc::SYS_writev
+        || syscall == libc::SYS_pwrite64
+        || syscall == libc::SYS_ftruncate
+        || syscall == libc::SYS_fsync
+        || syscall == libc::SYS_fdatasync
+        || (syscall == libc::SYS_openat && a2 & c_long::from(libc::O_CREAT | libc::O_TRUNC) != 0)
+}
+
+fn report_first_detailed_badfs_error(syscall: c_long, a2: c_long, error: Error) {
+    let elapsed_ns = INTERCEPT_STARTED
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_nanos()
+        .min(u64::MAX as u128) as u64;
+    let stage = std::env::var("IO500_STAGE").unwrap_or_else(|_| "unknown".to_owned());
+    let errno = errno_for_error(error);
+    let common = (
+        syscall,
+        errno,
+        elapsed_ns,
+        std::process::id(),
+        current_tid(),
+        mpi_rank_from_env(),
+        stage.as_str(),
+        Some(error),
+    );
+    if !matches!(error, Error::NotFound | Error::Errno(libc::ENOENT)) {
+        if let Some(message) = FIRST_BADFS_NON_NOT_FOUND_ERROR.record_detailed(
+            "LEGOFS_FIRST_BADFS_NON_NOT_FOUND_ERROR",
+            common.0,
+            common.1,
+            common.2,
+            common.3,
+            common.4,
+            common.5,
+            common.6,
+            common.7,
+        ) {
+            write_stderr(&message);
+        }
+    }
+    if is_mutating_syscall(syscall, a2) {
+        if let Some(message) = FIRST_BADFS_MUTATION_ERROR.record_detailed(
+            "LEGOFS_FIRST_BADFS_MUTATION_ERROR",
+            common.0,
+            common.1,
+            common.2,
+            common.3,
+            common.4,
+            common.5,
+            common.6,
+            common.7,
+        ) {
+            write_stderr(&message);
+        }
+    }
+}
 
 struct ThreadClient(Option<BadfsClient>);
 
@@ -93,6 +273,7 @@ fn strict_lifecycle_direct_contract() -> bool {
 
 #[ctor]
 fn init() {
+    let _ = INTERCEPT_STARTED.set(Instant::now());
     // General client-init failures keep the historical safe behavior below:
     // disable interception and forward to the kernel. An explicitly retired
     // data-path request is different: forwarding could make an old benchmark
@@ -267,7 +448,8 @@ fn write_posix_path_summary_record(
 mod tests {
     use super::{
         badfs_enable_intercept_for_current_thread, observation_result,
-        write_posix_path_summary_record, PosixPathStats, SyscallDispositionSummary,
+        write_posix_path_summary_record, FirstBadfsErrorLatch, PosixPathStats,
+        SyscallDispositionSummary,
     };
     use badfs_common::{error::Error, observation::ObservationResult};
     use std::ffi::OsString;
@@ -288,6 +470,62 @@ mod tests {
         assert_eq!(
             observation_result(&Err(Error::NotSupported)),
             ObservationResult::Error
+        );
+    }
+
+    #[test]
+    fn first_badfs_error_latch_formats_only_the_first_failure() {
+        let latch = FirstBadfsErrorLatch::new();
+        let first = latch
+            .record(
+                64,
+                libc::EIO as libc::c_long,
+                123,
+                7,
+                8,
+                Some(3),
+                "standard",
+            )
+            .expect("first failure must be recorded");
+        assert_eq!(
+            first,
+            "LEGOFS_FIRST_BADFS_SYSCALL_ERROR syscall=64 errno=5 elapsed_ns=123 pid=7 tid=8 mpi_rank=3 stage=standard\n"
+        );
+        assert!(latch
+            .record(
+                57,
+                libc::EBADF as libc::c_long,
+                456,
+                7,
+                8,
+                Some(3),
+                "standard"
+            )
+            .is_none());
+    }
+
+    #[test]
+    fn detailed_badfs_error_latch_preserves_internal_error_kind() {
+        let latch = FirstBadfsErrorLatch::new();
+        let first = latch
+            .record_detailed(
+                "LEGOFS_FIRST_BADFS_MUTATION_ERROR",
+                libc::SYS_mkdirat,
+                libc::EIO as libc::c_long,
+                789,
+                11,
+                12,
+                Some(1),
+                "standard",
+                Some(Error::Io),
+            )
+            .unwrap();
+        assert_eq!(
+            first,
+            format!(
+                "LEGOFS_FIRST_BADFS_MUTATION_ERROR syscall={} errno=5 elapsed_ns=789 pid=11 tid=12 mpi_rank=1 stage=standard error=Io\n",
+                libc::SYS_mkdirat
+            )
         );
     }
 
@@ -846,7 +1084,6 @@ fn dispatch_syscall(
     let Some(_guard) = InterceptGuard::enter() else {
         return DispatchResult::Forward;
     };
-
     // trace!("{},{},{},{},{},{},{}", num, a0, a1, a2, a3, a4, a5);
     let syscall_result = TOKIO_RUNTIME.try_with(|tokio| {
         THREAD_CLIENT
@@ -873,7 +1110,7 @@ fn dispatch_syscall(
             .unwrap_or(Err(Error::ForwardToKernel))
     });
 
-    match syscall_result {
+    let dispatch = match syscall_result {
         Ok(Ok((observer, context, result))) => {
             let translate_scope = observer.scope(
                 context,
@@ -886,7 +1123,10 @@ fn dispatch_syscall(
             let dispatch = match result {
                 Ok(result) => DispatchResult::Handled(result),
                 Err(Error::ForwardToKernel) => DispatchResult::Forward,
-                Err(error) => DispatchResult::Errno(errno_for_error(error)),
+                Err(error) => {
+                    report_first_detailed_badfs_error(num, a2, error);
+                    DispatchResult::Errno(errno_for_error(error))
+                }
             };
             let result = match dispatch {
                 DispatchResult::Handled(_) => ObservationResult::Success,
@@ -897,8 +1137,15 @@ fn dispatch_syscall(
             dispatch
         }
         Ok(Err(Error::ForwardToKernel)) | Err(_) => DispatchResult::Forward,
-        Ok(Err(error)) => DispatchResult::Errno(errno_for_error(error)),
+        Ok(Err(error)) => {
+            report_first_detailed_badfs_error(num, a2, error);
+            DispatchResult::Errno(errno_for_error(error))
+        }
+    };
+    if let DispatchResult::Errno(errno) = &dispatch {
+        report_first_badfs_error(num, *errno);
     }
+    dispatch
 }
 
 fn observation_result(result: &Result<c_long, Error>) -> ObservationResult {

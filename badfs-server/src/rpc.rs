@@ -13,7 +13,7 @@ use badfs_common::fabric::{
 use badfs_common::fabric_mapping::{FabricStagingServer, FabricTransferError};
 use badfs_common::lifecycle::{
     lifecycle_remote_shard_identity, HostPersistReceipt, LifecycleAudit, LifecycleDirectGrant,
-    LifecycleDirectPrepareResult, LifecycleDirectWriteBatchItem, LifecycleDurabilityProfile,
+    LifecycleDirectPrepareResult, LifecycleDirectWriteBatchItem, LifecycleDirectWriteOutcome, LifecycleDurabilityProfile,
     LifecycleFailpointSpec, LifecycleFileAttributes, LifecycleFileInfo, LifecycleLease,
     LifecycleNamespaceEntry, LifecycleOperationIdGrant, LifecycleOperationResult,
     LifecycleOperationStatus, LifecyclePublicationMode, LifecycleReadGrant, LifecycleReadLease,
@@ -1722,9 +1722,57 @@ struct LifecycleWriteGroupRequest {
     publication_identity: Option<PayloadPublicationIdentity>,
 }
 
+/// Constant-space stage timing; Drop also emits the completed stages when a
+/// storage operation fails early. Values are disjoint wall-time intervals.
+struct LifecycleGroupTiming {
+    kind: &'static str,
+    requests: usize,
+    started: Instant,
+    previous: Instant,
+    stages: [(&'static str, u128); 12],
+    count: usize,
+}
+
+impl LifecycleGroupTiming {
+    fn new(kind: &'static str, requests: usize) -> Self {
+        let started = Instant::now();
+        Self {
+            kind,
+            requests,
+            started,
+            previous: started,
+            stages: [("", 0); 12],
+            count: 0,
+        }
+    }
+    fn mark(&mut self, name: &'static str) {
+        let now = Instant::now();
+        if self.count < self.stages.len() {
+            self.stages[self.count] = (name, now.duration_since(self.previous).as_nanos());
+            self.count += 1;
+        }
+        self.previous = now;
+    }
+}
+
+impl Drop for LifecycleGroupTiming {
+    fn drop(&mut self) {
+        if self.started.elapsed().as_millis() >= 100 {
+            self.mark("finish");
+            eprintln!(
+                "BADFS_LIFECYCLE_STATE_TIMING kind={} requests={} total_ns={} stages_ns={:?}",
+                self.kind,
+                self.requests,
+                self.started.elapsed().as_nanos(),
+                &self.stages[..self.count]
+            );
+        }
+    }
+}
+
 struct LifecycleWriteGroupEntry {
     request: LifecycleWriteGroupRequest,
-    reply: tokio::sync::oneshot::Sender<RPCResult<Vec<LifecycleOperationResult>>>,
+    reply: tokio::sync::oneshot::Sender<RPCResult<Vec<LifecycleDirectWriteOutcome>>>,
     enqueued_at: Instant,
 }
 
@@ -2058,7 +2106,13 @@ impl LifecycleDurabilityCoordinator {
                                 worker_state_changed.notify_all();
                                 break;
                             }
-                            Err(_) => {
+                            Err(error) => {
+                                eprintln!(
+                                    "LEGOFS_DURABLE_WORKER_FAILURE stage=lifecycle target={} durable={} error={:?}",
+                                    target,
+                                    durable,
+                                    error,
+                                );
                                 let mut state = worker_state
                                     .lock()
                                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2078,7 +2132,14 @@ impl LifecycleDurabilityCoordinator {
                             .transpose()
                         {
                             Ok(result) => result.unwrap_or_default(),
-                            Err(_) => {
+                            Err(error) => {
+                                eprintln!(
+                                    "LEGOFS_DURABLE_WORKER_FAILURE stage=metadata_wal target={} durable={} persisted_target={} error={:?}",
+                                    target,
+                                    durable,
+                                    persisted_target,
+                                    error,
+                                );
                                 let mut state = worker_state
                                     .lock()
                                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2178,6 +2239,12 @@ impl LifecycleDurabilityCoordinator {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if state.failed {
+            eprintln!(
+                "LEGOFS_DURABLE_FRONTEND_FAILURE stage=request_flush_failed_state forced_target={:?} visible={} durable={}",
+                forced_target,
+                self.counters.visible_sequence.load(Ordering::Acquire),
+                self.counters.durable_sequence.load(Ordering::Acquire),
+            );
             return Err(Error::Io);
         }
         if let Some(target) = forced_target {
@@ -2195,6 +2262,12 @@ impl LifecycleDurabilityCoordinator {
         match wake.try_send(()) {
             Ok(()) | Err(std::sync::mpsc::TrySendError::Full(())) => Ok(()),
             Err(std::sync::mpsc::TrySendError::Disconnected(())) => {
+                eprintln!(
+                    "LEGOFS_DURABLE_FRONTEND_FAILURE stage=request_flush_disconnected forced_target={:?} visible={} durable={}",
+                    forced_target,
+                    visible,
+                    durable,
+                );
                 state.failed = true;
                 state.flush_in_flight = false;
                 self.state_changed.notify_all();
@@ -2217,6 +2290,11 @@ impl LifecycleDurabilityCoordinator {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if state.failed {
+            eprintln!(
+                "LEGOFS_DURABLE_FRONTEND_FAILURE stage=receipt_progress_failed_state visible={} durable={}",
+                self.counters.visible_sequence.load(Ordering::Acquire),
+                self.counters.durable_sequence.load(Ordering::Acquire),
+            );
             return Err(Error::Io);
         }
         let visible = self.counters.visible_sequence.load(Ordering::Acquire);
@@ -2235,6 +2313,11 @@ impl LifecycleDurabilityCoordinator {
         match wake.try_send(()) {
             Ok(()) | Err(std::sync::mpsc::TrySendError::Full(())) => Ok(()),
             Err(std::sync::mpsc::TrySendError::Disconnected(())) => {
+                eprintln!(
+                    "LEGOFS_DURABLE_FRONTEND_FAILURE stage=receipt_progress_disconnected visible={} durable={}",
+                    visible,
+                    durable,
+                );
                 state.failed = true;
                 state.flush_in_flight = false;
                 self.state_changed.notify_all();
@@ -2309,6 +2392,37 @@ impl LifecycleDurabilityCoordinator {
         Ok(self.counters.durable_sequence.load(Ordering::Acquire) >= target)
     }
 
+    /// A background compactor may snapshot only an already closed V=D cut.
+    /// It must never force external writer receipts while occupying the sole
+    /// storage executor: clients can need a later commit to fill and submit
+    /// their receipt cohort, which would otherwise form a progress cycle.
+    fn visible_prefix_is_durable(&self) -> Result<bool, Error> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.failed {
+            return Err(Error::Io);
+        }
+        Ok(self.counters.visible_sequence.load(Ordering::Acquire)
+            == self.counters.durable_sequence.load(Ordering::Acquire))
+    }
+
+    /// Request one already-published authority target without waiting in the
+    /// serving dispatcher. Resource rollover can therefore return Retry while
+    /// the dedicated worker closes D; only the worker's durable prefix, never
+    /// a retry count or timeout, permits physical lane reuse.
+    fn request_target_durable(&self, target: u64) -> Result<(), Error> {
+        let visible = self.counters.visible_sequence.load(Ordering::Acquire);
+        if target == 0 || target > visible {
+            return Err(Error::Invalid);
+        }
+        if self.counters.durable_sequence.load(Ordering::Acquire) >= target {
+            return Ok(());
+        }
+        self.request_flush(Some(target))
+    }
+
     async fn wait_durable(&self, file_id: Option<u64>) -> Result<(), Error> {
         if !self.is_v_before_d() {
             return Ok(());
@@ -2319,6 +2433,12 @@ impl LifecycleDurabilityCoordinator {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if state.failed {
+                eprintln!(
+                    "LEGOFS_DURABLE_FRONTEND_FAILURE stage=wait_durable_entry file={:?} visible={} durable={}",
+                    file_id,
+                    self.counters.visible_sequence.load(Ordering::Acquire),
+                    self.counters.durable_sequence.load(Ordering::Acquire),
+                );
                 return Err(Error::Io);
             }
             match file_id {
@@ -2344,6 +2464,13 @@ impl LifecycleDurabilityCoordinator {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if state.failed {
+                    eprintln!(
+                        "LEGOFS_DURABLE_FRONTEND_FAILURE stage=wait_durable_loop file={:?} target={} visible={} durable={}",
+                        file_id,
+                        target,
+                        self.counters.visible_sequence.load(Ordering::Acquire),
+                        self.counters.durable_sequence.load(Ordering::Acquire),
+                    );
                     return Err(Error::Io);
                 }
             }
@@ -4038,8 +4165,15 @@ impl BadfsServerInner {
                 .compare_exchange(n, 0, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
             {
-                self.do_snapshot();
+                self.do_background_snapshot();
             }
+        }
+    }
+
+    fn do_background_snapshot(&self) {
+        match self.checkpoint_already_durable() {
+            Ok(Some(_)) | Ok(None) => {}
+            Err(error) => log::error!("background checkpoint failed: {}", error),
         }
     }
 
@@ -4062,8 +4196,46 @@ impl BadfsServerInner {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.lifecycle_durability.wait_recovery_cut_blocking()?;
+        self.checkpoint_locked()
+    }
+
+    /// Try one periodic/operation-count checkpoint without creating a
+    /// foreground durability join. Holding publication admission across the
+    /// V=D test closes the check-to-snapshot race. A visible volatile suffix
+    /// is ordinary under coherent V-before-D and makes this tick a no-op.
+    fn checkpoint_already_durable(
+        &self,
+    ) -> Result<Option<(RecoveryDataDomain, u64, u64, u64)>, Error> {
+        if !self.lifecycle_durability.is_v_before_d() {
+            return self.checkpoint_now().map(Some);
+        }
+        let _publication = match self.durability_publication.try_write() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        };
+        let _namespace_layout = match self.namespace_layout.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        };
+        if !self.lifecycle_durability.visible_prefix_is_durable()? {
+            return Ok(None);
+        }
+        self.checkpoint_locked().map(Some)
+    }
+
+    /// Write one checkpoint after callers have excluded namespace and V
+    /// publication changes and established the required durable cut.
+    fn checkpoint_locked(&self) -> Result<(RecoveryDataDomain, u64, u64, u64), Error> {
         self.repair_layout_tail_locked()?;
         self.repair_lifecycle_tail_locked()?;
+        if self.data_domain == DataDomainOwner::Lifecycle {
+            // V=D and publication exclusion are established by the caller.
+            // Runtime metadata replay cursors may be ahead of the last frame;
+            // seal attributes and cursor together before checkpoint trims WAL.
+            self.lifecycle_store.as_ref().ok_or(Error::Io)?.persist_metadata_tail()?;
+        }
         let dir = self.data_dir.as_ref().ok_or(Error::NotSupported)?;
         let snap_path = dir.join("metadata.snap");
         let snapshot = self
@@ -4369,15 +4541,20 @@ impl BadfsServerInner {
                     && !metadata.is_symlink()
                     && Self::lifecycle_file_exists(lifecycle, metadata.ino)? =>
             {
-                lifecycle.truncate_file_at_metadata_lsn(
-                    metadata.ino,
-                    LifecycleFileAttributes {
-                        size: u64::try_from(metadata.size).map_err(|_| Error::Invalid)?,
-                        mtime: metadata.mtime,
-                        ctime: metadata.ctime,
-                    },
-                    record.lsn,
-                )?;
+                let attributes = LifecycleFileAttributes {
+                    size: u64::try_from(metadata.size).map_err(|_| Error::Invalid)?,
+                    mtime: metadata.mtime,
+                    ctime: metadata.ctime,
+                };
+                if self.lifecycle_durability.is_v_before_d() {
+                    lifecycle.truncate_file_at_metadata_lsn_deferred(
+                        metadata.ino, attributes, record.lsn,
+                    )?;
+                } else {
+                    lifecycle.truncate_file_at_metadata_lsn(
+                        metadata.ino, attributes, record.lsn,
+                    )?;
+                }
                 watermark_committed = true;
             }
             MetaOp::RemoveWithMetadata { path, metadata }
@@ -4504,10 +4681,10 @@ impl BadfsServerInner {
     fn commit_lifecycle_write_group(
         &self,
         requests: &[LifecycleWriteGroupRequest],
-    ) -> Vec<RPCResult<Vec<LifecycleOperationResult>>> {
+    ) -> Vec<RPCResult<Vec<LifecycleDirectWriteOutcome>>> {
         let mut outcomes = (0..requests.len())
             .map(|_| None)
-            .collect::<Vec<Option<RPCResult<Vec<LifecycleOperationResult>>>>>();
+            .collect::<Vec<Option<RPCResult<Vec<LifecycleDirectWriteOutcome>>>>>();
         let mut valid = Vec::new();
         for (index, request) in requests.iter().enumerate() {
             match self.metadata_storage.read_by_inode(request.file_id) {
@@ -4608,7 +4785,7 @@ impl BadfsServerInner {
             })
             .collect::<Vec<_>>();
         let grouped = if flat_items.len() <= LIFECYCLE_DIRECT_ARENA_MAX_SLOTS as usize {
-            lifecycle.commit_direct_write_arena_batch_with_attributes_publication_identities(
+            lifecycle.commit_direct_write_arena_batch_outcomes(
                 &flat_items,
                 &grouped_attributes,
                 publication_mode,
@@ -4656,7 +4833,7 @@ impl BadfsServerInner {
                         .unwrap_or_default();
                     outcomes[*index] = Some(
                         lifecycle
-                            .commit_direct_write_arena_batch_with_attributes_publication_identities(
+                            .commit_direct_write_arena_batch_outcomes(
                                 &requests[*index].items,
                                 &attributes,
                                 publication_mode,
@@ -4767,6 +4944,7 @@ impl BadfsServerInner {
         &self,
         requests: &[LifecycleCreateGroupRequest],
     ) -> Vec<RPCResult<Metadata>> {
+        let mut timing = LifecycleGroupTiming::new("create", requests.len());
         let mut outcomes = (0..requests.len())
             .map(|_| None)
             .collect::<Vec<Option<RPCResult<Metadata>>>>();
@@ -4797,6 +4975,7 @@ impl BadfsServerInner {
                 .collect();
         }
 
+        timing.mark("validate");
         let commit = (|| -> Result<Vec<(usize, Metadata)>, Error> {
             let _publication = self.lifecycle_durability.is_v_before_d().then(|| {
                 self.durability_publication
@@ -4807,7 +4986,9 @@ impl BadfsServerInner {
                 .namespace_layout
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            timing.mark("locks");
             self.repair_all_layout_tails_locked()?;
+            timing.mark("repair_layouts");
             let entries = valid
                 .iter()
                 .map(|(_, path, metadata)| (path.clone(), metadata.clone()))
@@ -4816,6 +4997,7 @@ impl BadfsServerInner {
                 &entries,
                 !self.lifecycle_durability.is_v_before_d(),
             )?;
+            timing.mark("metadata");
             let lifecycle = self.lifecycle()?.clone();
             let files = valid
                 .iter()
@@ -4834,6 +5016,7 @@ impl BadfsServerInner {
             } else {
                 lifecycle.ensure_files_deferred(&files)?;
             }
+            timing.mark("lifecycle");
             // The namespace entry and its stable FileId are now published,
             // but the namespace-layout guard is still held. Install the OFD
             // pin here so unlink can never observe a newly returned open as
@@ -4856,6 +5039,7 @@ impl BadfsServerInner {
                 .iter()
                 .map(|(metadata, _)| metadata.ino)
                 .collect::<Vec<_>>();
+            timing.mark("open_pins");
             let logical_bytes = valid
                 .iter()
                 .zip(&created)
@@ -4866,6 +5050,7 @@ impl BadfsServerInner {
                 .sum::<usize>();
             self.lifecycle_durability
                 .record_visible_batch(&file_ids, created.len(), logical_bytes);
+            timing.mark("publish");
             Ok(valid
                 .iter()
                 .zip(created)
@@ -5023,11 +5208,15 @@ impl BadfsServerInner {
                     Err(_) => retained_final_paths.keys().copied().collect(),
                 }
             };
-            for (file_id, path) in &retained_final_paths {
-                self.pending_direct_ofd_reclaims
+            {
+                let mut pending = self
+                    .pending_direct_ofd_reclaims
                     .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .insert(*file_id);
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                pending.extend(retained_final_paths.keys().copied());
+            }
+            let mut immediately_reclaimable = Vec::with_capacity(retained_final_paths.len());
+            for (file_id, path) in &retained_final_paths {
                 let authority_open = self.opens.has_open_file(*file_id);
                 let direct_pin = active_direct_pins.contains(file_id);
                 if authority_open {
@@ -5039,16 +5228,76 @@ impl BadfsServerInner {
                 if direct_pin {
                     continue;
                 }
-                if let Some(record) = self.metadata_storage.remove_inode_logged(*file_id)? {
-                    self.apply_lifecycle_record_locked(&record)?;
-                } else if Self::lifecycle_file_exists(&lifecycle, *file_id)? {
-                    self.unlink_lifecycle_visible(&lifecycle, *file_id)?;
+                immediately_reclaimable.push(*file_id);
+            }
+
+            // Final inode records are one continuous WAL group rather than F
+            // independent fsyncs.  The namespace tombstones above must remain
+            // a prior step: only after they are visible can the one-shot CXL
+            // direct-pin snapshot prove which detached inodes are reclaimable.
+            let inode_records = self
+                .metadata_storage
+                .remove_inodes_logged_batch_with_durability(
+                    &immediately_reclaimable,
+                    !self.lifecycle_durability.is_v_before_d(),
+                )?;
+            let metadata_lsn = inode_records
+                .last()
+                .or_else(|| records.last())
+                .map(|record| record.lsn);
+
+            if !immediately_reclaimable.is_empty() {
+                // Empty files need no lifecycle durability cut: their durable
+                // metadata removal is complete recovery authority.  This call
+                // enters the destructive gate and revalidates every range in
+                // one state lock, so a racing data publication cannot be
+                // mistaken for an empty-file retirement.  A validation miss
+                // falls through to the general grouped transition without
+                // having changed lifecycle state.
+                let namespace_only_retired = match metadata_lsn {
+                    Some(lsn) => match lifecycle
+                        .unlink_empty_files_at_metadata_lsn_deferred(&immediately_reclaimable, lsn)
+                    {
+                        Ok(()) => true,
+                        Err(Error::Invalid) => false,
+                        Err(error) => return Err(error),
+                    },
+                    None => false,
+                };
+                if !namespace_only_retired {
+                    match metadata_lsn {
+                        Some(lsn) if self.lifecycle_durability.is_v_before_d() => lifecycle
+                            .unlink_files_at_metadata_lsn_deferred(&immediately_reclaimable, lsn)?,
+                        Some(lsn) => {
+                            lifecycle.unlink_files_at_metadata_lsn(&immediately_reclaimable, lsn)?
+                        }
+                        None if self.lifecycle_durability.is_v_before_d() => {
+                            lifecycle.unlink_files_deferred(&immediately_reclaimable)?
+                        }
+                        None => lifecycle.unlink_files(&immediately_reclaimable)?,
+                    }
                 }
-                self.lifecycle_write_admission.release_file(*file_id);
-                self.pending_direct_ofd_reclaims
+
+                for file_id in &immediately_reclaimable {
+                    self.lifecycle_write_admission.release_file(*file_id);
+                }
+                let mut pending = self
+                    .pending_direct_ofd_reclaims
                     .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .remove(file_id);
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                for file_id in &immediately_reclaimable {
+                    pending.remove(file_id);
+                }
+            } else if let Some(lsn) = metadata_lsn {
+                // A group containing only directories, surviving hardlinks,
+                // or still-pinned final files has no lifecycle retirement to
+                // carry the metadata watermark. Advance it once for the whole
+                // namespace group, never once per request.
+                if self.lifecycle_durability.is_v_before_d() {
+                    lifecycle.advance_metadata_lsn_deferred(lsn)?;
+                } else {
+                    lifecycle.advance_metadata_lsn(lsn)?;
+                }
             }
             // Retain the exact namespace-publication sequence by FileId even
             // after the final dentry is gone. Direct-mutation D cursors use
@@ -6390,10 +6639,44 @@ impl BadfsServer {
         Ok(())
     }
 
+    pub(crate) async fn commit_direct_write_outcomes(
+        &self,
+        cred: Cred,
+        file_id: u64,
+        new_file_size: Option<usize>,
+        items: Vec<LifecycleDirectWriteBatchItem>,
+    ) -> RPCResult<Vec<LifecycleDirectWriteOutcome>> {
+        let owner = self.lifecycle_connection_owner()?;
+        self.require_lifecycle_direct(owner)?;
+        let invalid_header = if file_id == 0 { Some("file_id") }
+            else if new_file_size == Some(0) { Some("zero_size") }
+            else if items.is_empty() { Some("empty_items") }
+            else if items.len() > LIFECYCLE_DIRECT_ARENA_MAX_SLOTS as usize { Some("item_count") }
+            else { None };
+        if let Some(reason) = invalid_header {
+            eprintln!("badfs: direct-write rpc rejected reason={} owner={} file={} size={:?} items={}",
+                reason, owner, file_id, new_file_size, items.len());
+            return Err(Error::Invalid);
+        }
+        if let Some((index, item)) = items.iter().enumerate().find(|(_, item)| {
+            item.request.owner != owner || item.request.file_id != file_id || item.arena_lease.owner != owner
+        }) {
+            eprintln!("badfs: direct-write rpc rejected reason=item_identity owner={} file={} index={} request_owner={} request_file={} arena_owner={} arena_file={}",
+                owner, file_id, index, item.request.owner, item.request.file_id,
+                item.arena_lease.owner, item.arena_lease.file_id);
+            return Err(Error::Invalid);
+        }
+        let dirty_bytes = items.iter().flat_map(|item| item.dirty_spans.iter())
+            .map(|span| span.length as usize).sum();
+        self.enqueue_lifecycle_write_group(LifecycleWriteGroupRequest {
+            cred, file_id, new_file_size, dirty_bytes, items, publication_identity: None,
+        }).await
+    }
+
     async fn enqueue_lifecycle_write_group(
         &self,
         request: LifecycleWriteGroupRequest,
-    ) -> RPCResult<Vec<LifecycleOperationResult>> {
+    ) -> RPCResult<Vec<LifecycleDirectWriteOutcome>> {
         let (reply, result) = tokio::sync::oneshot::channel();
         let start_leader = {
             let mut group = self.data.lifecycle_write_group.lock().await;
@@ -6464,9 +6747,19 @@ impl BadfsServer {
             self.data
                 .fabric_counters
                 .record_direct_write_commit_group(expected, total_items);
+            let queue_max_ns = enqueued_at
+                .iter()
+                .map(|at| at.elapsed().as_nanos())
+                .max()
+                .unwrap_or(0);
+            let execute_started = Instant::now();
             let grouped = self
                 .run_storage_blocking(move |data| Ok(data.commit_lifecycle_write_group(&requests)))
                 .await;
+            let execute_ns = execute_started.elapsed().as_nanos();
+            if queue_max_ns + execute_ns >= 100_000_000 {
+                eprintln!("BADFS_LIFECYCLE_GROUP_TIMING kind=write requests={} queue_max_ns={} execute_ns={} transport_ok={}", expected, queue_max_ns, execute_ns, grouped.is_ok());
+            }
             let outcomes = match grouped {
                 Ok(outcomes) if outcomes.len() == expected => outcomes,
                 _ => (0..expected).map(|_| Err(Error::Io)).collect(),
@@ -6557,9 +6850,19 @@ impl BadfsServer {
             self.data
                 .fabric_counters
                 .record_namespace_create_commit_group(expected);
+            let queue_max_ns = enqueued_at
+                .iter()
+                .map(|at| at.elapsed().as_nanos())
+                .max()
+                .unwrap_or(0);
+            let execute_started = Instant::now();
             let grouped = self
                 .run_storage_blocking(move |data| Ok(data.commit_lifecycle_create_group(&requests)))
                 .await;
+            let execute_ns = execute_started.elapsed().as_nanos();
+            if queue_max_ns + execute_ns >= 100_000_000 {
+                eprintln!("BADFS_LIFECYCLE_GROUP_TIMING kind=create requests={} queue_max_ns={} execute_ns={} transport_ok={}", expected, queue_max_ns, execute_ns, grouped.is_ok());
+            }
             let outcomes = match grouped {
                 Ok(outcomes) if outcomes.len() == expected => outcomes,
                 _ => (0..expected).map(|_| Err(Error::Io)).collect(),
@@ -6632,9 +6935,19 @@ impl BadfsServer {
             self.data
                 .fabric_counters
                 .record_namespace_remove_commit_group(expected);
+            let queue_max_ns = enqueued_at
+                .iter()
+                .map(|at| at.elapsed().as_nanos())
+                .max()
+                .unwrap_or(0);
+            let execute_started = Instant::now();
             let grouped = self
                 .run_storage_blocking(move |data| Ok(data.commit_lifecycle_remove_group(&requests)))
                 .await;
+            let execute_ns = execute_started.elapsed().as_nanos();
+            if queue_max_ns + execute_ns >= 100_000_000 {
+                eprintln!("BADFS_LIFECYCLE_GROUP_TIMING kind=remove requests={} queue_max_ns={} execute_ns={} transport_ok={}", expected, queue_max_ns, execute_ns, grouped.is_ok());
+            }
             let outcomes = match grouped {
                 Ok(outcomes) if outcomes.len() == expected => outcomes,
                 _ => (0..expected).map(|_| Err(Error::Io)).collect(),
@@ -7080,6 +7393,12 @@ impl BadfsServer {
         self.data.lifecycle_durability.durable_through(target)
     }
 
+    pub(crate) fn request_direct_mutation_target_durable(&self, target: u64) -> RPCResult<()> {
+        self.data
+            .lifecycle_durability
+            .request_target_durable(target)
+    }
+
     /// Close the authority's continuous visible prefix at an explicit clean
     /// process boundary. Ordinary namespace and data syscalls still return at
     /// V; this is deliberately used only after graceful owner cleanup, where
@@ -7130,21 +7449,56 @@ impl BadfsServer {
         receipts: &[HostPersistReceipt],
     ) -> RPCResult<()> {
         let owner = self.lifecycle_connection_owner()?;
-        if receipts
+        if let Some((index, receipt)) = receipts
             .iter()
-            .any(|receipt| receipt.ticket.writer_domain_id != owner)
+            .enumerate()
+            .find(|(_, receipt)| receipt.ticket.writer_domain_id != owner)
         {
+            eprintln!(
+                "LEGOFS_HOST_RECEIPT_REJECT stage=connection_owner index={} authority={} session_generation={} expected_writer_domain={} receipt_writer_domain={} file={} sequence={} op={} extent={} extent_generation={} batch_items={}",
+                index,
+                authority_id,
+                session_generation,
+                owner,
+                receipt.ticket.writer_domain_id,
+                receipt.ticket.file_id,
+                receipt.completion_sequence,
+                receipt.ticket.op_id,
+                receipt.ticket.extent_id,
+                receipt.ticket.extent_generation,
+                receipts.len(),
+            );
             return Err(Error::Invalid);
         }
-        let inserted = self.data.lifecycle()?.record_host_persist_receipts(
-            authority_id,
-            session_generation,
-            receipts,
-        )?;
+        let inserted = self
+            .data
+            .lifecycle()?
+            .record_host_persist_receipts(authority_id, session_generation, receipts)
+            .map_err(|error| {
+                eprintln!(
+                    "LEGOFS_HOST_RECEIPT_REJECT stage=lifecycle_store authority={} session_generation={} batch_items={} error={:?}",
+                    authority_id,
+                    session_generation,
+                    receipts.len(),
+                    error,
+                );
+                error
+            })?;
         if inserted != 0 {
             self.data
                 .lifecycle_durability
-                .notify_payload_receipt_progress()?;
+                .notify_payload_receipt_progress()
+                .map_err(|error| {
+                    eprintln!(
+                        "LEGOFS_HOST_RECEIPT_REJECT stage=durability_notify authority={} session_generation={} inserted={} batch_items={} error={:?}",
+                        authority_id,
+                        session_generation,
+                        inserted,
+                        receipts.len(),
+                        error,
+                    );
+                    error
+                })?;
         }
         Ok(())
     }
@@ -8702,9 +9056,19 @@ impl BadfsService for BadfsServer {
         let owner = self.lifecycle_connection_owner()?;
         let registration = self.require_lifecycle_direct(owner)?;
         let region_id = registration.selected_region.ok_or(Error::Invalid)?;
+        let dependency_independent = self.data.lifecycle_durability.is_v_before_d();
         let grants = self
             .run_lifecycle_blocking(move |lifecycle| {
-                lifecycle.acquire_direct_write_arena(owner, count, slot_length, region_id)
+                if dependency_independent {
+                    lifecycle.acquire_direct_write_arena_independent(
+                        owner,
+                        count,
+                        slot_length,
+                        region_id,
+                    )
+                } else {
+                    lifecycle.acquire_direct_write_arena(owner, count, slot_length, region_id)
+                }
             })
             .await?;
         if grants.len() != count as usize
@@ -8772,64 +9136,10 @@ impl BadfsService for BadfsServer {
         new_file_size: Option<usize>,
         items: Vec<LifecycleDirectWriteBatchItem>,
     ) -> RPCResult<Vec<LifecycleOperationResult>> {
-        let owner = self.lifecycle_connection_owner()?;
-        self.require_lifecycle_direct(owner)?;
-        let invalid_header = if file_id == 0 {
-            Some("file_id")
-        } else if new_file_size == Some(0) {
-            Some("zero_size")
-        } else if items.is_empty() {
-            Some("empty_items")
-        } else if items.len() > LIFECYCLE_DIRECT_ARENA_MAX_SLOTS as usize {
-            Some("item_count")
-        } else {
-            None
-        };
-        if let Some(reason) = invalid_header {
-            eprintln!(
-                "badfs: direct-write rpc rejected reason={} owner={} file={} size={:?} items={}",
-                reason,
-                owner,
-                file_id,
-                new_file_size,
-                items.len(),
-            );
-            return Err(Error::Invalid);
-        }
-        if let Some((index, item)) = items.iter().enumerate().find(|(_, item)| {
-            item.request.owner != owner
-                || item.request.file_id != file_id
-                || item.arena_lease.owner != owner
-        }) {
-            eprintln!(
-                "badfs: direct-write rpc rejected reason=item_identity owner={} file={} index={} request_owner={} request_file={} arena_owner={} arena_file={}",
-                owner,
-                file_id,
-                index,
-                item.request.owner,
-                item.request.file_id,
-                item.arena_lease.owner,
-                item.arena_lease.file_id,
-            );
-            return Err(Error::Invalid);
-        }
-
-        let dirty_bytes = items
-            .iter()
-            .flat_map(|item| item.dirty_spans.iter())
-            .map(|span| span.length as usize)
-            .sum::<usize>();
-        let result = self
-            .enqueue_lifecycle_write_group(LifecycleWriteGroupRequest {
-                cred,
-                file_id,
-                new_file_size,
-                dirty_bytes,
-                items,
-                publication_identity: None,
-            })
-            .await;
-        result
+        // Preserve the legacy RPC ABI. CXL uses the versioned evidence-bearing
+        // reply, while this compatibility call retains operation-only results.
+        self.commit_direct_write_outcomes(cred, file_id, new_file_size, items).await
+            .map(|outcomes| outcomes.into_iter().map(|outcome| outcome.operation).collect())
     }
 
     async fn lifecycle_release_direct_write_arena(
@@ -9498,7 +9808,7 @@ pub async fn snapshot_loop(server: BadfsServer) {
         let started = SystemTime::now();
         if let Err(error) = server
             .run_storage_blocking(move |data| {
-                data.do_snapshot();
+                data.do_background_snapshot();
                 Ok(())
             })
             .await
@@ -9808,6 +10118,38 @@ mod tests {
     }
 
     #[test]
+    fn background_checkpoint_never_joins_a_visible_volatile_prefix() {
+        let path = test_file();
+        std::fs::create_dir_all(&path).unwrap();
+        let mut config = lifecycle_config(&path);
+        config.lifecycle_durability_profile = LifecycleDurabilityProfile::CoherentSealNoWriteback;
+        config.payload_persistence_owner = PayloadPersistenceOwner::AuthorityBiAcquire;
+        let server = BadfsServer::new(&config);
+
+        let outcomes = server
+            .data
+            .commit_lifecycle_create_group(&[LifecycleCreateGroupRequest {
+                cred: Cred::root(),
+                path: "/background-must-skip".to_owned(),
+                metadata: Metadata::new_file(0o644, 0, 0, 1),
+                open_pin: None,
+            }]);
+        assert!(outcomes[0].is_ok());
+        let before = server.data.visibility_durability.snapshot();
+        assert_eq!(before.visible_sequence, 1);
+        assert_eq!(before.durable_sequence, 0);
+
+        assert_eq!(server.data.checkpoint_already_durable().unwrap(), None);
+        let after = server.data.visibility_durability.snapshot();
+        assert_eq!(after.visible_sequence, 1);
+        assert_eq!(after.durable_sequence, 0);
+        assert!(!path.join("metadata.snap").exists());
+
+        drop(server);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
     fn coherent_checkpoint_closes_dependency_cut_before_snapshot_and_trim() {
         let path = test_file();
         std::fs::create_dir_all(&path).unwrap();
@@ -9864,6 +10206,42 @@ mod tests {
             .metadata_storage
             .read("/checkpoint-visible")
             .is_some());
+        drop(recovered);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn wal_truncate_tail_checkpoint_recovery_keeps_new_attributes_after_wal_trim() {
+        let path = test_file();
+        std::fs::create_dir_all(&path).unwrap();
+        let mut config = lifecycle_config(&path);
+        config.lifecycle_durability_profile = LifecycleDurabilityProfile::CoherentSealNoWriteback;
+        config.payload_persistence_owner = PayloadPersistenceOwner::AuthorityBiAcquire;
+        let server = BadfsServer::new(&config);
+        server.clone().create_metadata(Context::current(), Cred::root(), "/result.csv".to_owned(),
+            Metadata::new_file(0o644, 0, 0, 1)).await.unwrap();
+        let ino = server.data.metadata_storage.read("/result.csv").unwrap().ino;
+        let lifecycle = server.data.lifecycle().unwrap();
+        let old = LifecycleFileAttributes { size: 0, mtime: 13, ctime: 14 };
+        lifecycle.update_file_attributes_at_metadata_lsn(
+            ino, old, server.data.metadata_storage.last_applied_lsn(),
+        ).unwrap();
+        // Close the earlier create cut first. A later metadata-only truncate
+        // must not accidentally piggyback on that unrelated outstanding cut.
+        server.data.checkpoint_now().unwrap();
+        let before = lifecycle.audit().unwrap();
+        server.clone().truncate(Context::current(), Cred::root(), "/result.csv".to_owned(), 0)
+            .await.unwrap();
+        assert_eq!(lifecycle.audit().unwrap().state_log_barriers, before.state_log_barriers);
+        let expected = lifecycle.file_info(ino).unwrap().attributes.unwrap();
+        assert_ne!(expected, old);
+        let lsn = lifecycle.metadata_lsn();
+        server.data.checkpoint_now().unwrap();
+        assert!(read_wal(path.join("metadata.wal")).unwrap().is_empty());
+        drop(server);
+        let recovered = BadfsServer::new(&config);
+        assert_eq!(recovered.data.lifecycle().unwrap().file_info(ino).unwrap().attributes, Some(expected));
+        assert_eq!(recovered.data.lifecycle().unwrap().metadata_lsn(), lsn);
         drop(recovered);
         std::fs::remove_dir_all(path).unwrap();
     }

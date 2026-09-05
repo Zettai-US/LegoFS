@@ -348,6 +348,50 @@ mod tests {
     }
 
     #[test]
+    fn detached_inode_batch_uses_one_wal_barrier_and_replays_as_a_prefix() {
+        let dir = tempdir();
+        let wal_path = dir.join("metadata.wal");
+        let mut storage = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
+        let wal = Arc::new(WalWriter::open(&wal_path).unwrap());
+        storage.attach_wal(wal.clone());
+        storage
+            .create_logged("/a", Metadata::new_file(0o644, 1, 2, 3))
+            .unwrap();
+        storage
+            .create_logged("/b", Metadata::new_file(0o644, 1, 2, 3))
+            .unwrap();
+        let a = storage.read("/a").unwrap().ino;
+        let b = storage.read("/b").unwrap().ino;
+        storage
+            .remove_logged_batch_retaining(
+                &["/a".to_owned(), "/b".to_owned()],
+                &BTreeMap::from([(a, "/a".to_owned()), (b, "/b".to_owned())]),
+            )
+            .unwrap();
+
+        let before = wal.timing_snapshot();
+        let records = storage
+            .remove_inodes_logged_batch_with_durability(&[a, b], true)
+            .unwrap();
+        let after = wal.timing_snapshot();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1].lsn, records[0].lsn + 1);
+        assert_eq!(after.persist_barriers, before.persist_barriers + 1);
+        assert_eq!(after.persist_records, before.persist_records + 2);
+        assert!(storage.read_by_inode(a).is_none());
+        assert!(storage.read_by_inode(b).is_none());
+        drop(storage);
+
+        let recovered = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
+        for record in read_wal(&wal_path).unwrap() {
+            recovered.replay_record(&record);
+        }
+        assert!(recovered.read_by_inode(a).is_none());
+        assert!(recovered.read_by_inode(b).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn retained_final_link_batch_is_prefix_safe_and_keeps_inode() {
         let dir = tempdir();
         let wal_path = dir.join("metadata.wal");
@@ -1792,6 +1836,61 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
         self.apply_remove_inode(ino);
         self.finish_mutation(record.as_ref(), &op);
         Ok(record)
+    }
+
+    /// Remove several already-detached local inodes with one WAL durability
+    /// cut. Validation is completed for the whole group before either the WAL
+    /// or the live inode table is changed, so a rejected member cannot leave a
+    /// partially applied group. Each inode retains its own framed record and
+    /// LSN for prefix-safe recovery.
+    pub fn remove_inodes_logged_batch_with_durability(
+        &self,
+        inos: &[u64],
+        durable: bool,
+    ) -> Result<Vec<WalRecord>, crate::error::Error> {
+        if inos.is_empty() {
+            return Ok(Vec::new());
+        }
+        let _mutation = self.mutation.lock().map_err(|_| crate::error::Error::Io)?;
+        let mut unique = BTreeSet::new();
+        let mut operations = Vec::with_capacity(inos.len());
+        for ino in inos {
+            if *ino == 0 || !unique.insert(*ino) {
+                return Err(crate::error::Error::Invalid);
+            }
+            let metadata = self
+                .inode_storage
+                .get(ino)
+                .map(|entry| entry.value().access_ref(|metadata| metadata.clone()))
+                .ok_or(crate::error::Error::NotFound)?;
+            if metadata.home_authority.is_some() || metadata.nlink != 0 {
+                return Err(crate::error::Error::Invalid);
+            }
+            operations.push(MetaOp::RemoveInode {
+                ino: *ino,
+                metadata,
+            });
+        }
+        let records = match self.wal.as_ref() {
+            Some(wal) => (if durable {
+                wal.append_batch(&operations)
+            } else {
+                wal.append_batch_deferred(&operations)
+            })
+            .map_err(|error| {
+                log::error!("WAL remove-inode batch append failed: {}", error);
+                crate::error::Error::Io
+            })?,
+            None => Vec::new(),
+        };
+        for operation in &operations {
+            let MetaOp::RemoveInode { ino, .. } = operation else {
+                unreachable!("remove-inode batch emitted unexpected metadata operation")
+            };
+            self.apply_remove_inode(*ino);
+        }
+        self.finish_mutations(&records, &operations);
+        Ok(records)
     }
 
     pub fn update_size_logged(

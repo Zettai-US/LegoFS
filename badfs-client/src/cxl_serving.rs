@@ -10,8 +10,8 @@ use badfs_common::fabric::{CxlBufferRef, FabricBlockHandle, FabricCapabilities, 
 use badfs_common::fabric_mapping::{FabricMapAccess, FabricRegionMapping};
 use badfs_common::file::FileType;
 use badfs_common::fs_ops::{
-    decode_response, encode_op, fixed_request_commit_prefix_len, opcode, CodecError, FsOp,
-    FsResponse, FIXED_READ_CONTROL_MAX_ITEMS,
+    decode_response, encode_op, fixed_request_commit_prefix_len, opcode, CodecError,
+    DirectMutationCapacitySignal, FsOp, FsResponse, FIXED_READ_CONTROL_MAX_ITEMS,
 };
 use badfs_common::serving_transport::abi::{CompletionDisposition, ServingSqe};
 use badfs_common::serving_transport::bootstrap::{
@@ -46,7 +46,7 @@ use badfs_common::cred::Cred;
 use badfs_common::fabric::FabricPathStats;
 use badfs_common::lifecycle::{
     HostPersistReceipt, LifecycleAudit, LifecycleDirectGrant, LifecycleDirectPrepareResult,
-    LifecycleDirectWriteBatchItem, LifecycleDirtySpan, LifecycleFailpointSpec, LifecycleFileInfo,
+    LifecycleDirectWriteBatchItem, LifecycleDirectWriteOutcome, LifecyclePayloadDisposition, LifecycleDirtySpan, LifecycleFailpointSpec, LifecycleFileInfo,
     LifecycleLease, LifecycleOperationIdGrant, LifecycleOperationResult, LifecycleReadGrant,
     LifecycleReadLease, LifecycleReadRelease, LifecycleReadResult, LifecycleReadSnapshotGrant,
     LifecycleReadSnapshotLease, LifecycleReadSnapshotRelease, LifecycleReadValidation,
@@ -67,11 +67,16 @@ use badfs_common::rpc::{
 const FIRST_REQUEST_ID: u64 = 1;
 const OP_ID_NAMESPACE: u64 = 1 << 63;
 const CQ_SPIN_POLLS: u32 = 64;
-// A lease may be revoked between its CQ publication and the client's first
-// direct create when another initiator wins an authoritative create. Accept
-// a bounded sequence of replacement grants; transport timeout is not used as
-// ownership proof, and exhaustion fails closed instead of looping forever.
-const DIRECT_MUTATION_LEASE_RETRY_LIMIT: u32 = 64;
+
+fn cq_stall_diagnostic_checkpoint(sleep_calls: u64) -> bool {
+    (sleep_calls >= 1024 && sleep_calls.is_power_of_two()) || sleep_calls == 100_000
+}
+// Direct read validation is optimistic and may retry a bounded number of
+// times before failing closed. Capacity rollover is a different, authority-
+// driven state machine and deliberately has no retry-count-to-EIO transition.
+const DIRECT_MUTATION_READ_RETRY_LIMIT: u32 = 64;
+const DIRECT_MUTATION_ROLLOVER_YIELDS: u64 = 8;
+const DIRECT_MUTATION_ROLLOVER_MAX_BACKOFF_US: u64 = 1_000;
 
 tokio::task_local! {
     static CURRENT_OBSERVATION_CONTEXT: ObservationContext;
@@ -191,6 +196,7 @@ pub struct CxlServingEvidence {
     pub direct_create_fallback_no_parent_writer: u64,
     pub direct_create_fallback_existing: u64,
     pub direct_create_fallback_inode_exhausted: u64,
+    pub direct_create_fallback_unproven_namespace: u64,
     pub direct_create_errors: u64,
     pub direct_unlink_attempts: u64,
     pub direct_unlink_commands_elided: u64,
@@ -228,6 +234,10 @@ pub enum DirectCreateOutcome {
     Created(DirectCreateResult),
     Existing,
     Fallback,
+    /// The cached lease cannot allocate another complete file lifetime.  The
+    /// caller must send this exact runtime identity to the authority so only
+    /// that lane can be applied, dependency-closed, retired, and regranted.
+    LeaseCapacityExhausted(DirectMutationCapacitySignal),
     /// A parent-scoped reader or mutation barrier currently owns the
     /// membership.  Drop read admission and retry through the CXL command
     /// path instead of spinning while the authority waits for grace.
@@ -236,6 +246,18 @@ pub enum DirectCreateOutcome {
     /// must retry through the CXL command path, which may install a fresh
     /// lease; this is not a transport error and must never become EIO.
     LeaseRevoked,
+}
+
+async fn direct_mutation_rollover_backoff(retries: u64) {
+    if retries <= DIRECT_MUTATION_ROLLOVER_YIELDS {
+        tokio::task::yield_now().await;
+        return;
+    }
+    let shift = retries
+        .saturating_sub(DIRECT_MUTATION_ROLLOVER_YIELDS + 1)
+        .min(10) as u32;
+    let delay_us = (1u64 << shift).min(DIRECT_MUTATION_ROLLOVER_MAX_BACKOFF_US);
+    tokio::time::sleep(Duration::from_micros(delay_us)).await;
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -283,6 +305,7 @@ pub enum CxlServingClientError {
     LaneRole,
     Configuration,
     DirectMutation,
+    ApplyBackpressure { lane_id: u32, visible: u64, applied: u64 },
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -673,14 +696,18 @@ impl ServingClient {
         metadata: Metadata,
         exclusive: bool,
         acquire_read_snapshot: bool,
+        exhausted_direct_mutation: Option<DirectMutationCapacitySignal>,
     ) -> Result<RPCResult<Option<LifecycleOpenView>>, ServingCallError> {
         let Self::Cxl(client) = self else {
             return Err(ServingCallError::Unsupported);
         };
         client.fused_open_attempts.fetch_add(1, Ordering::Relaxed);
-        let mut lease_retry_count = 0u32;
+        let mut lease_retry_count = 0u64;
+        let mut last_retry_reason = "none";
+        let retry_started = Instant::now();
+        let mut exhausted_direct_mutation = exhausted_direct_mutation;
         let response = loop {
-            let wire = client
+            let wire = match client
                 .call(FsOp::OpenOrCreateLifecyclePath {
                     cred: cred.clone(),
                     owner,
@@ -689,16 +716,34 @@ impl ServingClient {
                     metadata: metadata.clone(),
                     exclusive,
                     acquire_read_snapshot,
+                    exhausted_direct_mutation,
                 })
                 .await
-                .map_err(|_| ServingCallError::Cxl)?;
+            {
+                Ok(wire) => wire,
+                Err(error) => {
+                    eprintln!(
+                        "BADFS_OPEN_OR_CREATE_FAILED stage=cxl-call path={:?} owner={} ofd={} retries={} last_retry={} error={:?}",
+                        path, owner, ofd_id, lease_retry_count, last_retry_reason, error,
+                    );
+                    return Err(ServingCallError::Cxl);
+                }
+            };
             match wire {
                 FsResponse::LifecycleOpenResult(result) => break result,
                 FsResponse::LifecycleOpenResultWithHint(response) => {
                     if response.direct_mutation_retry {
-                        if lease_retry_count >= DIRECT_MUTATION_LEASE_RETRY_LIMIT
-                            || !matches!(&response.result, Ok(None))
-                        {
+                        if !matches!(&response.result, Ok(None)) {
+                            eprintln!(
+                                "BADFS_OPEN_OR_CREATE_FAILED stage=retry-contract path={:?} owner={} ofd={} retries={} last_retry={} lease_present={} result={:?}",
+                                path,
+                                owner,
+                                ofd_id,
+                                lease_retry_count,
+                                last_retry_reason,
+                                response.direct_mutation_lease.is_some(),
+                                response.result,
+                            );
                             return Err(ServingCallError::UnexpectedResponse);
                         }
                         let Some(encoded_lease) = response.direct_mutation_lease else {
@@ -708,19 +753,35 @@ impl ServingClient {
                             // the lane and resubmit instead of making the
                             // authority poll an absent dentry inside dispatch.
                             lease_retry_count = lease_retry_count.saturating_add(1);
-                            tokio::task::yield_now().await;
+                            last_retry_reason = if exhausted_direct_mutation.is_some() {
+                                "capacity-rollover-pending"
+                            } else {
+                                "authority-live-ofd"
+                            };
+                            if lease_retry_count.is_power_of_two() {
+                                eprintln!(
+                                    "BADFS_DIRECT_MUTATION_RETRY path={:?} owner={} ofd={} retries={} reason={} elapsed_ns={}",
+                                    path,
+                                    owner,
+                                    ofd_id,
+                                    lease_retry_count,
+                                    last_retry_reason,
+                                    retry_started.elapsed().as_nanos(),
+                                );
+                            }
+                            direct_mutation_rollover_backoff(lease_retry_count).await;
                             continue;
                         };
                         if let Err(error) =
                             client.install_direct_mutation_lease(&path, Some(encoded_lease))
                         {
-                            log::error!(
+                            eprintln!(
                                 "BADFS_DIRECT_CREATE_FAILED stage=install-lease path={:?} error={}",
-                                path,
-                                error,
+                                path, error,
                             );
                             return Err(ServingCallError::Cxl);
                         }
+                        exhausted_direct_mutation = None;
                         let direct_create = match client.direct_create_with_origin(
                             &path,
                             &metadata,
@@ -730,7 +791,7 @@ impl ServingClient {
                         ) {
                             Ok(outcome) => outcome,
                             Err(error) => {
-                                log::error!(
+                                eprintln!(
                                     "BADFS_DIRECT_CREATE_FAILED stage=post-grant-create path={:?} error={}",
                                     path,
                                     error,
@@ -780,16 +841,36 @@ impl ServingClient {
                                         // machine; this is the only case that
                                         // may legitimately create it again.
                                         lease_retry_count = lease_retry_count.saturating_add(1);
-                                        tokio::task::yield_now().await;
+                                        last_retry_reason = "post-grant-existing-disappeared";
+                                        direct_mutation_rollover_backoff(lease_retry_count).await;
                                         continue;
                                     }
                                     opened => break opened,
                                 }
                             }
-                            DirectCreateOutcome::Fallback
-                            | DirectCreateOutcome::MembershipChanging
-                            | DirectCreateOutcome::LeaseRevoked => {
+                            DirectCreateOutcome::Fallback => {
                                 lease_retry_count = lease_retry_count.saturating_add(1);
+                                last_retry_reason = "post-grant-fallback";
+                                direct_mutation_rollover_backoff(lease_retry_count).await;
+                                continue;
+                            }
+                            DirectCreateOutcome::LeaseCapacityExhausted(signal) => {
+                                exhausted_direct_mutation = Some(signal);
+                                lease_retry_count = lease_retry_count.saturating_add(1);
+                                last_retry_reason = "post-grant-capacity-exhausted";
+                                direct_mutation_rollover_backoff(lease_retry_count).await;
+                                continue;
+                            }
+                            DirectCreateOutcome::MembershipChanging => {
+                                lease_retry_count = lease_retry_count.saturating_add(1);
+                                last_retry_reason = "post-grant-membership-changing";
+                                direct_mutation_rollover_backoff(lease_retry_count).await;
+                                continue;
+                            }
+                            DirectCreateOutcome::LeaseRevoked => {
+                                lease_retry_count = lease_retry_count.saturating_add(1);
+                                last_retry_reason = "post-grant-lease-revoked";
+                                direct_mutation_rollover_backoff(lease_retry_count).await;
                                 continue;
                             }
                         }
@@ -798,13 +879,35 @@ impl ServingClient {
                         client.install_direct_metadata_hint(&path, response.direct_metadata_hint);
                     }
                     if response.direct_mutation_lease.is_some() {
+                        eprintln!(
+                            "BADFS_OPEN_OR_CREATE_FAILED stage=unexpected-lease path={:?} owner={} ofd={} retries={} result={:?}",
+                            path, owner, ofd_id, lease_retry_count, response.result,
+                        );
                         return Err(ServingCallError::UnexpectedResponse);
                     }
                     break response.result;
                 }
-                _ => return Err(ServingCallError::UnexpectedResponse),
+                response => {
+                    eprintln!(
+                        "BADFS_OPEN_OR_CREATE_FAILED stage=unexpected-response path={:?} owner={} ofd={} retries={} response={:?}",
+                        path, owner, ofd_id, lease_retry_count, response,
+                    );
+                    return Err(ServingCallError::UnexpectedResponse);
+                }
             }
         };
+        if lease_retry_count != 0 {
+            eprintln!(
+                "BADFS_DIRECT_MUTATION_RETRY_COMPLETE path={:?} owner={} ofd={} retries={} last_retry={} elapsed_ns={} result={:?}",
+                path,
+                owner,
+                ofd_id,
+                lease_retry_count,
+                last_retry_reason,
+                retry_started.elapsed().as_nanos(),
+                response,
+            );
+        }
         match &response {
             Ok(Some(view)) if view.open_pinned => {
                 client.fused_open_pins.fetch_add(1, Ordering::Relaxed);
@@ -1237,7 +1340,7 @@ impl ServingClient {
         file_id: u64,
         new_file_size: Option<usize>,
         items: Vec<LifecycleDirectWriteBatchItem>,
-    ) -> Result<RPCResult<Vec<LifecycleOperationResult>>, ServingCallError> {
+    ) -> Result<RPCResult<Vec<LifecycleDirectWriteOutcome>>, ServingCallError> {
         match self {
             Self::Legacy(client) => client
                 .lifecycle_commit_direct_write_arena_batch(
@@ -1248,6 +1351,11 @@ impl ServingClient {
                     items,
                 )
                 .await
+                .map(|result| result.map(|operations| operations.into_iter().map(|operation| {
+                    // Operation-only legacy replies supply no proof for
+                    // skipping writer persistence. Keep the conservative path.
+                    LifecycleDirectWriteOutcome { operation, payload: LifecyclePayloadDisposition::Deferred }
+                }).collect()))
                 .map_err(|_| ServingCallError::Legacy),
             Self::Cxl(_) => match self
                 .cxl_call(FsOp::LifecycleCommitDirectWriteArenaBatch {
@@ -1258,7 +1366,7 @@ impl ServingClient {
                 })
                 .await?
             {
-                FsResponse::OperationResultsResult(result) => Ok(result),
+                FsResponse::DirectWriteOutcomesResult(result) => Ok(result),
                 _ => Err(ServingCallError::UnexpectedResponse),
             },
         }
@@ -1274,7 +1382,7 @@ impl ServingClient {
         file_id: u64,
         new_file_size: Option<usize>,
         items: Vec<LifecycleDirectWriteBatchItem>,
-    ) -> Result<RPCResult<Vec<LifecycleOperationResult>>, ServingCallError> {
+    ) -> Result<RPCResult<Vec<LifecycleDirectWriteOutcome>>, ServingCallError> {
         let Self::Cxl(client) = self else {
             return Err(ServingCallError::Unsupported);
         };
@@ -1290,7 +1398,7 @@ impl ServingClient {
             })
             .await?
         {
-            FsResponse::OperationResultsResult(result) => {
+            FsResponse::DirectWriteOutcomesResult(result) => {
                 if result.as_ref().is_ok_and(|results| {
                     !results.is_empty()
                         && results.iter().all(|result| {
@@ -2475,8 +2583,43 @@ impl From<ServingTransportError> for CxlServingClientError {
 }
 
 impl From<DirectMutationError> for CxlServingClientError {
-    fn from(_: DirectMutationError) -> Self {
-        Self::DirectMutation
+    fn from(error: DirectMutationError) -> Self {
+        match error {
+            DirectMutationError::ApplyBackpressure { lane_id, visible, applied } =>
+                Self::ApplyBackpressure { lane_id, visible, applied },
+            _ => Self::DirectMutation,
+        }
+    }
+}
+
+/// Each attempt owns its read admission and all mutation guards. They have
+/// been dropped when this closure returns a denial, before any wait occurs.
+/// Only the authority's A cursor grants credit; neither time nor D does so.
+fn with_apply_credit_retry<T>(
+    kind: &str,
+    mut attempt: impl FnMut() -> Result<T, CxlServingClientError>,
+) -> Result<T, CxlServingClientError> {
+    let mut started = None;
+    let mut retries = 0u64;
+    loop {
+        match attempt() {
+            Err(CxlServingClientError::ApplyBackpressure { lane_id, visible, applied }) => {
+                let started = *started.get_or_insert_with(Instant::now);
+                retries = retries.saturating_add(1);
+                if retries.is_power_of_two() {
+                    eprintln!("BADFS_DIRECT_MUTATION_APPLY_BACKPRESSURE kind={} lane={} visible={} applied={} retries={} elapsed_ns={}",
+                        kind, lane_id, visible, applied, retries, started.elapsed().as_nanos());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            result => {
+                if let Some(started) = started {
+                    eprintln!("BADFS_DIRECT_MUTATION_APPLY_ADMISSION_COMPLETE kind={} retries={} elapsed_ns={} success={}",
+                        kind, retries, started.elapsed().as_nanos(), result.is_ok());
+                }
+                return result;
+            }
+        }
     }
 }
 
@@ -2602,7 +2745,12 @@ impl CachedDirectMutationWriter {
                 .checked_add(u64::from(lease.inode_count))
                 .ok_or(DirectMutationError::Capacity)?;
             if allocation.next_inode >= inode_end {
-                return Ok(DirectCreateOutcome::Fallback);
+                return Ok(DirectCreateOutcome::LeaseCapacityExhausted(
+                    DirectMutationCapacitySignal {
+                        lane_id: lease.lane_id,
+                        lease_generation: lease.lease_generation,
+                    },
+                ));
             }
             let file = FileId {
                 home_authority: lease.authority_id,
@@ -2725,10 +2873,21 @@ impl CachedDirectMutationWriter {
         zero_initialized: bool,
         writer_persisted: bool,
     ) -> Result<PayloadPublicationIdentity, DirectMutationError> {
+        let started = Instant::now();
+        let fail = |stage: &str, error: DirectMutationError| {
+            if !matches!(error, DirectMutationError::ApplyBackpressure { .. }) {
+                eprintln!("LEGOFS_DIRECT_FINALIZE_FAILURE stage={} lane={} generation={} file={} owner={} ofd={} version={} op={} extent={} extent_generation={} final_size={} elapsed_ns={} error={:?}",
+                stage, self.writer.lease().lane_id, self.writer.lease().lane_generation,
+                state.file.local_ino, state.owner, state.ofd_id, state.version,
+                grant.lease.op_id, grant.lease.extent_id, grant.lease.extent_generation,
+                final_size, started.elapsed().as_nanos(), error);
+            }
+            error
+        };
         let mut allocation = self
             .allocation
             .lock()
-            .map_err(|_| DirectMutationError::InvalidTransition)?;
+            .map_err(|_| fail("allocation-lock", DirectMutationError::InvalidTransition))?;
         let lease = self.writer.lease();
         if state.file.home_authority != lease.authority_id
             || state.dentry.parent != lease.parent
@@ -2736,14 +2895,14 @@ impl CachedDirectMutationWriter {
             || final_size == 0
             || final_size > grant.data_length as usize
         {
-            return Err(DirectMutationError::InvalidBody);
+            return Err(fail("identity", DirectMutationError::InvalidBody));
         }
         let mut metadata = state.metadata.clone();
         metadata.size = final_size;
         metadata.mtime = mtime;
         metadata.ctime = ctime;
         let direct_metadata = DirectStatMetadata::from_metadata(&metadata)
-            .map_err(|_| DirectMutationError::InvalidBody)?;
+            .map_err(|_| fail("metadata", DirectMutationError::InvalidBody))?;
         let txid = TxId {
             coordinator_authority: lease.authority_id,
             coordinator_generation: lease.format_generation,
@@ -2763,7 +2922,7 @@ impl CachedDirectMutationWriter {
                 Err(DirectMutationError::MembershipChanging) => {
                     std::thread::yield_now();
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(fail("shard-lock", error)),
             }
         };
         let prepared = self.writer.prepare_file_version_and_release(
@@ -2781,11 +2940,13 @@ impl CachedDirectMutationWriter {
             dirty_span,
             zero_initialized,
             writer_persisted,
-        )?;
-        let sealed = self.writer.seal_file_version(prepared)?;
+        ).map_err(|error| fail("prepare", error))?;
+        let sealed = self.writer.seal_file_version(prepared)
+            .map_err(|error| fail("seal", error))?;
         let visible =
             self.writer
-                .publish_file_version_visible(&shard_guard, &state.dentry, sealed)?;
+                .publish_file_version_visible(&shard_guard, &state.dentry, sealed)
+                .map_err(|error| fail("publish-visible", error))?;
         allocation.next_txid_sequence = allocation
             .next_txid_sequence
             .checked_add(1)
@@ -2871,6 +3032,7 @@ pub struct CxlServingClient {
     direct_create_fallback_no_parent_writer: AtomicU64,
     direct_create_fallback_existing: AtomicU64,
     direct_create_fallback_inode_exhausted: AtomicU64,
+    direct_create_fallback_unproven_namespace: AtomicU64,
     direct_create_errors: AtomicU64,
     direct_unlink_attempts: AtomicU64,
     direct_unlink_commands_elided: AtomicU64,
@@ -3057,6 +3219,7 @@ impl CxlServingClient {
             direct_create_fallback_no_parent_writer: AtomicU64::new(0),
             direct_create_fallback_existing: AtomicU64::new(0),
             direct_create_fallback_inode_exhausted: AtomicU64::new(0),
+            direct_create_fallback_unproven_namespace: AtomicU64::new(0),
             direct_create_errors: AtomicU64::new(0),
             direct_unlink_attempts: AtomicU64::new(0),
             direct_unlink_commands_elided: AtomicU64::new(0),
@@ -3110,9 +3273,8 @@ impl CxlServingClient {
     }
 
     /// Acquire the endpoint-wide call gate, request one exact authority
-    /// grant, and keep both until persistence and local mapping cleanup have
-    /// completed. This runs only on the dedicated blocking persistence
-    /// worker; timeout is deliberately not a release or grant mechanism.
+    /// grant, and retain both until the caller closes its host-local
+    /// persistence boundary. Timeout is never a grant or release mechanism.
     fn begin_persistence_handoff(
         &self,
     ) -> Result<CxlPersistenceHandoff<'_>, CxlServingClientError> {
@@ -3397,7 +3559,7 @@ impl CxlServingClient {
             .map_err(|_| CxlServingClientError::DirectMutation)?
             .get(&father_path)
             .copied();
-        for _ in 0..DIRECT_MUTATION_LEASE_RETRY_LIMIT {
+        for _ in 0..DIRECT_MUTATION_READ_RETRY_LIMIT {
             // Admission must precede both the parent MetaRef lookup and the
             // base command. In particular, an authority cannot retire a
             // catalog that existed before the base read and thereby hide the
@@ -4183,7 +4345,21 @@ impl CxlServingClient {
         ofd_id: u64,
         origin: DirectCreateOrigin,
     ) -> Result<DirectCreateOutcome, CxlServingClientError> {
+        // One logical attempt may retry admission without becoming a failed
+        // or fallback operation. Preserve the existing outcome accounting.
         self.direct_create_attempts.fetch_add(1, Ordering::Relaxed);
+        with_apply_credit_retry("create", ||
+            self.try_direct_create_with_origin(path, metadata, owner, ofd_id, origin))
+    }
+
+    fn try_direct_create_with_origin(
+        &self,
+        path: &str,
+        metadata: &Metadata,
+        owner: u64,
+        ofd_id: u64,
+        origin: DirectCreateOrigin,
+    ) -> Result<DirectCreateOutcome, CxlServingClientError> {
         if owner == 0
             || ofd_id == 0
             || metadata.ino != 0
@@ -4202,10 +4378,17 @@ impl CxlServingClient {
         // to a Gate, catalog, root or marker load, and hold it through final
         // writer revalidation/publication. A catalog close can therefore
         // reclaim or reinitialize this lane only after observing inactivity.
-        let admission = self
-            .lane
-            .enter_direct_metadata_read()
-            .map_err(|_| CxlServingClientError::DirectMutation)?;
+        let admission = match self.lane.enter_direct_metadata_read() {
+            Ok(admission) => admission,
+            Err(error) => {
+                self.direct_create_errors.fetch_add(1, Ordering::Relaxed);
+                eprintln!(
+                    "BADFS_DIRECT_CREATE_FAILED stage=read-admission path={:?} origin={:?} error={}",
+                    path, origin, error,
+                );
+                return Err(CxlServingClientError::DirectMutation);
+            }
+        };
         let Some(base_reader) = self.direct_metadata_reader.as_ref() else {
             self.direct_create_fallbacks.fetch_add(1, Ordering::Relaxed);
             self.direct_create_fallback_ineligible
@@ -4244,14 +4427,16 @@ impl CxlServingClient {
                     return Ok(DirectCreateOutcome::LeaseRevoked);
                 }
                 Err(error) => {
-                    log::error!(
+                    if !matches!(error, DirectMutationError::ApplyBackpressure { .. }) {
+                        eprintln!(
                         "BADFS_DIRECT_CREATE_FAILED stage=create-if-absent path={:?} parent={:?} lane={} origin={:?} error={}",
                         path,
                         parent,
                         writer.writer.lease().lane_id,
                         origin,
                         error,
-                    );
+                        );
+                    }
                     return Err(error.into());
                 }
             };
@@ -4302,6 +4487,15 @@ impl CxlServingClient {
             }
             Ok(DirectCreateOutcome::Fallback) => {
                 self.direct_create_fallbacks.fetch_add(1, Ordering::Relaxed);
+                // create_if_absent has a writer and valid input, but cannot
+                // prove namespace absence: unapplied tombstone or an
+                // unavailable immutable-base read. This remains a normal
+                // CXL command fallback, not a serving TCP fallback.
+                self.direct_create_fallback_unproven_namespace
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(DirectCreateOutcome::LeaseCapacityExhausted(_)) => {
+                self.direct_create_fallbacks.fetch_add(1, Ordering::Relaxed);
                 self.direct_create_fallback_inode_exhausted
                     .fetch_add(1, Ordering::Relaxed);
             }
@@ -4315,8 +4509,17 @@ impl CxlServingClient {
                 self.direct_create_fallback_no_parent_writer
                     .fetch_add(1, Ordering::Relaxed);
             }
-            Err(_) => {
+            Err(CxlServingClientError::ApplyBackpressure { .. }) => {}
+            Err(error) => {
                 self.direct_create_errors.fetch_add(1, Ordering::Relaxed);
+                eprintln!(
+                    "BADFS_DIRECT_CREATE_FAILED stage=direct-create-final path={:?} parent={:?} lane={} origin={:?} error={}",
+                    path,
+                    parent,
+                    writer.writer.lease().lane_id,
+                    origin,
+                    error,
+                );
             }
         }
         result
@@ -4340,6 +4543,14 @@ impl CxlServingClient {
         owner: u64,
     ) -> Result<DirectUnlinkOutcome, CxlServingClientError> {
         self.direct_unlink_attempts.fetch_add(1, Ordering::Relaxed);
+        with_apply_credit_retry("unlink", || self.try_direct_unlink(path, owner))
+    }
+
+    fn try_direct_unlink(
+        &self,
+        path: &str,
+        owner: u64,
+    ) -> Result<DirectUnlinkOutcome, CxlServingClientError> {
         if owner == 0 {
             return Ok(self.direct_unlink_fallback(&self.direct_unlink_fallback_ineligible));
         }
@@ -4604,6 +4815,15 @@ impl CxlServingClient {
         owner: u64,
         ofd_id: u64,
     ) -> Result<bool, CxlServingClientError> {
+        with_apply_credit_retry("empty-close", || self.try_direct_release_empty_file(file_id, owner, ofd_id))
+    }
+
+    fn try_direct_release_empty_file(
+        &self,
+        file_id: u64,
+        owner: u64,
+        ofd_id: u64,
+    ) -> Result<bool, CxlServingClientError> {
         let _admission = self
             .lane
             .enter_direct_metadata_read()
@@ -4639,6 +4859,26 @@ impl CxlServingClient {
 
     #[allow(clippy::too_many_arguments)]
     pub fn direct_finalize_small_file(
+        &self,
+        file_id: u64,
+        owner: u64,
+        ofd_id: u64,
+        grant: LifecycleDirectGrant,
+        file_range: LogicalRange,
+        dirty_span: LifecycleDirtySpan,
+        final_size: usize,
+        mtime: i64,
+        ctime: i64,
+        zero_initialized: bool,
+        writer_persisted: bool,
+    ) -> Result<Option<PayloadPublicationIdentity>, CxlServingClientError> {
+        with_apply_credit_retry("small-close", || self.try_direct_finalize_small_file(
+            file_id, owner, ofd_id, grant, file_range, dirty_span, final_size,
+            mtime, ctime, zero_initialized, writer_persisted))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_direct_finalize_small_file(
         &self,
         file_id: u64,
         owner: u64,
@@ -4841,16 +5081,23 @@ impl CxlServingClient {
                 std::hint::spin_loop();
             } else {
                 sleep_calls = sleep_calls.saturating_add(1);
-                if sleep_calls == 100_000 {
-                    log::warn!(
-                        "BADFS_CXL_CQ_STALL authority={} lane={} opcode={} request_id={} poll_calls={} sleep_calls={}",
-                        self.authority_id,
-                        self.lane.lane_id(),
-                        opcode,
-                        request_id,
-                        poll_calls,
-                        sleep_calls
-                    );
+                if cq_stall_diagnostic_checkpoint(sleep_calls) {
+                    // OS-clock reads are deliberately sparse; a slow provider
+                    // must not turn each empty poll into another timed fence.
+                    let elapsed = cq_wait_started.elapsed();
+                    if elapsed >= Duration::from_secs(10) || sleep_calls == 100_000 {
+                        let line = format!(
+                            "BADFS_CXL_CQ_STALL authority={} lane={} opcode={} request_id={} poll_calls={} sleep_calls={} elapsed_ns={}\n",
+                            self.authority_id,
+                            self.lane.lane_id(),
+                            opcode,
+                            request_id,
+                            poll_calls,
+                            sleep_calls,
+                            elapsed.as_nanos(),
+                        );
+                        let _ = std::io::Write::write_all(&mut std::io::stderr().lock(), line.as_bytes());
+                    }
                 }
                 let sleep_started = request_context.duration_sampled.then(Instant::now);
                 match self.cq_wait_mode {
@@ -5105,6 +5352,9 @@ impl CxlServingClient {
             direct_create_fallback_inode_exhausted: self
                 .direct_create_fallback_inode_exhausted
                 .load(Ordering::Relaxed),
+            direct_create_fallback_unproven_namespace: self
+                .direct_create_fallback_unproven_namespace
+                .load(Ordering::Relaxed),
             direct_create_errors: self.direct_create_errors.load(Ordering::Relaxed),
             direct_unlink_attempts: self.direct_unlink_attempts.load(Ordering::Relaxed),
             direct_unlink_commands_elided: self
@@ -5278,6 +5528,14 @@ fn elapsed_ns(started: Instant) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cq_stall_clock_checks_are_logarithmically_bounded() {
+        let checkpoints = (0..=100_000)
+            .filter(|count| super::cq_stall_diagnostic_checkpoint(*count))
+            .collect::<Vec<_>>();
+        assert_eq!(checkpoints, vec![1024, 2048, 4096, 8192, 16384, 32768, 65536, 100000]);
+    }
+
     use std::fs::OpenOptions;
     use std::sync::Barrier;
 
@@ -5293,6 +5551,33 @@ mod tests {
     use badfs_common::serving_transport::layout::{ServingRegionLayout, DEFAULT_LANE_DEPTH};
 
     use super::*;
+
+    #[test]
+    fn apply_credit_retry_drops_attempt_guards_and_preserves_real_errors() {
+        let admission = Mutex::new(());
+        let mut attempts = 0;
+        let value = with_apply_credit_retry("test", || {
+            // Re-entry would fail if a previous attempt retained admission.
+            let _guard = admission.try_lock().expect("previous admission must be released");
+            attempts += 1;
+            if attempts == 1 {
+                Err(DirectMutationError::ApplyBackpressure {
+                    lane_id: 3, visible: 64, applied: 0,
+                }.into())
+            } else {
+                Ok(17)
+            }
+        }).unwrap();
+        assert_eq!((value, attempts), (17, 2));
+        assert!(admission.try_lock().is_ok());
+        let mut attempts = 0;
+        let failed: Result<(), _> = with_apply_credit_retry("test-failed", || {
+            attempts += 1;
+            Err(CxlServingClientError::DirectMutation)
+        });
+        assert_eq!(failed, Err(CxlServingClientError::DirectMutation));
+        assert_eq!(attempts, 1);
+    }
 
     #[test]
     fn direct_directory_snapshot_overrides_base_without_materialization() {
@@ -5647,6 +5932,21 @@ mod tests {
         assert_eq!(client.evidence(0).unwrap().direct_unlink_not_found, 1);
         let visible_unlink = authority.visible_unlink_at(lease, 4).unwrap().unwrap();
         assert_eq!(visible_unlink.body.file, empty.file);
+        // An unapplied tombstone cannot authorize recreation. This normal
+        // pre-command fallback must have exactly one diagnostic reason.
+        let before_fallback = client.evidence(0).unwrap();
+        assert_eq!(client.direct_create("/empty", &metadata, 7, 50).unwrap(), DirectCreateOutcome::Fallback);
+        let after_fallback = client.evidence(0).unwrap();
+        assert_eq!(after_fallback.direct_create_fallbacks, before_fallback.direct_create_fallbacks + 1);
+        assert_eq!(after_fallback.sqe_submitted, before_fallback.sqe_submitted);
+        assert_eq!(after_fallback.direct_create_fallbacks,
+            after_fallback.direct_create_fallback_ineligible
+                + after_fallback.direct_create_fallback_no_parent_writer
+                + after_fallback.direct_create_fallback_existing
+                + after_fallback.direct_create_fallback_inode_exhausted
+                + after_fallback.direct_create_fallback_unproven_namespace);
+        assert_eq!(after_fallback.direct_create_fallback_unproven_namespace,
+            before_fallback.direct_create_fallback_unproven_namespace + 1);
         authority.mark_applied(4).unwrap();
         authority.mark_durable(4).unwrap();
 
@@ -5903,6 +6203,20 @@ mod tests {
                 .unwrap()
                 .direct_metadata_overlay_validated_hits
                 >= 2
+        );
+
+        let cached_writer = client.direct_mutation_writer(parent).unwrap();
+        cached_writer.allocation.lock().unwrap().next_inode =
+            lease.inode_start + u64::from(lease.inode_count);
+        assert_eq!(
+            client
+                .direct_create("/capacity-signal", &race_metadata, 23, 35)
+                .unwrap(),
+            DirectCreateOutcome::LeaseCapacityExhausted(DirectMutationCapacitySignal {
+                lane_id: lease.lane_id,
+                lease_generation: lease.lease_generation,
+            }),
+            "inode exhaustion must identify the exact lease instead of becoming a generic fallback"
         );
 
         // A successful authoritative namespace mutation retires the complete

@@ -23,7 +23,7 @@ use crate::small_segment::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::borrow::Borrow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::convert::{TryFrom, TryInto};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
@@ -72,6 +72,7 @@ pub const LIFECYCLE_RECOVERY_OWNER: u64 = u64::MAX;
 /// zero marks the absence of an optional caller-side payload observation tag.
 pub const LIFECYCLE_NO_PAYLOAD_CHECKSUM: u64 = 0;
 const LIFECYCLE_AUTO_RECYCLE_MAX_BYTES: u32 = BLOCK_SIZE as u32;
+const LIFECYCLE_RETIREMENT_REAP_BUDGET: usize = 64;
 pub const LIFECYCLE_DIRECT_ARENA_SLOT_BYTES: u32 = 4 * 1024;
 pub const LIFECYCLE_DIRECT_ARENA_MAX_SLOT_BYTES: u32 = 2 * 1024 * 1024;
 pub const LIFECYCLE_DIRECT_ARENA_MAX_SLOTS: u32 = 256;
@@ -859,6 +860,60 @@ impl LifecycleOperationResult {
     }
 }
 
+/// Reply-only evidence; not part of the durable operation record. Metadata
+/// visibility alone is not evidence that payload persistence has completed.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
+pub enum LifecyclePayloadDisposition {
+    NotPublished,
+    Deferred,
+    Persisted,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
+pub struct LifecycleDirectWriteOutcome {
+    pub operation: LifecycleOperationResult,
+    pub payload: LifecyclePayloadDisposition,
+}
+
+impl std::ops::Deref for LifecycleDirectWriteOutcome {
+    type Target = LifecycleOperationResult;
+    fn deref(&self) -> &Self::Target { &self.operation }
+}
+
+impl LifecycleDirectWriteOutcome {
+    /// Bind proof to the submitted operation and source capability. A merged,
+    /// already-persisted result may name the group's primary extent; a deferred
+    /// receipt must still name this exact source generation.
+    pub fn writer_receipt_for(
+        &self,
+        request: &LifecycleReserveRequest,
+        source: LifecycleLease,
+    ) -> Result<bool, Error> {
+        let required = self.writer_receipt_required()?;
+        if self.op_id != request.op_id || self.owner != request.owner
+            || self.file_id != request.file_id || self.range != request.range
+            || source.owner != request.owner || self.layout_epoch == 0
+            || self.extent_id == 0 || self.extent_generation == 0
+            || (required && (self.extent_id != source.extent_id
+                || self.extent_generation != source.extent_generation))
+        {
+            return Err(Error::Io);
+        }
+        Ok(required)
+    }
+
+    pub fn writer_receipt_required(&self) -> Result<bool, Error> {
+        if self.operation.status != LifecycleOperationStatus::Success {
+            return Err(Error::Io);
+        }
+        match self.payload {
+            LifecyclePayloadDisposition::Deferred => Ok(true),
+            LifecyclePayloadDisposition::Persisted => Ok(false),
+            LifecyclePayloadDisposition::NotPublished => Err(Error::Io),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
 pub struct LifecycleReadResult {
     pub file_id: u64,
@@ -964,6 +1019,17 @@ pub enum LifecyclePublicationMode {
     Durable,
     DeferredState,
     DeferredPayloadAndState,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum ArenaGrantPersistence {
+    /// Legacy D-before-V behavior: the grant joins every preceding lifecycle
+    /// dependency before its mapping is returned.
+    CompleteLifecyclePrefix,
+    /// Persist only recovery state that makes the private grant unavailable
+    /// for reuse after a restart. Unrelated visible file versions remain out
+    /// of D until their payload receipts arrive.
+    DependencyIndependent,
 }
 
 impl LifecyclePublicationMode {
@@ -1079,6 +1145,14 @@ pub struct LifecycleAudit {
     pub pending_payload_dependencies: u64,
     pub pending_payload_bytes: u64,
     pub deferred_payload_persist_batches: u64,
+    /// Runtime dependency accounting uses publication generations, not the
+    /// number of input write items or persistence ranges.  One batch may
+    /// merge several input items into one generation, and one generation may
+    /// contain several dirty ranges.
+    pub deferred_payload_dependencies_created: u64,
+    pub deferred_payload_dependencies_completed: u64,
+    pub authority_payload_dependencies_completed: u64,
+    pub writer_payload_dependencies_completed: u64,
     /// Authority-owned V-to-D closure. These counters are deliberately
     /// separate from generic backend traffic so an IO500 run can attribute
     /// time to the BI coherence acquisition and persistence provider stages.
@@ -3237,6 +3311,22 @@ struct PendingDeferredStateCut {
     state: LifecycleDurableState,
 }
 
+#[derive(Clone, Copy)]
+struct DeferredRetirement {
+    layout_epoch: u64,
+    extent_id: u64,
+    generation: u64,
+}
+
+/// State-serialized retirement order and an O(log R) read-release guard.
+/// The FIFO is monotonic in retirement epoch, not payload publication epoch.
+/// No durable schema change: recovery contains only dependency-closed state.
+#[derive(Default)]
+struct DeferredRetirements {
+    ordered: VecDeque<DeferredRetirement>,
+    generations: BTreeSet<(u64, u64)>,
+}
+
 impl DeferredPayloadDependency {
     fn matches(&self, receipt: HostPersistReceipt) -> bool {
         let ticket = receipt.ticket;
@@ -3345,6 +3435,11 @@ pub struct LifecycleStore {
     durability_cut: Mutex<()>,
     pending_deferred_state_cut: Mutex<Option<PendingDeferredStateCut>>,
     pending_payloads: Mutex<Vec<DeferredPayloadDependency>>,
+    /// Access only under `state`; never acquire state from cut completion.
+    deferred_retirements: Mutex<DeferredRetirements>,
+    /// Published only after state append AND runtime payload completion.
+    /// Dependency-independent arena cuts must not advance this watermark.
+    completed_layout_epoch: AtomicU64,
     payload_persistence_owner: PayloadPersistenceOwner,
     host_persist_receipts: Mutex<HostPersistReceiptLedger>,
     host_persist_receipts_changed: Condvar,
@@ -3360,6 +3455,10 @@ pub struct LifecycleStore {
     payload_persist_bytes: AtomicU64,
     payload_persist_ops: AtomicU64,
     deferred_payload_persist_batches: AtomicU64,
+    deferred_payload_dependencies_created: AtomicU64,
+    deferred_payload_dependencies_completed: AtomicU64,
+    authority_payload_dependencies_completed: AtomicU64,
+    writer_payload_dependencies_completed: AtomicU64,
     authority_coherent_acquire_jobs: AtomicU64,
     authority_coherent_acquire_ranges: AtomicU64,
     authority_coherent_acquire_bytes: AtomicU64,
@@ -3590,6 +3689,7 @@ impl LifecycleStore {
     /// remain fail-closed without a hardware revoke. The backend allocation is
     /// retained as a clean-on-next-reserve slot.
     fn auto_recycle_unmapped_locked(
+        &self,
         state: &mut LifecycleDurableState,
         extent_id: u64,
     ) -> Result<Option<(u64, ExtentRecord, ExtentRecord)>, Error> {
@@ -3600,14 +3700,89 @@ impl LifecycleStore {
             || retired.owner != 0
             || retired.published
             || retired.range.length > LIFECYCLE_AUTO_RECYCLE_MAX_BYTES
-            || matches!(retired.physical, LifecyclePhysicalRef::SmallCell(_))
+            || self.deferred_retirements.lock().map_err(|_| Error::Io)?
+                .generations.contains(&(extent_id, retired.generation))
         {
+            return Ok(None);
+        }
+        if let LifecyclePhysicalRef::SmallCell(reference) = retired.physical {
+            let mut pool = self.small_segment_pool.lock().map_err(|_| Error::Io)?;
+            let pool = pool.as_mut().ok_or(Error::Io)?;
+            match pool.cell_state(reference).map_err(|_| Error::Io)? {
+                SmallCellState::PublishedImmutable => pool.retire_cell(reference).map_err(|_| Error::Io)?,
+                // A repeated software reclamation check is not another
+                // transition and cannot relax the pool's Written/Durable gate.
+                SmallCellState::Retired => {},
+                _ => return Err(Error::Io),
+            }
             return Ok(None);
         }
         let free = ExtentRecord::free(retired.generation, retired.lease_epoch, retired.physical);
         state.extents.insert(extent_id, free.clone());
         state.reusable.insert(extent_id);
         Ok(Some((extent_id, retired, free)))
+    }
+
+    fn defer_retirement_locked(&self, retirement: DeferredRetirement) -> Result<(), Error> {
+        let mut pending = self.deferred_retirements.lock().map_err(|_| Error::Io)?;
+        if pending.ordered.back().is_some_and(|last| last.layout_epoch > retirement.layout_epoch)
+            || !pending.generations.insert((retirement.extent_id, retirement.generation))
+        {
+            self.healthy.store(false, Ordering::Release);
+            return Err(Error::Io);
+        }
+        pending.ordered.push_back(retirement);
+        Ok(())
+    }
+
+    /// At most one fixed quantum on state admission. D releases the queue's
+    /// guard; an outstanding reader then owns the remaining physical hold and
+    /// its existing release path performs the final recycle. No busy scan of
+    /// pinned generations, no state/pool lock acquired by the cut completer.
+    fn reap_retirements_locked(&self, state: &mut LifecycleDurableState) -> Result<(), Error> {
+        let through = self.completed_layout_epoch.load(Ordering::Acquire);
+        let mut started = None;
+        let mut reaped = 0;
+        for _ in 0..LIFECYCLE_RETIREMENT_REAP_BUDGET {
+            let retirement = {
+                let mut pending = self.deferred_retirements.lock().map_err(|_| Error::Io)?;
+                if !pending.ordered.front().is_some_and(|first| first.layout_epoch <= through) {
+                    break;
+                }
+                let retirement = pending.ordered.pop_front().ok_or(Error::Io)?;
+                if !pending.generations.remove(&(retirement.extent_id, retirement.generation)) {
+                    return Err(Error::Io);
+                }
+                retirement
+            };
+            started.get_or_insert_with(Instant::now);
+            reaped += 1;
+            if state.extents.get(&retirement.extent_id)
+                .is_some_and(|extent| extent.generation == retirement.generation)
+            {
+                if let Some((extent_id, old, free)) =
+                    self.auto_recycle_unmapped_locked(state, retirement.extent_id)?
+                {
+                    // Explicit epoch avoids recursively locking state for trace.
+                    self.emit_transition_with_evidence(
+                        "recycle_unmapped", &old, &free, extent_id, "retirement_cut",
+                        LifecycleOperationStatus::Success, "", None,
+                        LifecycleTraceReadIdentity::default(),
+                        LifecycleTraceConcurrencySnapshot::default(),
+                        LifecycleTracePhysicalRange::default(), Some(state.layout_epoch),
+                    )?;
+                }
+            }
+        }
+        if let Some(started) = started {
+            let elapsed_ns = started.elapsed().as_nanos();
+            if reaped == LIFECYCLE_RETIREMENT_REAP_BUDGET || elapsed_ns >= 10_000_000 {
+                let line = format!("BADFS_RETIREMENT_REAP completed_layout_epoch={} records={} budget={} elapsed_ns={}\n",
+                    through, reaped, LIFECYCLE_RETIREMENT_REAP_BUDGET, elapsed_ns);
+                let _ = std::io::stderr().lock().write_all(line.as_bytes());
+            }
+        }
+        Ok(())
     }
 
     fn reconstruct_small_segment_pool(
@@ -3927,10 +4102,12 @@ impl LifecycleStore {
             destructive_files: Mutex::new(BTreeSet::new()),
             state_path,
             state_log: Mutex::new(state_log),
+            completed_layout_epoch: AtomicU64::new(state.layout_epoch),
             state: Mutex::new(state),
             durability_cut: Mutex::new(()),
             pending_deferred_state_cut: Mutex::new(None),
             pending_payloads: Mutex::new(Vec::new()),
+            deferred_retirements: Mutex::new(DeferredRetirements::default()),
             payload_persistence_owner: PayloadPersistenceOwner::WriterReceipt,
             host_persist_receipts: Mutex::new(HostPersistReceiptLedger::default()),
             host_persist_receipts_changed: Condvar::new(),
@@ -3946,6 +4123,10 @@ impl LifecycleStore {
             payload_persist_bytes: AtomicU64::new(0),
             payload_persist_ops: AtomicU64::new(0),
             deferred_payload_persist_batches: AtomicU64::new(0),
+            deferred_payload_dependencies_created: AtomicU64::new(0),
+            deferred_payload_dependencies_completed: AtomicU64::new(0),
+            authority_payload_dependencies_completed: AtomicU64::new(0),
+            writer_payload_dependencies_completed: AtomicU64::new(0),
             authority_coherent_acquire_jobs: AtomicU64::new(0),
             authority_coherent_acquire_ranges: AtomicU64::new(0),
             authority_coherent_acquire_bytes: AtomicU64::new(0),
@@ -4147,7 +4328,12 @@ impl LifecycleStore {
         if !self.healthy.load(Ordering::Acquire) {
             return Err(Error::Io);
         }
-        self.state.lock().map_err(|_| Error::Io)
+        let mut state = self.state.lock().map_err(|_| Error::Io)?;
+        self.reap_retirements_locked(&mut state).map_err(|error| {
+            self.healthy.store(false, Ordering::Release);
+            error
+        })?;
+        Ok(state)
     }
 
     /// Record writer-host completion evidence without advancing D. The CXL
@@ -4178,18 +4364,59 @@ impl LifecycleStore {
         receipts: &[HostPersistReceipt],
     ) -> Result<usize, Error> {
         if receipts.is_empty() || receipts.len() > HOST_PERSIST_RECEIPT_BATCH_MAX {
+            eprintln!(
+                "LEGOFS_HOST_RECEIPT_REJECT stage=batch_shape authority={} session_generation={} batch_items={} max_items={}",
+                expected_authority_id,
+                expected_session_generation,
+                receipts.len(),
+                HOST_PERSIST_RECEIPT_BATCH_MAX,
+            );
             self.host_persist_receipts_rejected
                 .fetch_add(receipts.len().max(1) as u64, Ordering::Relaxed);
             return Err(Error::Invalid);
         }
-        if receipts.iter().any(|receipt| {
-            receipt.validate().is_err()
-                || receipt.ticket.authority_id != expected_authority_id
+        for (index, receipt) in receipts.iter().enumerate() {
+            if let Err(error) = receipt.validate() {
+                eprintln!(
+                    "LEGOFS_HOST_RECEIPT_REJECT stage=receipt_validation index={} authority={} session_generation={} receipt_authority={} receipt_session_generation={} writer_domain={} file={} sequence={} op={} extent={} extent_generation={} error={:?}",
+                    index,
+                    expected_authority_id,
+                    expected_session_generation,
+                    receipt.ticket.authority_id,
+                    receipt.ticket.writer_session_generation,
+                    receipt.ticket.writer_domain_id,
+                    receipt.ticket.file_id,
+                    receipt.completion_sequence,
+                    receipt.ticket.op_id,
+                    receipt.ticket.extent_id,
+                    receipt.ticket.extent_generation,
+                    error,
+                );
+                self.host_persist_receipts_rejected
+                    .fetch_add(receipts.len() as u64, Ordering::Relaxed);
+                return Err(Error::Invalid);
+            }
+            if receipt.ticket.authority_id != expected_authority_id
                 || receipt.ticket.writer_session_generation != expected_session_generation
-        }) {
-            self.host_persist_receipts_rejected
-                .fetch_add(receipts.len() as u64, Ordering::Relaxed);
-            return Err(Error::Invalid);
+            {
+                eprintln!(
+                    "LEGOFS_HOST_RECEIPT_REJECT stage=route_identity index={} authority={} session_generation={} receipt_authority={} receipt_session_generation={} writer_domain={} file={} sequence={} op={} extent={} extent_generation={}",
+                    index,
+                    expected_authority_id,
+                    expected_session_generation,
+                    receipt.ticket.authority_id,
+                    receipt.ticket.writer_session_generation,
+                    receipt.ticket.writer_domain_id,
+                    receipt.ticket.file_id,
+                    receipt.completion_sequence,
+                    receipt.ticket.op_id,
+                    receipt.ticket.extent_id,
+                    receipt.ticket.extent_generation,
+                );
+                self.host_persist_receipts_rejected
+                    .fetch_add(receipts.len() as u64, Ordering::Relaxed);
+                return Err(Error::Invalid);
+            }
         }
 
         let mut ledger = self.host_persist_receipts.lock().map_err(|_| Error::Io)?;
@@ -4208,11 +4435,36 @@ impl LifecycleStore {
                     duplicates = duplicates.saturating_add(1);
                     continue;
                 }
+                eprintln!(
+                    "LEGOFS_HOST_RECEIPT_REJECT stage=dependency_conflict authority={} session_generation={} writer_domain={} file={} sequence={} op={} extent={} extent_generation={} existing_sequence={} existing_op={}",
+                    expected_authority_id,
+                    expected_session_generation,
+                    receipt.ticket.writer_domain_id,
+                    receipt.ticket.file_id,
+                    receipt.completion_sequence,
+                    receipt.ticket.op_id,
+                    receipt.ticket.extent_id,
+                    receipt.ticket.extent_generation,
+                    existing.completion_sequence,
+                    existing.ticket.op_id,
+                );
                 self.host_persist_receipts_rejected
                     .fetch_add(receipts.len() as u64, Ordering::Relaxed);
                 return Err(Error::Invalid);
             }
-            if candidate.by_sequence.contains_key(&sequence) {
+            if let Some(existing_dependency) = candidate.by_sequence.get(&sequence) {
+                eprintln!(
+                    "LEGOFS_HOST_RECEIPT_REJECT stage=sequence_conflict authority={} session_generation={} writer_domain={} file={} sequence={} op={} extent={} extent_generation={} existing_dependency={:?}",
+                    expected_authority_id,
+                    expected_session_generation,
+                    receipt.ticket.writer_domain_id,
+                    receipt.ticket.file_id,
+                    receipt.completion_sequence,
+                    receipt.ticket.op_id,
+                    receipt.ticket.extent_id,
+                    receipt.ticket.extent_generation,
+                    existing_dependency,
+                );
                 self.host_persist_receipts_rejected
                     .fetch_add(receipts.len() as u64, Ordering::Relaxed);
                 return Err(Error::Invalid);
@@ -4239,6 +4491,7 @@ impl LifecycleStore {
     /// doing so would transfer cacheline ownership away from the writer and
     /// recreate the measured read-path BI storm. A timeout is not durability
     /// evidence, so this wait has no timeout escape hatch.
+    #[track_caller]
     fn wait_for_payload_receipts(
         &self,
         dependencies: &[DeferredPayloadDependency],
@@ -4246,13 +4499,23 @@ impl LifecycleStore {
         if dependencies.is_empty() {
             return Ok(());
         }
+        let caller = std::panic::Location::caller();
+        let started = Instant::now();
+        let mut waits = 0u64;
         let mut ledger = self.host_persist_receipts.lock().map_err(|_| Error::Io)?;
         loop {
-            let mut missing = false;
+            let mut missing = 0usize;
+            let mut first_missing = None;
             for dependency in dependencies {
                 match ledger.by_dependency.get(&dependency.dependency_id()) {
                     Some(receipt) if dependency.matches(*receipt) => {}
                     Some(receipt) => {
+                        eprintln!(
+                            "LEGOFS_DURABLE_DEPENDENCY_FAILURE stage=blocking_receipt_mismatch field={} dependency={:?} ticket={:?}",
+                            dependency.first_mismatch(*receipt),
+                            dependency,
+                            receipt.ticket,
+                        );
                         log::error!(
                             "badfs: writer-host receipt dependency mismatch field={} dependency={:?} ticket={:?}",
                             dependency.first_mismatch(*receipt),
@@ -4264,33 +4527,34 @@ impl LifecycleStore {
                         self.healthy.store(false, Ordering::Release);
                         return Err(Error::Invalid);
                     }
-                    None => missing = true,
+                    None => {
+                        missing += 1;
+                        first_missing.get_or_insert(dependency);
+                    }
                 }
             }
-            if !missing {
+            if missing == 0 {
+                if waits != 0 {
+                    let line = format!("BADFS_PAYLOAD_RECEIPT_WAIT_COMPLETE caller={} dependencies={} waits={} elapsed_ns={}\n",
+                        caller, dependencies.len(), waits, started.elapsed().as_nanos());
+                    let _ = std::io::stderr().lock().write_all(line.as_bytes());
+                }
                 return Ok(());
             }
-            let (next, timed) = self
+            waits = waits.saturating_add(1);
+            if waits.is_power_of_two() {
+                let first = first_missing.expect("missing dependency counted above");
+                let line = format!("BADFS_PAYLOAD_RECEIPT_STALL caller={} dependencies={} missing={} waits={} elapsed_ns={} ledger_entries={} first_file={} first_publication={:?} first_op={} first_extent={} first_extent_generation={} first_writer_domain={} first_range_bytes={} first_physical={:?}\n",
+                    caller, dependencies.len(), missing, waits, started.elapsed().as_nanos(), ledger.by_dependency.len(),
+                    first.file_id, first.publication_identity, first.op_id, first.extent_id, first.extent_generation,
+                    first.writer_domain_id, first.range_bytes, first.physical);
+                let _ = std::io::stderr().lock().write_all(line.as_bytes());
+            }
+            let (next, _) = self
                 .host_persist_receipts_changed
                 .wait_timeout(ledger, std::time::Duration::from_secs(2))
                 .map_err(|_| Error::Io)?;
             ledger = next;
-            if timed.timed_out() {
-                let missing = dependencies
-                    .iter()
-                    .filter(|dependency| {
-                        !ledger
-                            .by_dependency
-                            .get(&dependency.dependency_id())
-                            .is_some_and(|receipt| dependency.matches(*receipt))
-                    })
-                    .count();
-                log::warn!(
-                    "BADFS_PAYLOAD_RECEIPT_STALL dependencies={} missing={}",
-                    dependencies.len(),
-                    missing
-                );
-            }
         }
     }
 
@@ -4311,6 +4575,12 @@ impl LifecycleStore {
             match ledger.by_dependency.get(&dependency.dependency_id()) {
                 Some(receipt) if dependency.matches(*receipt) => {}
                 Some(receipt) => {
+                    eprintln!(
+                        "LEGOFS_DURABLE_DEPENDENCY_FAILURE stage=ready_receipt_mismatch field={} dependency={:?} ticket={:?}",
+                        dependency.first_mismatch(*receipt),
+                        dependency,
+                        receipt.ticket,
+                    );
                     log::error!(
                         "badfs: writer-host receipt dependency mismatch field={} dependency={:?} ticket={:?}",
                         dependency.first_mismatch(*receipt),
@@ -4520,6 +4790,16 @@ impl LifecycleStore {
         let range_count = acquire_ranges
             .len()
             .saturating_add(packed_acquire_ranges.len());
+        let diagnostic_batch = range_count >= 64;
+        let batch_started = Instant::now();
+        if diagnostic_batch {
+            eprintln!(
+                "BADFS_AUTHORITY_PAYLOAD_PERSIST_BEGIN dependencies={} ranges={} bytes={}",
+                dependencies.len(),
+                range_count,
+                bytes,
+            );
+        }
         self.coherent_acquire_ops
             .fetch_add(range_count as u64, Ordering::Relaxed);
         self.coherent_acquire_bytes
@@ -4533,6 +4813,15 @@ impl LifecycleStore {
         self.authority_coherent_acquire_ns
             .fetch_add(acquire_ns, Ordering::Relaxed);
         self.emit_payload_dependency_ranges("payload_dependency_acquired", dependencies)?;
+        if diagnostic_batch {
+            eprintln!(
+                "BADFS_AUTHORITY_PAYLOAD_ACQUIRE_COMPLETE dependencies={} ranges={} bytes={} acquire_ns={}",
+                dependencies.len(),
+                range_count,
+                bytes,
+                acquire_ns,
+            );
+        }
 
         let persist_started = Instant::now();
         if !persist_ranges.is_empty() {
@@ -4558,9 +4847,21 @@ impl LifecycleStore {
         self.emit_payload_dependency_ranges("payload_dependency_persisted", dependencies)?;
         self.deferred_payload_persist_batches
             .fetch_add(1, Ordering::Relaxed);
+        if diagnostic_batch {
+            eprintln!(
+                "BADFS_AUTHORITY_PAYLOAD_PERSIST_COMPLETE dependencies={} ranges={} bytes={} acquire_ns={} persist_ns={} total_ns={}",
+                dependencies.len(),
+                range_count,
+                bytes,
+                acquire_ns,
+                persist_ns,
+                batch_started.elapsed().as_nanos(),
+            );
+        }
         Ok(())
     }
 
+    #[track_caller]
     fn close_payload_dependencies(
         &self,
         dependencies: &[DeferredPayloadDependency],
@@ -4618,6 +4919,25 @@ impl LifecycleStore {
             .cloned()
             .filter(|dependency| dependency.layout_epoch <= layout_epoch)
             .collect::<Vec<_>>();
+        let mut authority_completed = 0u64;
+        let mut writer_completed = 0u64;
+        for dependency in &completed {
+            let authority = self
+                .payload_persistence_owner
+                .uses_authority_persist_for(dependency.physical);
+            let writer = self
+                .payload_persistence_owner
+                .uses_writer_receipt_for(dependency.physical);
+            if authority == writer {
+                self.healthy.store(false, Ordering::Release);
+                return Err(Error::Invalid);
+            }
+            if authority {
+                authority_completed = authority_completed.saturating_add(1);
+            } else {
+                writer_completed = writer_completed.saturating_add(1);
+            }
+        }
         pending.retain(|dependency| dependency.layout_epoch > layout_epoch);
         drop(pending);
 
@@ -4658,6 +4978,15 @@ impl LifecycleStore {
                 ));
             }
         }
+        drop(ledger);
+        let completed = authority_completed.saturating_add(writer_completed);
+        self.deferred_payload_dependencies_completed
+            .fetch_add(completed, Ordering::Relaxed);
+        self.authority_payload_dependencies_completed
+            .fetch_add(authority_completed, Ordering::Relaxed);
+        self.writer_payload_dependencies_completed
+            .fetch_add(writer_completed, Ordering::Relaxed);
+        self.completed_layout_epoch.fetch_max(layout_epoch, Ordering::Release);
         Ok(())
     }
 
@@ -4729,6 +5058,135 @@ impl LifecycleStore {
         result
     }
 
+    fn overlay_arena_grant_recovery_state(
+        target: &mut LifecycleDurableState,
+        runtime: &LifecycleDurableState,
+        extent_ids: &[u64],
+        segment_ids: &[u64],
+    ) -> Result<(), Error> {
+        if runtime.server_epoch != target.server_epoch
+            || (extent_ids.is_empty() && segment_ids.is_empty())
+        {
+            return Err(Error::Invalid);
+        }
+        target.next_extent_id = target.next_extent_id.max(runtime.next_extent_id);
+        target.next_operation_id = target.next_operation_id.max(runtime.next_operation_id);
+
+        if !extent_ids.is_empty() {
+            if let Some(arena) = runtime.files.get(&LIFECYCLE_DIRECT_ARENA_FILE_ID) {
+                target
+                    .files
+                    .insert(LIFECYCLE_DIRECT_ARENA_FILE_ID, arena.clone());
+            }
+        }
+        for extent_id in extent_ids {
+            let extent = runtime.extents.get(extent_id).cloned().ok_or(Error::Io)?;
+            let operation = runtime
+                .operations
+                .get(&extent.op_id)
+                .cloned()
+                .ok_or(Error::Io)?;
+            let lease = LifecycleLease {
+                op_id: extent.op_id,
+                owner: extent.owner,
+                file_id: extent.file_id,
+                range: extent.range,
+                extent_id: *extent_id,
+                extent_generation: extent.generation,
+                lease_epoch: extent.lease_epoch,
+                prepared_layout_epoch: operation.layout_epoch,
+            };
+            if extent.state != ExtentLifecycleState::Prepared
+                || extent.file_id != LIFECYCLE_DIRECT_ARENA_FILE_ID
+                || !extent.live_lease
+                || !extent.direct_mapped
+                || extent.published
+                || operation.status != LifecycleOperationStatus::Pending
+                || !Self::operation_matches_lease(&operation, lease)
+            {
+                return Err(Error::Io);
+            }
+            target.extents.insert(*extent_id, extent);
+            target.operations.insert(operation.op_id, operation);
+            target.reusable.remove(extent_id);
+        }
+
+        for segment_id in segment_ids {
+            let segment = runtime
+                .small_segments
+                .get(segment_id)
+                .cloned()
+                .ok_or(Error::Io)?;
+            if segment.generation == 0
+                || segment.owner == 0
+                || !matches!(
+                    segment.state,
+                    SmallSegmentState::ActiveAppend | SmallSegmentState::SealedLive
+                )
+            {
+                return Err(Error::Io);
+            }
+            // The durable record is the segment lease, not its runtime cell
+            // bitmap. Recovery turns ActiveAppend into Quarantined, so even a
+            // full segment whose runtime state is already SealedLive cannot
+            // expose unrecorded cells after a crash.
+            target.small_segments.insert(
+                *segment_id,
+                DurableSmallSegmentRecord {
+                    generation: segment.generation,
+                    owner: segment.owner,
+                    state: SmallSegmentState::ActiveAppend,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Append only the durable lease/allocator subset needed to make newly
+    /// returned private grants recoverable. The caller holds `state`; this
+    /// method follows the normal state -> durability-cut ordering but never
+    /// inspects or waits for payload receipts.
+    fn persist_dependency_independent_arena_grant_locked(
+        &self,
+        runtime: &LifecycleDurableState,
+        extent_ids: &[u64],
+        segment_ids: &[u64],
+    ) -> Result<(), Error> {
+        if !self.healthy.load(Ordering::Acquire) {
+            return Err(Error::Io);
+        }
+        let _cut = self.durability_cut.lock().map_err(|_| Error::Io)?;
+        let mut pending = self
+            .pending_deferred_state_cut
+            .lock()
+            .map_err(|_| Error::Io)?;
+        let mut durable_grant = self
+            .state_log
+            .lock()
+            .map_err(|_| Error::Io)?
+            .durable_state
+            .clone();
+        Self::overlay_arena_grant_recovery_state(
+            &mut durable_grant,
+            runtime,
+            extent_ids,
+            segment_ids,
+        )?;
+        let mut updated_pending = pending.clone();
+        if let Some(cut) = &mut updated_pending {
+            Self::overlay_arena_grant_recovery_state(
+                &mut cut.state,
+                runtime,
+                extent_ids,
+                segment_ids,
+            )?;
+        }
+        self.append_state_cut(&mut durable_grant)?;
+        *pending = updated_pending;
+        Ok(())
+    }
+
+    #[track_caller]
     fn persist_locked_with_barrier(
         &self,
         state: &mut LifecycleDurableState,
@@ -4767,6 +5225,7 @@ impl LifecycleStore {
         Ok(())
     }
 
+    #[track_caller]
     fn persist_locked(&self, state: &mut LifecycleDurableState) -> Result<(), Error> {
         self.persist_locked_with_barrier(state, true)
     }
@@ -5161,6 +5620,18 @@ impl LifecycleStore {
             }),
             deferred_payload_persist_batches: self
                 .deferred_payload_persist_batches
+                .load(Ordering::Relaxed),
+            deferred_payload_dependencies_created: self
+                .deferred_payload_dependencies_created
+                .load(Ordering::Relaxed),
+            deferred_payload_dependencies_completed: self
+                .deferred_payload_dependencies_completed
+                .load(Ordering::Relaxed),
+            authority_payload_dependencies_completed: self
+                .authority_payload_dependencies_completed
+                .load(Ordering::Relaxed),
+            writer_payload_dependencies_completed: self
+                .writer_payload_dependencies_completed
                 .load(Ordering::Relaxed),
             authority_coherent_acquire_jobs: self
                 .authority_coherent_acquire_jobs
@@ -6871,6 +7342,44 @@ impl LifecycleStore {
         slot_length: u32,
         region_id: FabricRegionId,
     ) -> Result<Vec<LifecycleDirectGrant>, Error> {
+        self.acquire_direct_write_arena_with_persistence(
+            owner,
+            count,
+            slot_length,
+            region_id,
+            ArenaGrantPersistence::CompleteLifecyclePrefix,
+        )
+    }
+
+    /// Reserve a crash-recoverable private arena without joining unrelated
+    /// V-only file publications. This is the V-before-D serving entry point:
+    /// the selective grant cut is durable before the mapping escapes, while
+    /// the authority's file D prefix advances only after payload dependency
+    /// closure.
+    pub fn acquire_direct_write_arena_independent(
+        &self,
+        owner: u64,
+        count: u32,
+        slot_length: u32,
+        region_id: FabricRegionId,
+    ) -> Result<Vec<LifecycleDirectGrant>, Error> {
+        self.acquire_direct_write_arena_with_persistence(
+            owner,
+            count,
+            slot_length,
+            region_id,
+            ArenaGrantPersistence::DependencyIndependent,
+        )
+    }
+
+    fn acquire_direct_write_arena_with_persistence(
+        &self,
+        owner: u64,
+        count: u32,
+        slot_length: u32,
+        region_id: FabricRegionId,
+        grant_persistence: ArenaGrantPersistence,
+    ) -> Result<Vec<LifecycleDirectGrant>, Error> {
         let total_started = Instant::now();
         if owner == 0
             || count == 0
@@ -6888,6 +7397,7 @@ impl LifecycleStore {
                 slot_length,
                 region_id,
                 total_started,
+                grant_persistence,
             );
         }
         let lock_started = Instant::now();
@@ -7130,7 +7640,16 @@ impl LifecycleStore {
             .as_nanos()
             .min(u64::MAX as u128) as u64;
         let state_persist_started = Instant::now();
-        self.persist_locked(&mut state).map_err(|error| {
+        let grant_extent_ids = traces
+            .iter()
+            .map(|(extent_id, ..)| *extent_id)
+            .collect::<Vec<_>>();
+        let persisted = match grant_persistence {
+            ArenaGrantPersistence::CompleteLifecyclePrefix => self.persist_locked(&mut state),
+            ArenaGrantPersistence::DependencyIndependent => self
+                .persist_dependency_independent_arena_grant_locked(&state, &grant_extent_ids, &[]),
+        };
+        persisted.map_err(|error| {
             log::warn!(
                 "badfs: arena lifecycle persistence failed count={} length={}: {:?}",
                 count,
@@ -7218,6 +7737,7 @@ impl LifecycleStore {
         slot_length: u32,
         region_id: FabricRegionId,
         total_started: Instant,
+        grant_persistence: ArenaGrantPersistence,
     ) -> Result<Vec<LifecycleDirectGrant>, Error> {
         let lock_started = Instant::now();
         let mut state = self.lock_state()?;
@@ -7324,12 +7844,30 @@ impl LifecycleStore {
             .as_nanos()
             .min(u64::MAX as u128) as u64;
 
+        // Cut completion also advances packed payload states. Do not hold
+        // this lock while waiting for durability_cut, or install a stale
+        // clone after a cut has completed. State remains locked, so no new
+        // allocation/mapping can escape before grant persistence succeeds.
+        *pool_guard = Some(staged_pool);
+        drop(pool_guard);
         let persist_started = Instant::now();
         if !claims.is_empty() {
             // One recovery-authority cut makes each newly claimed segment
             // discoverable before any cell mapping can escape. Grants inside
             // an existing active segment require no allocator persistence.
-            self.persist_locked(&mut state)?;
+            match grant_persistence {
+                ArenaGrantPersistence::CompleteLifecyclePrefix => {
+                    self.persist_locked(&mut state)?
+                }
+                ArenaGrantPersistence::DependencyIndependent => {
+                    let segment_ids = claims.iter().copied().collect::<Vec<_>>();
+                    self.persist_dependency_independent_arena_grant_locked(
+                        &state,
+                        &[],
+                        &segment_ids,
+                    )?;
+                }
+            }
         }
         let persist_ns = persist_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         let grant_install_started = Instant::now();
@@ -7346,12 +7884,10 @@ impl LifecycleStore {
                 );
             }
         }
-        *pool_guard = Some(staged_pool);
         let grant_install_ns = grant_install_started
             .elapsed()
             .as_nanos()
             .min(u64::MAX as u128) as u64;
-        drop(pool_guard);
         drop(state);
         let allocator_barriers_after = self.backend.persist_stats().allocator_barriers;
         let allocator_barriers = allocator_barriers_after.saturating_sub(allocator_barriers_before);
@@ -7819,6 +8355,21 @@ impl LifecycleStore {
         publication_mode: LifecyclePublicationMode,
         publication_identities: &[(u64, PayloadPublicationIdentity)],
     ) -> Result<Vec<LifecycleOperationResult>, Error> {
+        self.commit_direct_write_arena_batch_outcomes(items, file_attributes,
+            publication_mode, publication_identities)
+            .map(|outcomes| outcomes.into_iter().map(|outcome| outcome.operation).collect())
+    }
+
+    /// The reply disposition describes actual payload evidence, not merely
+    /// the requested publication mode. COW may persist before V even when
+    /// fresh ranges in the same batch are deferred.
+    pub fn commit_direct_write_arena_batch_outcomes(
+        &self,
+        items: &[LifecycleDirectWriteBatchItem],
+        file_attributes: &[(u64, LifecycleFileAttributes)],
+        publication_mode: LifecyclePublicationMode,
+        publication_identities: &[(u64, PayloadPublicationIdentity)],
+    ) -> Result<Vec<LifecycleDirectWriteOutcome>, Error> {
         let commit_started = Instant::now();
         if items.is_empty() || items.len() > LIFECYCLE_DIRECT_ARENA_MAX_SLOTS as usize {
             return Err(Self::reject_direct_write_batch(items, "item_count"));
@@ -7901,7 +8452,18 @@ impl LifecycleStore {
             }
         }
         if final_operations == items.len() {
-            return Ok(replayed);
+            // One O((P + B) log B) pass only on replay, never a per-item scan
+            // on the fresh commit path. Pending publication identities are
+            // immutable; completed dependencies already carry real D proof.
+            let pending = self.pending_payloads.lock().map_err(|_| Error::Io)?;
+            let deferred_ops = pending.iter().filter(|dependency| operation_ids.contains(&dependency.op_id))
+                .map(|dependency| dependency.op_id).collect::<BTreeSet<_>>();
+            return Ok(replayed.into_iter().map(|operation| {
+                let payload = if deferred_ops.contains(&operation.op_id) {
+                    LifecyclePayloadDisposition::Deferred
+                } else { LifecyclePayloadDisposition::Persisted };
+                LifecycleDirectWriteOutcome { operation, payload }
+            }).collect());
         }
         if final_operations != 0 {
             // Group dispatch can combine an idempotent replay with a fresh fd
@@ -7928,12 +8490,12 @@ impl LifecycleStore {
                     "mixed_generation_zero_group",
                 ));
             }
-            return Ok(vec![Self::terminal_without_extent(
+            return Ok(vec![LifecycleDirectWriteOutcome { operation: Self::terminal_without_extent(
                 &items[0].request,
                 LifecycleOperationStatus::Stale,
                 state.layout_epoch,
                 "range_generation_mismatch",
-            )]);
+            ), payload: LifecyclePayloadDisposition::NotPublished }]);
         }
         let mut requested_range_lengths = BTreeMap::<u64, u32>::new();
         for item in items {
@@ -8141,27 +8703,10 @@ impl LifecycleStore {
                 )
             });
 
-        // Replacing a generation that is still in V\D cannot reclaim its
-        // physical range until the earlier prefix is durable. This is rare
-        // for append-style IOR, but it closes the reuse race for repeated
-        // writes to one semantic range without weakening POSIX results.
-        let replaces_pending_generation = {
-            let pending = self.pending_payloads.lock().map_err(|_| Error::Io)?;
-            prepared_items.iter().any(|prepared| {
-                prepared
-                    .previous
-                    .as_ref()
-                    .is_some_and(|(previous_id, previous)| {
-                        pending.iter().any(|dependency| {
-                            dependency.extent_id == *previous_id
-                                && dependency.extent_generation == previous.generation
-                        })
-                    })
-            })
-        };
-        if replaces_pending_generation {
-            self.persist_locked(&mut state)?;
-        }
+        // COW publishes without waiting for the replaced generation's
+        // receipt: its caller may flush that receipt only after this reply.
+        // Physical retirement is registered at the new layout epoch below;
+        // neither the old dependency nor its immutable bytes are discarded.
 
         // The backing range remains the persistence/layout unit, while each
         // item contributes only its exact semantic byte deltas.  Concurrent
@@ -8515,7 +9060,6 @@ impl LifecycleStore {
             prepared: ExtentRecord,
             published: ExtentRecord,
             retired: Option<(u64, ExtentRecord, ExtentRecord)>,
-            recycled: Option<(u64, ExtentRecord, ExtentRecord)>,
             mapping: BackendDirectMapping,
             merged_sources: Vec<(LifecycleReserveRequest, u64, ExtentRecord, ExtentRecord)>,
         }
@@ -8548,8 +9092,14 @@ impl LifecycleStore {
             }
 
             let mut retired_trace = None;
-            let mut recycled = None;
+            state.layout_epoch = state.layout_epoch.checked_add(1).ok_or(Error::NoSpace)?;
+            let publish_epoch = state.layout_epoch;
             if let Some((retired_id, retired_old)) = &primary_prepared.previous {
+                self.defer_retirement_locked(DeferredRetirement {
+                    layout_epoch: publish_epoch,
+                    extent_id: *retired_id,
+                    generation: retired_old.generation,
+                })?;
                 let mut retired_new = retired_old.clone();
                 retired_new.state = ExtentLifecycleState::Retired;
                 retired_new.published = false;
@@ -8558,12 +9108,9 @@ impl LifecycleStore {
                 retired_new.fenced = false;
                 state.extents.insert(*retired_id, retired_new.clone());
                 retired_trace = Some((*retired_id, retired_old.clone(), retired_new));
-                recycled = Self::auto_recycle_unmapped_locked(&mut state, *retired_id)?;
                 retired_publications.push(*retired_id);
             }
 
-            state.layout_epoch = state.layout_epoch.saturating_add(1);
-            let publish_epoch = state.layout_epoch;
             let mut published = primary_prepared.prepared.clone();
             published.state = ExtentLifecycleState::Published;
             published.committed = true;
@@ -8688,7 +9235,12 @@ impl LifecycleStore {
                     error: String::new(),
                 };
                 state.operations.insert(request.op_id, result.clone());
-                results[*index] = Some(result);
+                results[*index] = Some(LifecycleDirectWriteOutcome {
+                    operation: result,
+                    payload: if deferred_payload_ranges.contains(range_key) {
+                        LifecyclePayloadDisposition::Deferred
+                    } else { LifecyclePayloadDisposition::Persisted },
+                });
             }
             traces.push(BatchTrace {
                 actual_lease: primary_prepared.actual_lease,
@@ -8696,7 +9248,6 @@ impl LifecycleStore {
                 prepared: primary_prepared.prepared.clone(),
                 published,
                 retired: retired_trace,
-                recycled,
                 mapping: primary_prepared.mapping,
                 merged_sources,
             });
@@ -8741,10 +9292,13 @@ impl LifecycleStore {
         // Queue the physical dependency before dropping the state lock: no
         // reader can observe the new layout without the matching V\D record.
         if !new_pending_payloads.is_empty() {
+            let created = new_pending_payloads.len() as u64;
             self.pending_payloads
                 .lock()
                 .map_err(|_| Error::Io)?
                 .extend(new_pending_payloads);
+            self.deferred_payload_dependencies_created
+                .fetch_add(created, Ordering::Relaxed);
         }
 
         // D-before-V and DeferredState have already persisted payload. The
@@ -8768,14 +9322,6 @@ impl LifecycleStore {
                         pool.as_mut()
                             .ok_or(Error::Io)?
                             .mark_published(trace.actual_lease.owner, reference)
-                            .map_err(|_| Error::Io)?;
-                    }
-                }
-                if let Some((_, retired_old, _)) = &trace.retired {
-                    if let LifecyclePhysicalRef::SmallCell(reference) = retired_old.physical {
-                        pool.as_mut()
-                            .ok_or(Error::Io)?
-                            .retire_cell(reference)
                             .map_err(|_| Error::Io)?;
                     }
                 }
@@ -8910,18 +9456,6 @@ impl LifecycleStore {
                     "retire",
                     &old,
                     &retired,
-                    extent_id,
-                    "batch",
-                    LifecycleOperationStatus::Success,
-                    "",
-                    None,
-                )?;
-            }
-            if let Some((extent_id, retired, free)) = trace.recycled {
-                self.emit_transition(
-                    "recycle_unmapped",
-                    &retired,
-                    &free,
                     extent_id,
                     "batch",
                     LifecycleOperationStatus::Success,
@@ -9121,11 +9655,103 @@ impl LifecycleStore {
         drop(state);
 
         if !self.payload_dependencies_ready(&dependencies)? {
-            self.deferred_state_not_ready_cuts
-                .fetch_add(1, Ordering::Relaxed);
+            let occurrence = self
+                .deferred_state_not_ready_cuts
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
+            // A not-ready cut is normally short lived. Sample powers of two
+            // so a genuine progress failure exposes the exact missing proof
+            // without turning a retry loop into an unbounded logging path.
+            if occurrence.is_power_of_two() {
+                let ledger = self.host_persist_receipts.lock().map_err(|_| Error::Io)?;
+                let writer_dependencies = dependencies
+                    .iter()
+                    .filter(|dependency| {
+                        self.payload_persistence_owner
+                            .uses_writer_receipt_for(dependency.physical)
+                    })
+                    .collect::<Vec<_>>();
+                let missing = writer_dependencies
+                    .iter()
+                    .filter(|dependency| {
+                        !ledger
+                            .by_dependency
+                            .get(&dependency.dependency_id())
+                            .is_some_and(|receipt| dependency.matches(*receipt))
+                    })
+                    .copied()
+                    .collect::<Vec<_>>();
+                if let Some(first) = missing.first() {
+                    eprintln!(
+                        "BADFS_DURABLE_CUT_PENDING reason=writer-receipt occurrence={} cut_visible={} layout_epoch={} dependencies={} writer_dependencies={} missing={} ledger_entries={} first_file={} first_publication={:?} first_op={} first_extent={} first_extent_generation={} first_writer_domain={} first_mapping_offset={} first_mapping_length={} first_range_count={} first_range_bytes={} first_physical={:?}",
+                        occurrence,
+                        pending_cut
+                            .as_ref()
+                            .map(|cut| cut.visible_sequence)
+                            .unwrap_or(visible_sequence),
+                        layout_epoch,
+                        dependencies.len(),
+                        writer_dependencies.len(),
+                        missing.len(),
+                        ledger.by_dependency.len(),
+                        first.file_id,
+                        first.publication_identity,
+                        first.op_id,
+                        first.extent_id,
+                        first.extent_generation,
+                        first.writer_domain_id,
+                        first.mapping_offset,
+                        first.mapping_length,
+                        first.range_count,
+                        first.range_bytes,
+                        first.physical,
+                    );
+                } else {
+                    eprintln!(
+                        "BADFS_DURABLE_CUT_PENDING reason=unknown occurrence={} cut_visible={} layout_epoch={} dependencies={} writer_dependencies={} missing=0 ledger_entries={}",
+                        occurrence,
+                        pending_cut
+                            .as_ref()
+                            .map(|cut| cut.visible_sequence)
+                            .unwrap_or(visible_sequence),
+                        layout_epoch,
+                        dependencies.len(),
+                        writer_dependencies.len(),
+                        ledger.by_dependency.len(),
+                    );
+                }
+            }
             return Ok(None);
         }
 
+        let authority_dependencies = dependencies
+            .iter()
+            .filter(|dependency| {
+                self.payload_persistence_owner
+                    .uses_authority_persist_for(dependency.physical)
+            })
+            .count();
+        let writer_dependencies = dependencies.len().saturating_sub(authority_dependencies);
+        let dependency_bytes = dependencies.iter().fold(0u64, |bytes, dependency| {
+            bytes.saturating_add(dependency.range_bytes)
+        });
+        let diagnostic_cut = resumed_cut || dependencies.len() >= 64;
+        let cut_started = Instant::now();
+        if diagnostic_cut {
+            eprintln!(
+                "BADFS_DURABLE_CUT_BEGIN cut_visible={} layout_epoch={} dependencies={} dependency_bytes={} authority_dependencies={} writer_dependencies={} resumed={}",
+                pending_cut
+                    .as_ref()
+                    .map(|cut| cut.visible_sequence)
+                    .unwrap_or(visible_sequence),
+                layout_epoch,
+                dependencies.len(),
+                dependency_bytes,
+                authority_dependencies,
+                writer_dependencies,
+                resumed_cut,
+            );
+        }
         let mut cut = pending_cut.take().ok_or(Error::Io)?;
         drop(pending_cut);
         let dependency_started = Instant::now();
@@ -9151,6 +9777,17 @@ impl LifecycleStore {
         if resumed_cut {
             self.deferred_state_resumed_cuts
                 .fetch_add(1, Ordering::Relaxed);
+        }
+        if diagnostic_cut {
+            eprintln!(
+                "BADFS_DURABLE_CUT_COMPLETE cut_visible={} layout_epoch={} dependencies={} dependency_bytes={} dependency_ns={} total_ns={}",
+                cut.visible_sequence,
+                layout_epoch,
+                dependencies.len(),
+                dependency_bytes,
+                dependency_ns,
+                cut_started.elapsed().as_nanos(),
+            );
         }
         Ok(Some(cut.visible_sequence))
     }
@@ -9467,8 +10104,8 @@ impl LifecycleStore {
             );
         }
 
-        let (staged_small_pool, sealed_segments) = {
-            let pool = self.small_segment_pool.lock().map_err(|_| Error::Io)?;
+        let sealed_segments = {
+            let mut pool = self.small_segment_pool.lock().map_err(|_| Error::Io)?;
             let mut staged = pool.clone();
             let sealed = match staged.as_mut() {
                 Some(staged) => {
@@ -9486,7 +10123,11 @@ impl LifecycleStore {
                 None if packed_grants.is_empty() => Vec::new(),
                 None => return Err(Error::Io),
             };
-            (staged, sealed)
+            // Install while the clone's source is still locked. A concurrent
+            // cut may complete other owners' cells once this lock is dropped;
+            // never overwrite those completions after persist_locked.
+            *pool = staged;
+            sealed
         };
 
         let mut transitions = Vec::with_capacity(validated.len());
@@ -9513,7 +10154,6 @@ impl LifecycleStore {
         if !transitions.is_empty() || segment_state_changed {
             self.persist_locked(&mut state)?;
         }
-        *self.small_segment_pool.lock().map_err(|_| Error::Io)? = staged_small_pool;
         self.forget_owner_direct_grants(owner)?;
         registry
             .released
@@ -10208,7 +10848,7 @@ impl LifecycleStore {
             retired_new.fenced = false;
             state.extents.insert(*retired_id, retired_new);
             if !revoke_in_flight {
-                recycled = Self::auto_recycle_unmapped_locked(&mut state, *retired_id)?;
+                recycled = self.auto_recycle_unmapped_locked(&mut state, *retired_id)?;
             }
         }
 
@@ -10983,7 +11623,7 @@ impl LifecycleStore {
                 let mut unmapped = old;
                 unmapped.direct_mapped = false;
                 state.extents.insert(*extent_id, unmapped);
-                let _ = Self::auto_recycle_unmapped_locked(&mut state, *extent_id)?;
+                let _ = self.auto_recycle_unmapped_locked(&mut state, *extent_id)?;
             }
             debug_assert!(Self::validate_state(&state).is_ok());
         }
@@ -11162,7 +11802,7 @@ impl LifecycleStore {
             let mut unmapped = old;
             unmapped.direct_mapped = false;
             state.extents.insert(extent_id, unmapped);
-            if let Some(transition) = Self::auto_recycle_unmapped_locked(&mut state, extent_id)? {
+            if let Some(transition) = self.auto_recycle_unmapped_locked(&mut state, extent_id)? {
                 recycled.push(transition);
             }
         }
@@ -11592,6 +12232,16 @@ impl LifecycleStore {
         attributes: LifecycleFileAttributes,
         metadata_lsn: u64,
     ) -> Result<(), Error> {
+        self.truncate_file_at_metadata_lsn_inner(file_id, attributes, metadata_lsn, true)
+    }
+
+    fn truncate_file_at_metadata_lsn_inner(
+        &self,
+        file_id: u64,
+        attributes: LifecycleFileAttributes,
+        metadata_lsn: u64,
+        durable_tail: bool,
+    ) -> Result<(), Error> {
         if metadata_lsn == 0 || attributes.size > usize::MAX as u64 {
             return Err(Error::Invalid);
         }
@@ -11605,7 +12255,7 @@ impl LifecycleStore {
             }
             file.attributes = Some(attributes);
             state.metadata_lsn = state.metadata_lsn.max(metadata_lsn);
-            self.persist_locked(&mut state)
+            self.persist_locked_with_barrier(&mut state, durable_tail)
         })();
         let finish = self.finish_destructive_transition(file_id);
         match (result, finish) {
@@ -11613,6 +12263,35 @@ impl LifecycleStore {
             (Ok(()), Err(error)) => Err(error),
             (Ok(()), Ok(())) => Ok(()),
         }
+    }
+
+    /// Runtime V-before-D tail after an already durable namespace WAL record.
+    /// Actual quarantine, tail-zeroing and layout retirement still use their
+    /// existing persistence barriers. Only the final attributes+replay cursor
+    /// defer to a real cut or idempotent WAL replay; they cannot join an idle
+    /// unrelated writer's future receipt. Checkpoint must call
+    /// `persist_metadata_tail` before discarding the corresponding WAL.
+    pub fn truncate_file_at_metadata_lsn_deferred(
+        &self,
+        file_id: u64,
+        attributes: LifecycleFileAttributes,
+        metadata_lsn: u64,
+    ) -> Result<(), Error> {
+        self.truncate_file_at_metadata_lsn_inner(file_id, attributes, metadata_lsn, false)
+    }
+
+    /// Seal deferred attributes and their cursor before namespace snapshot /
+    /// WAL compaction. Checkpoint callers must already exclude publications
+    /// and close the V=D cut. The O(1) comparison avoids a redundant frame
+    /// when an ordinary data/layout commit has already carried this tail.
+    pub fn persist_metadata_tail(&self) -> Result<u64, Error> {
+        let mut state = self.lock_state()?;
+        let persisted_lsn = self.state_log.lock().map_err(|_| Error::Io)?
+            .durable_state.metadata_lsn;
+        if persisted_lsn < state.metadata_lsn {
+            self.persist_locked(&mut state)?;
+        }
+        Ok(state.metadata_lsn)
     }
 
     pub fn metadata_lsn(&self) -> u64 {
@@ -11917,6 +12596,13 @@ impl LifecycleStore {
         self.unlink_files_with_metadata_lsn(file_ids, None, LifecycleUnlinkDurability::Durable)
     }
 
+    /// Publish a group unlink without closing the lifecycle durability
+    /// prefix. Retired data extents remain unavailable for physical reuse
+    /// until a later durable state cut.
+    pub fn unlink_files_deferred(&self, file_ids: &[u64]) -> Result<(), Error> {
+        self.unlink_files_with_metadata_lsn(file_ids, None, LifecycleUnlinkDurability::Deferred)
+    }
+
     /// Apply an immediate metadata-WAL unlink and its replay watermark in one
     /// durable lifecycle frame. `unlink_file_at_metadata_lsn_deferred` is the
     /// explicit V-before-D counterpart.
@@ -11967,6 +12653,24 @@ impl LifecycleStore {
             file_ids,
             Some(metadata_lsn),
             LifecycleUnlinkDurability::Durable,
+        )
+    }
+
+    /// Publish several final unlinks and their metadata-WAL watermark as one
+    /// volatile lifecycle transition. This is the grouped V-before-D form of
+    /// `unlink_files_at_metadata_lsn`; it never permits immediate extent reuse.
+    pub fn unlink_files_at_metadata_lsn_deferred(
+        &self,
+        file_ids: &[u64],
+        metadata_lsn: u64,
+    ) -> Result<(), Error> {
+        if metadata_lsn == 0 {
+            return Err(Error::Invalid);
+        }
+        self.unlink_files_with_metadata_lsn(
+            file_ids,
+            Some(metadata_lsn),
+            LifecycleUnlinkDurability::Deferred,
         )
     }
 
@@ -12162,10 +12866,17 @@ impl LifecycleStore {
             new.owner = 0;
             new.fenced = false;
             state.extents.insert(layout.extent_id, new.clone());
+            if !durability.permits_immediate_reuse() {
+                self.defer_retirement_locked(DeferredRetirement {
+                    layout_epoch: state.layout_epoch.checked_add(1).ok_or(Error::NoSpace)?,
+                    extent_id: layout.extent_id,
+                    generation: old.generation,
+                })?;
+            }
             events.push(("unlink_retire", layout.extent_id, old, new));
             if durability.permits_immediate_reuse() {
                 if let Some(reuse) =
-                    Self::auto_recycle_unmapped_locked(&mut state, layout.extent_id)?
+                    self.auto_recycle_unmapped_locked(&mut state, layout.extent_id)?
                 {
                     recycled.push(reuse);
                 }
@@ -13331,6 +14042,36 @@ mod tests {
     }
 
     #[test]
+    fn deferred_metadata_unlink_group_hides_data_without_reusing_extents() {
+        let fixture = Fixture::new("lifecycle-deferred-data-unlink-group");
+        let store = fixture.open("deferred-data-unlink-group-first");
+        store
+            .ensure_files_at_metadata_lsn(&[(7, "/a".to_owned()), (8, "/b".to_owned())], 41)
+            .unwrap();
+        let range = LogicalRange::new(0, 4).unwrap();
+        for (file_id, payload) in [(7, b"aaaa"), (8, b"bbbb")] {
+            let mut write = request(&store, file_id, 10, range);
+            write.file_id = file_id;
+            store.write_blob(write, payload).unwrap();
+        }
+        let before = store.audit().unwrap();
+
+        store
+            .unlink_files_at_metadata_lsn_deferred(&[7, 8], 42)
+            .unwrap();
+
+        let after = store.audit().unwrap();
+        assert_eq!(after.metadata_lsn, 42);
+        assert_eq!(after.state_log_barriers, before.state_log_barriers);
+        assert_eq!(after.published_ranges, before.published_ranges - 2);
+        assert_eq!(after.reusable_extents, before.reusable_extents);
+        assert!(!store.file_info(7).unwrap().exists);
+        assert!(!store.file_info(8).unwrap().exists);
+        assert!(matches!(store.read(7, range), Err(Error::NotFound)));
+        assert!(matches!(store.read(8, range), Err(Error::NotFound)));
+    }
+
+    #[test]
     fn namespace_only_unlink_defers_cut_and_reconciles_after_crash() {
         let fixture = Fixture::new("lifecycle-deferred-empty-unlink");
         {
@@ -14335,6 +15076,8 @@ mod tests {
             assert_eq!(visible.payload_persist_ops, before.payload_persist_ops);
             assert_eq!(visible.pending_payload_dependencies, 1);
             assert_eq!(visible.pending_payload_bytes, BLOCK_SIZE as u64);
+            assert_eq!(visible.deferred_payload_dependencies_created, 1);
+            assert_eq!(visible.deferred_payload_dependencies_completed, 0);
             assert_eq!(
                 &store.read(1, range).unwrap().data[..payload.len()],
                 payload
@@ -14412,6 +15155,10 @@ mod tests {
             before_flush.deferred_payload_persist_batches
         );
         assert_eq!(after_flush.host_persist_receipts_accepted, 1);
+        assert_eq!(after_flush.deferred_payload_dependencies_created, 1);
+        assert_eq!(after_flush.deferred_payload_dependencies_completed, 1);
+        assert_eq!(after_flush.authority_payload_dependencies_completed, 0);
+        assert_eq!(after_flush.writer_payload_dependencies_completed, 1);
         assert_eq!(after_flush.deferred_state_resumed_cuts, 1);
         drop(durable);
         let (recovered_durable, _) = durable_fixture.open_direct("vd-payload-durable-restart");
@@ -14450,12 +15197,128 @@ mod tests {
         );
         assert_eq!(after_authority.host_persist_receipts_accepted, 0);
         assert_eq!(after_authority.pending_payload_dependencies, 0);
+        assert_eq!(after_authority.deferred_payload_dependencies_created, 1);
+        assert_eq!(after_authority.deferred_payload_dependencies_completed, 1);
+        assert_eq!(after_authority.authority_payload_dependencies_completed, 1);
+        assert_eq!(after_authority.writer_payload_dependencies_completed, 0);
         drop(authority);
         let (recovered_authority, _) =
             authority_fixture.open_direct("vd-payload-authority-restart");
         assert_eq!(
             &recovered_authority.read(1, range).unwrap().data[..payload.len()],
             payload
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn independent_arena_grant_does_not_join_an_open_payload_cut() {
+        let fixture = Fixture::new("independent-arena-grant-cut");
+        let (store, pool) = fixture.open_direct_bounded("independent-arena-grant-cut", 4);
+        let range = LogicalRange::new(0, BLOCK_SIZE as u32).unwrap();
+        let region = FabricRegionId::from_u128(0x77d6);
+        let payload = vec![0x5cu8; 3_901];
+        store.ensure_file(1, "/independent-grant").unwrap();
+
+        let first = store
+            .acquire_direct_write_arena_independent(22, 1, range.length, region)
+            .unwrap()[0];
+        mapped_write(&pool, first, 0, &payload);
+        let published = store
+            .commit_direct_write_arena_batch_with_attributes_publication(
+                &[LifecycleDirectWriteBatchItem {
+                    arena_lease: first.lease,
+                    request: LifecycleReserveRequest {
+                        op_id: first.lease.op_id,
+                        owner: first.lease.owner,
+                        file_id: 1,
+                        range,
+                        precondition: LifecycleWritePrecondition::CurrentRange,
+                        failpoint: None,
+                    },
+                    dirty_spans: vec![LifecycleDirtySpan {
+                        offset: 0,
+                        length: payload.len() as u32,
+                    }],
+                    writer_persisted: false,
+                    zero_initialized: true,
+                }],
+                &[],
+                LifecyclePublicationMode::DeferredPayloadAndState,
+            )
+            .unwrap()
+            .remove(0);
+        assert_eq!(store.persist_ready_deferred_state(41).unwrap(), None);
+        let before_grant = store.audit().unwrap();
+        assert_eq!(before_grant.pending_payload_dependencies, 1);
+
+        // This is the concrete 10-client cycle: an arena request arrives
+        // while an earlier V prefix lacks its writer receipt. Grant recovery
+        // persistence must complete without consuming or waiting for it.
+        let (complete, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let acquired =
+                store.acquire_direct_write_arena_independent(33, 1, range.length, region);
+            complete.send((store, acquired)).unwrap();
+        });
+        let (store, acquired) = result
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("arena grant joined an open payload durability cut");
+        let second = acquired.unwrap()[0];
+        let after_grant = store.audit().unwrap();
+        assert_eq!(after_grant.pending_payload_dependencies, 1);
+        assert_eq!(
+            after_grant.state_log_barriers,
+            before_grant.state_log_barriers + 1
+        );
+
+        let persist_ranges = [(first.data_offset, range.length)];
+        let (range_set_digest, range_bytes) =
+            payload_persist_range_set_digest(first.mapping_length, &persist_ranges).unwrap();
+        let receipt = HostPersistReceipt::new(
+            PayloadPersistTicket {
+                authority_id: 0,
+                region_id: first.region_id,
+                allocation_generation: first.lease.lease_epoch,
+                writer_domain_id: first.lease.owner,
+                writer_session_generation: 13,
+                file_id: published.file_id,
+                publication_identity: PayloadPublicationIdentity::LayoutEpoch(
+                    published.layout_epoch,
+                ),
+                op_id: published.op_id,
+                extent_id: published.extent_id,
+                extent_generation: published.extent_generation,
+                mapping_offset: first.mapping_offset,
+                mapping_length: first.mapping_length,
+                data_offset: first.data_offset,
+                data_length: first.data_length,
+                range_count: 1,
+                range_bytes,
+                range_set_digest,
+            },
+            17,
+            1,
+        )
+        .unwrap();
+        assert!(store.record_host_persist_receipt(0, 13, receipt).unwrap());
+        assert_eq!(store.persist_ready_deferred_state(42).unwrap(), Some(41));
+        assert_eq!(store.audit().unwrap().pending_payload_dependencies, 0);
+        drop(store);
+
+        let (recovered, _) =
+            fixture.open_direct_bounded("independent-arena-grant-cut-recovered", 4);
+        assert_eq!(
+            &recovered.read(1, range).unwrap().data[..payload.len()],
+            payload
+        );
+        assert_eq!(
+            recovered
+                .audit()
+                .unwrap()
+                .extent_states
+                .get(&second.lease.extent_id),
+            Some(&ExtentLifecycleState::Quarantined)
         );
     }
 
@@ -14497,6 +15360,7 @@ mod tests {
             .unwrap()
             .remove(0);
         assert_eq!(published.status, LifecycleOperationStatus::Success);
+        let reader = store.acquire_read(33, 1, range, FabricRegionId::from_u128(0x77d5)).unwrap();
         let before = store.audit().unwrap();
         assert_eq!(before.pending_payload_dependencies, 1);
         assert_eq!(before.published_ranges, 1);
@@ -14516,6 +15380,7 @@ mod tests {
             .expect("deferred final unlink waited for a missing writer receipt");
         result.unwrap();
 
+        store.release_read(reader.lease, true).unwrap();
         let after = store.audit().unwrap();
         assert_eq!(after.pending_payload_dependencies, 1);
         assert_eq!(after.published_ranges, 0);
@@ -14532,6 +15397,267 @@ mod tests {
         );
         assert!(!store.file_info(1).unwrap().exists);
         assert!(matches!(store.read(1, range), Err(Error::NotFound)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retirement_reaping_is_bounded_and_old_cut_cannot_release_new_tail() {
+        let fixture = Fixture::new("bounded-retirement-reap");
+        let store = fixture.open("bounded-retirement-reap");
+        let count = LIFECYCLE_RETIREMENT_REAP_BUDGET as u64 + 3;
+        // Exercise the software free-list transition in isolation: it retains
+        // backend storage and issues no physical release or mapping operation.
+        let mut state = store.state.lock().unwrap();
+        for id in 1..=count {
+            let mut extent = ExtentRecord::free(1, 1,
+                LifecyclePhysicalRef::LegacyWindow { window_id: id, block_index: 0 });
+            extent.state = ExtentLifecycleState::Retired;
+            extent.range = LogicalRange::new(0, 4).unwrap();
+            state.extents.insert(id, extent);
+            store.defer_retirement_locked(DeferredRetirement {
+                layout_epoch: if id == count { 3 } else { 2 }, extent_id: id, generation: 1,
+            }).unwrap();
+        }
+        store.completed_layout_epoch.store(1, Ordering::Release);
+        store.reap_retirements_locked(&mut state).unwrap();
+        assert_eq!(state.reusable.len(), 0);
+        store.completed_layout_epoch.store(2, Ordering::Release);
+        store.reap_retirements_locked(&mut state).unwrap();
+        assert_eq!(state.reusable.len(), LIFECYCLE_RETIREMENT_REAP_BUDGET);
+        store.reap_retirements_locked(&mut state).unwrap();
+        assert_eq!(state.reusable.len() as u64, count - 1);
+        assert!(store.auto_recycle_unmapped_locked(&mut state, count).unwrap().is_none());
+        assert_eq!(store.deferred_retirements.lock().unwrap().ordered.len(), 1);
+        store.completed_layout_epoch.store(3, Ordering::Release);
+        store.reap_retirements_locked(&mut state).unwrap();
+        assert_eq!(state.reusable.len() as u64, count);
+        let pending = store.deferred_retirements.lock().unwrap();
+        assert!(pending.ordered.is_empty() && pending.generations.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wal_truncate_tail_does_not_join_an_unrelated_writer_receipt() {
+        let fixture = Fixture::new("wal-truncate-unrelated-receipt");
+        let (store, pool_path) = fixture.open_coherent("wal-truncate-unrelated-receipt");
+        let store = Arc::new(store);
+        store.ensure_files_at_metadata_lsn(&[(1, "/peer".to_owned()), (2, "/result.csv".to_owned())], 10).unwrap();
+        let range = LogicalRange::new(0, LIFECYCLE_DIRECT_ARENA_SLOT_BYTES).unwrap();
+        let grant = store.acquire_direct_write_arena(22, 1, range.length, FabricRegionId::from_u128(0x77d6)).unwrap()[0];
+        mapped_write(&pool_path, grant, 0, b"peer");
+        store.commit_direct_write_arena_batch_outcomes(&[LifecycleDirectWriteBatchItem {
+            arena_lease: grant.lease,
+            request: LifecycleReserveRequest {
+                op_id: grant.lease.op_id, owner: grant.lease.owner, file_id: 1, range,
+                precondition: LifecycleWritePrecondition::CurrentRange, failpoint: None,
+            },
+            dirty_spans: vec![LifecycleDirtySpan { offset: 0, length: 4 }],
+            writer_persisted: false, zero_initialized: true,
+        }], &[], LifecyclePublicationMode::DeferredPayloadAndState, &[]).unwrap();
+        let dep = store.pending_payloads.lock().unwrap()[0].clone();
+        let receipt = HostPersistReceipt::new(PayloadPersistTicket {
+            authority_id: 0, region_id: dep.region_id,
+            allocation_generation: dep.allocation_generation, writer_domain_id: dep.writer_domain_id,
+            writer_session_generation: 13, file_id: dep.file_id,
+            publication_identity: dep.publication_identity, op_id: dep.op_id,
+            extent_id: dep.extent_id, extent_generation: dep.extent_generation,
+            mapping_offset: dep.mapping_offset, mapping_length: dep.mapping_length,
+            data_offset: dep.data_offset, data_length: dep.data_length,
+            range_count: dep.range_count, range_bytes: dep.range_bytes,
+            range_set_digest: dep.range_set_digest,
+        }, 17, 1).unwrap();
+        let before = store.audit().unwrap();
+        let attributes = LifecycleFileAttributes { size: 0, mtime: 201, ctime: 202 };
+        let other = Arc::clone(&store);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            tx.send(other.truncate_file_at_metadata_lsn_deferred(2, attributes, 20)).unwrap();
+        });
+        let early = rx.recv_timeout(std::time::Duration::from_secs(1));
+        if early.is_err() {
+            store.record_host_persist_receipt(0, 13, receipt).unwrap();
+            rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap();
+            worker.join().unwrap();
+            panic!("WAL-backed empty truncate joined an unrelated peer's missing receipt");
+        }
+        early.unwrap().unwrap();
+        worker.join().unwrap();
+        let after = store.audit().unwrap();
+        assert_eq!(after.state_log_barriers, before.state_log_barriers);
+        assert_eq!(after.metadata_lsn, 20);
+        assert_eq!(store.state.lock().unwrap().files.get(&2).unwrap().attributes, Some(attributes));
+        assert_eq!(store.pending_payloads.lock().unwrap().as_slice(), &[dep]);
+        assert_eq!(store.persist_ready_deferred_state(1).unwrap(), None);
+        store.record_host_persist_receipt(0, 13, receipt).unwrap();
+        assert_eq!(store.persist_ready_deferred_state(1).unwrap(), Some(1));
+    }
+
+    #[test]
+    fn wal_truncate_tail_recovers_by_replay_or_piggyback_without_mixed_attributes() {
+        for piggyback in [false, true] {
+            let fixture = Fixture::new("wal-truncate-tail-recovery");
+            let attributes = LifecycleFileAttributes { size: 0, mtime: 201, ctime: 202 };
+            {
+                let store = fixture.open("wal-truncate-tail-first");
+                store.ensure_file_at_metadata_lsn(2, "/result.csv", 10).unwrap();
+                let before = store.audit().unwrap();
+                store.truncate_file_at_metadata_lsn_deferred(2, attributes, 20).unwrap();
+                assert_eq!(store.audit().unwrap().state_log_barriers, before.state_log_barriers);
+                if piggyback { store.ensure_file(3, "/next-real-cut").unwrap(); }
+            }
+            let recovered = fixture.open("wal-truncate-tail-recovered");
+            assert_eq!(recovered.metadata_lsn(), if piggyback { 20 } else { 10 });
+            if !piggyback {
+                // Startup replays the still-ahead durable namespace WAL using
+                // the existing synchronous API. This is not a timer proof.
+                recovered.truncate_file_at_metadata_lsn(2, attributes, 20).unwrap();
+            }
+            assert_eq!(recovered.state.lock().unwrap().files.get(&2).unwrap().attributes, Some(attributes));
+            assert_eq!(recovered.metadata_lsn(), 20);
+        }
+    }
+
+    #[test]
+    fn wal_truncate_tail_checkpoint_seals_once_before_wal_can_be_trimmed() {
+        let fixture = Fixture::new("wal-truncate-tail-checkpoint");
+        let attributes = LifecycleFileAttributes { size: 0, mtime: 301, ctime: 302 };
+        {
+            let store = fixture.open("wal-truncate-tail-checkpoint-first");
+            store.ensure_file_at_metadata_lsn(2, "/result.csv", 10).unwrap();
+            store.truncate_file_at_metadata_lsn_deferred(2, attributes, 20).unwrap();
+            let before = store.audit().unwrap();
+            assert_eq!(store.persist_metadata_tail().unwrap(), 20);
+            assert_eq!(store.audit().unwrap().state_log_barriers, before.state_log_barriers + 1);
+            assert_eq!(store.persist_metadata_tail().unwrap(), 20);
+            assert_eq!(store.audit().unwrap().state_log_barriers, before.state_log_barriers + 1);
+        }
+        let recovered = fixture.open("wal-truncate-tail-checkpoint-recovered");
+        assert_eq!(recovered.metadata_lsn(), 20);
+        assert_eq!(recovered.file_info(2).unwrap().attributes, Some(attributes));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cow_pending_receipt_keeps_legacy_generation_until_retirement_cut() {
+        for grace_first in [false, true] {
+            check_cow_pending_receipt_retirement(false, grace_first);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cow_pending_receipt_keeps_packed_generation_until_retirement_cut() {
+        for grace_first in [false, true] {
+            check_cow_pending_receipt_retirement(true, grace_first);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_cow_pending_receipt_retirement(packed: bool, grace_first: bool) {
+        let fixture = Fixture::new("cow-pending-receipt-retirement");
+        let (store, pool_path) = if packed {
+            fixture.open_packed("cow-pending-receipt-retirement", 2)
+        } else {
+            fixture.open_coherent("cow-pending-receipt-retirement")
+        };
+        let store = Arc::new(store);
+        let range = LogicalRange::new(0, LIFECYCLE_DIRECT_ARENA_SLOT_BYTES).unwrap();
+        let region = FabricRegionId::from_u128(0x77d6);
+        store.ensure_file(1, "/cow-retirement").unwrap();
+        let grants = store.acquire_direct_write_arena(22, 2, range.length, region).unwrap();
+        let item = |grant: LifecycleDirectGrant| LifecycleDirectWriteBatchItem {
+            arena_lease: grant.lease,
+            request: LifecycleReserveRequest {
+                op_id: grant.lease.op_id, owner: grant.lease.owner, file_id: 1, range,
+                precondition: LifecycleWritePrecondition::CurrentRange, failpoint: None,
+            },
+            dirty_spans: vec![LifecycleDirtySpan { offset: 0, length: 4 }],
+            writer_persisted: false, zero_initialized: true,
+        };
+        mapped_write(&pool_path, grants[0], 0, b"old!tail");
+        let mut first_item = item(grants[0]);
+        first_item.dirty_spans[0].length = 8;
+        let first = store.commit_direct_write_arena_batch_outcomes(
+            std::slice::from_ref(&first_item), &[], LifecyclePublicationMode::DeferredPayloadAndState, &[],
+        ).unwrap().remove(0);
+        assert!(first.writer_receipt_required().unwrap());
+        assert!(store.commit_direct_write_arena_batch_outcomes(
+            std::slice::from_ref(&first_item), &[], LifecyclePublicationMode::DeferredPayloadAndState, &[],
+        ).unwrap()[0].writer_receipt_required().unwrap());
+        assert_eq!(store.persist_ready_deferred_state(1).unwrap(), None);
+        let reader = store.acquire_read(77, 1, range, region).unwrap();
+        let dep = store.pending_payloads.lock().unwrap()[0].clone();
+        let receipt = HostPersistReceipt::new(PayloadPersistTicket {
+            authority_id: 0, region_id: dep.region_id,
+            allocation_generation: dep.allocation_generation, writer_domain_id: dep.writer_domain_id,
+            writer_session_generation: 13, file_id: dep.file_id,
+            publication_identity: dep.publication_identity, op_id: dep.op_id,
+            extent_id: dep.extent_id, extent_generation: dep.extent_generation,
+            mapping_offset: dep.mapping_offset, mapping_length: dep.mapping_length,
+            data_offset: dep.data_offset, data_length: dep.data_length,
+            range_count: dep.range_count, range_bytes: dep.range_bytes,
+            range_set_digest: dep.range_set_digest,
+        }, 17, 1).unwrap();
+        mapped_write(&pool_path, grants[1], 0, b"new!");
+        let second_item = item(grants[1]);
+        let worker_store = Arc::clone(&store);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = worker_store.commit_direct_write_arena_batch_outcomes(
+                &[second_item], &[], LifecyclePublicationMode::DeferredPayloadAndState, &[],
+            );
+            tx.send(result).unwrap();
+        });
+        let early = rx.recv_timeout(std::time::Duration::from_secs(1));
+        if early.is_err() {
+            // Unblock and join even on the original bug: no leaked waiter or
+            // timing-based permission to reclaim a real generation.
+            store.record_host_persist_receipt(0, 13, receipt).unwrap();
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            worker.join().unwrap();
+            panic!("COW waited for the old receipt that its caller can flush only after COW replies");
+        }
+        let second = early.unwrap().unwrap().remove(0);
+        assert!(!second.writer_receipt_required().unwrap());
+        let encoded = crate::fs_ops::encode_response(&crate::fs_ops::FsResponse::DirectWriteOutcomesResult(
+            Ok(vec![first.clone(), second.clone()]),
+        )).unwrap();
+        assert!(matches!(crate::fs_ops::decode_response(&encoded).unwrap(),
+            crate::fs_ops::FsResponse::DirectWriteOutcomesResult(Ok(outcomes))
+                if outcomes == vec![first.clone(), second]));
+        worker.join().unwrap();
+        assert_eq!(&store.read(1, range).unwrap().data[..8], b"new!tail");
+        assert_eq!(store.pending_payloads.lock().unwrap().as_slice(), &[dep]);
+        let held = || {
+            let audit = store.audit().unwrap();
+            assert_eq!(audit.extent_states[&first.extent_id], ExtentLifecycleState::Retired);
+            assert!(!store.state.lock().unwrap().reusable.contains(&first.extent_id));
+            if let LifecyclePhysicalRef::SmallCell(reference) = grants[0].physical {
+                assert_ne!(store.small_segment_pool.lock().unwrap().as_ref().unwrap()
+                    .cell_state(reference).unwrap(), SmallCellState::Retired);
+            }
+        };
+        if grace_first { store.release_read(reader.lease, true).unwrap(); }
+        held();
+        store.record_host_persist_receipt(0, 13, receipt).unwrap();
+        assert_eq!(store.persist_ready_deferred_state(2).unwrap(), Some(1));
+        held(); // D of old publication does not include the later retirement.
+        assert_eq!(store.persist_ready_deferred_state(2).unwrap(), Some(2));
+        if !grace_first {
+            held(); // D without reader grace still cannot retire the physical cell.
+            store.release_read(reader.lease, true).unwrap();
+        }
+        let audit = store.audit().unwrap();
+        if let LifecyclePhysicalRef::SmallCell(reference) = grants[0].physical {
+            assert_eq!(store.small_segment_pool.lock().unwrap().as_ref().unwrap()
+                .cell_state(reference).unwrap(), SmallCellState::Retired);
+        } else {
+            assert_eq!(audit.extent_states[&first.extent_id], ExtentLifecycleState::Free);
+        }
+        assert_eq!(audit.pending_payload_dependencies, 0);
+        assert!(!store.commit_direct_write_arena_batch_outcomes(
+            &[first_item], &[], LifecyclePublicationMode::DeferredPayloadAndState, &[],
+        ).unwrap()[0].writer_receipt_required().unwrap());
     }
 
     #[cfg(target_os = "linux")]
@@ -14749,6 +15875,10 @@ mod tests {
         let durable = store.audit().unwrap();
         assert_eq!(durable.pending_payload_dependencies, 0);
         assert_eq!(durable.host_persist_receipts_accepted, 1);
+        assert_eq!(durable.deferred_payload_dependencies_created, 2);
+        assert_eq!(durable.deferred_payload_dependencies_completed, 2);
+        assert_eq!(durable.authority_payload_dependencies_completed, 1);
+        assert_eq!(durable.writer_payload_dependencies_completed, 1);
         assert_eq!(durable.authority_coherent_acquire_jobs, 1);
         assert_eq!(durable.authority_coherent_acquire_ranges, 1);
         assert_eq!(
@@ -15403,7 +16533,13 @@ mod tests {
                 zero_initialized: false,
             },
         ];
-        let results = store.commit_direct_write_arena_batch(&items).unwrap();
+        let outcomes = store.commit_direct_write_arena_batch_outcomes(
+            &items, &[], LifecyclePublicationMode::Durable, &[],
+        ).unwrap();
+        assert!(outcomes.iter().zip(&items).all(|(outcome, item)| {
+            !outcome.writer_receipt_for(&item.request, item.arena_lease).unwrap()
+        }));
+        let results = outcomes.into_iter().map(|outcome| outcome.operation).collect::<Vec<_>>();
         assert!(results
             .iter()
             .all(|result| result.status == LifecycleOperationStatus::Success));
@@ -16212,7 +17348,13 @@ mod tests {
         ];
 
         let before = store.audit().unwrap();
-        let results = store.commit_direct_write_arena_batch(&items).unwrap();
+        let outcomes = store.commit_direct_write_arena_batch_outcomes(
+            &items, &[], LifecyclePublicationMode::Durable, &[],
+        ).unwrap();
+        assert!(outcomes.iter().zip(&items).all(|(outcome, item)| {
+            !outcome.writer_receipt_for(&item.request, item.arena_lease).unwrap()
+        }));
+        let results = outcomes.into_iter().map(|outcome| outcome.operation).collect::<Vec<_>>();
         assert_eq!(results.len(), 2);
         assert!(results
             .iter()

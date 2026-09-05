@@ -15,10 +15,13 @@ use badfs_common::fabric::{
     FABRIC_STAGING_ALIGNMENT,
 };
 use badfs_common::fabric_mapping::{
-    FabricLocalPersistMechanism, FabricMapAccess, FabricMapProtection, FabricRegionMapping,
+    clean_local_range_sets_with_checkpoint, drain_local_persistence_with,
+    persist_local_range_sets_with, FabricLocalPersistMechanism, FabricLocalPersistRangeSet,
+    FabricMapAccess, FabricMapProtection, FabricRegionMapping,
 };
 use badfs_common::fs_ops::{
-    fixed_request_close_prefix_len, FIXED_READ_CONTROL_MAX_ITEMS, LIFECYCLE_CLOSE_BATCH_MAX_ITEMS,
+    fixed_request_close_prefix_len, DirectMutationCapacitySignal, FIXED_READ_CONTROL_MAX_ITEMS,
+    LIFECYCLE_CLOSE_BATCH_MAX_ITEMS,
 };
 use badfs_common::lifecycle::{
     lifecycle_data_placement, lifecycle_direct_arena_slot_length_valid,
@@ -85,21 +88,139 @@ const METADATA_UPDATE_RETRY_LIMIT: usize = 64;
 const DIRECT_TRACE_SCHEMA: &str = "badfs.direct-map-trace.v1";
 const LIFECYCLE_SMALL_RANGE: usize = 4 * 1024;
 const LIFECYCLE_MEDIUM_IO_MAX: usize = 64 * 1024;
-// Bound each endpoint's owner-private dirty DAX residency. The reservation may
-// be coarse, but close/fsync persists only bytes that the writer actually
-// dirtied (plus a complete logical range when the writer established its zero
-// base). Allocation, ownership, and persistence therefore remain independent
-// granularities.
-const LIFECYCLE_WRITE_WINDOW_MAX_BYTES: usize = 32 * BLOCK_SIZE;
-const LIFECYCLE_WRITE_ARENA_REFILL_MAX_BYTES: usize = 16 * BLOCK_SIZE;
 const WRITER_HOST_PERSIST_QUEUE_DEPTH: usize = 64;
-// Bound each physical drain and receipt SQE cohort. Persistence is handed the
-// endpoint only at a quiescent syscall boundary: either a full cohort or an
-// operation such as fsync/unlink that must close outstanding dependencies.
+// Seal a modest immutable window early enough that its cache-block cleans can
+// overlap the IO500 write interval. The host-local suffix remains bounded
+// independently below; only its final ordering drain is a foreground barrier.
+const LIFECYCLE_WRITE_WINDOW_MAX_BYTES: usize = 4 * BLOCK_SIZE;
+const LIFECYCLE_WRITE_ARENA_REFILL_MAX_BYTES: usize = 16 * BLOCK_SIZE;
+// Bound reserved-through-receipted payload work independently of the 64 small-
+// job slots. A 64 MiB budget allowed many expensive clean cohorts to accumulate
+// at fsync. Keep at most one 4 MiB window here; the current not-yet-reserved
+// write window has its own 4 MiB limit. Credit is not durability evidence.
+const WRITER_HOST_PERSIST_BACKPRESSURE_BYTES: u64 =
+    LIFECYCLE_WRITE_WINDOW_MAX_BYTES as u64;
+// Bound the retained CLEANED+VOLATILE suffix and its eventual receipt batch.
 const WRITER_HOST_PERSIST_COHORT_MAX: usize = WRITER_HOST_PERSIST_QUEUE_DEPTH;
+// Bound one non-preemptible-looking CBO loop under functional emulation. The
+// worker remains on one ordering agent across yields, and a real machine that
+// completes the whole cohort within the time quantum performs no yield.
+const WRITER_HOST_PERSIST_CLEAN_YIELD_INTERVAL: Duration = Duration::from_millis(2);
+// Bound software work before consulting the OS clock. Reading it for every
+// line can be much more expensive than the CBO itself (including clock API
+// ordering barriers). This is 1 KiB for the selected 64-byte block provider,
+// not the old 64 KiB outer-loop quantum. It is not a wall-time guarantee for
+// an individual instruction or provider call.
+const WRITER_HOST_PERSIST_CLEAN_CHECKPOINT_BLOCKS: u8 = 16;
+
+fn writer_persist_diagnostic(args: std::fmt::Arguments<'_>) {
+    // Format before touching stderr: write_fmt can otherwise send each field
+    // separately, allowing MPI's multi-rank forwarding to interleave fields.
+    // These bounded lines fit PIPE_BUF. Forwarder framing is still external;
+    // a missing diagnostic never authorizes persistence or receipt success.
+    let line = format!("{args}\n");
+    let _ = std::io::stderr().lock().write_all(line.as_bytes());
+}
+
+#[inline]
+fn writer_clean_checkpoint_due(blocks_since_check: &mut u8) -> bool {
+    *blocks_since_check += 1;
+    if *blocks_since_check == WRITER_HOST_PERSIST_CLEAN_CHECKPOINT_BLOCKS {
+        *blocks_since_check = 0;
+        true
+    } else {
+        false
+    }
+}
+
 const _: () = assert!(WRITER_HOST_PERSIST_COHORT_MAX <= WRITER_HOST_PERSIST_QUEUE_DEPTH);
+const _: () =
+    assert!(LIFECYCLE_WRITE_WINDOW_MAX_BYTES as u64 <= WRITER_HOST_PERSIST_BACKPRESSURE_BYTES);
 const DEFAULT_LIFECYCLE_READ_CACHE_ENTRIES: usize = 2048;
 static RPC_CONTEXT_TEMPLATE: OnceLock<tarpc::context::Context> = OnceLock::new();
+
+fn writer_thread_cpu_ns() -> Option<u64> {
+    let mut value = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut value) } != 0 {
+        return None;
+    }
+    u64::try_from(value.tv_sec)
+        .ok()?
+        .checked_mul(1_000_000_000)?
+        .checked_add(u64::try_from(value.tv_nsec).ok()?)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "riscv64"))]
+fn current_split_persistence_cpu() -> std::io::Result<u32> {
+    let mut cpu = 0u32;
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_getcpu,
+            &mut cpu as *mut u32,
+            std::ptr::null_mut::<u32>(),
+            std::ptr::null_mut::<libc::c_void>(),
+        )
+    };
+    if rc == 0 {
+        Ok(cpu)
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "riscv64"))]
+fn bind_split_persistence_ordering_agent() -> std::io::Result<u32> {
+    // A later RISC-V FENCE orders CBOs issued by the same hart. Retaining
+    // cleans across scheduler quanta is therefore valid only if this worker
+    // cannot migrate between its first clean and the final drain. Use the
+    // kernel affinity ABI directly so this remains independent of libc's
+    // optional CPU_SET helpers.
+    const AFFINITY_WORDS: usize = 16;
+    let cpu = current_split_persistence_cpu()?;
+    let bit = usize::try_from(cpu)
+        .map_err(|_| std::io::Error::other("persistence CPU index overflows usize"))?;
+    if bit >= AFFINITY_WORDS * usize::BITS as usize {
+        return Err(std::io::Error::other(
+            "persistence CPU index exceeds fixed affinity envelope",
+        ));
+    }
+    let mut affinity = [0usize; AFFINITY_WORDS];
+    affinity[bit / usize::BITS as usize] = 1usize << (bit % usize::BITS as usize);
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_sched_setaffinity,
+            0usize,
+            std::mem::size_of_val(&affinity),
+            affinity.as_ptr(),
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let observed = current_split_persistence_cpu()?;
+    if observed != cpu {
+        return Err(std::io::Error::other(
+            "persistence worker did not enter its bound ordering agent",
+        ));
+    }
+    Ok(cpu)
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "riscv64")))]
+fn current_split_persistence_cpu() -> std::io::Result<u32> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "split persistence ordering agents require Linux on RISC-V",
+    ))
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "riscv64")))]
+fn bind_split_persistence_ordering_agent() -> std::io::Result<u32> {
+    current_split_persistence_cpu()
+}
 
 tokio::task_local! {
     static APPLICATION_ADMISSION_ACTIVE: ();
@@ -299,42 +420,61 @@ struct WriterHostPersistJob {
 }
 
 struct WriterHostPersistCompletion {
-    keys: Vec<(usize, u64)>,
+    pending: Vec<((usize, u64), u64, u64)>,
     client: ServingClient,
     receipts: Result<Vec<HostPersistReceipt>>,
 }
 
 enum WriterHostPersistMessage {
-    Job(WriterHostPersistJob),
+    Cohort(Vec<WriterHostPersistJob>),
     Flush,
 }
 
 #[derive(Default)]
+struct PendingWriterHostPersist {
+    jobs: usize,
+    bytes: u64,
+}
+
+#[derive(Default)]
 struct WriterHostPersistProgress {
-    pending: HashMap<(usize, u64), usize>,
+    pending: HashMap<(usize, u64), PendingWriterHostPersist>,
+    pending_jobs: usize,
+    pending_bytes: u64,
     failed: HashSet<(usize, u64)>,
+    pending_sequences: BTreeSet<u64>,
+    failed_sequences: BTreeSet<u64>,
+    last_issued_sequence: u64,
 }
 
 struct WriterHostPersistState {
     persist_mechanism: FabricLocalPersistMechanism,
     progress: Mutex<WriterHostPersistProgress>,
     changed: tokio::sync::Notify,
-    next_completion_sequence: AtomicU64,
     jobs_queued: AtomicU64,
     jobs_completed: AtomicU64,
     jobs_failed: AtomicU64,
     local_persist_ns: AtomicU64,
+    local_clean_ns: AtomicU64,
+    local_drain_ns: AtomicU64,
     receipt_submit_ns: AtomicU64,
     queue_wait_ns: AtomicU64,
     msync_persist_jobs: AtomicU64,
     zicbom_persist_jobs: AtomicU64,
+    persist_cohorts: AtomicU64,
+    provider_drains: AtomicU64,
+    cohort_jobs: AtomicU64,
+    max_cohort_jobs: AtomicU64,
     local_persist_ranges: AtomicU64,
     local_persist_bytes: AtomicU64,
     receipt_batches_submitted: AtomicU64,
     receipt_items_submitted: AtomicU64,
-    quiescent_handoffs: AtomicU64,
+    drain_waits: AtomicU64,
+    drain_wait_ns: AtomicU64,
     authority_apply_wait_polls: AtomicU64,
     authority_apply_wait_ns: AtomicU64,
+    max_pending_jobs: AtomicU64,
+    max_pending_bytes: AtomicU64,
 }
 
 impl WriterHostPersistState {
@@ -343,72 +483,262 @@ impl WriterHostPersistState {
             persist_mechanism,
             progress: Mutex::new(WriterHostPersistProgress::default()),
             changed: tokio::sync::Notify::new(),
-            next_completion_sequence: AtomicU64::new(1),
             jobs_queued: AtomicU64::new(0),
             jobs_completed: AtomicU64::new(0),
             jobs_failed: AtomicU64::new(0),
             local_persist_ns: AtomicU64::new(0),
+            local_clean_ns: AtomicU64::new(0),
+            local_drain_ns: AtomicU64::new(0),
             receipt_submit_ns: AtomicU64::new(0),
             queue_wait_ns: AtomicU64::new(0),
             msync_persist_jobs: AtomicU64::new(0),
             zicbom_persist_jobs: AtomicU64::new(0),
+            persist_cohorts: AtomicU64::new(0),
+            provider_drains: AtomicU64::new(0),
+            cohort_jobs: AtomicU64::new(0),
+            max_cohort_jobs: AtomicU64::new(0),
             local_persist_ranges: AtomicU64::new(0),
             local_persist_bytes: AtomicU64::new(0),
             receipt_batches_submitted: AtomicU64::new(0),
             receipt_items_submitted: AtomicU64::new(0),
-            quiescent_handoffs: AtomicU64::new(0),
+            drain_waits: AtomicU64::new(0),
+            drain_wait_ns: AtomicU64::new(0),
             authority_apply_wait_polls: AtomicU64::new(0),
             authority_apply_wait_ns: AtomicU64::new(0),
+            max_pending_jobs: AtomicU64::new(0),
+            max_pending_bytes: AtomicU64::new(0),
         }
     }
 }
 
 impl WriterHostPersistState {
-    fn begin(&self, key: (usize, u64)) -> Result<u64> {
-        let sequence = self
-            .next_completion_sequence
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                current.checked_add(1)
-            })
-            .map_err(|_| Error::NoSpace)?;
-        if sequence == 0 {
+    fn begin_batch(&self, entries: &[((usize, u64), u64)]) -> Result<Vec<u64>> {
+        if entries.is_empty() || entries.len() > WRITER_HOST_PERSIST_QUEUE_DEPTH {
+            return Err(Error::Invalid);
+        }
+        let batch_jobs = entries.len();
+        let batch_bytes = entries.iter().try_fold(0u64, |total, (_, bytes)| {
+            if *bytes == 0 {
+                return Err(Error::Invalid);
+            }
+            total.checked_add(*bytes).ok_or(Error::Invalid)
+        })?;
+        if batch_bytes > WRITER_HOST_PERSIST_BACKPRESSURE_BYTES {
+            return Err(Error::Invalid);
+        }
+
+        let mut progress = self.progress.lock().map_err(|_| Error::Io)?;
+        let pending_jobs = progress
+            .pending_jobs
+            .checked_add(batch_jobs)
+            .ok_or(Error::Io)?;
+        let pending_bytes = progress
+            .pending_bytes
+            .checked_add(batch_bytes)
+            .ok_or(Error::Io)?;
+        if pending_jobs > WRITER_HOST_PERSIST_QUEUE_DEPTH
+            || pending_bytes > WRITER_HOST_PERSIST_BACKPRESSURE_BYTES
+        {
             return Err(Error::NoSpace);
         }
-        let mut progress = self.progress.lock().map_err(|_| Error::Io)?;
-        *progress.pending.entry(key).or_default() += 1;
-        self.jobs_queued.fetch_add(1, Ordering::Relaxed);
-        Ok(sequence)
+
+        let first_sequence = progress
+            .last_issued_sequence
+            .checked_add(1)
+            .ok_or(Error::Io)?;
+        let last_sequence = progress
+            .last_issued_sequence
+            .checked_add(u64::try_from(batch_jobs).map_err(|_| Error::Io)?)
+            .ok_or(Error::Io)?;
+        let sequences = (first_sequence..=last_sequence).collect::<Vec<_>>();
+        if sequences
+            .iter()
+            .any(|sequence| progress.pending_sequences.contains(sequence))
+        {
+            return Err(Error::Io);
+        }
+
+        let mut additions = HashMap::<(usize, u64), PendingWriterHostPersist>::new();
+        for &(key, bytes) in entries {
+            let addition = additions.entry(key).or_default();
+            addition.jobs = addition.jobs.checked_add(1).ok_or(Error::Io)?;
+            addition.bytes = addition.bytes.checked_add(bytes).ok_or(Error::Io)?;
+        }
+        let mut updated_keys = Vec::with_capacity(additions.len());
+        for (key, addition) in additions {
+            let current = progress.pending.get(&key);
+            updated_keys.push((
+                key,
+                PendingWriterHostPersist {
+                    jobs: current
+                        .map(|pending| pending.jobs)
+                        .unwrap_or_default()
+                        .checked_add(addition.jobs)
+                        .ok_or(Error::Io)?,
+                    bytes: current
+                        .map(|pending| pending.bytes)
+                        .unwrap_or_default()
+                        .checked_add(addition.bytes)
+                        .ok_or(Error::Io)?,
+                },
+            ));
+        }
+
+        progress.pending_sequences.extend(sequences.iter().copied());
+        for (key, pending) in updated_keys {
+            progress.pending.insert(key, pending);
+        }
+        progress.pending_jobs = pending_jobs;
+        progress.pending_bytes = pending_bytes;
+        progress.last_issued_sequence = last_sequence;
+        self.max_pending_jobs
+            .fetch_max(pending_jobs as u64, Ordering::Relaxed);
+        self.max_pending_bytes
+            .fetch_max(pending_bytes, Ordering::Relaxed);
+        self.jobs_queued
+            .fetch_add(batch_jobs as u64, Ordering::Relaxed);
+        Ok(sequences)
     }
 
-    fn finish(&self, key: (usize, u64), success: bool) {
+    fn begin(&self, key: (usize, u64), bytes: u64) -> Result<u64> {
+        self.begin_batch(&[(key, bytes)])?
+            .into_iter()
+            .next()
+            .ok_or(Error::Io)
+    }
+
+    fn begin_receipt_batch(
+        &self,
+        entries: &[((usize, u64), PayloadPersistTicket, u64)],
+    ) -> Result<Vec<HostPersistReceipt>> {
+        for (_, ticket, provider_generation) in entries {
+            ticket.validate()?;
+            if *provider_generation == 0 {
+                return Err(Error::Invalid);
+            }
+        }
+        let accounting = entries
+            .iter()
+            .map(|(key, ticket, _)| (*key, ticket.range_bytes))
+            .collect::<Vec<_>>();
+        let sequences = self.begin_batch(&accounting)?;
+        let receipts = entries
+            .iter()
+            .zip(sequences.iter().copied())
+            .map(|((_, ticket, provider_generation), sequence)| {
+                HostPersistReceipt::new(*ticket, *provider_generation, sequence)
+            })
+            .collect::<Result<Vec<_>>>();
+        if receipts.is_err() {
+            for ((key, bytes), sequence) in accounting.into_iter().zip(sequences) {
+                self.finish(key, bytes, sequence, false);
+            }
+        }
+        receipts
+    }
+
+    fn finish(&self, key: (usize, u64), bytes: u64, sequence: u64, success: bool) {
+        let reported_success = success;
         let mut progress = self
             .progress
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(pending) = progress.pending.get_mut(&key) {
-            *pending = pending.saturating_sub(1);
-            if *pending == 0 {
+        let accounted = if let Some(pending) = progress.pending.get_mut(&key) {
+            if pending.jobs == 0 || bytes == 0 || pending.bytes < bytes {
+                false
+            } else {
+                pending.jobs -= 1;
+                pending.bytes -= bytes;
+                true
+            }
+        } else {
+            false
+        };
+        if accounted {
+            progress.pending_jobs -= 1;
+            progress.pending_bytes -= bytes;
+            if progress
+                .pending
+                .get(&key)
+                .is_some_and(|pending| pending.jobs == 0)
+            {
                 progress.pending.remove(&key);
             }
         }
+        // A malformed completion must not consume the sequence: keeping it
+        // pending makes every captured cut that includes it fail closed, and
+        // still allows the correctly accounted terminal completion to retire
+        // the bookkeeping entry.
+        let sequence_accounted = accounted && progress.pending_sequences.remove(&sequence);
+        let success = success && accounted && sequence_accounted;
         if success {
             self.jobs_completed.fetch_add(1, Ordering::Relaxed);
         } else {
             progress.failed.insert(key);
+            progress.failed_sequences.insert(sequence);
             self.jobs_failed.fetch_add(1, Ordering::Relaxed);
+            eprintln!(
+                "LEGOFS_WRITER_PERSIST_FAILURE stage=completion_accounting server={} file={} sequence={} bytes={} reported_success={} key_accounted={} sequence_accounted={} pending_jobs={} pending_bytes={}",
+                key.0,
+                key.1,
+                sequence,
+                bytes,
+                reported_success,
+                accounted,
+                sequence_accounted,
+                progress.pending_jobs,
+                progress.pending_bytes,
+            );
         }
         drop(progress);
         self.changed.notify_waiters();
     }
 
-    async fn wait_all(&self) -> Result<()> {
+    fn capture_completion_cut(&self) -> Result<u64> {
+        Ok(self
+            .progress
+            .lock()
+            .map_err(|_| Error::Io)?
+            .last_issued_sequence)
+    }
+
+    fn completion_cut_outstanding(&self, cut: u64) -> Result<bool> {
+        let progress = self.progress.lock().map_err(|_| Error::Io)?;
+        if let Some(sequence) = progress.failed_sequences.range(..=cut).next() {
+            eprintln!(
+                "LEGOFS_WRITER_PERSIST_FAILURE stage=drain_observed cut={} failed_sequence={} pending_jobs={} pending_bytes={}",
+                cut,
+                sequence,
+                progress.pending_jobs,
+                progress.pending_bytes,
+            );
+            return Err(Error::Io);
+        }
+        Ok(match progress.pending_sequences.first() {
+            Some(sequence) => *sequence <= cut,
+            None => false,
+        })
+    }
+
+    async fn wait_through(&self, cut: u64) -> Result<()> {
+        let mut diagnostic_intervals = 0u64;
         loop {
             let changed = self.changed.notified();
             let status = {
                 let progress = self.progress.lock().map_err(|_| Error::Io)?;
-                if !progress.failed.is_empty() {
+                if let Some(sequence) = progress.failed_sequences.range(..=cut).next() {
+                    eprintln!(
+                        "LEGOFS_WRITER_PERSIST_FAILURE stage=drain_observed cut={} failed_sequence={} pending_jobs={} pending_bytes={}",
+                        cut,
+                        sequence,
+                        progress.pending_jobs,
+                        progress.pending_bytes,
+                    );
                     Some(Err(Error::Io))
-                } else if progress.pending.is_empty() {
+                } else if match progress.pending_sequences.first() {
+                    Some(sequence) => *sequence > cut,
+                    None => true,
+                } {
                     Some(Ok(()))
                 } else {
                     None
@@ -417,13 +747,38 @@ impl WriterHostPersistState {
             if let Some(status) = status {
                 return status;
             }
-            changed.await;
+            tokio::select! {
+                _ = changed => {}
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {
+                    diagnostic_intervals = diagnostic_intervals.saturating_add(1);
+                    if diagnostic_intervals.is_power_of_two() {
+                        let progress = self.progress.lock().map_err(|_| Error::Io)?;
+                        eprintln!(
+                            "LEGOFS_WRITER_PERSIST_PENDING occurrence={} cut={} oldest_sequence={} last_issued_sequence={} pending_jobs={} pending_bytes={} jobs_completed={} jobs_failed={}",
+                            diagnostic_intervals,
+                            cut,
+                            progress.pending_sequences.first().copied().unwrap_or(0),
+                            progress.last_issued_sequence,
+                            progress.pending_jobs,
+                            progress.pending_bytes,
+                            self.jobs_completed.load(Ordering::Acquire),
+                            self.jobs_failed.load(Ordering::Acquire),
+                        );
+                    }
+                }
+            }
         }
     }
 
     fn pending_jobs(&self) -> Result<usize> {
         let progress = self.progress.lock().map_err(|_| Error::Io)?;
-        Ok(progress.pending.values().copied().sum())
+        Ok(progress.pending_jobs)
+    }
+
+    fn persistence_budget_exhausted(&self) -> Result<bool> {
+        let progress = self.progress.lock().map_err(|_| Error::Io)?;
+        Ok(progress.pending_jobs >= WRITER_HOST_PERSIST_QUEUE_DEPTH
+            || progress.pending_bytes >= WRITER_HOST_PERSIST_BACKPRESSURE_BYTES)
     }
 }
 
@@ -434,17 +789,14 @@ struct WriterHostPersistence {
 
 impl WriterHostPersistJob {
     fn can_persist_with(&self, other: &Self) -> bool {
-        if self.key.0 != other.key.0
-            || self.receipt.provider_generation != other.receipt.provider_generation
-            || self.receipt.ticket.region_id != other.receipt.ticket.region_id
-        {
-            return false;
-        }
-        matches!(
-            (&self.material.mapping, &other.material.mapping),
-            (LifecycleWriteMapping::Packed(left), LifecycleWriteMapping::Packed(right))
-                if Arc::ptr_eq(left, right)
-        )
+        let left = self.receipt.ticket;
+        let right = other.receipt.ticket;
+        self.key.0 == other.key.0
+            && self.receipt.provider_generation == other.receipt.provider_generation
+            && left.authority_id == right.authority_id
+            && left.region_id == right.region_id
+            && left.writer_domain_id == right.writer_domain_id
+            && left.writer_session_generation == right.writer_session_generation
     }
 
     fn trace_event(&self, event: &str, result: &std::io::Result<()>) -> Result<()> {
@@ -474,9 +826,13 @@ impl WriterHostPersistJob {
         )
     }
 
-    fn run_batch(jobs: Vec<Self>, state: &WriterHostPersistState) -> WriterHostPersistCompletion {
-        let client = jobs[0].client.clone();
-        let keys = jobs.iter().map(|job| job.key).collect::<Vec<_>>();
+    fn record_cohort(jobs: &[Self], state: &WriterHostPersistState) -> (u64, u64) {
+        let cohort_jobs = jobs.len() as u64;
+        state.persist_cohorts.fetch_add(1, Ordering::Relaxed);
+        state.cohort_jobs.fetch_add(cohort_jobs, Ordering::Relaxed);
+        state
+            .max_cohort_jobs
+            .fetch_max(cohort_jobs, Ordering::Relaxed);
         let range_count = jobs
             .iter()
             .map(|job| job.material.ranges.len() as u64)
@@ -492,62 +848,203 @@ impl WriterHostPersistJob {
         state
             .local_persist_bytes
             .fetch_add(range_bytes, Ordering::Relaxed);
-        // Payload persistence depends only on the sealed immutable mapping,
-        // not on FileAuthority having materialized its publication marker.
-        // The caller has stopped issuing endpoint traffic at this explicit
-        // fsync/sync handoff. If authority A later fails, these bytes are only
-        // a durable orphan: no accepted receipt means D cannot name them.
-        let mut endpoint_handoff = client.begin_persistence_handoff().ok();
-        let persist_started = Instant::now();
-        match state.persist_mechanism {
-            FabricLocalPersistMechanism::Msync => {
-                state.msync_persist_jobs.fetch_add(1, Ordering::Relaxed);
-            }
-            FabricLocalPersistMechanism::RiscvZicbomDax { .. } => {
-                state.zicbom_persist_jobs.fetch_add(1, Ordering::Relaxed);
-            }
+        (range_count, range_bytes)
+    }
+
+    fn validate_jobs(jobs: &[Self], mechanism: FabricLocalPersistMechanism) -> std::io::Result<()> {
+        if jobs.is_empty()
+            || (mechanism != FabricLocalPersistMechanism::Msync
+                && !jobs
+                    .iter()
+                    .all(|job| job.material.facts.file_type == "character-device"))
+        {
+            return Err(std::io::Error::from_raw_os_error(libc::ENODEV));
         }
-        let persistent_dax_mapping = state.persist_mechanism == FabricLocalPersistMechanism::Msync
-            || jobs
-                .iter()
-                .all(|job| job.material.facts.file_type == "character-device");
-        let persisted = if endpoint_handoff.is_none() {
-            Err(std::io::Error::from_raw_os_error(libc::EIO))
-        } else if !persistent_dax_mapping {
-            Err(std::io::Error::from_raw_os_error(libc::ENODEV))
-        } else {
-            match &jobs[0].material.mapping {
-                LifecycleWriteMapping::Packed(segment)
-                    if jobs.iter().all(|job| jobs[0].can_persist_with(job)) =>
-                {
-                    let mut ranges = Vec::new();
-                    let mut valid = Ok(());
-                    for job in &jobs {
-                        if let Err(error) = segment.validate_sealed(job.material.grant) {
-                            valid = Err(error);
-                            break;
+        jobs.iter().try_for_each(|job| {
+            job.material
+                .mapping
+                .validate_writer_sealed_ranges(job.material.grant, &job.material.ranges)
+        })
+    }
+
+    /// Issue only the range-selective writebacks for one immutable cohort.
+    /// Mappings remain retained and no durability receipt is constructed
+    /// until a later host-local drain closes every such clean.
+    fn clean_batch(jobs: &[Self], state: &WriterHostPersistState) -> std::io::Result<()> {
+        let (range_count, range_bytes) = Self::record_cohort(jobs, state);
+        let persist_started = Instant::now();
+        state
+            .zicbom_persist_jobs
+            .fetch_add(jobs.len() as u64, Ordering::Relaxed);
+        let cpu_started = writer_thread_cpu_ns();
+        let mut blocks = 0u64;
+        let mut yields = 0u64;
+        let mut checkpoints = 0u64;
+        let mut max_quantum_ns = 0u128;
+        let mut max_checkpoint_ns = 0u128;
+        let cleaned = Self::validate_jobs(jobs, state.persist_mechanism).and_then(|_| {
+            let mut clean_ns = 0u64;
+            for job in jobs {
+                let stats = job.material.mapping.with_writer_clean_mapping(
+                    job.material.grant,
+                    |mapping| {
+                        let range_sets = [FabricLocalPersistRangeSet {
+                            mapping,
+                            ranges: &job.material.ranges,
+                        }];
+                        // Use the OS clock API: firmware frequency metadata
+                        // does not establish userspace CSR access permission.
+                        let mut previous = Instant::now();
+                        let mut last_yield = previous;
+                        let mut blocks_since_check = 0;
+                        let result = clean_local_range_sets_with_checkpoint(
+                            &range_sets,
+                            state.persist_mechanism,
+                            || {
+                                blocks += 1;
+                                if !writer_clean_checkpoint_due(&mut blocks_since_check) {
+                                    return;
+                                }
+                                checkpoints += 1;
+                                let now = Instant::now();
+                                max_quantum_ns =
+                                    max_quantum_ns.max(now.duration_since(previous).as_nanos());
+                                let elapsed = now.duration_since(last_yield);
+                                max_checkpoint_ns = max_checkpoint_ns.max(elapsed.as_nanos());
+                                if elapsed >= WRITER_HOST_PERSIST_CLEAN_YIELD_INTERVAL {
+                                    std::thread::yield_now();
+                                    yields += 1;
+                                    previous = Instant::now();
+                                    last_yield = previous;
+                                } else {
+                                    previous = now;
+                                }
+                            },
+                        );
+                        // Observe a short final tail too. The metric includes
+                        // the OS clock/provider completion cost; do not label
+                        // it as a measured individual CBO latency.
+                        if blocks_since_check != 0 {
+                            let now = Instant::now();
+                            checkpoints += 1;
+                            max_quantum_ns =
+                                max_quantum_ns.max(now.duration_since(previous).as_nanos());
+                            max_checkpoint_ns =
+                                max_checkpoint_ns.max(now.duration_since(last_yield).as_nanos());
                         }
-                        ranges.extend_from_slice(&job.material.ranges);
-                    }
-                    ranges.sort_unstable();
-                    valid.and_then(|_| {
-                        segment
-                            .mapping
-                            .persist_local_ranges_with(&ranges, state.persist_mechanism)
-                    })
-                }
-                _ if jobs.len() == 1 => jobs[0].material.mapping.persist_writer_sealed_ranges(
-                    jobs[0].material.grant,
-                    &jobs[0].material.ranges,
-                    state.persist_mechanism,
-                ),
-                _ => Err(std::io::Error::from_raw_os_error(libc::EINVAL)),
+                        result
+                    },
+                )?;
+                clean_ns = clean_ns
+                    .checked_add(stats.clean_ns)
+                    .ok_or_else(|| std::io::Error::other("clean timing overflow"))?;
             }
-        };
+            Ok(clean_ns)
+        });
+        let cpu_ns = writer_thread_cpu_ns()
+            .zip(cpu_started)
+            .map(|(end, start)| end.saturating_sub(start));
+        writer_persist_diagnostic(format_args!("LEGOFS_WRITER_CLEAN_TIMING jobs={} bytes={} blocks={} yields={} wall_ns={} thread_cpu_ns={:?} checkpoint_quantum_blocks={} checkpoints={} max_quantum_ns={} max_checkpoint_ns={} clock=monotonic success={} owner={} first_sequence={}",
+            jobs.len(), range_bytes, blocks, yields, persist_started.elapsed().as_nanos(), cpu_ns,
+            WRITER_HOST_PERSIST_CLEAN_CHECKPOINT_BLOCKS, checkpoints,
+            max_quantum_ns, max_checkpoint_ns, cleaned.is_ok(), jobs[0].owner, jobs[0].receipt.completion_sequence));
+        if let Ok(clean_ns) = &cleaned {
+            state.local_clean_ns.fetch_add(*clean_ns, Ordering::Relaxed);
+        }
+        if let Err(error) = &cleaned {
+            let first = jobs.first().expect("writer persistence batch is non-empty");
+            eprintln!(
+                "LEGOFS_WRITER_PERSIST_FAILURE stage=local_clean server={} file={} sequence={} op={} extent={} extent_generation={} jobs={} ranges={} bytes={} mechanism={} errno={:?} error={}",
+                first.key.0,
+                first.key.1,
+                first.receipt.completion_sequence,
+                first.receipt.ticket.op_id,
+                first.receipt.ticket.extent_id,
+                first.receipt.ticket.extent_generation,
+                jobs.len(),
+                range_count,
+                range_bytes,
+                state.persist_mechanism.kind(),
+                error.raw_os_error(),
+                error,
+            );
+        }
         state.local_persist_ns.fetch_add(
             persist_started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
             Ordering::Relaxed,
         );
+        cleaned.map(|_| ())
+    }
+
+    /// The compatibility provider has no split clean/drain primitive, so it
+    /// remains deferred until the explicit flush boundary.
+    fn persist_msync_batch(jobs: &[Self], state: &WriterHostPersistState) -> std::io::Result<()> {
+        let (range_count, range_bytes) = Self::record_cohort(jobs, state);
+        let persist_started = Instant::now();
+        state
+            .msync_persist_jobs
+            .fetch_add(jobs.len() as u64, Ordering::Relaxed);
+        let persisted = Self::validate_jobs(jobs, state.persist_mechanism).and_then(|_| {
+            let range_sets = jobs
+                .iter()
+                .map(|job| FabricLocalPersistRangeSet {
+                    mapping: job.material.mapping.mapping(),
+                    ranges: &job.material.ranges,
+                })
+                .collect::<Vec<_>>();
+            persist_local_range_sets_with(&range_sets, state.persist_mechanism)
+        });
+        if let Ok(stats) = &persisted {
+            state
+                .local_clean_ns
+                .fetch_add(stats.clean_ns, Ordering::Relaxed);
+            state
+                .local_drain_ns
+                .fetch_add(stats.drain_ns, Ordering::Relaxed);
+            state
+                .provider_drains
+                .fetch_add(stats.drain_count, Ordering::Relaxed);
+        }
+        if let Err(error) = &persisted {
+            let first = jobs.first().expect("writer persistence batch is non-empty");
+            eprintln!(
+                "LEGOFS_WRITER_PERSIST_FAILURE stage=local_persist server={} file={} sequence={} op={} extent={} extent_generation={} jobs={} ranges={} bytes={} mechanism={} errno={:?} error={}",
+                first.key.0,
+                first.key.1,
+                first.receipt.completion_sequence,
+                first.receipt.ticket.op_id,
+                first.receipt.ticket.extent_id,
+                first.receipt.ticket.extent_generation,
+                jobs.len(),
+                range_count,
+                range_bytes,
+                state.persist_mechanism.kind(),
+                error.raw_os_error(),
+                error,
+            );
+        }
+        state.local_persist_ns.fetch_add(
+            persist_started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            Ordering::Relaxed,
+        );
+        persisted.map(|_| ())
+    }
+
+    fn finish_batch(
+        jobs: Vec<Self>,
+        persisted: &std::io::Result<()>,
+    ) -> WriterHostPersistCompletion {
+        let client = jobs[0].client.clone();
+        let pending = jobs
+            .iter()
+            .map(|job| {
+                (
+                    job.key,
+                    job.receipt.ticket.range_bytes,
+                    job.receipt.completion_sequence,
+                )
+            })
+            .collect::<Vec<_>>();
 
         // Do not issue authority A from this blocking persistence worker.
         // The async completion worker below submits durability evidence only
@@ -556,10 +1053,16 @@ impl WriterHostPersistJob {
         let mut complete = persisted.is_ok();
         let mut receipts = Vec::with_capacity(jobs.len());
         for job in jobs {
-            if job
-                .trace_event("writer_host_persisted", &persisted)
-                .is_err()
-            {
+            if let Err(error) = job.trace_event("writer_host_persisted", persisted) {
+                eprintln!(
+                    "LEGOFS_WRITER_PERSIST_FAILURE stage=persist_trace server={} file={} sequence={} op={} extent={} error={:?}",
+                    job.key.0,
+                    job.key.1,
+                    job.receipt.completion_sequence,
+                    job.receipt.ticket.op_id,
+                    job.receipt.ticket.extent_id,
+                    error,
+                );
                 complete = false;
             }
             let grant = job.material.grant;
@@ -591,21 +1094,37 @@ impl WriterHostPersistJob {
                     raw_errno,
                 )
             });
+            if let Err(error) = &released {
+                eprintln!(
+                    "LEGOFS_WRITER_PERSIST_FAILURE stage=release server={} file={} sequence={} op={} extent={} extent_generation={} errno={:?} error={}",
+                    job.key.0,
+                    job.key.1,
+                    job.receipt.completion_sequence,
+                    job.receipt.ticket.op_id,
+                    job.receipt.ticket.extent_id,
+                    job.receipt.ticket.extent_generation,
+                    error.raw_os_error(),
+                    error,
+                );
+            }
+            if let Err(error) = &traced_release {
+                eprintln!(
+                    "LEGOFS_WRITER_PERSIST_FAILURE stage=release_trace server={} file={} sequence={} op={} extent={} error={:?}",
+                    job.key.0,
+                    job.key.1,
+                    job.receipt.completion_sequence,
+                    job.receipt.ticket.op_id,
+                    job.receipt.ticket.extent_id,
+                    error,
+                );
+            }
             if traced_release.is_err() || released.is_err() {
                 complete = false;
             }
             receipts.push(job.receipt);
         }
-        let handoff_released = match endpoint_handoff.take() {
-            Some(handoff) => handoff.release().is_ok(),
-            None => false,
-        };
-        drop(endpoint_handoff);
-        if !handoff_released {
-            complete = false;
-        }
         WriterHostPersistCompletion {
-            keys,
+            pending,
             client,
             receipts: if complete {
                 Ok(receipts)
@@ -617,27 +1136,15 @@ impl WriterHostPersistJob {
 }
 
 impl WriterHostPersistence {
-    fn take_compatible_batch(
-        pending: &mut VecDeque<WriterHostPersistJob>,
-    ) -> Vec<WriterHostPersistJob> {
-        let Some(first) = pending.pop_front() else {
-            return Vec::new();
-        };
-        let mut jobs = Vec::with_capacity(WRITER_HOST_PERSIST_COHORT_MAX.min(pending.len() + 1));
-        jobs.push(first);
-        let mut index = 0usize;
-        while jobs.len() < WRITER_HOST_PERSIST_COHORT_MAX && index < pending.len() {
-            if jobs[0].can_persist_with(&pending[index]) {
-                jobs.push(
-                    pending
-                        .remove(index)
-                        .expect("writer persistence cohort index is valid"),
-                );
-            } else {
-                index += 1;
-            }
+    fn fail_unqueued_jobs(&self, jobs: Vec<WriterHostPersistJob>) {
+        for job in jobs {
+            let key = job.key;
+            let bytes = job.receipt.ticket.range_bytes;
+            let sequence = job.receipt.completion_sequence;
+            let grant = job.material.grant;
+            let _ = job.material.mapping.release_writer_persisted(grant);
+            self.state.finish(key, bytes, sequence, false);
         }
-        jobs
     }
 
     fn configured_mechanism() -> Result<FabricLocalPersistMechanism> {
@@ -667,46 +1174,192 @@ impl WriterHostPersistence {
         let (completed_sender, mut completed_receiver) = tokio::sync::mpsc::channel::<
             WriterHostPersistCompletion,
         >(WRITER_HOST_PERSIST_QUEUE_DEPTH);
-        // A device persistence fence is endpoint-wide. Do not let the next
-        // local persist overlap the previous receipt's SQ/CQ traffic on that
-        // same endpoint. The async receipt worker acknowledges only after the
-        // receipt completion has been consumed from the CXL lane.
+        // One host-local ordering agent cleans SEALED+VOLATILE mappings while
+        // application work continues. The mappings remain immutable and
+        // retained; neither a clean nor an unrelated earlier fence publishes
+        // a receipt. Explicit Flush closes admission, acquires every relevant
+        // lane handoff, performs one final drain on this same ordering agent,
+        // and only then lets the async worker submit durability receipts.
         let (receipt_ack_sender, receipt_ack_receiver) = std::sync::mpsc::sync_channel::<()>(1);
         let persist_state = Arc::clone(&state);
         std::thread::Builder::new()
             .name("badfs-writer-persist".to_owned())
             .spawn(move || {
-                let mut pending = VecDeque::new();
+                let ordering_agent = match persist_state.persist_mechanism {
+                    FabricLocalPersistMechanism::Msync => None,
+                    FabricLocalPersistMechanism::RiscvZicbomDax { .. } => {
+                        match bind_split_persistence_ordering_agent() {
+                            Ok(cpu) => {
+                                eprintln!(
+                                    "LEGOFS_WRITER_PERSIST_ORDERING_AGENT cpu={cpu} mode=split-clean-drain"
+                                );
+                                Some(cpu)
+                            }
+                            Err(error) => {
+                                eprintln!(
+                                    "LEGOFS_WRITER_PERSIST_FAILURE stage=ordering_agent error={error}"
+                                );
+                                None
+                            }
+                        }
+                    }
+                };
+                let mut retained = BTreeMap::<usize, Vec<WriterHostPersistJob>>::new();
+                let mut retained_clean_failed = false;
                 loop {
                     let (flush, disconnected) = match receiver.recv() {
-                        Ok(WriterHostPersistMessage::Job(job)) => {
-                            pending.push_back(job);
+                        Ok(WriterHostPersistMessage::Cohort(jobs)) => {
+                            let server_id = jobs[0].key.0;
+                            if matches!(
+                                persist_state.persist_mechanism,
+                                FabricLocalPersistMechanism::RiscvZicbomDax { .. }
+                            ) {
+                                let cleaned = if ordering_agent.is_some() {
+                                    WriterHostPersistJob::clean_batch(&jobs, &persist_state)
+                                } else {
+                                    Err(std::io::Error::other(
+                                        "split persistence ordering agent unavailable",
+                                    ))
+                                };
+                                retained_clean_failed |= cleaned.is_err();
+                            }
+                            retained.entry(server_id).or_default().extend(jobs);
                             (false, false)
                         }
                         Ok(WriterHostPersistMessage::Flush) => (true, false),
                         Err(_) => (true, true),
                     };
-                    // The provider's final persistence-domain fence is scoped
-                    // to the client endpoint. It must not overlap this
-                    // process's serving or data traffic, so only an explicit
-                    // quiescent handoff is allowed. The async receipt worker
-                    // acknowledges only after the receipt CQE is consumed.
-                    while !pending.is_empty() && flush {
-                        let jobs = Self::take_compatible_batch(&mut pending);
-                        let failed_keys = jobs.iter().map(|job| job.key).collect::<Vec<_>>();
-                        let completion = WriterHostPersistJob::run_batch(jobs, &persist_state);
-                        if completed_sender.blocking_send(completion).is_err() {
-                            for key in failed_keys {
-                                persist_state.finish(key, false);
+                    if !flush {
+                        continue;
+                    }
+
+                    let mut batches = std::mem::take(&mut retained);
+                    let clean_failed = std::mem::take(&mut retained_clean_failed);
+                    if !batches.is_empty() {
+                        let flush_started = Instant::now();
+                        let first = &batches.values().next().unwrap()[0];
+                        let flush_owner = first.owner;
+                        let flush_jobs = batches.values().map(Vec::len).sum::<usize>();
+                        let flush_bytes = batches.values().flatten().map(|job| job.receipt.ticket.range_bytes).sum::<u64>();
+                        writer_persist_diagnostic(format_args!("LEGOFS_WRITER_FLUSH_BEGIN owner={} jobs={} bytes={} clean_failed={}",
+                            flush_owner, flush_jobs, flush_bytes, clean_failed));
+                        let mut handoff_ns = 0;
+                        let mut drain_wall_ns = 0;
+                        let mut handoff_clients = Vec::new();
+                        let mut handoffs = Vec::new();
+                        let mut persisted: std::io::Result<()> = if clean_failed {
+                            Err(std::io::Error::other(
+                                "one or more immutable early-clean cohorts failed",
+                            ))
+                        } else {
+                            Ok(())
+                        };
+
+                        match persist_state.persist_mechanism {
+                            FabricLocalPersistMechanism::Msync => {}
+                            FabricLocalPersistMechanism::RiscvZicbomDax { .. } => {
+                                let handoff_started = Instant::now();
+                                handoff_clients
+                                    .extend(batches.values().map(|jobs| jobs[0].client.clone()));
+                                for client in &handoff_clients {
+                                    match client.begin_persistence_handoff() {
+                                        Ok(handoff) => handoffs.push(handoff),
+                                        Err(error) => {
+                                            persisted = Err(std::io::Error::other(format!(
+                                                "CXL persistence handoff failed: {error:?}"
+                                            )));
+                                            break;
+                                        }
+                                    }
+                                }
+                                handoff_ns = handoff_started.elapsed().as_nanos();
+                                if persisted.is_ok() {
+                                    let current_agent = current_split_persistence_cpu();
+                                    if current_agent.as_ref().ok() != ordering_agent.as_ref() {
+                                        persisted = Err(std::io::Error::other(format!(
+                                            "split persistence ordering agent changed: bound={ordering_agent:?} current={current_agent:?}"
+                                        )));
+                                    } else {
+                                        let drain_started = Instant::now();
+                                        let drained = drain_local_persistence_with(
+                                            persist_state.persist_mechanism,
+                                        );
+                                        drain_wall_ns = drain_started.elapsed().as_nanos();
+                                        persist_state.local_persist_ns.fetch_add(
+                                            drain_wall_ns.min(u64::MAX as u128)
+                                                as u64,
+                                            Ordering::Relaxed,
+                                        );
+                                        if let Ok(stats) = &drained {
+                                            persist_state
+                                                .local_drain_ns
+                                                .fetch_add(stats.drain_ns, Ordering::Relaxed);
+                                            persist_state
+                                                .provider_drains
+                                                .fetch_add(stats.drain_count, Ordering::Relaxed);
+                                        }
+                                        persisted = drained.map(|_| ());
+                                    }
+                                }
                             }
-                            return;
                         }
-                        if receipt_ack_receiver.recv().is_err() {
-                            return;
+
+                        let finish_started = Instant::now();
+                        let mut completions = Vec::with_capacity(batches.len());
+                        for jobs in batches.values_mut() {
+                            let batch_result = if persisted.is_err() {
+                                Err(std::io::Error::other("host persistence cohort failed"))
+                            } else if persist_state.persist_mechanism
+                                == FabricLocalPersistMechanism::Msync
+                            {
+                                WriterHostPersistJob::persist_msync_batch(jobs, &persist_state)
+                            } else {
+                                Ok(())
+                            };
+                            let jobs = std::mem::take(jobs);
+                            completions
+                                .push(WriterHostPersistJob::finish_batch(jobs, &batch_result));
+                            if batch_result.is_err() {
+                                persisted = batch_result;
+                            }
+                        }
+
+                        // Mapping cleanup is inside finish_batch and therefore
+                        // precedes release of each endpoint. A failed release
+                        // invalidates the whole receipt batch; timeout is not
+                        // used to manufacture successful completion.
+                        let finish_ns = finish_started.elapsed().as_nanos();
+                        let release_started = Instant::now();
+                        let mut release_ok = true;
+                        for handoff in handoffs.into_iter().rev() {
+                            if handoff.release().is_err() {
+                                release_ok = false;
+                            }
+                        }
+                        if !release_ok {
+                            for completion in &mut completions {
+                                completion.receipts = Err(Error::Io);
+                            }
+                        }
+                        writer_persist_diagnostic(format_args!("LEGOFS_WRITER_FLUSH_TIMING owner={} jobs={} bytes={} handoff_ns={} drain_ns={} finish_ns={} release_ns={} total_ns={} success={}",
+                            flush_owner, flush_jobs, flush_bytes, handoff_ns, drain_wall_ns, finish_ns,
+                            release_started.elapsed().as_nanos(), flush_started.elapsed().as_nanos(), persisted.is_ok() && release_ok));
+
+                        for completion in completions {
+                            let failed = completion.pending.clone();
+                            if completed_sender.blocking_send(completion).is_err() {
+                                for (key, bytes, sequence) in failed {
+                                    persist_state.finish(key, bytes, sequence, false);
+                                }
+                                return;
+                            }
+                            if receipt_ack_receiver.recv().is_err() {
+                                return;
+                            }
                         }
                     }
                     if disconnected {
-                        break;
+                        return;
                     }
                 }
             })
@@ -716,7 +1369,7 @@ impl WriterHostPersistence {
         tokio::spawn(async move {
             while let Some(completion) = completed_receiver.recv().await {
                 let WriterHostPersistCompletion {
-                    keys,
+                    pending,
                     client,
                     receipts,
                 } = completion;
@@ -743,36 +1396,78 @@ impl WriterHostPersistence {
                             receipt_state
                                 .receipt_items_submitted
                                 .fetch_add(receipt_batch.len() as u64, Ordering::Relaxed);
-                            if !matches!(
-                                client
-                                    .lifecycle_payload_persist_receipts(
-                                        tarpc::context::current(),
-                                        receipt_batch.to_vec(),
-                                    )
-                                    .await,
-                                Ok(Ok(()))
-                            ) {
-                                receipts_accepted = false;
-                                break;
+                            match client
+                                .lifecycle_payload_persist_receipts(
+                                    tarpc::context::current(),
+                                    receipt_batch.to_vec(),
+                                )
+                                .await
+                            {
+                                Ok(Ok(())) => {}
+                                Ok(Err(error)) => {
+                                    let first = receipt_batch[0];
+                                    eprintln!(
+                                        "LEGOFS_WRITER_PERSIST_FAILURE stage=receipt_rejected authority={} file={} sequence={} op={} extent={} extent_generation={} batch_items={} error={:?}",
+                                        first.ticket.authority_id,
+                                        first.ticket.file_id,
+                                        first.completion_sequence,
+                                        first.ticket.op_id,
+                                        first.ticket.extent_id,
+                                        first.ticket.extent_generation,
+                                        receipt_batch.len(),
+                                        error,
+                                    );
+                                    receipts_accepted = false;
+                                    break;
+                                }
+                                Err(error) => {
+                                    let first = receipt_batch[0];
+                                    eprintln!(
+                                        "LEGOFS_WRITER_PERSIST_FAILURE stage=receipt_transport authority={} file={} sequence={} op={} extent={} extent_generation={} batch_items={} error={}",
+                                        first.ticket.authority_id,
+                                        first.ticket.file_id,
+                                        first.completion_sequence,
+                                        first.ticket.op_id,
+                                        first.ticket.extent_id,
+                                        first.ticket.extent_generation,
+                                        receipt_batch.len(),
+                                        error,
+                                    );
+                                    receipts_accepted = false;
+                                    break;
+                                }
                             }
                         }
                         receipts_accepted
                     }
-                    Err(_) => false,
+                    Err(error) => {
+                        if let Some(((server_id, file_id), _, sequence)) = pending.first() {
+                            eprintln!(
+                                "LEGOFS_WRITER_PERSIST_FAILURE stage=local_completion server={} file={} sequence={} error={:?}",
+                                server_id,
+                                file_id,
+                                sequence,
+                                error,
+                            );
+                        }
+                        false
+                    }
                 };
                 receipt_state.receipt_submit_ns.fetch_add(
                     started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
                     Ordering::Relaxed,
                 );
                 if !success {
-                    log::warn!(
-                        "badfs: writer-host persistence receipt failed server={} file={}",
-                        keys[0].0,
-                        keys[0].1
-                    );
+                    if let Some(((server_id, file_id), _, _)) = pending.first() {
+                        log::warn!(
+                            "badfs: writer-host persistence receipt failed server={} file={}",
+                            server_id,
+                            file_id
+                        );
+                    }
                 }
-                for key in keys {
-                    receipt_state.finish(key, success);
+                for (key, bytes, sequence) in pending {
+                    receipt_state.finish(key, bytes, sequence, success);
                 }
                 if receipt_ack_sender.send(()).is_err() {
                     break;
@@ -786,9 +1481,15 @@ impl WriterHostPersistence {
         Self::start_with(FabricLocalPersistMechanism::Msync)
     }
 
-    async fn enqueue(&self, job: WriterHostPersistJob) -> Result<bool> {
-        let key = job.key;
-        let mut message = WriterHostPersistMessage::Job(job);
+    async fn enqueue_batch(&self, jobs: Vec<WriterHostPersistJob>) -> Result<bool> {
+        if jobs.is_empty()
+            || jobs.len() > WRITER_HOST_PERSIST_COHORT_MAX
+            || !jobs.iter().all(|job| jobs[0].can_persist_with(job))
+        {
+            self.fail_unqueued_jobs(jobs);
+            return Err(Error::Invalid);
+        }
+        let mut message = WriterHostPersistMessage::Cohort(jobs);
         let queue_started = Instant::now();
         loop {
             match self.sender.try_send(message) {
@@ -797,18 +1498,24 @@ impl WriterHostPersistence {
                         queue_started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
                         Ordering::Relaxed,
                     );
-                    return Ok(self.state.pending_jobs()? >= WRITER_HOST_PERSIST_COHORT_MAX);
+                    return self.state.persistence_budget_exhausted();
                 }
                 Err(std::sync::mpsc::TrySendError::Full(returned)) => {
                     message = returned;
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
-                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-                    self.state.finish(key, false);
+                Err(std::sync::mpsc::TrySendError::Disconnected(returned)) => {
+                    if let WriterHostPersistMessage::Cohort(jobs) = returned {
+                        self.fail_unqueued_jobs(jobs);
+                    }
                     return Err(Error::Io);
                 }
             }
         }
+    }
+
+    async fn enqueue(&self, job: WriterHostPersistJob) -> Result<bool> {
+        self.enqueue_batch(vec![job]).await
     }
 
     async fn request_flush(&self) -> Result<()> {
@@ -828,14 +1535,19 @@ impl WriterHostPersistence {
     }
 
     async fn wait_all(&self) -> Result<()> {
-        if self.state.pending_jobs()? == 0 {
+        let cut = self.state.capture_completion_cut()?;
+        if cut == 0 || !self.state.completion_cut_outstanding(cut)? {
             return Ok(());
         }
-        self.state
-            .quiescent_handoffs
-            .fetch_add(1, Ordering::Relaxed);
+        self.state.drain_waits.fetch_add(1, Ordering::Relaxed);
+        let wait_started = Instant::now();
         self.request_flush().await?;
-        self.state.wait_all().await
+        let result = self.state.wait_through(cut).await;
+        self.state.drain_wait_ns.fetch_add(
+            wait_started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            Ordering::Relaxed,
+        );
+        result
     }
 }
 
@@ -969,24 +1681,37 @@ impl CachedLifecycleWriteSegment {
     }
 
     fn validate_sealed(&self, grant: LifecycleDirectGrant) -> std::io::Result<()> {
+        self.with_sealed_access(grant, |_| Ok(()))
+    }
+
+    fn with_sealed_access<T>(
+        &self,
+        grant: LifecycleDirectGrant,
+        operation: impl FnOnce(&FabricRegionMapping) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
         let LifecyclePhysicalRef::SmallCell(reference) = grant.physical else {
             return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
         };
+        let cells = self
+            .cells
+            .lock()
+            .map_err(|_| std::io::Error::from_raw_os_error(libc::EIO))?;
         if self.key.region_id != grant.region_id
             || self.key.segment_id != reference.segment_id
             || self.key.segment_generation != reference.segment_generation
             || self.mapping_offset != grant.mapping_offset
             || self.mapping_length != grant.mapping_length
-            || !self
-                .cells
-                .lock()
-                .map_err(|_| std::io::Error::from_raw_os_error(libc::EIO))?
-                .sealed_for_persistence
-                .contains(&reference.cell_index)
+            || !cells.sealed_for_persistence.contains(&reference.cell_index)
         {
             return Err(std::io::Error::from_raw_os_error(libc::EACCES));
         }
-        Ok(())
+        // mprotect changes to another cell affect this same device-DAX
+        // segment. Keep that protection stable for the entire CBO loop;
+        // checking membership and dropping the lock before clean is a TOCTOU
+        // bug even though the sealed cell's software ownership never changes.
+        // The lock is per segment and per job (one 4 KiB cell), never held
+        // while awaiting handoff, a durability fence, or a receipt CQE.
+        operation(&self.mapping)
     }
 
     fn release_persisted(&self, grant: LifecycleDirectGrant) -> std::io::Result<()> {
@@ -1024,25 +1749,24 @@ impl LifecycleWriteMapping {
         }
     }
 
+    fn with_writer_clean_mapping<T>(
+        &self,
+        grant: LifecycleDirectGrant,
+        operation: impl FnOnce(&FabricRegionMapping) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        match self {
+            Self::Dynamic(mapping) => operation(mapping),
+            Self::Packed(segment) => segment.with_sealed_access(grant, operation),
+        }
+    }
+
     fn validate_grant_range(
         &self,
         grant: LifecycleDirectGrant,
         absolute_offset: u64,
         length: usize,
     ) -> std::io::Result<()> {
-        let start = grant
-            .mapping_offset
-            .checked_add(u64::from(grant.data_offset))
-            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?;
-        let end = start
-            .checked_add(u64::from(grant.data_length))
-            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?;
-        let requested_end = absolute_offset
-            .checked_add(length as u64)
-            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?;
-        if absolute_offset < start || requested_end > end {
-            return Err(std::io::Error::from_raw_os_error(libc::EACCES));
-        }
+        Self::validate_grant_bounds(grant, absolute_offset, length)?;
         if let Self::Packed(segment) = self {
             let LifecyclePhysicalRef::SmallCell(reference) = grant.physical else {
                 return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
@@ -1059,6 +1783,27 @@ impl LifecycleWriteMapping {
             {
                 return Err(std::io::Error::from_raw_os_error(libc::EACCES));
             }
+        }
+        Ok(())
+    }
+
+    fn validate_grant_bounds(
+        grant: LifecycleDirectGrant,
+        absolute_offset: u64,
+        length: usize,
+    ) -> std::io::Result<()> {
+        let start = grant
+            .mapping_offset
+            .checked_add(u64::from(grant.data_offset))
+            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+        let end = start
+            .checked_add(u64::from(grant.data_length))
+            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+        let requested_end = absolute_offset
+            .checked_add(length as u64)
+            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+        if absolute_offset < start || requested_end > end {
+            return Err(std::io::Error::from_raw_os_error(libc::EACCES));
         }
         Ok(())
     }
@@ -1109,17 +1854,39 @@ impl LifecycleWriteMapping {
         }
     }
 
-    fn persist_writer_sealed_ranges(
+    fn validate_writer_sealed_ranges(
         &self,
         grant: LifecycleDirectGrant,
         ranges: &[(u32, u32)],
-        mechanism: FabricLocalPersistMechanism,
     ) -> std::io::Result<()> {
+        if ranges.is_empty() {
+            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        for &(offset, length) in ranges {
+            let absolute = grant
+                .mapping_offset
+                .checked_add(u64::from(offset))
+                .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+            Self::validate_grant_bounds(grant, absolute, length as usize)?;
+        }
         match self {
-            Self::Dynamic(mapping) => mapping.persist_local_ranges_with(ranges, mechanism),
+            Self::Dynamic(mapping) => {
+                if !matches!(grant.physical, LifecyclePhysicalRef::LegacyWindow { .. }) {
+                    return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+                }
+                mapping.validate_envelope(
+                    grant.mapping_offset,
+                    grant.mapping_length,
+                    FabricMapAccess::ReadWrite,
+                )
+            }
             Self::Packed(segment) => {
                 segment.validate_sealed(grant)?;
-                segment.mapping.persist_local_ranges_with(ranges, mechanism)
+                segment.mapping.validate_envelope(
+                    grant.mapping_offset,
+                    grant.mapping_length,
+                    FabricMapAccess::ReadWrite,
+                )
             }
         }
     }
@@ -2250,15 +3017,24 @@ pub struct PosixPathStats {
     pub writer_host_persist_jobs_completed: u64,
     pub writer_host_persist_jobs_failed: u64,
     pub writer_host_local_persist_ns: u64,
+    pub writer_host_local_clean_ns: u64,
+    pub writer_host_local_drain_ns: u64,
     pub writer_host_receipt_submit_ns: u64,
     pub writer_host_queue_wait_ns: u64,
     pub writer_host_msync_persist_jobs: u64,
     pub writer_host_zicbom_persist_jobs: u64,
+    pub writer_host_persist_cohorts: u64,
+    pub writer_host_provider_drains: u64,
+    pub writer_host_cohort_jobs: u64,
+    pub writer_host_max_cohort_jobs: u64,
     pub writer_host_local_persist_ranges: u64,
     pub writer_host_local_persist_bytes: u64,
     pub writer_host_receipt_batches_submitted: u64,
     pub writer_host_receipt_items_submitted: u64,
-    pub writer_host_quiescent_handoffs: u64,
+    pub writer_host_pipeline_drain_waits: u64,
+    pub writer_host_pipeline_drain_wait_ns: u64,
+    pub writer_host_max_pending_jobs: u64,
+    pub writer_host_max_pending_bytes: u64,
     pub writer_host_authority_apply_wait_polls: u64,
     pub writer_host_authority_apply_wait_ns: u64,
     pub small_segment_cache_hits: u64,
@@ -2824,15 +3600,24 @@ impl PosixPathCounters {
             writer_host_persist_jobs_completed: 0,
             writer_host_persist_jobs_failed: 0,
             writer_host_local_persist_ns: 0,
+            writer_host_local_clean_ns: 0,
+            writer_host_local_drain_ns: 0,
             writer_host_receipt_submit_ns: 0,
             writer_host_queue_wait_ns: 0,
             writer_host_msync_persist_jobs: 0,
             writer_host_zicbom_persist_jobs: 0,
+            writer_host_persist_cohorts: 0,
+            writer_host_provider_drains: 0,
+            writer_host_cohort_jobs: 0,
+            writer_host_max_cohort_jobs: 0,
             writer_host_local_persist_ranges: 0,
             writer_host_local_persist_bytes: 0,
             writer_host_receipt_batches_submitted: 0,
             writer_host_receipt_items_submitted: 0,
-            writer_host_quiescent_handoffs: 0,
+            writer_host_pipeline_drain_waits: 0,
+            writer_host_pipeline_drain_wait_ns: 0,
+            writer_host_max_pending_jobs: 0,
+            writer_host_max_pending_bytes: 0,
             writer_host_authority_apply_wait_polls: 0,
             writer_host_authority_apply_wait_ns: 0,
             small_segment_cache_hits: load(&self.small_segment_cache_hits),
@@ -3642,6 +4427,8 @@ impl BadfsClient {
                 worker.state.jobs_failed.load(Ordering::Relaxed);
             stats.writer_host_local_persist_ns =
                 worker.state.local_persist_ns.load(Ordering::Relaxed);
+            stats.writer_host_local_clean_ns = worker.state.local_clean_ns.load(Ordering::Relaxed);
+            stats.writer_host_local_drain_ns = worker.state.local_drain_ns.load(Ordering::Relaxed);
             stats.writer_host_receipt_submit_ns =
                 worker.state.receipt_submit_ns.load(Ordering::Relaxed);
             stats.writer_host_queue_wait_ns = worker.state.queue_wait_ns.load(Ordering::Relaxed);
@@ -3649,6 +4436,13 @@ impl BadfsClient {
                 worker.state.msync_persist_jobs.load(Ordering::Relaxed);
             stats.writer_host_zicbom_persist_jobs =
                 worker.state.zicbom_persist_jobs.load(Ordering::Relaxed);
+            stats.writer_host_persist_cohorts =
+                worker.state.persist_cohorts.load(Ordering::Relaxed);
+            stats.writer_host_provider_drains =
+                worker.state.provider_drains.load(Ordering::Relaxed);
+            stats.writer_host_cohort_jobs = worker.state.cohort_jobs.load(Ordering::Relaxed);
+            stats.writer_host_max_cohort_jobs =
+                worker.state.max_cohort_jobs.load(Ordering::Relaxed);
             stats.writer_host_local_persist_ranges =
                 worker.state.local_persist_ranges.load(Ordering::Relaxed);
             stats.writer_host_local_persist_bytes =
@@ -3659,8 +4453,14 @@ impl BadfsClient {
                 .load(Ordering::Relaxed);
             stats.writer_host_receipt_items_submitted =
                 worker.state.receipt_items_submitted.load(Ordering::Relaxed);
-            stats.writer_host_quiescent_handoffs =
-                worker.state.quiescent_handoffs.load(Ordering::Relaxed);
+            stats.writer_host_pipeline_drain_waits =
+                worker.state.drain_waits.load(Ordering::Relaxed);
+            stats.writer_host_pipeline_drain_wait_ns =
+                worker.state.drain_wait_ns.load(Ordering::Relaxed);
+            stats.writer_host_max_pending_jobs =
+                worker.state.max_pending_jobs.load(Ordering::Relaxed);
+            stats.writer_host_max_pending_bytes =
+                worker.state.max_pending_bytes.load(Ordering::Relaxed);
             stats.writer_host_authority_apply_wait_polls = worker
                 .state
                 .authority_apply_wait_polls
@@ -5314,7 +6114,8 @@ impl BadfsClient {
                 .fold((0usize, 0usize), |(count, bytes), (_, _, range)| {
                     (count + 1, bytes.saturating_add(range.length as usize))
                 });
-            let window_full = pending_count >= LIFECYCLE_DIRECT_ARENA_MAX_SLOTS as usize
+            let window_full = pending_count >= WRITER_HOST_PERSIST_COHORT_MAX
+                || pending_count >= LIFECYCLE_DIRECT_ARENA_MAX_SLOTS as usize
                 || pending_bytes.saturating_add(range.length as usize)
                     > LIFECYCLE_WRITE_WINDOW_MAX_BYTES;
             if window_full {
@@ -5498,7 +6299,11 @@ impl BadfsClient {
                 candidate
                     .mapping
                     .seal_for_writer_host_persistence(candidate.grant)
-                    .map_err(|_| Error::Io)?;
+                    .map_err(|error| {
+                        eprintln!("LEGOFS_SMALL_CLOSE_FAILURE stage=seal-mapping file={} ofd={} op={} error={}",
+                            file_id, ofd_id, candidate.grant.lease.op_id, error);
+                        Error::Io
+                    })?;
             } else {
                 // The provider contract makes these stores coherent across
                 // initiators after seal ordering; it does not make them
@@ -5567,7 +6372,9 @@ impl BadfsClient {
             writer_persisted,
         ) {
             Ok(Some(identity)) => identity,
-            Ok(None) | Err(_) => {
+            rejected => {
+                eprintln!("LEGOFS_SMALL_CLOSE_FAILURE stage=publish file={} ofd={} op={} outcome={:?}",
+                    file_id, ofd_id, grant.lease.op_id, rejected);
                 if let Some(material) = writer_material.take() {
                     let _ = material.mapping.release_writer_persisted(material.grant);
                 }
@@ -5579,38 +6386,34 @@ impl BadfsClient {
                 payload_persist_range_set_digest(material.grant.mapping_length, &material.ranges)?;
             let worker = self.writer_host_persistence.as_ref().ok_or(Error::Io)?;
             let key = (server_id, file_id);
-            let completion_sequence = worker.state.begin(key)?;
             let session = self.fabric_sessions.get(server_id).ok_or(Error::Invalid)?;
-            let receipt = HostPersistReceipt::new(
-                PayloadPersistTicket {
-                    authority_id: u32::try_from(server_id).map_err(|_| Error::Invalid)?,
-                    region_id: material.grant.region_id,
-                    allocation_generation: material.grant.lease.lease_epoch,
-                    writer_domain_id: self.owner,
-                    writer_session_generation: client
-                        .cxl_session_generation()
-                        .ok_or(Error::Invalid)?,
-                    file_id,
-                    publication_identity,
-                    op_id: material.grant.lease.op_id,
-                    extent_id: material.grant.lease.extent_id,
-                    extent_generation: material.grant.lease.extent_generation,
-                    mapping_offset: material.grant.mapping_offset,
-                    mapping_length: material.grant.mapping_length,
-                    data_offset: material.grant.data_offset,
-                    data_length: material.grant.data_length,
-                    range_count: u32::try_from(material.ranges.len())
-                        .map_err(|_| Error::Invalid)?,
-                    range_bytes,
-                    range_set_digest,
-                },
-                session.lease_epoch,
-                completion_sequence,
-            );
-            let receipt = match receipt {
-                Ok(receipt) => receipt,
+            let ticket = PayloadPersistTicket {
+                authority_id: u32::try_from(server_id).map_err(|_| Error::Invalid)?,
+                region_id: material.grant.region_id,
+                allocation_generation: material.grant.lease.lease_epoch,
+                writer_domain_id: self.owner,
+                writer_session_generation: client.cxl_session_generation().ok_or(Error::Invalid)?,
+                file_id,
+                publication_identity,
+                op_id: material.grant.lease.op_id,
+                extent_id: material.grant.lease.extent_id,
+                extent_generation: material.grant.lease.extent_generation,
+                mapping_offset: material.grant.mapping_offset,
+                mapping_length: material.grant.mapping_length,
+                data_offset: material.grant.data_offset,
+                data_length: material.grant.data_length,
+                range_count: u32::try_from(material.ranges.len()).map_err(|_| Error::Invalid)?,
+                range_bytes,
+                range_set_digest,
+            };
+            let receipt = match self
+                .reserve_writer_host_receipt_batch(&[(key, ticket, session.lease_epoch)])
+                .await
+            {
+                Ok(mut receipts) => receipts.pop().ok_or(Error::Io)?,
                 Err(error) => {
-                    worker.state.finish(key, false);
+                    eprintln!("LEGOFS_SMALL_CLOSE_FAILURE stage=reserve-receipt file={} ofd={} op={} error={:?}",
+                        file_id, ofd_id, grant.lease.op_id, error);
                     let _ = material.mapping.release_writer_persisted(material.grant);
                     return Err(error);
                 }
@@ -5625,9 +6428,15 @@ impl BadfsClient {
                     owner: self.owner,
                     map_alignment: self.cxl_map_alignment,
                 })
-                .await?;
+                .await.inspect_err(|error| {
+                    eprintln!("LEGOFS_SMALL_CLOSE_FAILURE stage=enqueue file={} ofd={} op={} error={:?}",
+                        file_id, ofd_id, grant.lease.op_id, error);
+                })?;
             if cohort_full {
-                self.quiesce_writer_host_persistence().await?;
+                self.drain_writer_host_persistence().await.inspect_err(|error| {
+                    eprintln!("LEGOFS_SMALL_CLOSE_FAILURE stage=drain-full-cohort file={} ofd={} op={} error={:?}",
+                        file_id, ofd_id, grant.lease.op_id, error);
+                })?;
             }
         }
         Ok(true)
@@ -5951,67 +6760,87 @@ impl BadfsClient {
                 );
                 return Err(last_error);
             };
+            let key = (server_id, file_id);
+            let mut cohort = Vec::new();
             for (local_index, result) in results.into_iter().enumerate() {
                 let material_index = chunk_start.checked_add(local_index).ok_or(Error::Invalid)?;
                 let Some(material) = deferred_materials
-                    .get_mut(material_index)
+                    .get(material_index)
                     .ok_or(Error::Invalid)?
-                    .take()
+                    .as_ref()
                 else {
                     continue;
                 };
-                if result.file_id != file_id
-                    || result.op_id != material.grant.lease.op_id
-                    || result.extent_id != material.grant.lease.extent_id
-                    || result.extent_generation != material.grant.lease.extent_generation
-                    || result.layout_epoch == 0
-                {
-                    return Err(Error::Io);
+                if !result.writer_receipt_for(&chunk[local_index].request, material.grant.lease)? {
+                    // The exact successful COW/replay reply carries real
+                    // payload persistence evidence. Release the sealed mapping
+                    // without inventing a receipt for a nonexistent dependency.
+                    let material = deferred_materials.get_mut(material_index)
+                        .ok_or(Error::Invalid)?.take().ok_or(Error::Io)?;
+                    self.trace_direct_map_event("authority_payload_persisted", result.op_id,
+                        material.grant, Some(material.facts), &Ok(()))?;
+                    let released = material.mapping.release_writer_persisted(material.grant);
+                    self.trace_direct_map_event("drop", result.op_id,
+                        material.grant, Some(material.facts), &released)?;
+                    released.map_err(|_| Error::Io)?;
+                    continue;
                 }
                 let (range_set_digest, range_bytes) = payload_persist_range_set_digest(
                     material.grant.mapping_length,
                     &material.ranges,
                 )?;
+                let ticket = PayloadPersistTicket {
+                    authority_id: u32::try_from(server_id).map_err(|_| Error::Invalid)?,
+                    region_id: material.grant.region_id,
+                    allocation_generation: material.grant.lease.lease_epoch,
+                    writer_domain_id: self.owner,
+                    writer_session_generation: client
+                        .cxl_session_generation()
+                        .ok_or(Error::Invalid)?,
+                    file_id,
+                    publication_identity:
+                        badfs_common::lifecycle::PayloadPublicationIdentity::LayoutEpoch(
+                            result.layout_epoch,
+                        ),
+                    op_id: result.op_id,
+                    extent_id: result.extent_id,
+                    extent_generation: result.extent_generation,
+                    mapping_offset: material.grant.mapping_offset,
+                    mapping_length: material.grant.mapping_length,
+                    data_offset: material.grant.data_offset,
+                    data_length: material.grant.data_length,
+                    range_count: u32::try_from(material.ranges.len())
+                        .map_err(|_| Error::Invalid)?,
+                    range_bytes,
+                    range_set_digest,
+                };
+                ticket.validate()?;
+                let material = deferred_materials
+                    .get_mut(material_index)
+                    .ok_or(Error::Invalid)?
+                    .take()
+                    .ok_or(Error::Io)?;
+                cohort.push((ticket, material));
+            }
+            if !cohort.is_empty() {
                 let worker = self.writer_host_persistence.as_ref().ok_or(Error::Io)?;
-                let key = (server_id, file_id);
-                let completion_sequence = worker.state.begin(key)?;
-                let receipt = match HostPersistReceipt::new(
-                    PayloadPersistTicket {
-                        authority_id: u32::try_from(server_id).map_err(|_| Error::Invalid)?,
-                        region_id: material.grant.region_id,
-                        allocation_generation: material.grant.lease.lease_epoch,
-                        writer_domain_id: self.owner,
-                        writer_session_generation: client
-                            .cxl_session_generation()
-                            .ok_or(Error::Invalid)?,
-                        file_id,
-                        publication_identity:
-                            badfs_common::lifecycle::PayloadPublicationIdentity::LayoutEpoch(
-                                result.layout_epoch,
-                            ),
-                        op_id: result.op_id,
-                        extent_id: result.extent_id,
-                        extent_generation: result.extent_generation,
-                        mapping_offset: material.grant.mapping_offset,
-                        mapping_length: material.grant.mapping_length,
-                        data_offset: material.grant.data_offset,
-                        data_length: material.grant.data_length,
-                        range_count: u32::try_from(material.ranges.len())
-                            .map_err(|_| Error::Invalid)?,
-                        range_bytes,
-                        range_set_digest,
-                    },
-                    fabric_session.lease_epoch,
-                    completion_sequence,
-                ) {
-                    Ok(receipt) => receipt,
+                let reservations = cohort
+                    .iter()
+                    .map(|(ticket, _)| (key, *ticket, fabric_session.lease_epoch))
+                    .collect::<Vec<_>>();
+                let receipts = match self.reserve_writer_host_receipt_batch(&reservations).await {
+                    Ok(receipts) => receipts,
                     Err(error) => {
-                        worker.state.finish(key, false);
+                        for (_, material) in cohort {
+                            let _ = material.mapping.release_writer_persisted(material.grant);
+                        }
                         return Err(error);
                     }
                 };
-                let cohort_full = worker
-                    .enqueue(WriterHostPersistJob {
+                let jobs = cohort
+                    .into_iter()
+                    .zip(receipts)
+                    .map(|((_, material), receipt)| WriterHostPersistJob {
                         key,
                         client: client.clone(),
                         receipt,
@@ -6020,9 +6849,10 @@ impl BadfsClient {
                         owner: self.owner,
                         map_alignment: self.cxl_map_alignment,
                     })
-                    .await?;
+                    .collect::<Vec<_>>();
+                let cohort_full = worker.enqueue_batch(jobs).await?;
                 if cohort_full {
-                    self.quiesce_writer_host_persistence().await?;
+                    self.drain_writer_host_persistence().await?;
                 }
             }
         }
@@ -7869,7 +8699,7 @@ impl BadfsClient {
 
     async fn rename(&self, from: &str, to: &str, flags: u32) -> Result<c_long> {
         self.posix_counters.record_rename();
-        self.quiesce_writer_host_persistence().await?;
+        self.drain_writer_host_persistence().await?;
         let host = self.distributor.locate_data(from);
         let destination_host = self.distributor.locate_data(to);
         let txn_id = self.txnlog.as_ref().and_then(|log| {
@@ -7971,7 +8801,7 @@ impl BadfsClient {
         if new_size < 0 {
             return Err(Error::Invalid);
         }
-        self.quiesce_writer_host_persistence().await?;
+        self.drain_writer_host_persistence().await?;
         let host = self.distributor.locate_data(path);
         if self.posix_data_path == PosixDataPath::Lifecycle && self.clients.len() > 1 {
             let (_, metadata, _) = self.lifecycle_metadata(path).await?;
@@ -8014,7 +8844,7 @@ impl BadfsClient {
         if !writable {
             return Err(Error::Errno(libc::EBADF));
         }
-        self.quiesce_writer_host_persistence().await?;
+        self.drain_writer_host_persistence().await?;
         if self.posix_data_path == PosixDataPath::Lifecycle && self.track_open_set {
             self.materialize_direct_ofd_pin_if_needed(fd).await?;
             let identity = identity.ok_or(Error::Io)?;
@@ -8176,7 +9006,7 @@ impl BadfsClient {
                     // on the same SPSC lane. The following metadata read is a
                     // demand barrier that materializes the relevant A prefix;
                     // physical cohort completion itself never forces A.
-                    self.quiesce_writer_host_persistence().await?;
+                    self.drain_writer_host_persistence().await?;
                 }
                 let started = Instant::now();
                 let readback = self.clients[identity.server_id]
@@ -8220,7 +9050,7 @@ impl BadfsClient {
             return Err(Error::NotSupported);
         }
         self.flush_all_lifecycle_write_windows().await?;
-        self.quiesce_writer_host_persistence().await?;
+        self.drain_writer_host_persistence().await?;
         let durable = futures::future::join_all(
             self.clients
                 .iter()
@@ -8240,10 +9070,42 @@ impl BadfsClient {
         Ok(0)
     }
 
-    /// Hand the process's CXL endpoint to the writer-D worker at a syscall
-    /// boundary where the calling thread will issue no serving or data access
-    /// until every receipt CQE has been consumed.
-    async fn quiesce_writer_host_persistence(&self) -> Result<()> {
+    /// A partial budget must progress even if the new cohort does not fit.
+    /// Drain through Client admission: a bare worker Flush could overtake a
+    /// peer's reserved-but-not-enqueued cohort, or race active direct accesses.
+    async fn reserve_writer_host_receipt_batch(
+        &self,
+        entries: &[((usize, u64), PayloadPersistTicket, u64)],
+    ) -> Result<Vec<HostPersistReceipt>> {
+        if entries.is_empty() || entries.len() > WRITER_HOST_PERSIST_COHORT_MAX {
+            return Err(Error::Invalid);
+        }
+        let worker = self.writer_host_persistence.as_ref().ok_or(Error::Io)?;
+        let queue_started = Instant::now();
+        loop {
+            match worker.state.begin_receipt_batch(entries) {
+                Ok(receipts) => {
+                    worker.state.queue_wait_ns.fetch_add(
+                        queue_started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                        Ordering::Relaxed,
+                    );
+                    return Ok(receipts);
+                }
+                Err(Error::NoSpace) => {
+                    writer_persist_diagnostic(format_args!("LEGOFS_WRITER_PERSIST_ADMISSION_DRAIN owner={} jobs={} requested_bytes={} budget_bytes={}",
+                        self.owner, entries.len(), entries.iter().map(|(_, ticket, _)| ticket.range_bytes).sum::<u64>(),
+                        WRITER_HOST_PERSIST_BACKPRESSURE_BYTES));
+                    self.drain_writer_host_persistence().await?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Stop new process-local CXL operations and wait for existing peers to
+    /// leave before the persistence worker requests a generation-bound lane
+    /// handoff. The calling syscall itself is excluded from the peer count.
+    async fn drain_writer_host_persistence(&self) -> Result<()> {
         if let Some(worker) = &self.writer_host_persistence {
             let excluded_active = if APPLICATION_ADMISSION_ACTIVE.try_with(|_| ()).is_ok() {
                 1
@@ -8355,6 +9217,7 @@ impl BadfsClient {
                 file.take_direct_ofd_pin(),
             )
         });
+        let close_started = Instant::now();
         let mut close_error = None;
         let lifecycle_fd_identity = self.posix_data_path == PosixDataPath::Lifecycle
             && self.lifecycle_fd_identity_enabled();
@@ -8467,7 +9330,11 @@ impl BadfsClient {
                             identity.ofd_id,
                             final_size,
                         )
-                        .await?
+                        .await
+                        .inspect_err(|error| {
+                            eprintln!("LEGOFS_CLOSE_FAILURE stage=direct-small-file fd={} path={:?} identity={:?} dirty_size={:?} owner={} elapsed_ns={} error={:?}",
+                                fd, file_path, identity, dirty_size, self.owner, close_started.elapsed().as_nanos(), error);
+                        })?
                     {
                         return Ok(0);
                     }
@@ -8774,7 +9641,11 @@ impl BadfsClient {
             }
         }
         match close_error {
-            Some(error) => Err(error),
+            Some(error) => {
+                eprintln!("LEGOFS_CLOSE_FAILURE stage=generic fd={} path={:?} identity={:?} dirty_size={:?} owner={} elapsed_ns={} error={:?}",
+                    fd, file_path, identity, dirty_size, self.owner, close_started.elapsed().as_nanos(), error);
+                Err(error)
+            }
             None => Ok(0),
         }
     }
@@ -8808,6 +9679,7 @@ impl BadfsClient {
             None
         };
         let mut direct_create_fell_back = false;
+        let mut exhausted_direct_mutation = None;
         if self.posix_data_path == PosixDataPath::Lifecycle
             && self.lifecycle_coherent_read_cache
             && self.track_open_set
@@ -8821,6 +9693,10 @@ impl BadfsClient {
                         if created.file.home_authority != server_id as u32
                             || created.file.local_ino != created.metadata.ino
                         {
+                            eprintln!(
+                                "BADFS_DIRECT_CREATE_FAILED stage=identity-check path={:?} server={} file={:?} metadata_ino={}",
+                                path, server_id, created.file, created.metadata.ino,
+                            );
                             return Err(Error::Io);
                         }
                         let identity = OpenFileIdentity {
@@ -8843,7 +9719,17 @@ impl BadfsClient {
                     | Err(crate::cxl_serving::ServingCallError::Unsupported) => {
                         direct_create_fell_back = true;
                     }
-                    Err(_) => return Err(Error::Io),
+                    Ok(DirectCreateOutcome::LeaseCapacityExhausted(signal)) => {
+                        direct_create_fell_back = true;
+                        exhausted_direct_mutation = Some(signal);
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "BADFS_DIRECT_CREATE_FAILED stage=open-at path={:?} server={} ofd={} error={}",
+                            path, server_id, ofd_id, error,
+                        );
+                        return Err(Error::Io);
+                    }
                 }
             }
         }
@@ -8854,7 +9740,13 @@ impl BadfsClient {
             // first slow command: otherwise the authority can wait for a
             // receipt that is still queued behind this blocked syscall. A
             // successful direct create never reaches this boundary.
-            self.quiesce_writer_host_persistence().await?;
+            if let Err(error) = self.drain_writer_host_persistence().await {
+                eprintln!(
+                    "BADFS_OPEN_AT_FAILED stage=pre-authority-writer-drain path={:?} error={:?}",
+                    path, error,
+                );
+                return Err(error);
+            }
         }
         // Existing O_RDWR descriptors use the same command-free metadata
         // proof as O_RDONLY. Their first mutation performs the FileId-bound
@@ -8969,6 +9861,7 @@ impl BadfsClient {
                     acquire_read_snapshot,
                     self.track_open_set && flags & libc::O_DIRECTORY == 0,
                     create_metadata.clone(),
+                    exhausted_direct_mutation,
                 )
                 .await?
                 .map(|(view, open_pinned)| (view.metadata, view.range_length, open_pinned))
@@ -9906,6 +10799,7 @@ impl BadfsClient {
         acquire_read_snapshot: bool,
         allow_fused_open: bool,
         create: Option<(Metadata, bool)>,
+        exhausted_direct_mutation: Option<DirectMutationCapacitySignal>,
     ) -> Result<Option<(LifecycleMetadataView, bool)>> {
         let client = self.clients.get(server_id).ok_or(Error::Invalid)?;
         let started = Instant::now();
@@ -9923,6 +10817,7 @@ impl BadfsClient {
                             metadata,
                             exclusive,
                             acquire_read_snapshot,
+                            exhausted_direct_mutation,
                         )
                         .await
                 }
@@ -9948,7 +10843,24 @@ impl BadfsClient {
         };
         self.posix_counters
             .record_lifecycle_metadata_lookup_rpc(started);
-        let Some((mut view, open_pinned)) = opened.map_err(|_| Error::Io)?? else {
+        let opened = match opened {
+            Ok(Ok(opened)) => opened,
+            Ok(Err(error)) => {
+                eprintln!(
+                    "BADFS_OPEN_AT_FAILED stage=lifecycle-open-semantic server={} path={:?} ofd={} fused={} error={:?}",
+                    server_id, path, ofd_id, fused, error,
+                );
+                return Err(error);
+            }
+            Err(error) => {
+                eprintln!(
+                    "BADFS_OPEN_AT_FAILED stage=lifecycle-open-transport server={} path={:?} ofd={} fused={} error={:?}",
+                    server_id, path, ofd_id, fused, error,
+                );
+                return Err(Error::Io);
+            }
+        };
+        let Some((mut view, open_pinned)) = opened else {
             return Ok(None);
         };
         let post_open = async {
@@ -12050,7 +12962,7 @@ impl BadfsClient {
 
     async fn remove_at(&self, path: &str, remove_directory: bool) -> Result<c_long> {
         self.posix_counters.record_unlink();
-        self.quiesce_writer_host_persistence().await?;
+        self.drain_writer_host_persistence().await?;
         let cred = self.cred();
         let txn_id = self
             .txnlog
@@ -12340,6 +13252,328 @@ mod test {
         assert!(!state.closed);
         assert!(!state.exclusive);
         assert!(!state.failed);
+    }
+
+    #[test]
+    fn writer_receipt_disposition_requires_explicit_success_evidence() {
+        use badfs_common::lifecycle::{LifecycleDirectWriteOutcome, LifecyclePayloadDisposition};
+        let mut outcome = LifecycleDirectWriteOutcome {
+            operation: LifecycleOperationResult {
+                op_id: 1, owner: 2, file_id: 3,
+                range: LogicalRange::new(0, 4096).unwrap(), extent_id: 4,
+                extent_generation: 1, lease_epoch: 1, layout_epoch: 2,
+                status: LifecycleOperationStatus::Success, checksum: 0, error: String::new(),
+            },
+            payload: LifecyclePayloadDisposition::Deferred,
+        };
+        assert!(outcome.writer_receipt_required().unwrap());
+        let source = outcome.operation.lease().unwrap();
+        let request = LifecycleReserveRequest {
+            op_id: 1, owner: 2, file_id: 3, range: outcome.range,
+            precondition: LifecycleWritePrecondition::CurrentRange, failpoint: None,
+        };
+        assert!(outcome.writer_receipt_for(&request, source).unwrap());
+        outcome.operation.extent_id += 1;
+        assert!(outcome.writer_receipt_for(&request, source).is_err());
+        outcome.payload = LifecyclePayloadDisposition::Persisted;
+        assert!(!outcome.writer_receipt_required().unwrap());
+        assert!(!outcome.writer_receipt_for(&request, source).unwrap());
+        outcome.operation.owner += 1;
+        assert!(outcome.writer_receipt_for(&request, source).is_err());
+        outcome.operation.owner -= 1;
+        outcome.payload = LifecyclePayloadDisposition::NotPublished;
+        assert!(outcome.writer_receipt_required().is_err());
+        outcome.payload = LifecyclePayloadDisposition::Persisted;
+        outcome.operation.status = LifecycleOperationStatus::Stale;
+        assert!(outcome.writer_receipt_required().is_err());
+    }
+
+    #[test]
+    fn writer_clean_checkpoint_has_a_fixed_work_bound() {
+        let quantum = super::WRITER_HOST_PERSIST_CLEAN_CHECKPOINT_BLOCKS;
+        assert_eq!(quantum, 16);
+        let mut pending = 0;
+        let mut checks = 0;
+        for block in 1..=(u64::from(quantum) * 3 + 5) {
+            let due = super::writer_clean_checkpoint_due(&mut pending);
+            assert_eq!(due, block % u64::from(quantum) == 0);
+            checks += u64::from(due);
+            assert!(pending < quantum);
+            assert_eq!(checks * u64::from(quantum) + u64::from(pending), block);
+        }
+        assert_eq!(checks, 3);
+        assert_eq!(pending, 5);
+    }
+
+    #[test]
+    fn writer_host_persist_backpressure_is_byte_bounded_and_exactly_accounted() {
+        assert_eq!(WRITER_HOST_PERSIST_BACKPRESSURE_BYTES, 4 * BLOCK_SIZE as u64);
+        let state = WriterHostPersistState::new(FabricLocalPersistMechanism::Msync);
+        let key = (0, 17);
+        let job_bytes = BLOCK_SIZE as u64;
+
+        let mut sequences = Vec::new();
+        let byte_limited_jobs = (WRITER_HOST_PERSIST_BACKPRESSURE_BYTES / job_bytes) as usize;
+        for _ in 0..byte_limited_jobs - 1 {
+            sequences.push(state.begin(key, job_bytes).unwrap());
+            assert!(!state.persistence_budget_exhausted().unwrap());
+        }
+        sequences.push(state.begin(key, job_bytes).unwrap());
+        assert!(state.persistence_budget_exhausted().unwrap());
+        assert_eq!(
+            state.pending_jobs().unwrap(),
+            byte_limited_jobs
+        );
+        assert_eq!(
+            state.max_pending_jobs.load(Ordering::Relaxed),
+            byte_limited_jobs as u64,
+            "the peak must describe this process, not a global epoch"
+        );
+        assert_eq!(
+            state.max_pending_bytes.load(Ordering::Relaxed),
+            WRITER_HOST_PERSIST_BACKPRESSURE_BYTES
+        );
+        assert_eq!(LIFECYCLE_WRITE_WINDOW_MAX_BYTES, 4 * BLOCK_SIZE);
+        assert_eq!(LIFECYCLE_WRITE_WINDOW_MAX_BYTES as u64, WRITER_HOST_PERSIST_BACKPRESSURE_BYTES);
+
+        for sequence in sequences {
+            state.finish(key, job_bytes, sequence, true);
+        }
+        assert_eq!(state.pending_jobs().unwrap(), 0);
+        assert!(!state.persistence_budget_exhausted().unwrap());
+        assert_eq!(
+            state.jobs_completed.load(Ordering::Relaxed),
+            byte_limited_jobs as u64
+        );
+        assert_eq!(state.jobs_failed.load(Ordering::Relaxed), 0);
+        assert!(state.progress.lock().unwrap().pending.is_empty());
+    }
+
+    #[test]
+    fn writer_host_persist_batch_reservation_is_atomic_and_contiguous() {
+        let state = WriterHostPersistState::new(FabricLocalPersistMechanism::Msync);
+        let first = state
+            .begin_batch(&[
+                ((0, 17), 4096),
+                ((0, 17), 4096),
+                ((0, 19), 4096),
+            ])
+            .unwrap();
+        assert_eq!(first, vec![1, 2, 3]);
+        assert_eq!(state.pending_jobs().unwrap(), 3);
+        assert_eq!(state.progress.lock().unwrap().pending.len(), 2);
+
+        let fill = (0..(WRITER_HOST_PERSIST_QUEUE_DEPTH - 3))
+            .map(|_| ((0, 23), 4096))
+            .collect::<Vec<_>>();
+        let fill_sequences = state.begin_batch(&fill).unwrap();
+        assert_eq!(fill_sequences.first(), Some(&4));
+        assert_eq!(fill_sequences.last(), Some(&64));
+        let before = state.progress.lock().unwrap().last_issued_sequence;
+        assert!(matches!(
+            state.begin_batch(&[((0, 29), BLOCK_SIZE as u64)]),
+            Err(Error::NoSpace)
+        ));
+        let progress = state.progress.lock().unwrap();
+        assert_eq!(progress.last_issued_sequence, before);
+        assert_eq!(progress.pending_jobs, WRITER_HOST_PERSIST_QUEUE_DEPTH);
+        assert!(!progress.pending.contains_key(&(0, 29)));
+    }
+
+    #[test]
+    fn writer_host_persist_completion_mismatch_fails_closed() {
+        let state = WriterHostPersistState::new(FabricLocalPersistMechanism::Msync);
+        let key = (1, 23);
+        let sequence = state.begin(key, 4096).unwrap();
+
+        state.finish(key, 8192, sequence, true);
+        assert_eq!(state.pending_jobs().unwrap(), 1);
+        assert_eq!(state.jobs_completed.load(Ordering::Relaxed), 0);
+        assert_eq!(state.jobs_failed.load(Ordering::Relaxed), 1);
+        assert!(state.progress.lock().unwrap().failed.contains(&key));
+
+        state.finish(key, 4096, sequence, false);
+        assert_eq!(state.pending_jobs().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn writer_partial_budget_flush_waits_for_reserved_peer_to_leave() {
+        let admission = Arc::new(ApplicationAdmission::default());
+        let current = admission.enter().await.unwrap();
+        let peer = admission.enter().await.unwrap();
+        let state = Arc::new(WriterHostPersistState::new(FabricLocalPersistMechanism::Msync));
+        let key = (0, 37);
+        let bytes = 3 * BLOCK_SIZE as u64;
+        let sequence = state.begin(key, bytes).unwrap();
+        let denied = state.begin(key, WRITER_HOST_PERSIST_BACKPRESSURE_BYTES);
+        assert!(matches!(denied, Err(Error::NoSpace)));
+        assert_eq!(state.pending_jobs().unwrap(), 1);
+        assert_eq!(state.progress.lock().unwrap().pending_bytes, bytes);
+        assert_eq!(state.progress.lock().unwrap().last_issued_sequence, sequence);
+
+        let (sender, receiver) = std::sync::mpsc::sync_channel(4);
+        let worker = Arc::new(WriterHostPersistence { sender, state: Arc::clone(&state) });
+        let task = {
+            let admission = Arc::clone(&admission);
+            let worker = Arc::clone(&worker);
+            tokio::spawn(async move {
+                let exclusive = admission.close_excluding(1).await.unwrap();
+                let result = worker.wait_all().await;
+                drop(exclusive);
+                result
+            })
+        };
+        while !admission.state.lock().unwrap().closed {
+            tokio::task::yield_now().await;
+        }
+        assert!(matches!(receiver.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+            "Flush must not overtake a peer's reservation/enqueue interval");
+        // The peer has now finished enqueueing before dropping admission.
+        drop(peer);
+        let message = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let Ok(message) = receiver.try_recv() { break message; }
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        assert!(matches!(message, WriterHostPersistMessage::Flush));
+        assert!(matches!(state.begin(key, WRITER_HOST_PERSIST_BACKPRESSURE_BYTES), Err(Error::NoSpace)),
+            "a flush request is not completion credit");
+        state.finish(key, bytes, sequence, true);
+        tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap().unwrap();
+        let next = state.begin(key, WRITER_HOST_PERSIST_BACKPRESSURE_BYTES).unwrap();
+        state.finish(key, WRITER_HOST_PERSIST_BACKPRESSURE_BYTES, next, true);
+        drop(current);
+    }
+
+    #[tokio::test]
+    async fn writer_host_persist_wait_through_ignores_jobs_after_captured_cut() {
+        let state = WriterHostPersistState::new(FabricLocalPersistMechanism::Msync);
+        let key = (0, 29);
+        let first = state.begin(key, 4096).unwrap();
+        let cut = state.capture_completion_cut().unwrap();
+        assert_eq!(cut, first);
+
+        let later = state.begin(key, 4096).unwrap();
+        state.finish(key, 4096, first, true);
+
+        tokio::time::timeout(Duration::from_millis(50), state.wait_through(cut))
+            .await
+            .expect("the captured cut must not wait for later work")
+            .unwrap();
+        assert_eq!(state.pending_jobs().unwrap(), 1);
+
+        state.finish(key, 4096, later, true);
+        assert_eq!(state.pending_jobs().unwrap(), 0);
+    }
+
+    #[test]
+    fn packed_clean_excludes_concurrent_segment_protection_change() {
+        use badfs_common::lifecycle::LifecycleLease;
+        use badfs_common::small_segment::SmallCellRef;
+        let path = std::env::temp_dir().join(format!(
+            "legofs-clean-protection-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(8192).unwrap();
+        let region_id = FabricRegionId::from_u128(1);
+        let segment = Arc::new(CachedLifecycleWriteSegment {
+            key: LifecycleWriteSegmentKey {
+                region_id,
+                segment_id: 1,
+                segment_generation: 1,
+            },
+            mapping_offset: 0,
+            mapping_length: 8192,
+            mapping: FabricRegionMapping::open(&path, 0, 8192, FabricMapAccess::ReadWrite).unwrap(),
+            facts: DirectDeviceFacts {
+                major: 0,
+                minor: 0,
+                file_type: "regular-file",
+            },
+            cells: Mutex::new(LifecycleWriteSegmentCells::default()),
+        });
+        let grant = LifecycleDirectGrant {
+            lease: LifecycleLease {
+                op_id: 1,
+                owner: 1,
+                file_id: 1,
+                range: LogicalRange {
+                    start: 0,
+                    length: 4096,
+                },
+                extent_id: 1,
+                extent_generation: 1,
+                lease_epoch: 1,
+                prepared_layout_epoch: 1,
+            },
+            region_id,
+            mapping_offset: 0,
+            mapping_length: 8192,
+            data_offset: 0,
+            data_length: 4096,
+            physical: LifecyclePhysicalRef::SmallCell(SmallCellRef {
+                segment_id: 1,
+                segment_generation: 1,
+                cell_index: 0,
+                cell_generation: 1,
+            }),
+        };
+        segment.activate(grant).unwrap();
+        segment.mapping.write(0, b"sealed").unwrap();
+        segment.seal_for_persistence(grant).unwrap();
+        let mut peer = grant;
+        peer.data_offset = 4096;
+        peer.physical = LifecyclePhysicalRef::SmallCell(SmallCellRef {
+            segment_id: 1,
+            segment_generation: 1,
+            cell_index: 1,
+            cell_generation: 1,
+        });
+        let (entered, cleaning) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let owned = segment.clone();
+        let cleaner = std::thread::spawn(move || {
+            owned
+                .with_sealed_access(grant, |mapping| {
+                    entered.send(()).unwrap();
+                    released.recv().unwrap();
+                    assert_eq!(mapping.read(0, 6).unwrap(), b"sealed");
+                    Ok(())
+                })
+                .unwrap()
+        });
+        cleaning.recv().unwrap();
+        let (changed, observed) = std::sync::mpsc::channel();
+        let owned = segment.clone();
+        let writer = std::thread::spawn(move || {
+            owned.activate(peer).unwrap();
+            changed.send(()).unwrap();
+        });
+        assert!(matches!(
+            observed.recv_timeout(Duration::from_millis(30)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        release.send(()).unwrap();
+        cleaner.join().unwrap();
+        observed.recv_timeout(Duration::from_secs(1)).unwrap();
+        writer.join().unwrap();
+        segment.deactivate(peer).unwrap();
+        segment.release_persisted(grant).unwrap();
+        assert!(segment.with_sealed_access(grant, |_| Ok(())).is_err());
+        drop(segment);
+        drop(file);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -13793,37 +15027,40 @@ mod test {
         .await
         .data
         .is_empty());
-        // A normal close publishes V but does not force D. The explicit flush
-        // gives the persistence worker a quiescent endpoint handoff. Its
-        // asynchronous completion submits the receipt but deliberately does
-        // not force A: persistence batching and semantic publication are
-        // independent. A later read/conflict/fsync/sync boundary applies the
-        // exact continuous prefix on demand.
-        let before_worker_receipt = cxl.evidence(0).unwrap();
+        assert_eq!(worker.state.jobs_completed.load(Ordering::Acquire), 0);
+        // A normal close publishes V but does not force D. This compatibility
+        // test uses msync, which cannot split writeback from completion, so it
+        // remains queued until the explicit drain. Production Zicbom cleans
+        // sealed immutable ranges early, but likewise publishes no receipt
+        // before its later exclusive handoff and final drain.
         tokio::time::timeout(
             Duration::from_secs(5),
-            client.quiesce_writer_host_persistence(),
+            client.drain_writer_host_persistence(),
         )
         .await
         .expect("writer cohort must make bounded receipt progress")
         .unwrap();
         let after_worker_receipt = cxl.evidence(0).unwrap();
-        assert_eq!(after_worker_receipt.persistence_handoff_requests, 1);
-        assert_eq!(after_worker_receipt.persistence_handoff_grants, 1);
-        assert_eq!(after_worker_receipt.persistence_handoff_releases, 1);
+        assert_eq!(after_worker_receipt.persistence_handoff_requests, 0);
+        assert_eq!(after_worker_receipt.persistence_handoff_grants, 0);
+        assert_eq!(after_worker_receipt.persistence_handoff_releases, 0);
         assert_eq!(
             after_worker_receipt.persistence_handoff.request_generation,
-            after_worker_receipt.persistence_handoff.release_generation
+            0
         );
+        assert_eq!(after_worker_receipt.persistence_handoff.grant_generation, 0);
         assert_eq!(
             after_worker_receipt.persistence_handoff.release_generation,
-            after_worker_receipt.persistence_handoff.grant_generation
+            0
         );
         assert_eq!(worker.state.msync_persist_jobs.load(Ordering::Acquire), 1);
+        assert_eq!(worker.state.drain_waits.load(Ordering::Acquire), 1);
         assert_eq!(
-            after_worker_receipt.sqe_submitted,
-            before_worker_receipt.sqe_submitted + 1,
-            "one receipt SQE is the complete cohort control path"
+            after_worker_receipt
+                .dispatches_by_opcode
+                .get(&badfs_common::fs_ops::opcode::LIFECYCLE_PAYLOAD_PERSIST_RECEIPT),
+            Some(&1),
+            "one receipt SQE is the complete pipeline control path"
         );
         assert!(BadfsService::read_metadata(
             server.clone(),
@@ -13897,7 +15134,7 @@ mod test {
         assert_eq!(after_empty.sqe_submitted, before_empty.sqe_submitted);
         assert_eq!(after_empty.cqe_consumed, before_empty.cqe_consumed);
         // Production authority progress may already have consumed part of the
-        // prefix while the client was completing persistence handoff; this
+        // prefix while the client was completing persistence; this
         // deterministic sweep closes whatever remains.
         direct_service.progress_visible_prefixes().await.unwrap();
         client.clients[0]

@@ -138,6 +138,7 @@ struct ActiveLane {
 struct LanePollObservation {
     empty_polls_since_request: u64,
     last_sampled_empty_poll: Option<Instant>,
+    admission_wait: Option<(Instant, u64)>,
 }
 
 enum LaneDispatcher {
@@ -302,6 +303,11 @@ pub struct CxlServingAuthority {
     // finish. Keep one bounded admission outside the ordinary pool so those
     // waiters can never consume every path by which D is able to advance.
     dependency_progress_permits: Arc<tokio::sync::Semaphore>,
+    // A readdir retains a direct-reader epoch across its base SQ/CQ request.
+    // Namespace dispatches can occupy the entire ordinary pool while waiting
+    // for that epoch's grace. Keep its completion path independently bounded
+    // and independent of receipt admission (CQ can wait for persistence).
+    reader_progress_permits: Arc<tokio::sync::Semaphore>,
     sqe_polled: Arc<AtomicU64>,
     completed: Arc<AtomicU64>,
     rejected: Arc<AtomicU64>,
@@ -358,6 +364,7 @@ impl CxlServingAuthority {
             lanes: RwLock::new(Vec::new()),
             dispatch_permits: Arc::new(tokio::sync::Semaphore::new(dispatch_workers)),
             dependency_progress_permits: Arc::new(tokio::sync::Semaphore::new(1)),
+            reader_progress_permits: Arc::new(tokio::sync::Semaphore::new(1)),
             sqe_polled: Arc::new(AtomicU64::new(0)),
             completed: Arc::new(AtomicU64::new(0)),
             rejected: Arc::new(AtomicU64::new(0)),
@@ -412,6 +419,7 @@ impl CxlServingAuthority {
             lanes: RwLock::new(Vec::new()),
             dispatch_permits: Arc::new(tokio::sync::Semaphore::new(dispatch_workers)),
             dependency_progress_permits: Arc::new(tokio::sync::Semaphore::new(1)),
+            reader_progress_permits: Arc::new(tokio::sync::Semaphore::new(1)),
             sqe_polled: Arc::new(AtomicU64::new(0)),
             completed: Arc::new(AtomicU64::new(0)),
             rejected: Arc::new(AtomicU64::new(0)),
@@ -503,6 +511,7 @@ impl CxlServingAuthority {
             lanes: RwLock::new(Vec::new()),
             dispatch_permits: Arc::new(tokio::sync::Semaphore::new(dispatch_workers)),
             dependency_progress_permits: Arc::new(tokio::sync::Semaphore::new(1)),
+            reader_progress_permits: Arc::new(tokio::sync::Semaphore::new(1)),
             sqe_polled: Arc::new(AtomicU64::new(0)),
             completed: Arc::new(AtomicU64::new(0)),
             rejected: Arc::new(AtomicU64::new(0)),
@@ -954,9 +963,9 @@ impl CxlServingAuthority {
         }
     }
 
-    /// Handle only an already granted lane before its normal SQ poll. The
-    /// steady-state path is process-local: a CXL release-word load occurs only
-    /// while the writer owns the handoff.
+    /// Once a lane has granted a handoff, do not poll its SQ until the exact
+    /// generation is released. Ordinary timeout or inactivity is never a
+    /// release proof.
     fn progress_granted_persistence_handoff(
         &self,
         active: &ActiveLane,
@@ -996,9 +1005,8 @@ impl CxlServingAuthority {
         }
     }
 
-    /// Grant a previously observed request while the caller owns
-    /// `active.busy`. An unbalanced cursor cut is a drain wait, not a protocol
-    /// failure; no shared word is changed and another lane may progress.
+    /// Grant only after the lane is cursor-balanced and no dispatched request
+    /// remains active. The writer then owns this endpoint until release.
     fn try_grant_persistence_handoff(&self, active: &ActiveLane) -> bool {
         let generation = active.handoff_pending_generation.load(Ordering::Acquire);
         if generation == 0 {
@@ -1052,9 +1060,8 @@ impl CxlServingAuthority {
         true
     }
 
-    /// Probe the request word only after an empty SQ poll. Eight empty polls
-    /// bound functional-model traffic without adding any handoff load to a
-    /// successful command dequeue.
+    /// Probe the CXL request word only after a bounded number of empty SQ
+    /// polls, keeping the successful command path free of handoff traffic.
     fn probe_persistence_handoff_after_empty(&self, active: &ActiveLane, empty_polls: u64) -> bool {
         if active.lane.lane_role() != ServingLaneRole::CLIENT_FS
             || active.handoff_failed.load(Ordering::Acquire)
@@ -1115,14 +1122,23 @@ impl CxlServingAuthority {
 
     async fn progress_forever(self: Arc<Self>) {
         let mut poll_observation = HashMap::<u32, LanePollObservation>::new();
+        let mut last_reserved_reader = None;
         loop {
             let lanes = self
                 .lanes
                 .read()
                 .map(|lanes| lanes.clone())
                 .unwrap_or_default();
+            // When the ordinary pool is saturated, rotate after the reader
+            // that last used the reserve. A repeatedly submitting low lane
+            // cannot monopolize the one slot ahead of a queued high lane.
+            // The registered lane set bounds both storage and each O(lanes)
+            // sweep; no waiting futures or copied request bodies accumulate.
+            let scan_start = last_reserved_reader
+                .and_then(|last| lanes.iter().position(|active| active.lane_id == last))
+                .map_or(0, |index| index + 1);
             let mut made_progress = false;
-            for active in lanes {
+            for active in lanes.iter().cycle().skip(scan_start).take(lanes.len()).cloned() {
                 if active.lane.lane_role() != ServingLaneRole::RECOVERY_CONTROL
                     && !self.serving_admission_open()
                 {
@@ -1154,33 +1170,78 @@ impl CxlServingAuthority {
                 {
                     continue;
                 }
-                let (permit, dependency_progress_only) =
-                    match Arc::clone(&self.dispatch_permits).try_acquire_owned() {
-                        Ok(permit) => (permit, false),
-                        Err(_) => match Arc::clone(&self.dependency_progress_permits)
-                            .try_acquire_owned()
-                        {
-                            Ok(permit) => (permit, true),
-                            Err(_) => {
-                                active.busy.store(false, Ordering::Release);
-                                continue;
-                            }
-                        },
-                    };
+                let permit = Arc::clone(&self.dispatch_permits).try_acquire_owned().ok();
+                if permit.is_none()
+                    && self.dependency_progress_permits.available_permits() == 0
+                    && self.reader_progress_permits.available_permits() == 0
+                {
+                    active.busy.store(false, Ordering::Release);
+                    continue;
+                }
                 let poll_started = Instant::now();
                 match active.lane.poll_request() {
-                    Ok(Some(pending))
-                        if dependency_progress_only
-                            && pending.sqe.opcode != opcode::LIFECYCLE_PAYLOAD_PERSIST_RECEIPT =>
-                    {
-                        if active.lane.defer_request(&pending).is_err() {
-                            self.rejected.fetch_add(1, Ordering::Relaxed);
-                        }
-                        drop(permit);
-                        active.busy.store(false, Ordering::Release);
-                        continue;
-                    }
                     Ok(Some(pending)) => {
+                        // Inspect once, then admit only through the opcode's
+                        // proven progress pool. Deferral does not consume SQ
+                        // sequence or allow a later request to overtake it.
+                        let reader_progress_only = permit.is_none()
+                            && active.lane.lane_role() == ServingLaneRole::CLIENT_FS
+                            && pending.sqe.opcode == opcode::READ_DIRENTS;
+                        let admitted = permit.map(|permit| (permit, false)).or_else(|| {
+                            let (pool, receipt) = match pending.sqe.opcode {
+                                opcode::LIFECYCLE_PAYLOAD_PERSIST_RECEIPT =>
+                                    (&self.dependency_progress_permits, true),
+                                opcode::READ_DIRENTS
+                                    if active.lane.lane_role() == ServingLaneRole::CLIENT_FS =>
+                                    (&self.reader_progress_permits, false),
+                                _ => return None,
+                            };
+                            Arc::clone(pool).try_acquire_owned().ok().map(|permit| (permit, receipt))
+                        });
+                        let Some((permit, dependency_progress_only)) = admitted else {
+                            let wait = poll_observation.entry(active.lane_id).or_default()
+                                .admission_wait.get_or_insert_with(|| (Instant::now(), 0));
+                            wait.1 = wait.1.saturating_add(1);
+                            // Real clock checks only at exponentially spaced
+                            // retries, not on every shared-region poll.
+                            if wait.1.is_power_of_two() {
+                                let elapsed_ns = elapsed_ns(wait.0);
+                                if elapsed_ns >= 1_000_000_000 {
+                                    eprintln!(
+                                        "BADFS_CXL_ADMISSION_WAIT lane={} opcode={} request_id={} retries={} elapsed_ns={} ordinary_available={} receipt_available={} reader_available={}",
+                                        active.lane_id, pending.sqe.opcode, pending.sqe.request_id,
+                                        wait.1, elapsed_ns, self.dispatch_permits.available_permits(),
+                                        self.dependency_progress_permits.available_permits(),
+                                        self.reader_progress_permits.available_permits(),
+                                    );
+                                }
+                            }
+                            if active.lane.defer_request(&pending).is_err() {
+                                self.rejected.fetch_add(1, Ordering::Relaxed);
+                            }
+                            active.busy.store(false, Ordering::Release);
+                            continue;
+                        };
+                        if reader_progress_only {
+                            last_reserved_reader = Some(active.lane_id);
+                            eprintln!(
+                                "BADFS_CXL_READER_PROGRESS_ADMITTED lane={} request_id={} ordinary_available={}",
+                                active.lane_id, pending.sqe.request_id,
+                                self.dispatch_permits.available_permits(),
+                            );
+                        }
+                        if let Some((started, retries)) = poll_observation
+                            .entry(active.lane_id).or_default().admission_wait.take()
+                        {
+                            let elapsed_ns = elapsed_ns(started);
+                            if elapsed_ns >= 1_000_000_000 {
+                                eprintln!(
+                                    "BADFS_CXL_ADMISSION_COMPLETE lane={} opcode={} request_id={} retries={} elapsed_ns={}",
+                                    active.lane_id, pending.sqe.opcode, pending.sqe.request_id,
+                                    retries, elapsed_ns,
+                                );
+                            }
+                        }
                         active.handoff_empty_polls.store(0, Ordering::Relaxed);
                         let request_started = poll_started.clone();
                         let successful_poll_ns = elapsed_ns(poll_started);
@@ -1706,6 +1767,142 @@ mod tests {
 
     use super::*;
 
+    fn reader_progress_fixture() -> (std::path::PathBuf, Arc<CxlServingAuthority>, ClientLane) {
+        let path = std::env::temp_dir().join(format!(
+            "legofs-cxl-reader-progress-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let layout =
+            ServingRegionLayout::new(0, 128 * 1024 * 1024, 2, DEFAULT_LANE_DEPTH, 4096).unwrap();
+        let file = OpenOptions::new().create_new(true).read(true).write(true)
+            .open(&path).unwrap();
+        file.set_len(layout.region_length).unwrap();
+        let mapping = || Arc::new(FabricRegionMapping::open(
+            &path, layout.region_offset, layout.region_length, FabricMapAccess::ReadWrite,
+        ).unwrap());
+        let authority = CxlServingAuthority::initialize_transport_only(
+            mapping(), layout, 1, 0, 1, 1, 1, 1,
+        ).unwrap();
+        authority.publish_genesis_serving().unwrap();
+        authority.register_lane(
+            1, ServingLaneRole::CLIENT_FS, 7, 9,
+            BadfsServer::new(&ServerConfig::memory_for_test()).for_connection_for_test(),
+        ).unwrap();
+        let client = ClientLane::open(
+            mapping(), layout, 1, ServingLaneRole::CLIENT_FS, 1,
+            layout.layout_digest(), 7, 9,
+        ).unwrap();
+        (path, authority, client)
+    }
+
+    fn submit_reader_progress_request(client: &ClientLane, operation: FsOp) {
+        let body = encode_op(&operation).unwrap();
+        client.submit(ServingSqe {
+            opcode: operation.opcode(), flags: 0, format_generation: 1,
+            session_generation: 7, lane_generation: 9, request_id: 1,
+            op_id: 1 << 63 | 1, body_len: body.len() as u32,
+            response_capacity: RESPONSE_CELL_BYTES as u32,
+        }, &body).unwrap();
+    }
+
+    #[tokio::test]
+    async fn admitted_directory_reader_progresses_with_general_and_receipt_pools_exhausted() {
+        let (path, authority, client) = reader_progress_fixture();
+        // This is the wait edge in standard's easy-delete failure: ordinary
+        // dispatches retain permits while awaiting this reader's grace. A
+        // receipt reserve is a different dependency and may already be busy.
+        let _ordinary = Arc::clone(&authority.dispatch_permits).acquire_owned().await.unwrap();
+        let _receipt = Arc::clone(&authority.dependency_progress_permits).acquire_owned().await.unwrap();
+        let admission = client.enter_direct_metadata_read().unwrap();
+        submit_reader_progress_request(&client, FsOp::ReadDirents { father_path: "/".into() });
+        let progress = authority.spawn_progress();
+        let completion = tokio::time::timeout(Duration::from_millis(250), async {
+            loop {
+                if let Some(completion) = client.poll_completion().unwrap() {
+                    break completion;
+                }
+                tokio::task::yield_now().await;
+            }
+        }).await;
+        // Keep the real reader marker set until the base CQ has arrived.
+        drop(admission);
+        progress.abort();
+        std::fs::remove_file(path).unwrap();
+        let completion = completion.expect("directory reader excluded by the dispatches waiting for its grace");
+        assert!(matches!(decode_response(&completion.response).unwrap(), FsResponse::Blob(_)));
+    }
+
+    #[tokio::test]
+    async fn reader_reserve_does_not_admit_ordinary_metadata_or_consume_its_sqe() {
+        let (path, authority, client) = reader_progress_fixture();
+        let ordinary = Arc::clone(&authority.dispatch_permits).acquire_owned().await.unwrap();
+        let _receipt = Arc::clone(&authority.dependency_progress_permits).acquire_owned().await.unwrap();
+        submit_reader_progress_request(&client, FsOp::ReadMetadata { path: "/".into() });
+        let progress = authority.spawn_progress();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(authority.sqe_polled.load(Ordering::Acquire), 0);
+        assert_eq!(authority.reader_progress_permits.available_permits(), 1);
+        assert!(client.poll_completion().unwrap().is_none());
+        drop(ordinary);
+        let completion = tokio::time::timeout(Duration::from_millis(250), async {
+            loop {
+                if let Some(completion) = client.poll_completion().unwrap() {
+                    break completion;
+                }
+                tokio::task::yield_now().await;
+            }
+        }).await;
+        progress.abort();
+        std::fs::remove_file(path).unwrap();
+        assert!(completion.is_ok(), "deferred ordinary SQE lost after its pool reopened");
+        assert_eq!(authority.sqe_polled.load(Ordering::Acquire), 1);
+    }
+
+    #[tokio::test]
+    async fn reader_reserve_is_bounded_through_cq_publication() {
+        let (path, authority, client1) = reader_progress_fixture();
+        authority.register_lane(
+            0, ServingLaneRole::CLIENT_FS, 7, 9,
+            BadfsServer::new(&ServerConfig::memory_for_test()).for_connection_for_test(),
+        ).unwrap();
+        let client0 = ClientLane::open(
+            Arc::clone(&authority.mapping), authority.layout, 0, ServingLaneRole::CLIENT_FS,
+            1, authority.layout.layout_digest(), 7, 9,
+        ).unwrap();
+        let _ordinary = Arc::clone(&authority.dispatch_permits).acquire_owned().await.unwrap();
+        authority.completion_persistence.persistence_active.store(true, Ordering::Release);
+        let admission0 = client0.enter_direct_metadata_read().unwrap();
+        let admission1 = client1.enter_direct_metadata_read().unwrap();
+        for client in [&client0, &client1] {
+            submit_reader_progress_request(client, FsOp::ReadDirents { father_path: "/".into() });
+        }
+        let progress = authority.spawn_progress();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(authority.sqe_polled.load(Ordering::Acquire), 1);
+        assert_eq!(authority.reader_progress_permits.available_permits(), 0);
+        assert_eq!(authority.dependency_progress_permits.available_permits(), 1);
+        assert!(client0.poll_completion().unwrap().is_none());
+        assert!(client1.poll_completion().unwrap().is_none());
+        authority.completion_persistence.persistence_active.store(false, Ordering::Release);
+        for client in [&client0, &client1] {
+            tokio::time::timeout(Duration::from_millis(250), async {
+                loop {
+                    if client.poll_completion().unwrap().is_some() { break; }
+                    tokio::task::yield_now().await;
+                }
+            }).await.expect("reader CQE did not progress after real persistence completion");
+        }
+        drop((admission0, admission1));
+        progress.abort();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(authority.sqe_polled.load(Ordering::Acquire), 2);
+        assert_eq!(authority.reader_progress_permits.available_permits(), 1);
+    }
+
     #[tokio::test]
     async fn durability_receipt_progresses_when_general_dispatch_pool_is_exhausted() {
         let path = std::env::temp_dir().join(format!(
@@ -1922,6 +2119,10 @@ mod tests {
             .acquire_owned()
             .await
             .unwrap();
+        // A directory reader may hold its own slot while its CQ waits for
+        // this same persistence cut. It must not exclude receipt admission.
+        let _held_reader_permit = Arc::clone(&authority.reader_progress_permits)
+            .acquire_owned().await.unwrap();
         authority
             .completion_persistence
             .persistence_active
@@ -1952,12 +2153,7 @@ mod tests {
                 .read()
                 .unwrap()
                 .iter()
-                .map(|active| (
-                    active.lane_id,
-                    active.busy.load(Ordering::Acquire),
-                    active.handoff_pending_generation.load(Ordering::Acquire),
-                    active.handoff_granted_generation.load(Ordering::Acquire),
-                ))
+                .map(|active| (active.lane_id, active.busy.load(Ordering::Acquire)))
                 .collect::<Vec<_>>(),
         );
 

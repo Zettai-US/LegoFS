@@ -395,6 +395,7 @@ async fn compound_create_open_pins_the_new_inode_before_publication_returns() {
             metadata: Metadata::new_file(0o600, 0, 0, 1),
             exclusive: true,
             acquire_read_snapshot: false,
+            exhausted_direct_mutation: None,
         },
     )
     .await
@@ -417,6 +418,7 @@ async fn compound_create_open_pins_the_new_inode_before_publication_returns() {
                 metadata: Metadata::new_file(0o600, 0, 0, 2),
                 exclusive: true,
                 acquire_read_snapshot: false,
+                exhausted_direct_mutation: None,
             },
         )
         .await,

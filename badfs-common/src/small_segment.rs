@@ -541,6 +541,12 @@ impl SmallSegmentPool {
         )
     }
 
+    pub(crate) fn cell_state(&self, reference: SmallCellRef) -> Result<SmallCellState, SmallSegmentError> {
+        let (segment_id, cell_index) = self.resolve_indices(reference)?;
+        Ok(self.segments.get(&segment_id).ok_or(SmallSegmentError::StaleReference)?
+            .cells[cell_index].state)
+    }
+
     pub fn retire_cell(&mut self, reference: SmallCellRef) -> Result<(), SmallSegmentError> {
         let (segment_id, cell_index) = self.resolve_indices(reference)?;
         let segment = self

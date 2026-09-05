@@ -6,6 +6,7 @@ use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::sync::atomic::{fence, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock, RwLockReadGuard};
+use std::time::Instant;
 
 #[cfg(target_arch = "riscv64")]
 use core::arch::{asm, global_asm};
@@ -38,12 +39,36 @@ pub enum FabricMapProtection {
 /// `RiscvZicbomDax` deliberately names both halves of its contract. Zicbom is
 /// only the standard cache-clean mechanism; callers must separately prove
 /// that the mapping is persistent device-DAX capacity whose platform contract
-/// makes a clean followed by the RISC-V persistence ordering boundary durable.
+/// makes a clean followed by FENCE's ordering sufficient for durability.
+/// The ISA, a DAX device node, or a bootstrap flag alone does not prove that
+/// platform contract. The simulator's file-flush hook is not a CXL GPF claim.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum FabricLocalPersistMechanism {
     Msync,
     RiscvZicbomDax { block_size: usize },
 }
+
+/// One independently mapped range set participating in a writer-host
+/// persistence cohort. Every range is relative to its mapping. Callers retain
+/// ownership of the sealed mappings until the cohort operation returns.
+#[derive(Debug, Clone, Copy)]
+pub struct FabricLocalPersistRangeSet<'a> {
+    pub mapping: &'a FabricRegionMapping,
+    pub ranges: &'a [(u32, u32)],
+}
+
+/// Physical work performed for one persistence cohort. This deliberately
+/// separates cache-block clean time from the provider drain/order boundary so
+/// the filesystem can attribute both without inferring them from syscall wall
+/// time.
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
+pub struct FabricLocalPersistCohortStats {
+    pub clean_ns: u64,
+    pub drain_ns: u64,
+    pub drain_count: u64,
+}
+
+type PreparedFabricLocalPersistRanges<'a> = Vec<(&'a FabricRegionMapping, Vec<(usize, usize)>)>;
 
 impl FabricLocalPersistMechanism {
     pub fn riscv_zicbom_dax() -> io::Result<Self> {
@@ -166,6 +191,24 @@ unsafe impl Send for FabricRegionMapping {}
 unsafe impl Sync for FabricRegionMapping {}
 
 impl FabricRegionMapping {
+    /// Verify that a higher-level lease still names this exact mmap envelope.
+    /// This is intentionally a predicate over fixed mapping identity, not a
+    /// remapping operation.
+    pub fn validate_envelope(
+        &self,
+        base_offset: u64,
+        length: u64,
+        access: FabricMapAccess,
+    ) -> io::Result<()> {
+        if self.base_offset != base_offset
+            || u64::try_from(self.len).ok() != Some(length)
+            || self.access != access
+        {
+            return Err(invalid_input("fabric mapping envelope mismatch"));
+        }
+        Ok(())
+    }
+
     pub fn open(
         path: impl AsRef<Path>,
         base_offset: u64,
@@ -501,55 +544,14 @@ impl FabricRegionMapping {
         ranges: &[(u32, u32)],
         mechanism: FabricLocalPersistMechanism,
     ) -> io::Result<()> {
-        if self.access != FabricMapAccess::ReadWrite || ranges.is_empty() {
-            return Err(invalid_input("invalid fabric persistence ranges"));
-        }
-        let absolute = ranges
-            .iter()
-            .map(|&(offset, length)| {
-                self.base_offset
-                    .checked_add(u64::from(offset))
-                    .map(|offset| (offset, u64::from(length)))
-                    .ok_or_else(|| invalid_input("fabric persistence range overflows"))
-            })
-            .collect::<io::Result<Vec<_>>>()?;
-        match mechanism {
-            FabricLocalPersistMechanism::Msync => self.persist_absolute_ranges(&absolute),
-            FabricLocalPersistMechanism::RiscvZicbomDax { block_size } => {
-                self.persist_absolute_ranges_zicbom(&absolute, block_size)
-            }
-        }
-    }
-
-    fn persist_absolute_ranges_zicbom(
-        &self,
-        ranges: &[(u64, u64)],
-        block_size: usize,
-    ) -> io::Result<()> {
-        if block_size == 0 || !block_size.is_power_of_two() {
-            return Err(invalid_input("invalid Zicbom block size"));
-        }
-        let merged = self.expanded_local_ranges(ranges, block_size)?;
-        #[cfg(target_arch = "riscv64")]
-        {
-            for (start, end) in merged {
-                let start = unsafe { self.ptr.add(start) } as usize;
-                let end = unsafe { self.ptr.add(end) } as usize;
-                unsafe { badfs_riscv_zicbom_clean_range(start, end, block_size) };
-            }
-            // Match Linux's RISC-V pmem API: all cache-block cleans in this
-            // logical batch precede one device-output persistence boundary.
-            unsafe { asm!("fence ow, ow", options(nostack)) };
-            Ok(())
-        }
-        #[cfg(not(target_arch = "riscv64"))]
-        {
-            let _ = merged;
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "RISC-V Zicbom persistence is available only on riscv64",
-            ))
-        }
+        persist_local_range_sets_with(
+            &[FabricLocalPersistRangeSet {
+                mapping: self,
+                ranges,
+            }],
+            mechanism,
+        )
+        .map(|_| ())
     }
 
     /// Persist absolute byte ranges within this statically mapped CXL
@@ -664,6 +666,262 @@ impl FabricRegionMapping {
         self.len = 0;
         Ok(())
     }
+}
+
+/// Persist several sealed mappings in one provider cohort.
+///
+/// Validation of every mapping and byte range completes before the first
+/// cache-block clean. For the RISC-V Zicbom DAX profile, all selected blocks
+/// are cleaned and exactly one `fence ow, ow` closes the provider operation.
+/// The matching platform/provider contract, established during session setup,
+/// supplies the persistence-domain meaning of that standard ordering boundary.
+/// `msync(MS_SYNC)` cannot express one drain across unrelated VMAs, so that
+/// compatibility profile retains one synchronous call per merged interval.
+pub fn persist_local_range_sets_with(
+    range_sets: &[FabricLocalPersistRangeSet<'_>],
+    mechanism: FabricLocalPersistMechanism,
+) -> io::Result<FabricLocalPersistCohortStats> {
+    let prepared = prepare_local_range_sets(range_sets, persist_alignment(mechanism)?)?;
+
+    match mechanism {
+        FabricLocalPersistMechanism::Msync => {
+            let drain_started = Instant::now();
+            let mut drain_count = 0u64;
+            fence(Ordering::Release);
+            for (mapping, ranges) in prepared {
+                for (start, end) in ranges {
+                    let rc = unsafe {
+                        libc::msync(
+                            mapping.ptr.add(start) as *mut libc::c_void,
+                            end - start,
+                            libc::MS_SYNC,
+                        )
+                    };
+                    if rc != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    drain_count = drain_count
+                        .checked_add(1)
+                        .ok_or_else(|| invalid_input("persistence drain count overflows"))?;
+                }
+            }
+            fence(Ordering::SeqCst);
+            Ok(FabricLocalPersistCohortStats {
+                clean_ns: 0,
+                drain_ns: elapsed_ns(drain_started),
+                drain_count,
+            })
+        }
+        FabricLocalPersistMechanism::RiscvZicbomDax { block_size } => {
+            let clean_ns = clean_prepared_zicbom_ranges(prepared, block_size)?;
+            let drained = drain_local_persistence_with(mechanism)?;
+            Ok(FabricLocalPersistCohortStats {
+                clean_ns,
+                ..drained
+            })
+        }
+    }
+}
+
+/// Clean every cache block in a validated immutable cohort without claiming
+/// persistence. The caller must retain all mappings and reject publication of
+/// durability receipts until a later `drain_local_persistence_with` succeeds
+/// on the same host/initiator ordering domain.
+///
+/// `msync(MS_SYNC)` combines writeback and its completion boundary, so it has
+/// no truthful split-clean operation and is rejected here.
+pub fn clean_local_range_sets_with(
+    range_sets: &[FabricLocalPersistRangeSet<'_>],
+    mechanism: FabricLocalPersistMechanism,
+) -> io::Result<FabricLocalPersistCohortStats> {
+    let FabricLocalPersistMechanism::RiscvZicbomDax { block_size } = mechanism else {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "msync persistence cannot be split into clean and drain",
+        ));
+    };
+    let prepared = prepare_local_range_sets(range_sets, persist_alignment(mechanism)?)?;
+    Ok(FabricLocalPersistCohortStats {
+        clean_ns: clean_prepared_zicbom_ranges(prepared, block_size)?,
+        drain_ns: 0,
+        drain_count: 0,
+    })
+}
+
+/// Split clean with a scheduling checkpoint after every cache block. The
+/// caller must pin the thread before entry and retain that affinity until
+/// its later drain. A checkpoint may yield but never closes durability.
+/// Range validation/coalescing happens once, not once per scheduling quantum.
+pub fn clean_local_range_sets_with_checkpoint(
+    range_sets: &[FabricLocalPersistRangeSet<'_>],
+    mechanism: FabricLocalPersistMechanism,
+    mut checkpoint: impl FnMut(),
+) -> io::Result<FabricLocalPersistCohortStats> {
+    let FabricLocalPersistMechanism::RiscvZicbomDax { block_size } = mechanism else {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "msync persistence cannot be split into clean and drain",
+        ));
+    };
+    let prepared = prepare_local_range_sets(range_sets, persist_alignment(mechanism)?)?;
+    #[cfg(target_arch = "riscv64")]
+    {
+        let started = Instant::now();
+        for (mapping, ranges) in prepared {
+            for (start, end) in ranges {
+                for offset in (start..end).step_by(block_size) {
+                    // Generic rv64 objects retain runtime Zicbom capability
+                    // checks; a0 is the explicit rs1 of standard cbo.clean.
+                    let address = unsafe { mapping.ptr.add(offset) };
+                    unsafe { asm!(".4byte 0x0015200f", in("a0") address, options(nostack)) };
+                    checkpoint();
+                }
+            }
+        }
+        Ok(FabricLocalPersistCohortStats {
+            clean_ns: elapsed_ns(started),
+            drain_ns: 0,
+            drain_count: 0,
+        })
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        let _ = (prepared, block_size, &mut checkpoint);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "RISC-V Zicbom persistence is available only on riscv64",
+        ))
+    }
+}
+
+/// Close every cache-block clean previously issued by this host-local worker.
+/// This is deliberately range-free: the standard RISC-V ordering boundary
+/// orders the worker's preceding W/O-class operations (selected by the PMA).
+/// Durability additionally requires a separately established provider contract;
+/// this instruction and bootstrap metadata do not establish that contract.
+/// It is neither a cross-initiator fence nor a timeout proof.
+pub fn drain_local_persistence_with(
+    mechanism: FabricLocalPersistMechanism,
+) -> io::Result<FabricLocalPersistCohortStats> {
+    match mechanism {
+        FabricLocalPersistMechanism::Msync => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "msync persistence has no independent drain operation",
+        )),
+        FabricLocalPersistMechanism::RiscvZicbomDax { block_size }
+            if block_size != 0 && block_size.is_power_of_two() =>
+        {
+            #[cfg(target_arch = "riscv64")]
+            {
+                let drain_started = Instant::now();
+                // Zicbom classifies cbo.clean as W or O according to the
+                // physical memory attributes. Cover both classes; this
+                // ordering instruction alone does not prove persistence.
+                unsafe { asm!("fence ow, ow", options(nostack)) };
+                Ok(FabricLocalPersistCohortStats {
+                    clean_ns: 0,
+                    drain_ns: elapsed_ns(drain_started),
+                    drain_count: 1,
+                })
+            }
+            #[cfg(not(target_arch = "riscv64"))]
+            {
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "RISC-V Zicbom persistence is available only on riscv64",
+                ))
+            }
+        }
+        FabricLocalPersistMechanism::RiscvZicbomDax { .. } => {
+            Err(invalid_input("invalid Zicbom block size"))
+        }
+    }
+}
+
+fn persist_alignment(mechanism: FabricLocalPersistMechanism) -> io::Result<usize> {
+    match mechanism {
+        FabricLocalPersistMechanism::Msync => {
+            let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            if page_size <= 0 {
+                return Err(invalid_input("unable to determine system page size"));
+            }
+            Ok(page_size as usize)
+        }
+        FabricLocalPersistMechanism::RiscvZicbomDax { block_size }
+            if block_size != 0 && block_size.is_power_of_two() =>
+        {
+            Ok(block_size)
+        }
+        FabricLocalPersistMechanism::RiscvZicbomDax { .. } => {
+            Err(invalid_input("invalid Zicbom block size"))
+        }
+    }
+}
+
+fn prepare_local_range_sets<'mapping>(
+    range_sets: &[FabricLocalPersistRangeSet<'mapping>],
+    alignment: usize,
+) -> io::Result<PreparedFabricLocalPersistRanges<'mapping>> {
+    if range_sets.is_empty() {
+        return Err(invalid_input("empty fabric persistence cohort"));
+    }
+    // Validate the complete cohort before issuing its first cache operation.
+    // A bad later range therefore cannot leave an earlier member ambiguous.
+    let mut prepared = Vec::with_capacity(range_sets.len());
+    for range_set in range_sets {
+        if range_set.mapping.access != FabricMapAccess::ReadWrite || range_set.ranges.is_empty() {
+            return Err(invalid_input("invalid fabric persistence ranges"));
+        }
+        let absolute = range_set
+            .ranges
+            .iter()
+            .map(|&(offset, length)| {
+                range_set
+                    .mapping
+                    .base_offset
+                    .checked_add(u64::from(offset))
+                    .map(|offset| (offset, u64::from(length)))
+                    .ok_or_else(|| invalid_input("fabric persistence range overflows"))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        prepared.push((
+            range_set.mapping,
+            range_set
+                .mapping
+                .expanded_local_ranges(&absolute, alignment)?,
+        ));
+    }
+    Ok(prepared)
+}
+
+fn clean_prepared_zicbom_ranges(
+    prepared: PreparedFabricLocalPersistRanges<'_>,
+    block_size: usize,
+) -> io::Result<u64> {
+    #[cfg(target_arch = "riscv64")]
+    {
+        let clean_started = Instant::now();
+        for (mapping, ranges) in prepared {
+            for (start, end) in ranges {
+                let start = unsafe { mapping.ptr.add(start) } as usize;
+                let end = unsafe { mapping.ptr.add(end) } as usize;
+                unsafe { badfs_riscv_zicbom_clean_range(start, end, block_size) };
+            }
+        }
+        Ok(elapsed_ns(clean_started))
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        let _ = (prepared, block_size);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "RISC-V Zicbom persistence is available only on riscv64",
+        ))
+    }
+}
+
+fn elapsed_ns(started: Instant) -> u64 {
+    started.elapsed().as_nanos().min(u64::MAX as u128) as u64
 }
 
 impl Drop for FabricRegionMapping {
@@ -1237,6 +1495,69 @@ mod tests {
         );
         assert_eq!(readonly.read(4096, 7).unwrap(), b"durable");
         readonly.unmap().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn persistence_cohort_validates_every_mapping_before_msync() {
+        let path = test_file();
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(3 * 4096).unwrap();
+        let first = FabricRegionMapping::open(&path, 0, 4096, FabricMapAccess::ReadWrite).unwrap();
+        let second =
+            FabricRegionMapping::open(&path, 4096, 4096, FabricMapAccess::ReadWrite).unwrap();
+        first.write(0, b"first").unwrap();
+        second.write(4096, b"second").unwrap();
+
+        let first_ranges = [(0, 5)];
+        let second_ranges = [(4090, 16)];
+        let error = persist_local_range_sets_with(
+            &[
+                FabricLocalPersistRangeSet {
+                    mapping: &first,
+                    ranges: &first_ranges,
+                },
+                FabricLocalPersistRangeSet {
+                    mapping: &second,
+                    ranges: &second_ranges,
+                },
+            ],
+            FabricLocalPersistMechanism::Msync,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+
+        let second_ranges = [(0, 6)];
+        let stats = persist_local_range_sets_with(
+            &[
+                FabricLocalPersistRangeSet {
+                    mapping: &first,
+                    ranges: &first_ranges,
+                },
+                FabricLocalPersistRangeSet {
+                    mapping: &second,
+                    ranges: &second_ranges,
+                },
+            ],
+            FabricLocalPersistMechanism::Msync,
+        )
+        .unwrap();
+        assert_eq!(stats.clean_ns, 0);
+        assert_eq!(stats.drain_count, 2);
+        first
+            .validate_envelope(0, 4096, FabricMapAccess::ReadWrite)
+            .unwrap();
+        assert!(first
+            .validate_envelope(4096, 4096, FabricMapAccess::ReadWrite)
+            .is_err());
+
+        drop(first);
+        drop(second);
         std::fs::remove_file(path).unwrap();
     }
 

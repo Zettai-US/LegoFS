@@ -8,7 +8,7 @@ use crate::fabric::FabricPathStats;
 use crate::lifecycle::LifecyclePhysicalRef;
 use crate::lifecycle::{
     HostPersistReceipt, LifecycleAudit, LifecycleDirectGrant, LifecycleDirectPrepareResult,
-    LifecycleDirectWriteBatchItem, LifecycleFileInfo, LifecycleLease, LifecycleOperationIdGrant,
+    LifecycleDirectWriteBatchItem, LifecycleDirectWriteOutcome, LifecycleFileInfo, LifecycleLease, LifecycleOperationIdGrant,
     LifecycleOperationResult, LifecycleReadGrant, LifecycleReadLease, LifecycleReadRelease,
     LifecycleReadResult, LifecycleReadSnapshotGrant, LifecycleReadSnapshotLease,
     LifecycleReadSnapshotRelease, LifecycleReadValidation, LifecycleReserveRequest, LogicalRange,
@@ -23,7 +23,7 @@ use crate::rpc::{
 use crate::serving_transport::internal::FileId;
 use crate::serving_transport::layout::{REQUEST_CELL_BYTES, RESPONSE_CELL_BYTES};
 
-pub const FS_OP_CODEC_VERSION: u16 = 21;
+pub const FS_OP_CODEC_VERSION: u16 = 23;
 /// Conservative fixed-cell bound for direct-read control vectors. It covers
 /// both the full grant response (including an optional publication descriptor)
 /// and the lease-release request/response pair.
@@ -31,6 +31,17 @@ pub const FIXED_READ_CONTROL_MAX_ITEMS: usize = 64;
 /// Semantic cap for one clean read-close batch. The encoder remains the final
 /// fixed-cell authority and rejects any vector that exceeds 8 KiB.
 pub const LIFECYCLE_CLOSE_BATCH_MAX_ITEMS: usize = 32;
+
+/// Exact runtime lease whose finite inode/record budget was exhausted by a
+/// command-free mutation writer.  This is a progress signal, never ownership
+/// or failure evidence: the authority still validates the requester session,
+/// parent, catalog membership, dependency closure, and grace period before
+/// the lane can be reused.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DirectMutationCapacitySignal {
+    pub lane_id: u32,
+    pub lease_generation: u64,
+}
 
 pub mod opcode {
     pub const CREATE_METADATA: u16 = 1;
@@ -269,6 +280,7 @@ pub enum FsOp {
         metadata: Metadata,
         exclusive: bool,
         acquire_read_snapshot: bool,
+        exhausted_direct_mutation: Option<DirectMutationCapacitySignal>,
     },
     ClosePath {
         cred: Cred,
@@ -652,6 +664,9 @@ pub enum FsResponse {
     /// existing CQ response to provision the next directory-writer lease;
     /// this is not a second request or transport exchange.
     UnitWithDirectMutationLease(CxlMetadataResponse<RPCResult<()>>),
+    /// v23: per-result payload evidence; older operation-only replies cannot
+    /// authorize skipping a writer-host persistence job.
+    DirectWriteOutcomesResult(RPCResult<Vec<LifecycleDirectWriteOutcome>>),
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -863,6 +878,7 @@ mod tests {
                 metadata: Metadata::new_file(0o640, 0, 0, 1),
                 exclusive: true,
                 acquire_read_snapshot: false,
+                exhausted_direct_mutation: None,
             },
             FsOp::CloseLifecyclePath {
                 cred: cred.clone(),

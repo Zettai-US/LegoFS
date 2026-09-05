@@ -46,6 +46,26 @@
 #include "intercept_util.h"
 #include "disasm_wrapper.h"
 #include "legofs_syscall_patch_manifest.h"
+#if defined(__riscv)
+#include "arch/riscv/stackless_exit.h"
+#endif
+
+static bool
+keep_stackless_exit_native(struct intercept_desc *desc, unsigned char *site)
+{
+#if defined(__riscv)
+	if (riscv_stackless_exit_site(desc->text_start,
+	    (size_t)(desc->text_end - desc->text_start + 1),
+	    (size_t)(site - desc->text_start))) {
+		desc->stackless_native_sites++;
+		return true;
+	}
+#else
+	(void)desc;
+	(void)site;
+#endif
+	return false;
+}
 
 /*
  * open_orig_file
@@ -134,6 +154,7 @@ void
 load_syscalls_from_fixed_manifest(struct intercept_desc *desc)
 {
 	desc->count = 0;
+	desc->stackless_native_sites = 0;
 	int fd = open_orig_file(desc);
 	find_sections(desc, fd);
 
@@ -149,14 +170,13 @@ load_syscalls_from_fixed_manifest(struct intercept_desc *desc)
 	syscall_no_intercept(SYS_close, fd);
 	desc->items = xmmap_anon(LEGOFS_SYSCALL_PATCH_SITE_COUNT *
 		sizeof(desc->items[0]));
-	desc->count = LEGOFS_SYSCALL_PATCH_SITE_COUNT;
 	desc->uses_fixed_manifest = true;
 
 	static const unsigned char expected_site[8] = {
 		0x13, 0x00, 0x00, 0x00, 0x73, 0x00, 0x00, 0x00
 	};
-	for (unsigned i = 0; i < desc->count; ++i) {
-		struct patch_desc *patch = &desc->items[i];
+	for (unsigned i = 0; i < LEGOFS_SYSCALL_PATCH_SITE_COUNT; ++i) {
+		struct patch_desc *patch = &desc->items[desc->count];
 		const unsigned long vaddr = LEGOFS_SYSCALL_PATCH_SITES[i];
 		if (vaddr < LEGOFS_SYSCALL_PATCH_TEXT_VADDR + 4U ||
 		    vaddr + SYSCALL_INS_SIZE >
@@ -167,6 +187,9 @@ load_syscalls_from_fixed_manifest(struct intercept_desc *desc)
 		if (memcmp(patch->syscall_addr - 4, expected_site,
 		    sizeof(expected_site)) != 0)
 			xabort("fixed syscall patch manifest site bytes mismatch");
+		if (keep_stackless_exit_native(desc, patch->syscall_addr))
+			continue;
+		desc->count++;
 		patch->containing_lib_path = desc->path;
 		patch->syscall_offset = desc->text_offset +
 			(vaddr - LEGOFS_SYSCALL_PATCH_TEXT_VADDR);
@@ -636,7 +659,8 @@ crawl_text(struct intercept_desc *desc)
 		 * These implausible edge cases don't seem to be very important
 		 * right now.
 		 */
-		if (has_prevs >= 1 && prevs[2].is_syscall) {
+		if (has_prevs >= 1 && prevs[2].is_syscall &&
+		    !keep_stackless_exit_native(desc, code - SYSCALL_INS_SIZE)) {
 			struct patch_desc *patch = add_new_patch(desc);
 
 			patch->containing_lib_path = desc->path;
@@ -819,6 +843,7 @@ find_syscalls(struct intercept_desc *desc)
 	    (uintptr_t)desc->base_addr);
 
 	desc->count = 0;
+	desc->stackless_native_sites = 0;
 
 	int fd = open_orig_file(desc);
 

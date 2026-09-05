@@ -15,24 +15,27 @@ use sha2::{Digest, Sha256};
 use crate::fabric::fabric_checksum;
 use crate::fabric_mapping::FabricRegionMapping;
 use crate::lifecycle::{
-    LifecycleDirectGrant, LifecycleDirectWriteBatchItem, LifecycleDirtySpan, LifecycleLease,
-    LifecycleReadSnapshotEntry, LifecycleReserveRequest, LifecycleWritePrecondition, LogicalRange,
-    LIFECYCLE_DIRECT_ARENA_SLOT_BYTES,
+    LIFECYCLE_DIRECT_ARENA_SLOT_BYTES, LifecycleDirectGrant, LifecycleDirectWriteBatchItem,
+    LifecycleDirtySpan, LifecycleLease, LifecycleReadSnapshotEntry, LifecycleReserveRequest,
+    LifecycleWritePrecondition, LogicalRange,
 };
 use crate::serving_transport::direct_metadata::{
-    dentry_key_digest, DirectFileLayoutEntry, DirectInodeRecord, DirectStatMetadata,
-    DIRECT_FILE_LAYOUT_ENTRY_BYTES, DIRECT_METADATA_INODE_BYTES,
+    DIRECT_FILE_LAYOUT_ENTRY_BYTES, DIRECT_METADATA_INODE_BYTES, DirectFileLayoutEntry,
+    DirectInodeRecord, DirectStatMetadata, dentry_key_digest,
 };
 use crate::serving_transport::gate::{CxlServingGate, ServingGateSnapshot, ServingGateState};
 use crate::serving_transport::internal::{
-    DentryKey, FileId, MarkerSegmentDescriptor, TxId, TxnRef, MAX_DENTRY_NAME_BYTES,
-    TXN_MARKER_BYTES,
+    DentryKey, FileId, MAX_DENTRY_NAME_BYTES, MarkerSegmentDescriptor, TXN_MARKER_BYTES, TxId,
+    TxnRef,
 };
-use crate::serving_transport::layout::{ServingRegionLayout, DIRECT_MUTATION_LANE_MIN_BYTES};
+use crate::serving_transport::layout::{DIRECT_MUTATION_LANE_MIN_BYTES, ServingRegionLayout};
 
 pub const DIRECT_MUTATION_LEASE_BYTES: usize = 256;
 pub const DIRECT_MUTATION_RECORD_BYTES: usize = 512;
 pub const DIRECT_MUTATION_RECORD_BODY_BYTES: usize = 408;
+/// Maximum authority-unapplied suffix, independent of physical lane capacity.
+/// The authority's apply batch must fit inside this window.
+pub const DIRECT_MUTATION_APPLY_CREDIT: u64 = 64;
 pub const DIRECT_CREATE_BODY_BYTES: usize = 408;
 pub const DIRECT_FILE_VERSION_BODY_BYTES: usize = 360;
 pub const DIRECT_WRITER_RELEASE_BODY_BYTES: usize = 128;
@@ -58,7 +61,10 @@ const DIRECTORY_CATALOG_VERSION: u32 = 1;
 const DIRECTORY_CATALOG_MAX_PROBES: u64 = 64;
 const BAKERY_CHOOSING_BASE: u64 = 64;
 const BAKERY_TICKET_BASE: u64 = BAKERY_CHOOSING_BASE + DIRECT_DIRECTORY_SHARDS as u64 * 8;
-const BAKERY_MAX_OBSERVATIONS: usize = 1_000_000;
+// Busy observations are not evidence of an invalid holder. Keep Lamport's
+// ticket/priority across bounded cooperative checkpoints instead of aborting
+// a valid close when a slow peer has not yet left its critical section.
+const BAKERY_WAIT_QUANTUM: usize = 256;
 const BAKERY_CONTENTION_REPORT_OBSERVATIONS: usize = 256;
 const DIRECT_DENTRY_MAGIC: u64 = 0x3159_5254_4e45_4444; // "DDENTRY1"
 const DIRECT_DENTRY_VERSION: u32 = 1;
@@ -73,10 +79,22 @@ pub enum DirectMutationError {
     OverlappingRange,
     GateMismatch,
     MembershipChanging,
+    /// A valid publisher changed the observed seqlock; no after-image was applied.
+    SnapshotChanging,
     InvalidBody,
     InvalidTransition,
     Unauthorized,
     Capacity,
+    /// No record was prepared. Drop all read/shard admission before retrying.
+    ApplyBackpressure { lane_id: u32, visible: u64, applied: u64 },
+}
+
+fn validate_apply_credit(lane_id: u32, visible: u64, applied: u64) -> Result<(), DirectMutationError> {
+    let lag = visible.checked_sub(applied).ok_or(DirectMutationError::InvalidTransition)?;
+    if lag >= DIRECT_MUTATION_APPLY_CREDIT {
+        return Err(DirectMutationError::ApplyBackpressure { lane_id, visible, applied });
+    }
+    Ok(())
 }
 
 impl fmt::Display for DirectMutationError {
@@ -1376,6 +1394,13 @@ impl fmt::Debug for DirectMutationWriter {
 }
 
 impl DirectMutationWriter {
+    fn check_apply_credit(&self, visible: u64) -> Result<(), DirectMutationError> {
+        let applied = self.mapping
+            .load_u64(self.lane.applied_cursor_offset, Ordering::Acquire)
+            .map_err(|_| DirectMutationError::Malformed)?;
+        validate_apply_credit(self.lane.lane_id, visible, applied)
+    }
+
     pub const fn lease(&self) -> DirectMutationLease {
         self.lease
     }
@@ -1450,6 +1475,14 @@ impl DirectMutationWriter {
     pub fn lock_create<'a>(
         &'a self,
         dentry: &DentryKey,
+    ) -> Result<DirectMutationShardGuard<'a>, DirectMutationError> {
+        self.lock_create_observed(dentry, |_| {})
+    }
+
+    fn lock_create_observed<'a>(
+        &'a self,
+        dentry: &DentryKey,
+        mut observed: impl FnMut(usize),
     ) -> Result<DirectMutationShardGuard<'a>, DirectMutationError> {
         dentry
             .validate()
@@ -1531,6 +1564,22 @@ impl DirectMutationWriter {
         let contention_started = Instant::now();
         let admission = (|| {
             let mut observations = 0usize;
+            let mut quantum = 0usize;
+            let mut checkpoint = || -> Result<(), DirectMutationError> {
+                observations = observations.saturating_add(1);
+                quantum += 1;
+                observed(observations);
+                if quantum == BAKERY_WAIT_QUANTUM {
+                    quantum = 0;
+                    if self.validate_gate()? != gate {
+                        return Err(DirectMutationError::GateMismatch);
+                    }
+                    // No ticket withdrawal or timeout takeover. This waiter
+                    // remains behind the same peer and ahead of later ones.
+                    std::thread::yield_now();
+                }
+                Ok(())
+            };
             for member in &members {
                 if member.lane_id == self.lease.lane_id {
                     continue;
@@ -1544,10 +1593,7 @@ impl DirectMutationWriter {
                     .map_err(|_| DirectMutationError::Malformed)?
                     != 0
                 {
-                    observations = observations.saturating_add(1);
-                    if observations >= BAKERY_MAX_OBSERVATIONS {
-                        return Err(DirectMutationError::InvalidTransition);
-                    }
+                    checkpoint()?;
                     std::hint::spin_loop();
                 }
                 loop {
@@ -1558,10 +1604,7 @@ impl DirectMutationWriter {
                     if peer == 0 || (ticket, self.lease.lane_id) < (peer, member.lane_id) {
                         break;
                     }
-                    observations = observations.saturating_add(1);
-                    if observations >= BAKERY_MAX_OBSERVATIONS {
-                        return Err(DirectMutationError::InvalidTransition);
-                    }
+                    checkpoint()?;
                     std::hint::spin_loop();
                 }
             }
@@ -1715,6 +1758,7 @@ impl DirectMutationWriter {
         {
             return Err(DirectMutationError::Capacity);
         }
+        self.check_apply_credit(visible)?;
         let sequence = *next;
         let slot = sequence % capacity;
         let record_offset = self.lane.records.offset + slot * DIRECT_MUTATION_RECORD_BYTES as u64;
@@ -2060,6 +2104,7 @@ impl DirectMutationWriter {
         {
             return Err(DirectMutationError::Capacity);
         }
+        self.check_apply_credit(visible)?;
         let root_offset = root_offset(self.lane, shard)?;
         let root_before = load_shard_root(&self.mapping, root_offset)?;
         let mut logical_sequence = root_before
@@ -2422,6 +2467,7 @@ impl DirectMutationWriter {
         {
             return Err(DirectMutationError::Capacity);
         }
+        self.check_apply_credit(visible)?;
         let root_offset = root_offset(self.lane, shard)?;
         let root_before = load_shard_root(&self.mapping, root_offset)?;
         let current = match load_chain_hit(
@@ -2796,6 +2842,7 @@ impl DirectMutationWriter {
         {
             return Err(DirectMutationError::Capacity);
         }
+        self.check_apply_credit(visible)?;
         let sequence = *next;
         let slot = sequence % capacity;
         let record_offset = self.lane.records.offset + slot * DIRECT_MUTATION_RECORD_BYTES as u64;
@@ -3649,6 +3696,15 @@ impl AuthorityMutationReader {
             || snapshot.applied > snapshot.visible
             || snapshot.visible - snapshot.retired > self.lane.capacity()
         {
+            eprintln!(
+                "BADFS_DIRECT_MUTATION_CURSOR_INVALID lane={} visible={} applied={} durable={} retired={} capacity={}",
+                self.lane.lane_id,
+                snapshot.visible,
+                snapshot.applied,
+                snapshot.durable,
+                snapshot.retired,
+                self.lane.capacity()
+            );
             return Err(DirectMutationError::InvalidTransition);
         }
         Ok(snapshot)
@@ -3858,9 +3914,15 @@ impl AuthorityMutationReader {
                 body.dentry_offset,
                 lease.lease_generation,
             )?
-            || load_shard_root(&self.mapping, shard_offset)? != root_before
         {
+            eprintln!(
+                "BADFS_DIRECT_MUTATION_WITNESS_FAILED stage=create-root lane={} sequence={} root={:?}",
+                lease.lane_id, sequence, root_before
+            );
             return Err(DirectMutationError::InvalidTransition);
+        }
+        if load_shard_root(&self.mapping, shard_offset)? != root_before {
+            return Err(DirectMutationError::SnapshotChanging);
         }
         Ok(Some(AuthorityVisibleCreate {
             sequence,
@@ -3996,8 +4058,17 @@ impl AuthorityMutationReader {
                 .read(marker_offset, DIRECT_MUTATION_MARKER_BYTES as usize)
                 .map_err(|_| DirectMutationError::Malformed)?,
         )?;
-        if marker_after != marker || load_shard_root(&self.mapping, shard_offset)? != root_before {
+        if marker_after != marker {
+            eprintln!(
+                "BADFS_DIRECT_MUTATION_WITNESS_FAILED stage=unlink-revalidation lane={} sequence={} marker_stable={}",
+                lease.lane_id,
+                sequence,
+                marker_after == marker
+            );
             return Err(DirectMutationError::InvalidTransition);
+        }
+        if load_shard_root(&self.mapping, shard_offset)? != root_before {
+            return Err(DirectMutationError::SnapshotChanging);
         }
         Ok(Some(AuthorityVisibleUnlink {
             sequence,
@@ -4125,8 +4196,15 @@ impl AuthorityMutationReader {
             .map(|marker_after| marker_after == *marker_before)
             .unwrap_or(false)
         });
-        if !markers_stable || load_shard_root(&self.mapping, shard_offset)? != root_before {
+        if !markers_stable {
+            eprintln!(
+                "BADFS_DIRECT_MUTATION_WITNESS_FAILED stage=file-version-revalidation lane={} sequence={} markers_stable={}",
+                lease.lane_id, sequence, markers_stable
+            );
             return Err(DirectMutationError::InvalidTransition);
+        }
+        if load_shard_root(&self.mapping, shard_offset)? != root_before {
+            return Err(DirectMutationError::SnapshotChanging);
         }
         Ok(Some(AuthorityVisibleFileVersion {
             sequence,
@@ -4244,11 +4322,11 @@ impl AuthorityMutationReader {
                 .read(marker_offset, DIRECT_MUTATION_MARKER_BYTES as usize)
                 .map_err(|_| DirectMutationError::Malformed)?,
         )?;
-        if !namespace_markers_stable
-            || release_marker_after != release_marker
-            || load_shard_root(&self.mapping, shard_offset)? != root_before
-        {
+        if !namespace_markers_stable || release_marker_after != release_marker {
             return Err(DirectMutationError::InvalidTransition);
+        }
+        if load_shard_root(&self.mapping, shard_offset)? != root_before {
+            return Err(DirectMutationError::SnapshotChanging);
         }
         Ok(Some(AuthorityVisibleWriterRelease {
             sequence,
@@ -6249,11 +6327,15 @@ fn load_shard_root(
     mapping: &FabricRegionMapping,
     offset: u64,
 ) -> Result<DirectDirectoryShardRoot, DirectMutationError> {
+    let mut last_observed = 0;
+    let mut observed_change = false;
     for _ in 0..128 {
         let before = mapping
             .load_u64(offset, Ordering::Acquire)
             .map_err(|_| DirectMutationError::Malformed)?;
+        last_observed = before;
         if before == 0 || before & 1 != 0 {
+            observed_change |= before & 1 != 0;
             std::hint::spin_loop();
             continue;
         }
@@ -6270,7 +6352,15 @@ fn load_shard_root(
             }
             return Ok(root);
         }
+        observed_change = true;
     }
+    if observed_change {
+        return Err(DirectMutationError::SnapshotChanging);
+    }
+    eprintln!(
+        "BADFS_DIRECT_MUTATION_SHARD_UNSTABLE offset={:#x} publication_sequence={} attempts=128",
+        offset, last_observed
+    );
     Err(DirectMutationError::InvalidTransition)
 }
 
@@ -6463,6 +6553,19 @@ mod tests {
     }
 
     #[test]
+    fn apply_credit_bounds_every_append_without_waiting_for_d() {
+        assert_eq!(DIRECT_MUTATION_APPLY_CREDIT, 64);
+        assert!(validate_apply_credit(7, 63, 0).is_ok());
+        assert_eq!(validate_apply_credit(7, 64, 0), Err(DirectMutationError::ApplyBackpressure {
+            lane_id: 7, visible: 64, applied: 0,
+        }));
+        // No durable/retired cursor is involved in restoring apply credit.
+        assert!(validate_apply_credit(7, 64, 1).is_ok());
+        assert!(validate_apply_credit(7, 1064, 1001).is_ok());
+        assert_eq!(validate_apply_credit(7, 3, 4), Err(DirectMutationError::InvalidTransition));
+    }
+
+    #[test]
     fn lease_is_fixed_width_and_runtime_gate_bound() {
         let lease = lease();
         let encoded = lease.encode_le().unwrap();
@@ -6503,9 +6606,10 @@ mod tests {
             assert_eq!(lane.capacity(), 1813);
             assert!(lane.lane.contains(lane.records.offset, lane.records.length));
             assert!(lane.lane.contains(lane.markers.offset, lane.markers.length));
-            assert!(lane
-                .lane
-                .contains(lane.metadata.offset, lane.metadata.length));
+            assert!(
+                lane.lane
+                    .contains(lane.metadata.offset, lane.metadata.length)
+            );
             assert!(lane.lane.contains(lane.layouts.offset, lane.layouts.length));
             lane_ranges.push(lane.lane);
             cursor_offsets.push(lane.durable_cursor_offset);
@@ -6608,6 +6712,17 @@ mod tests {
             .unwrap(),
         );
         let writer = Arc::new(DirectMutationWriter::open(writer_mapping, layout, lease).unwrap());
+        // Exercise the real mapped authority cursor independently of D. The
+        // credit probe is read-only even when denying the proposed append.
+        let before = owner_mapping.read(lane_geometry.lane.offset, 8192).unwrap();
+        assert!(matches!(writer.check_apply_credit(64),
+            Err(DirectMutationError::ApplyBackpressure { visible: 64, applied: 0, .. })));
+        assert_eq!(owner_mapping.read(lane_geometry.lane.offset, 8192).unwrap(), before);
+        owner_mapping.store_u64(lane_geometry.applied_cursor_offset, 1, Ordering::Release).unwrap();
+        assert!(writer.check_apply_credit(64).is_ok());
+        assert_eq!(owner_mapping.load_u64(lane_geometry.durable_cursor_offset, Ordering::Acquire).unwrap(), 0);
+        // Restore the empty fixture; no real publication was injected above.
+        owner_mapping.store_u64(lane_geometry.applied_cursor_offset, 0, Ordering::Release).unwrap();
         let reader_mapping = Arc::new(
             FabricRegionMapping::open(
                 &path,
@@ -6909,13 +7024,26 @@ mod tests {
         });
         first_locked_rx.recv().unwrap();
         let (second_locked_tx, second_locked_rx) = std::sync::mpsc::channel();
+        let (budget_reached_tx, budget_reached_rx) = std::sync::mpsc::channel();
+        let (continue_wait_tx, continue_wait_rx) = std::sync::mpsc::channel();
         let second_writer = Arc::clone(&lane_one_writer);
         let second_dentry = contention_dentry.clone();
         let second = std::thread::spawn(move || {
-            let guard = second_writer.lock_create(&second_dentry).unwrap();
+            let mut reported = false;
+            let guard = second_writer.lock_create_observed(&second_dentry, |observations| {
+                if observations >= 1_000_000 && !reported {
+                    reported = true;
+                    budget_reached_tx.send(()).unwrap();
+                    continue_wait_rx.recv().unwrap();
+                }
+            }).unwrap();
             second_locked_tx.send(()).unwrap();
             drop(guard);
         });
+        // Force the old hard limit without timing-dependent sleeps: a live
+        // peer still legitimately owns the ticket. Observations are not an
+        // invalid-state witness and must not turn last close into EIO.
+        budget_reached_rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
         assert!(
             second_locked_rx
                 .recv_timeout(std::time::Duration::from_millis(10))
@@ -6923,10 +7051,11 @@ mod tests {
             "the second producer entered the same shard while its peer held a bakery ticket"
         );
         release_first_tx.send(()).unwrap();
+        first.join().unwrap();
+        continue_wait_tx.send(()).unwrap();
         second_locked_rx
             .recv_timeout(std::time::Duration::from_secs(1))
             .expect("the second producer must make progress after release");
-        first.join().unwrap();
         second.join().unwrap();
 
         let beta_file = FileId {
@@ -7002,10 +7131,12 @@ mod tests {
         ));
         let lane_one_authority =
             AuthorityMutationReader::open(Arc::clone(&owner_mapping), layout, 1).unwrap();
-        assert!(lane_one_authority
-            .visible_create_at(lane_one_lease, 0)
-            .unwrap()
-            .is_some());
+        assert!(
+            lane_one_authority
+                .visible_create_at(lane_one_lease, 0)
+                .unwrap()
+                .is_some()
+        );
         assert!(!lane_one_writer.publication_applied(0).unwrap());
         lane_one_authority.mark_applied(0).unwrap();
         assert!(lane_one_writer.publication_applied(0).unwrap());
@@ -7073,9 +7204,11 @@ mod tests {
             .unwrap();
         assert!(reader.lookup(&lane, parent, b"alpha").is_err());
         let corrupt_snapshot_admission = lane.enter_direct_metadata_read().unwrap();
-        assert!(reader
-            .snapshot_admitted(&corrupt_snapshot_admission, parent)
-            .is_err());
+        assert!(
+            reader
+                .snapshot_admitted(&corrupt_snapshot_admission, parent)
+                .is_err()
+        );
         drop(corrupt_snapshot_admission);
         owner_mapping
             .write(published_marker_offset, &original_marker)
@@ -7091,9 +7224,11 @@ mod tests {
             .unwrap();
         assert!(reader.lookup(&lane, parent, b"alpha").is_err());
         let odd_root_snapshot_admission = lane.enter_direct_metadata_read().unwrap();
-        assert!(reader
-            .snapshot_admitted(&odd_root_snapshot_admission, parent)
-            .is_err());
+        assert!(
+            reader
+                .snapshot_admitted(&odd_root_snapshot_admission, parent)
+                .is_err()
+        );
         drop(odd_root_snapshot_admission);
         owner_mapping
             .store_u64(
@@ -7269,19 +7404,25 @@ mod tests {
                 }
                 outcome => panic!("unexpected cross-lane create outcome: {:?}", outcome),
             };
-        assert!(!reader
-            .publication_applied(lane_one_lease.lane_id, peer_record_sequence)
-            .unwrap());
-        assert!(lane_one_authority
-            .visible_create_at(lane_one_lease, peer_record_sequence)
-            .unwrap()
-            .is_some());
+        assert!(
+            !reader
+                .publication_applied(lane_one_lease.lane_id, peer_record_sequence)
+                .unwrap()
+        );
+        assert!(
+            lane_one_authority
+                .visible_create_at(lane_one_lease, peer_record_sequence)
+                .unwrap()
+                .is_some()
+        );
         lane_one_authority
             .mark_applied(peer_record_sequence)
             .unwrap();
-        assert!(reader
-            .publication_applied(lane_one_lease.lane_id, peer_record_sequence)
-            .unwrap());
+        assert!(
+            reader
+                .publication_applied(lane_one_lease.lane_id, peer_record_sequence)
+                .unwrap()
+        );
         lane_one_authority
             .mark_durable(peer_record_sequence)
             .unwrap();
@@ -7314,19 +7455,36 @@ mod tests {
                 ..
             } if producer_lane_id == lease.lane_id
         ));
-        assert!(authority_reader
-            .visible_unlink_at(lease, 4)
-            .unwrap()
-            .is_some());
+        assert!(
+            authority_reader
+                .visible_unlink_at(lease, 4)
+                .unwrap()
+                .is_some()
+        );
         authority_reader.mark_applied(4).unwrap();
         assert_eq!(authority_reader.mark_durable(4).unwrap(), 5);
 
-        gate.transition(
-            gate.current().unwrap(),
-            ServingGateState::AdmissionClosed,
-            9,
-        )
-        .unwrap();
+        // A real gate change must still cancel a blocked waiter promptly.
+        // It clears its own ticket, never the legitimate peer's ticket.
+        let held = writer.lock_create(&dentry).unwrap();
+        let shard = (dentry.name_digest & u64::from(DIRECT_DIRECTORY_SHARDS - 1)) as u32;
+        let peer_ticket_offset = bakery_ticket_offset(lane_geometry, shard).unwrap();
+        let own_ticket_offset = bakery_ticket_offset(lane_one_geometry, shard).unwrap();
+        let peer_ticket = owner_mapping.load_u64(peer_ticket_offset, Ordering::SeqCst).unwrap();
+        assert_ne!(peer_ticket, 0);
+        let error = lane_one_writer.lock_create_observed(&dentry, |observations| {
+            if observations == BAKERY_WAIT_QUANTUM {
+                gate.transition(
+                    gate.current().unwrap(),
+                    ServingGateState::AdmissionClosed,
+                    9,
+                ).unwrap();
+            }
+        }).unwrap_err();
+        assert_eq!(error, DirectMutationError::GateMismatch);
+        assert_eq!(owner_mapping.load_u64(own_ticket_offset, Ordering::SeqCst).unwrap(), 0);
+        assert_eq!(owner_mapping.load_u64(peer_ticket_offset, Ordering::SeqCst).unwrap(), peer_ticket);
+        drop(held);
         assert_eq!(
             reader.lookup(&lane, parent, b"alpha").unwrap(),
             DirectDirectoryLookupOutcome::Retry

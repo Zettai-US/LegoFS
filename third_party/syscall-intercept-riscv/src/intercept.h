@@ -147,6 +147,7 @@ struct section_list {
 
 struct intercept_desc {
 	bool uses_fixed_manifest;
+	unsigned stackless_native_sites;
 
 	/*
 	 * uses_trampoline_table - For now this is decided runtime
