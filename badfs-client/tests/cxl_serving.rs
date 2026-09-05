@@ -4,9 +4,11 @@ use std::sync::Arc;
 use badfs_client::cxl_serving::{CxlServingClient, ServingCallError, ServingClient};
 use badfs_common::cred::Cred;
 use badfs_common::fabric_mapping::{FabricMapAccess, FabricRegionMapping};
-use badfs_common::fs_ops::{FsOp, FsResponse};
+use badfs_common::fs_ops::{decode_op, encode_response, opcode, FsOp, FsResponse};
 use badfs_common::lifecycle::{
     LifecyclePhysicalRef, LifecyclePublicationGrant, LifecycleReadSnapshotEntry, LogicalRange,
+    ExtentLifecycleState, LifecycleAudit, LifecycleAuditExtentStatesPage,
+    LIFECYCLE_AUDIT_PAGE_MAX_EXTENTS,
 };
 use badfs_common::metadata::metadata::Metadata;
 use badfs_common::rpc::BadfsService;
@@ -14,7 +16,7 @@ use badfs_common::serving_transport::abi::CompletionDisposition;
 use badfs_common::serving_transport::bootstrap::ServingLaneRole;
 use badfs_common::serving_transport::direct_metadata::{
     CxlDirectMetadataReader, CxlDirectMetadataStore, DirectDentryTarget, DirectFileLayoutSnapshot,
-    DirectMetadataMutation, DirectPathComponent, DirectPinnedFileOpenOutcome,
+    DirectMetadataFallbackReason, DirectMetadataMutation, DirectPathComponent, DirectPinnedFileOpenOutcome,
 };
 use badfs_common::serving_transport::gate::{CxlServingGate, ServingGateState};
 use badfs_common::serving_transport::internal::{DentryKey, FileId};
@@ -160,6 +162,172 @@ async fn client_call_crosses_shared_lane_and_legacy_only_call_fails_closed_witho
 }
 
 #[tokio::test]
+async fn lifecycle_audit_summary_is_atomic_and_full_audit_reassembles_bounded_pages() {
+    let path = std::env::temp_dir().join(format!(
+        "legofs-cxl-audit-pages-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let layout =
+        ServingRegionLayout::new(0, 128 * 1024 * 1024, 2, DEFAULT_LANE_DEPTH, 4096).unwrap();
+    let file = OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    file.set_len(layout.region_length).unwrap();
+    drop(file);
+    let owner_mapping = Arc::new(
+        FabricRegionMapping::open(&path, 0, layout.region_length, FabricMapAccess::ReadWrite)
+            .unwrap(),
+    );
+    let owner = ServingRegionOwner::initialize(
+        Arc::clone(&owner_mapping),
+        layout,
+        1,
+        layout.layout_digest(),
+    )
+    .unwrap();
+    owner
+        .initialize_lane(0, ServingLaneRole::CLIENT_FS, 7, 9)
+        .unwrap();
+    let client_lane = ClientLane::open(
+        Arc::new(
+            FabricRegionMapping::open(&path, 0, layout.region_length, FabricMapAccess::ReadWrite)
+                .unwrap(),
+        ),
+        layout,
+        0,
+        ServingLaneRole::CLIENT_FS,
+        1,
+        layout.layout_digest(),
+        7,
+        9,
+    )
+    .unwrap();
+    let authority_lane = AuthorityLane::open(
+        owner_mapping,
+        layout,
+        0,
+        ServingLaneRole::CLIENT_FS,
+        1,
+        layout.layout_digest(),
+        7,
+        9,
+    )
+    .unwrap();
+    let total = LIFECYCLE_AUDIT_PAGE_MAX_EXTENTS as usize + 1;
+    let progress = tokio::spawn(async move {
+        for step in 0..4 {
+            let pending = loop {
+                if let Some(pending) = authority_lane.poll_request().unwrap() {
+                    break pending;
+                }
+                tokio::task::yield_now().await;
+            };
+            let operation = decode_op(&pending.body).unwrap();
+            let response = match (step, operation) {
+                (0 | 1, FsOp::LifecycleAuditSummary) => {
+                    let mut audit = LifecycleAudit::default();
+                    audit.server_epoch = 7;
+                    audit.layout_epoch = 11;
+                    audit.namespace_epoch = 13;
+                    audit.metadata_lsn = 17;
+                    FsResponse::LifecycleAuditResult(Ok(audit))
+                }
+                (
+                    2,
+                    FsOp::LifecycleAuditExtentStatesPage {
+                        after_extent_id: None,
+                        limit: LIFECYCLE_AUDIT_PAGE_MAX_EXTENTS,
+                    },
+                ) => FsResponse::LifecycleAuditExtentStatesPageResult(Ok(
+                    LifecycleAuditExtentStatesPage {
+                        server_epoch: 7,
+                        layout_epoch: 11,
+                        namespace_epoch: 13,
+                        metadata_lsn: 17,
+                        total_extent_states: total,
+                        extent_states: (1..=u64::from(LIFECYCLE_AUDIT_PAGE_MAX_EXTENTS))
+                            .map(|extent_id| (extent_id, ExtentLifecycleState::Free))
+                            .collect(),
+                        next_after_extent_id: Some(u64::from(LIFECYCLE_AUDIT_PAGE_MAX_EXTENTS)),
+                    },
+                )),
+                (
+                    3,
+                    FsOp::LifecycleAuditExtentStatesPage {
+                        after_extent_id: Some(after),
+                        limit: LIFECYCLE_AUDIT_PAGE_MAX_EXTENTS,
+                    },
+                ) if after == u64::from(LIFECYCLE_AUDIT_PAGE_MAX_EXTENTS) => {
+                    FsResponse::LifecycleAuditExtentStatesPageResult(Ok(
+                        LifecycleAuditExtentStatesPage {
+                            server_epoch: 7,
+                            layout_epoch: 11,
+                            namespace_epoch: 13,
+                            metadata_lsn: 17,
+                            total_extent_states: total,
+                            extent_states: std::iter::once((
+                                after + 1,
+                                ExtentLifecycleState::Published,
+                            ))
+                            .collect(),
+                            next_after_extent_id: None,
+                        },
+                    ))
+                }
+                unexpected => panic!("unexpected audit request: {:?}", unexpected),
+            };
+            let response = encode_response(&response).unwrap();
+            authority_lane
+                .complete(&pending, CompletionDisposition::Completed, 0, 0, &response)
+                .unwrap();
+        }
+    });
+
+    let client = Arc::new(CxlServingClient::from_lane(client_lane));
+    let serving = ServingClient::Cxl(Arc::clone(&client));
+    let summary = serving
+        .lifecycle_audit_summary(tarpc::context::Context::current())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(summary.extent_states.is_empty());
+    let audit = serving
+        .lifecycle_audit(tarpc::context::Context::current())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(audit.extent_states.len(), total);
+    assert_eq!(
+        audit.extent_states.get(&(total as u64)),
+        Some(&ExtentLifecycleState::Published)
+    );
+    progress.await.unwrap();
+    let evidence = client.evidence(0).unwrap();
+    assert_eq!(evidence.sqe_submitted, 4);
+    assert_eq!(evidence.cqe_consumed, 4);
+    assert_eq!(
+        evidence
+            .dispatches_by_opcode
+            .get(&opcode::LIFECYCLE_AUDIT_SUMMARY),
+        Some(&2)
+    );
+    assert_eq!(
+        evidence
+            .dispatches_by_opcode
+            .get(&opcode::LIFECYCLE_AUDIT_EXTENT_STATES_PAGE),
+        Some(&2)
+    );
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
 async fn cold_direct_metadata_elides_all_commands_and_observes_unlink() {
     let path = std::env::temp_dir().join(format!(
         "legofs-cxl-direct-metadata-client-{}-{}",
@@ -294,11 +462,55 @@ async fn cold_direct_metadata_elides_all_commands_and_observes_unlink() {
     assert_eq!(evidence.direct_metadata_cold_not_found_hits, 1);
     assert_eq!(evidence.direct_metadata_cold_fallbacks, 0);
     assert_eq!(evidence.direct_metadata_fallback_commands, 0);
+    assert!(evidence.direct_metadata_fallback_reasons.is_empty());
     assert_eq!(evidence.direct_metadata_hits, 2);
     assert_eq!(evidence.direct_metadata_not_found_hits, 1);
     assert_eq!(evidence.direct_metadata_commands_elided, 3);
     assert_eq!(evidence.dispatches_by_opcode.get(&2), None);
     assert_eq!(evidence.filesystem_tcp_requests_after_cxl_ready, 0);
+
+    let authority_lane = AuthorityLane::open(
+        Arc::clone(&owner_mapping),
+        layout,
+        0,
+        ServingLaneRole::CLIENT_FS,
+        DIRECT_FORMAT_GENERATION,
+        layout.layout_digest(),
+        7,
+        9,
+    )
+    .unwrap();
+    let current = gate.current().unwrap();
+    gate.transition(current, ServingGateState::AdmissionClosed, 11)
+        .unwrap();
+    let progress = tokio::spawn(async move {
+        let pending = loop {
+            if let Some(pending) = authority_lane.poll_request().unwrap() {
+                break pending;
+            }
+            tokio::task::yield_now().await;
+        };
+        assert_eq!(pending.sqe.opcode, opcode::READ_METADATA);
+        let response = encode_response(&FsResponse::MetadataOption(None)).unwrap();
+        authority_lane
+            .complete(&pending, CompletionDisposition::Completed, 0, 0, &response)
+            .unwrap();
+    });
+    assert_eq!(
+        client.read_metadata("/file".to_owned()).await.unwrap(),
+        None
+    );
+    progress.await.unwrap();
+    let fallback = client.evidence(0).unwrap();
+    assert_eq!(fallback.direct_metadata_cold_fallbacks, 1);
+    assert_eq!(fallback.direct_metadata_fallback_commands, 1);
+    assert_eq!(
+        fallback
+            .direct_metadata_fallback_reasons
+            .get(DirectMetadataFallbackReason::GateUnavailable.as_str()),
+        Some(&1)
+    );
+    assert_eq!(fallback.dispatches_by_opcode.get(&2), Some(&1));
     std::fs::remove_file(path).unwrap();
 }
 

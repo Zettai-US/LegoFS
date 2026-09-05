@@ -1,5 +1,7 @@
 import importlib.util
+import copy
 import json
+import hashlib
 from pathlib import Path
 import struct
 import sys
@@ -152,6 +154,8 @@ def posix_stats(value=1):
         "direct_read_cache_invalidations": 0,
         "direct_read_descriptor_loads": 0,
         "direct_read_data_maps": 0,
+        "direct_read_region_mmap_calls": value,
+        "direct_read_dynamic_mmap_calls": 0,
         "direct_read_acquire_rpcs": 0,
         "direct_read_acquire_ns": 0,
         "direct_read_release_rpcs": 0,
@@ -212,7 +216,526 @@ def syscall_classification(handled=1, forbidden=0):
     }
 
 
+def cxl_posix_record(rank, submitted=4):
+    evidence = {
+        "authority_id": 0,
+        "lane_id": rank,
+        "lane_role": "client_fs",
+        "format_generation": 10,
+        "session_generation": 1,
+        "lane_generation": rank + 1,
+        "bootstrap_tcp_connections": 1,
+        "bootstrap_tcp_exchanges": 1,
+        "bootstrap_tcp_bytes": 128,
+        "sqe_submitted": submitted,
+        "cqe_consumed": submitted,
+        "shared_sequences": {
+            "sq_produced": submitted,
+            "sq_consumed": submitted,
+            "cq_produced": submitted,
+            "cq_consumed": submitted,
+        },
+        "authority_timing": {
+            "sqe_consumed": submitted,
+            "cqe_published": submitted,
+            "authority_queue_wait_ns": 1,
+            "successful_request_poll_ns": 2,
+            "dispatcher_backend_ns": 3,
+            "completion_publication_wait_ns": 1,
+            "cqe_publish_ns": 2,
+        },
+        "client_timing": {
+            "calls": submitted,
+            "call_gate_wait_ns": 1,
+            "syscall_prepare_ns": 1,
+            "sq_credit_wait_ns": 1,
+            "sq_publish_ns": 2,
+            "cq_wait_ns": 3,
+            "cq_empty_polls": 1,
+            "cq_spin_polls": 0,
+            "cq_cooperative_yields": 0,
+            "cq_timer_sleeps": 1,
+        },
+        "cursor_mode": "owned",
+        "cq_wait_mode": "timer_sleep",
+        "direct_metadata_capability": True,
+        **{key: 0 for key in MODULE.METADATA_RETRY_COUNTERS + MODULE.METADATA_ADMISSION_COUNTERS},
+        "direct_metadata_attempts": 3,
+        "direct_metadata_hits": 2,
+        "direct_metadata_not_found_hits": 1,
+        "direct_metadata_fallback_commands": 0,
+        "direct_metadata_fallback_reasons": {},
+        "direct_metadata_commands_elided": 3,
+        "unsupported_serving_calls_after_cxl_ready": 0,
+        "filesystem_tcp_requests_after_cxl_ready": 0,
+        "legacy_tarpc_calls_after_cxl_ready": 0,
+        "blob_tcp_bytes_after_cxl_ready": 0,
+        "transport_fallbacks_after_cxl_ready": 0,
+    }
+    return {
+        "schema_version": "badfs.posix.path-summary.v4",
+        "pid": 1000 + rank,
+        "tid": 1000 + rank,
+        "owner": 2000 + rank,
+        "mpi_rank": rank,
+        "endpoint": rank,
+        "intercept_enabled": True,
+        "stats": posix_stats(),
+        "syscall_classification": syscall_classification(),
+        "cxl_serving_evidence": [evidence],
+    }
 class LifecycleIo500RunnerTests(unittest.TestCase):
+    @staticmethod
+    def cxl_args(**overrides):
+        values = {
+            "claim": "cxl-numa-samehost",
+            "server_port": 3345,
+            "server_count": 1,
+            "mpi_ranks": 2,
+            "run_id": "giga-native-test",
+            "serving_transport": "cxl",
+            "durability_profile": "coherent-seal-no-writeback",
+            "payload_persistence_owner": "writer-receipt",
+            "close_batch_mode": "batched",
+            "serving_cursor_mode": "owned",
+            "serving_cq_wait_mode": "timer_sleep",
+            "serving_max_clients": 64,
+            "region_size_gib": 64,
+            "server_cpu": 13,
+            "client_cpus": "1,7",
+            "cpu_node": 0,
+            "memory_node": 1,
+            "wrong_node": 0,
+            "pool_max_extents": MODULE.DEFAULT_LIFECYCLE_MAX_EXTENTS,
+            "lifecycle_trace": "full",
+            "client_read_cache": "on",
+            "read_cache_entries": MODULE.DEFAULT_READ_CACHE_ENTRIES,
+            "write_arena_slots": MODULE.DEFAULT_WRITE_ARENA_SLOTS,
+            "timeout": 10,
+        }
+        values.update(overrides)
+        return MODULE.argparse.Namespace(**values)
+
+    @staticmethod
+    def runtime_paths():
+        return MODULE.argparse.Namespace(
+            intercept=Path("/opt/giga-native/lib/libbadfs_intercept.so"),
+            numactl=Path("/usr/bin/numactl"),
+            rank_launcher=Path("/opt/legofs/scripts/giga_native_rank.py"),
+            env=Path("/usr/bin/env"),
+            io500=Path("/opt/giga-native/bin/io500"),
+            mpirun=Path("/usr/bin/mpirun.openmpi"),
+        )
+
+    def test_placement_command_evidence_survives_missing_verifier_output(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            output = directory / "pool-placement.json"
+            paths = MODULE.argparse.Namespace(
+                placement_verifier=directory / "verify.py"
+            )
+            command_result = {
+                "rc": 2,
+                "stdout": "",
+                "stderr": "ERROR: move_pages query failed\n",
+            }
+            with mock.patch.object(MODULE, "command_result", return_value=command_result):
+                result = MODULE.run_placement(
+                    paths,
+                    directory / "cxl-region",
+                    1,
+                    output,
+                    1,
+                    4096,
+                    8192,
+                )
+            self.assertEqual(result["rc"], 2)
+            self.assertIsNone(result["record"])
+            evidence = json.loads(
+                (directory / "pool-placement-command.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertEqual(evidence["stderr"], command_result["stderr"])
+            self.assertFalse(evidence["output_created"])
+            self.assertEqual(
+                MODULE.placement_rejection_detail(result),
+                "rc=2 ERROR: move_pages query failed",
+            )
+
+    def test_placement_witness_uses_live_extents_not_reserved_pages(self):
+        snapshot = {"allocated_pages": 298612, "live_extents": 9172}
+        self.assertEqual(MODULE.placement_minimum_data_pages(snapshot), 9172)
+        for invalid in (
+            {"allocated_pages": 1, "live_extents": 0},
+            {"allocated_pages": 1, "live_extents": 2},
+        ):
+            with self.subTest(snapshot=invalid):
+                with self.assertRaises(MODULE.RunnerError):
+                    MODULE.placement_minimum_data_pages(invalid)
+
+    def test_build_identity_rejects_changed_artifact_or_source(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source.rs"
+            artifact = root / "server"
+            source.write_bytes(b"source")
+            artifact.write_bytes(b"binary")
+            manifest_bytes = (hashlib.sha256(source.read_bytes()).hexdigest() + "  source.rs\n").encode()
+            (root / "source-files.sha256").write_bytes(manifest_bytes)
+            manifest = root / "build-manifest.json"
+            manifest.write_text(json.dumps({"schema_version": "giga.native-build.v1",
+                "source_root": str(root), "source_manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
+                "artifacts": {"server": {"path": str(artifact), "sha256": hashlib.sha256(artifact.read_bytes()).hexdigest()}}}))
+            MODULE.validate_build_manifest(manifest, {"server": artifact})
+            source.write_bytes(b"changed source")
+            with self.assertRaisesRegex(MODULE.RunnerError, "source changed"):
+                MODULE.validate_build_manifest(manifest, {"server": artifact})
+            source.write_bytes(b"source")
+            artifact.write_bytes(b"changed binary")
+            with self.assertRaisesRegex(MODULE.RunnerError, "artifact identity"):
+                MODULE.validate_build_manifest(manifest, {"server": artifact})
+
+    def test_current_receipt_gate_rejects_incomplete_or_wrong_protocol(self):
+        audit = {
+            "payload_persistence_owner": "WRITER_RECEIPT",
+            "deferred_payload_dependencies_created": 7,
+            "deferred_payload_dependencies_completed": 7,
+            "writer_payload_dependencies_completed": 7,
+            "host_persist_receipts_accepted": 7,
+            "pending_payload_dependencies": 0, "pending_payload_bytes": 0,
+            "host_persist_receipts_rejected": 0, "host_persist_receipts_duplicate": 0,
+            "visibility_durability": {"provider_profile": "COHERENT_SEAL_NO_WRITEBACK",
+                                      "v_to_d_lag": 0, "visible_sequence": 11, "durable_sequence": 11},
+        }
+        self.assertTrue(MODULE.validate_current_protocol({"audit": audit})["accepted"])
+        for key, value in (("payload_persistence_owner", "AUTHORITY_BI_ACQUIRE"),
+                           ("deferred_payload_dependencies_completed", 6),
+                           ("writer_payload_dependencies_completed", 6),
+                           ("pending_payload_dependencies", 1),
+                           ("host_persist_receipts_rejected", 1),
+                           ("host_persist_receipts_duplicate", 1)):
+            with self.subTest(key=key), self.assertRaises(MODULE.RunnerError):
+                MODULE.validate_current_protocol({"audit": {**audit, key: value}})
+        incomplete = copy.deepcopy(audit)
+        incomplete["visibility_durability"]["durable_sequence"] = 10
+        with self.assertRaises(MODULE.RunnerError):
+            MODULE.validate_current_protocol({"audit": incomplete})
+
+    def test_current_packed_partition_includes_small_cells_and_general_area(self):
+        geometry = MODULE.partition_pool_geometry(60 * MODULE.GIB, 524288, small_segment_count=2048)
+        self.assertEqual(geometry.layout_version, 7)
+        self.assertEqual(geometry.file_bytes, 60 * MODULE.GIB)
+        self.assertEqual(geometry.small_area_bytes, 4 * MODULE.GIB)
+        self.assertEqual(geometry.general_data_offset + geometry.data_bytes, geometry.file_bytes)
+        self.assertEqual(geometry.publication_descriptor_count, 524288 + 2048 * 512)
+        with self.assertRaises(MODULE.RunnerError):
+            MODULE.partition_pool_geometry(4 * MODULE.GIB, 524288, small_segment_count=2048)
+
+    def test_cxl_server_environment_uses_whole_shared_region(self):
+        args = self.cxl_args()
+        environment = MODULE.server_environment(
+            args,
+            self.runtime_paths(),
+            data_dir=Path("/run/server"),
+            pool=Path("/dev/shm/run/cxl-region"),
+            trace=Path("/bundle/trace"),
+        )
+        self.assertEqual(environment["BADFS_SERVING_TRANSPORT"], "cxl")
+        self.assertEqual(environment["BADFS_LIFECYCLE_DURABILITY_PROFILE"], "coherent_seal_no_writeback")
+        self.assertEqual(environment["BADFS_PAYLOAD_PERSISTENCE_OWNER"], "writer_receipt")
+        self.assertEqual(environment["BADFS_LIFECYCLE_CLOSE_BATCH"], "1")
+        self.assertEqual(environment["BADFS_WRITER_PERSIST_PROVIDER"], "msync")
+        self.assertEqual(
+            environment["BADFS_LIFECYCLE_REGION_SIZE"], str(64 * MODULE.GIB)
+        )
+        self.assertEqual(environment["BADFS_LIFECYCLE_POOL_OFFSET"], "0")
+        self.assertEqual(
+            environment["BADFS_LIFECYCLE_POOL_SIZE"], str(64 * MODULE.GIB)
+        )
+        self.assertEqual(environment["BADFS_SERVER_COUNT"], "1")
+        self.assertEqual(environment["BADFS_SERVER_INDEX"], "0")
+        self.assertEqual(environment["BADFS_LIFECYCLE_BLOB"], "0")
+        self.assertEqual(environment["BADFS_LIFECYCLE_DIRECT_REQUIRED"], "1")
+        self.assertEqual(environment["BADFS_LIFECYCLE_REGULAR_FILE_MODEL"], "1")
+        self.assertEqual(environment["BADFS_START_MODE"], "genesis")
+        self.assertEqual(
+            environment["RUST_LOG"], "warn,badfs_server=info,tarpc=error"
+        )
+
+    def test_cxl_client_environment_leaves_endpoint_to_rank_launcher(self):
+        args = self.cxl_args()
+        environment = MODULE.client_environment(
+            args,
+            self.runtime_paths(),
+            base_path=Path("/badfs"),
+            pools=[Path("/dev/shm/run/cxl-region")],
+            posix_trace_dir=Path("/bundle/posix"),
+        )
+        self.assertEqual(environment["BADFS_SERVING_TRANSPORT"], "cxl")
+        self.assertEqual(environment["BADFS_LIFECYCLE_DURABILITY_PROFILE"], "coherent_seal_no_writeback")
+        self.assertEqual(environment["BADFS_PAYLOAD_PERSISTENCE_OWNER"], "writer_receipt")
+        self.assertEqual(environment["BADFS_LIFECYCLE_CLOSE_BATCH"], "1")
+        self.assertEqual(environment["BADFS_WRITER_PERSIST_PROVIDER"], "msync")
+        self.assertEqual(
+            environment["BADFS_LIFECYCLE_DEVICES"], "/dev/shm/run/cxl-region"
+        )
+        self.assertNotIn("BADFS_LIFECYCLE_DEVICE", environment)
+        self.assertNotIn("BADFS_CLIENT_ENDPOINT_ID", environment)
+        self.assertEqual(environment["BADFS_LIFECYCLE_BLOB"], "0")
+        self.assertEqual(environment["BADFS_LIFECYCLE_DIRECT_READ_REQUIRED"], "1")
+        self.assertEqual(environment["BADFS_LIFECYCLE_REGULAR_FILE_MODEL"], "1")
+
+    def test_cxl_topology_is_fail_closed(self):
+        MODULE.validate_native_cxl_topology(self.cxl_args())
+        rejected = (
+            self.cxl_args(server_count=2),
+            self.cxl_args(mpi_ranks=1),
+            self.cxl_args(client_cpus="1,1"),
+            self.cxl_args(client_cpus="1,13"),
+            self.cxl_args(region_size_gib=0),
+            self.cxl_args(serving_max_clients=2),
+        )
+        for args in rejected:
+            with self.subTest(args=args):
+                with self.assertRaises(MODULE.RunnerError):
+                    MODULE.validate_native_cxl_topology(args)
+
+    def test_reviewed_three_client_topology_uses_four_distinct_llcs(self):
+        args = self.cxl_args(
+            mpi_ranks=3,
+            server_cpu=19,
+            client_cpus="1,7,13",
+        )
+        llcs = {1: 0, 7: 1, 13: 2, 19: 3}
+        with mock.patch.object(MODULE, "cpu_llc_id", side_effect=llcs.__getitem__):
+            result = MODULE.requested_giga_cpu_llcs(args)
+        self.assertTrue(result["accepted"])
+        self.assertEqual(
+            [(entry["role"], entry["llc_id"]) for entry in result["roles"]],
+            [("client0", 0), ("client1", 1), ("client2", 2), ("server0", 3)],
+        )
+
+    def test_physical_cpu_prefix_uses_exact_cpu_and_memory_node(self):
+        self.assertEqual(
+            MODULE.physical_cpu_prefix(self.cxl_args(), self.runtime_paths(), 13),
+            [
+                "/usr/bin/numactl",
+                "--physcpubind=13",
+                "--membind=1",
+                "--",
+            ],
+        )
+
+    def test_shared_region_is_sparse_fresh_and_exact_size(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "cxl-region"
+            record = MODULE.provision_shared_region(path, 3 * MODULE.EXTENT_PAGE_BYTES)
+            self.assertEqual(path.stat().st_size, 3 * MODULE.EXTENT_PAGE_BYTES)
+            self.assertEqual(record["path"], str(path))
+            self.assertEqual(record["size"], 3 * MODULE.EXTENT_PAGE_BYTES)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            with self.assertRaises(MODULE.RunnerError):
+                MODULE.provision_shared_region(path, MODULE.EXTENT_PAGE_BYTES)
+
+    def test_cxl_host_capacity_covers_the_whole_shared_region(self):
+        args = self.cxl_args()
+        snapshot = {
+            "architecture": "x86_64",
+            "run_disk": {"free": 64 * MODULE.GIB + 512 * MODULE.MIB},
+            "allowed_root_disk": {"free": 512 * MODULE.MIB},
+            "run_filesystem": {"filesystem": "tmpfs"},
+            "cxl_mem0_ram_size": "0x2000000000",
+            "cxl_mem0_pmem_size": "0x0",
+            "online_nodes": "0-1",
+            "allowed_memories": [0, 1],
+            "allowed_cpus": [1, 7, 13],
+        }
+
+        def node_inventory(path):
+            if "node0" in str(path):
+                return "0-47"
+            if "node1" in str(path):
+                return ""
+            return None
+
+        with mock.patch.object(MODULE, "read_optional", side_effect=node_inventory):
+            MODULE.validate_host(args, snapshot)
+            snapshot["run_disk"]["free"] -= 1
+            with self.assertRaisesRegex(MODULE.RunnerError, "safety margin"):
+                MODULE.validate_host(args, snapshot)
+
+    def test_cxl_mpi_command_places_launcher_before_preloaded_application(self):
+        args = self.cxl_args()
+        paths = self.runtime_paths()
+        process = mock.Mock()
+        process.wait.return_value = 0
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.object(
+            MODULE.subprocess, "Popen", return_value=process
+        ):
+            rc, command = MODULE.run_io500(
+                args,
+                paths,
+                {"BADFS_SERVING_TRANSPORT": "cxl"},
+                config=Path(temporary) / "config.ini",
+                workdir=Path(temporary),
+                log=Path(temporary) / "io500.log",
+            )
+        self.assertEqual(rc, 0)
+        launcher_index = command.index(str(paths.rank_launcher))
+        separator_index = command.index("--", launcher_index)
+        env_index = command.index(str(paths.env), separator_index)
+        preload_index = next(
+            index for index, value in enumerate(command) if value.startswith("LD_PRELOAD=")
+        )
+        self.assertLess(launcher_index, separator_index)
+        self.assertLess(separator_index, env_index)
+        self.assertLess(env_index, preload_index)
+        self.assertIn("--bind-to", command)
+        self.assertIn("none", command)
+
+    def test_parse_cxl_server_layout_reads_data_partition(self):
+        record = MODULE.parse_cxl_server_layout(
+            "BADFS_SERVER_INIT_STAGE=cxl_bootstrap_bound address=127.0.0.1:3345 "
+            "authority=0 region=9 layout_digest=12 data_pool_offset=701497344 "
+            "data_pool_length=68017979392\n"
+        )
+        self.assertEqual(
+            record,
+            {
+                "data_pool_offset": 701497344,
+                "data_pool_length": 68017979392,
+            },
+        )
+        with self.assertRaises(MODULE.RunnerError):
+            MODULE.parse_cxl_server_layout("")
+        with self.assertRaises(MODULE.RunnerError):
+            MODULE.parse_cxl_server_layout(
+                "BADFS_SERVER_INIT_STAGE=cxl_bootstrap_bound address=x authority=0 "
+                "region=1 layout_digest=2 data_pool_offset=4096 data_pool_length=4096\n"
+                "BADFS_SERVER_INIT_STAGE=cxl_bootstrap_bound address=x authority=0 "
+                "region=1 layout_digest=2 data_pool_offset=4096 data_pool_length=4096\n"
+            )
+
+    def test_pool_snapshot_can_start_inside_shared_region(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "region"
+            with path.open("wb") as output:
+                output.truncate(MODULE.EXTENT_PAGE_BYTES + MODULE.POOL_BYTES)
+            header = bytearray(128)
+            struct.pack_into(
+                "<II", header, 0, 0xBADF5C01, MODULE.POOL_LAYOUT_VERSION
+            )
+            struct.pack_into(
+                "<II",
+                header,
+                16,
+                MODULE.EXTENT_PAGE_BYTES,
+                MODULE.EXTENT_DESCRIPTOR_BYTES,
+            )
+            struct.pack_into("<Q", header, 24, MODULE.POOL_DESCRIPTOR_COUNT)
+            struct.pack_into("<Q", header, 32, MODULE.POOL_HEADER_BYTES)
+            struct.pack_into("<Q", header, 40, MODULE.POOL_DATA_BYTES)
+            struct.pack_into("<Q", header, 48, 7)
+            struct.pack_into("<Q", header, 56, 256)
+            struct.pack_into("<Q", header, 64, 1)
+            struct.pack_into(
+                "<Q", header, 104, MODULE.POOL_PUBLICATION_DESCRIPTOR_OFFSET
+            )
+            struct.pack_into("<Q", header, 112, MODULE.PUBLICATION_DESCRIPTOR_BYTES)
+            struct.pack_into("<Q", header, 120, MODULE.POOL_DESCRIPTOR_COUNT)
+            with path.open("r+b", buffering=0) as output:
+                output.seek(MODULE.EXTENT_PAGE_BYTES)
+                output.write(header)
+            record = MODULE.pool_snapshot(
+                path,
+                MODULE.DEFAULT_POOL_GEOMETRY,
+                pool_offset=MODULE.EXTENT_PAGE_BYTES,
+                pool_length=MODULE.POOL_BYTES,
+            )
+        self.assertEqual(record["allocated_pages"], 256)
+        self.assertEqual(record["pool_offset"], MODULE.EXTENT_PAGE_BYTES)
+        self.assertEqual(record["region_file_size"], MODULE.POOL_BYTES + 4096)
+
+    def test_cxl_lane_evidence_is_balanced_and_post_ready_socket_free(self):
+        records = [cxl_posix_record(0), cxl_posix_record(1)]
+        summary = MODULE.validate_cxl_serving_records(
+            records, 2, "owned", "timer_sleep"
+        )
+        self.assertEqual(summary["sqe_submitted"], 8)
+        self.assertEqual(summary["cqe_consumed"], 8)
+        self.assertEqual(summary["bootstrap_tcp_connections"], 2)
+        self.assertEqual(summary["direct_metadata_commands_elided"], 6)
+        self.assertEqual(summary["direct_read_region_mmap_calls"], 2)
+        self.assertEqual(summary["direct_read_dynamic_mmap_calls"], 0)
+
+        mutations = (
+            ("forbidden", lambda rows: rows[0]["cxl_serving_evidence"][0].__setitem__(
+                "filesystem_tcp_requests_after_cxl_ready", 1
+            )),
+            ("endpoint", lambda rows: rows[0].__setitem__("endpoint", 9)),
+            ("bootstrap", lambda rows: rows[0]["cxl_serving_evidence"][0].__setitem__(
+                "bootstrap_tcp_connections", 2
+            )),
+            ("sequence", lambda rows: rows[0]["cxl_serving_evidence"][0][
+                "shared_sequences"
+            ].__setitem__("cq_consumed", 3)),
+            ("metadata", lambda rows: rows[0]["cxl_serving_evidence"][0].__setitem__(
+                "direct_metadata_fallback_commands", 1
+            )),
+            ("completion", lambda rows: rows[0]["cxl_serving_evidence"][0].__setitem__(
+                "cqe_consumed", 3
+            )),
+            ("region mmap", lambda rows: rows[0]["stats"].__setitem__(
+                "direct_read_region_mmap_calls", 0
+            )),
+            ("dynamic mmap", lambda rows: rows[0]["stats"].__setitem__(
+                "direct_read_dynamic_mmap_calls", 1
+            )),
+        )
+        for name, mutate in mutations:
+            changed = copy.deepcopy(records)
+            mutate(changed)
+            with self.subTest(name=name), self.assertRaises(MODULE.RunnerError):
+                MODULE.validate_cxl_serving_records(
+                    changed, 2, "owned", "timer_sleep"
+                )
+
+    def test_cpu_llc_evidence_requires_exact_distinct_mapping_and_overlap(self):
+        server = {
+            "role": "server0",
+            "requested_cpu": 13,
+            "allowed_cpus": [13],
+            "llc_id": 2,
+        }
+        clients = [
+            {
+                "role": "client0",
+                "rank": 0,
+                "requested_cpu": 1,
+                "allowed_cpus": [1],
+                "llc_id": 0,
+                "begin_ns": 10,
+                "end_ns": 30,
+                "rc": 0,
+            },
+            {
+                "role": "client1",
+                "rank": 1,
+                "requested_cpu": 7,
+                "allowed_cpus": [7],
+                "llc_id": 1,
+                "begin_ns": 20,
+                "end_ns": 40,
+                "rc": 0,
+            },
+        ]
+        result = MODULE.validate_cpu_llc_placement(self.cxl_args(), server, clients)
+        self.assertEqual(result["client_overlap_ns"], 10)
+        clients[1]["llc_id"] = 0
+        with self.assertRaises(MODULE.RunnerError):
+            MODULE.validate_cpu_llc_placement(self.cxl_args(), server, clients)
+
     def test_config_has_fixed_semantics_tasks_and_geometry(self):
         record = MODULE.validate_config_source(MODULE.CONFIG_SOURCE)
         self.assertEqual(record["tasks"], list(MODULE.EXPECTED_TASKS))
@@ -220,6 +743,20 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
         find_record = MODULE.validate_config_source(MODULE.FIND_VALID_CONFIG_SOURCE)
         self.assertEqual(find_record["profile"], "find-valid")
         self.assertEqual(find_record["stonewall_seconds"], 15)
+        capacity_safe_5s = MODULE.validate_config_source(
+            MODULE.CAPACITY_SAFE_5S_CONFIG_SOURCE
+        )
+        self.assertEqual(
+            capacity_safe_5s["profile"], "capacity-safe-extended-5s"
+        )
+        self.assertEqual(capacity_safe_5s["stonewall_seconds"], 5)
+        capacity_safe = MODULE.validate_config_source(
+            MODULE.CAPACITY_SAFE_CONFIG_SOURCE
+        )
+        self.assertEqual(
+            capacity_safe["profile"], "capacity-safe-extended-20s"
+        )
+        self.assertEqual(capacity_safe["stonewall_seconds"], 20)
         official = MODULE.validate_config_source(MODULE.OFFICIAL_CONFIG_SOURCE)
         self.assertEqual(official["profile"], "official-extended-300s")
         self.assertEqual(official["stonewall_seconds"], 300)
@@ -277,6 +814,24 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
                 mpi_ranks=10,
                 profile="official-extended-300s",
             )
+
+    def test_capacity_safe_workload_requires_expected_invalid_verifier(self):
+        result = {"no_invalid": False}
+        verifier = {
+            "rc": 1,
+            "stdout": "[OK] But this is an invalid run!\n",
+            "stderr": "",
+        }
+        axes = MODULE.validate_workload_axes(
+            0,
+            result,
+            verifier,
+            mpi_ranks=2,
+            profile="capacity-safe-extended-20s",
+        )
+        self.assertFalse(axes["official_profile"])
+        self.assertFalse(axes["fair_comparison"])
+        self.assertTrue(axes["expected_invalid_diagnosis"])
 
     def test_effective_config_matches_find_workers_to_mpi_ranks(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -362,6 +917,30 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
         self.assertEqual(record["filesystem"], "tmpfs")
         self.assertEqual(record["target"], "/dev/shm")
         self.assertEqual(record["source"], "tmpfs")
+
+    def test_packed_trace_requires_matching_issued_grant_before_store(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "trace.jsonl"
+            events = valid_trace()
+            for name in ("grant_small_cell", "store_direct_begin", "store_direct", "persist", "commit", "publish"):
+                event = trace_event(0, name, operation=2, result="success" if name == "publish" else "pending")
+                event.update(owner=22, extent_id=9, extent_generation=3, lease_epoch=7,
+                             mapping_offset=4096, mapping_length=2 * MODULE.MIB)
+                events.append(event)
+            for sequence, event in enumerate(events, 1): event["seq"] = sequence
+            write_trace(path, events)
+            self.assertEqual(MODULE.parse_trace(path, "semantic-run")["published_operations"], 2)
+            for key in ("owner", "extent_id", "extent_generation", "lease_epoch", "mapping_offset", "mapping_length"):
+                broken = copy.deepcopy(events)
+                broken[len(valid_trace()) + 1][key] += 1
+                write_trace(path, broken)
+                with self.subTest(key=key), self.assertRaises(MODULE.RunnerError):
+                    MODULE.parse_trace(path, "semantic-run")
+            missing = [e for e in events if e["event"] != "grant_small_cell"]
+            for sequence, event in enumerate(missing, 1): event["seq"] = sequence
+            write_trace(path, missing)
+            with self.assertRaises(MODULE.RunnerError):
+                MODULE.parse_trace(path, "semantic-run")
 
     def test_trace_accepts_direct_causal_chain(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -557,6 +1136,55 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
             self.assertEqual(len(summary["rank_aggregates"]), 10)
             self.assertEqual(summary["aggregate"]["write_ops"], 10)
 
+    def test_current_posix_schema_preserves_writer_and_direct_ro_evidence(self):
+        record = cxl_posix_record(0)
+        record["stats"].update({key: 0 for key in MODULE.CURRENT_POSIX_ADDITIONAL_COUNTERS})
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            path = directory / "posix-path-0.json"
+            path.write_text(json.dumps(record))
+            summary = MODULE.parse_posix_summaries(directory, 1)
+            self.assertIn("writer_host_persist_jobs_completed", summary["aggregate"])
+            del record["stats"]["writer_host_persist_jobs_failed"]
+            path.write_text(json.dumps(record))
+            with self.assertRaisesRegex(MODULE.RunnerError, "missing=.*writer_host_persist_jobs_failed"):
+                MODULE.parse_posix_summaries(directory, 1)
+
+    def test_native_writer_requires_every_job_and_receipt_complete(self):
+        values = {
+            "writer_host_persist_jobs_queued": 7,
+            "writer_host_persist_jobs_completed": 7,
+            "writer_host_persist_jobs_failed": 0,
+            "writer_host_receipt_items_submitted": 7,
+            "writer_host_msync_persist_jobs": 7,
+            "writer_host_zicbom_persist_jobs": 0,
+        }
+        self.assertTrue(MODULE.validate_native_writer_persistence(
+            {"records": [{"stats": values}]} )["accepted"])
+        for key in values:
+            with self.subTest(key=key), self.assertRaises(MODULE.RunnerError):
+                MODULE.validate_native_writer_persistence(
+                    {"records": [{"stats": {**values, key: values[key] + 1}}]})
+
+    def test_cache_accounts_for_batched_snapshots_and_direct_ro_epochs(self):
+        aggregate = posix_stats(0)
+        aggregate.update({
+            "direct_read_cache_hits": 100, "direct_read_cache_misses": 15,
+            "direct_read_descriptor_loads": 115, "direct_read_data_maps": 15,
+            "direct_read_acquire_rpcs": 4, "direct_read_release_rpcs": 5,
+            "direct_read_release_leases": 10, "direct_read_snapshot_acquire_rpcs": 6,
+            "direct_read_snapshot_entries": 6, "direct_read_snapshot_release_rpcs": 1,
+            "direct_ro_layout_entries_loaded": 5,
+            "direct_ro_epoch_acquires": 2, "direct_ro_epoch_releases": 2,
+        })
+        summary = {"aggregate": aggregate, "records": [{"cxl_serving_evidence": [
+            {"batched_close_commands": 1, "batched_close_items": 6}]}]}
+        evidence = MODULE.validate_coherent_read_cache(summary)
+        self.assertEqual(evidence["snapshot_releases"], 6)
+        for key in ("direct_ro_epoch_releases", "direct_read_snapshot_acquire_rpcs", "direct_read_data_maps"):
+            with self.subTest(key=key), self.assertRaises(MODULE.RunnerError):
+                MODULE.validate_coherent_read_cache({**summary, "aggregate": {**aggregate, key: aggregate[key] + 1}})
+
     def test_coherent_read_cache_requires_balanced_lifecycle_and_rpc_reduction(self):
         aggregate = posix_stats(0)
         aggregate.update(
@@ -708,6 +1336,28 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
         with self.assertRaisesRegex(MODULE.RunnerError, "realpath"):
             MODULE.validate_extended_posix_coverage(summary)
 
+    def test_native_cxl_system_sync_bridge_is_exact_and_child_scoped(self):
+        summary = {
+            "syscalls": [{"name": "sync", "handled": 4}],
+        }
+        text = "\n".join(
+            [MODULE.SYSTEM_SYNC_BRIDGED_TOKEN] * 4
+            + [MODULE.INTERCEPT_EXECUTABLE_SKIPPED_TOKEN] * 8
+        )
+        evidence = MODULE.validate_system_sync_bridge(text, summary, 2)
+        self.assertEqual(evidence["handled_cxl_syncs"], 4)
+        self.assertEqual(evidence["scoped_child_initializations"], 8)
+        with self.assertRaises(MODULE.RunnerError):
+            MODULE.validate_system_sync_bridge(
+                text.replace(MODULE.SYSTEM_SYNC_BRIDGED_TOKEN, "", 1), summary, 2
+            )
+        with self.assertRaises(MODULE.RunnerError):
+            MODULE.validate_system_sync_bridge(
+                text.replace(MODULE.INTERCEPT_EXECUTABLE_SKIPPED_TOKEN, "", 1),
+                summary,
+                2,
+            )
+
     def test_bounded_workload_summary_requires_path_and_validity_axes(self):
         with tempfile.TemporaryDirectory() as temporary:
             result_path = Path(temporary) / "result.txt"
@@ -741,9 +1391,10 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
             }
         }
         MODULE.validate_find_coverage(result, "find-valid")
+        MODULE.validate_find_coverage(result, "capacity-safe-extended-20s")
         result["find"]["find-hard"]["found"] = 0
         with self.assertRaisesRegex(MODULE.RunnerError, "find-hard"):
-            MODULE.validate_find_coverage(result, "find-valid")
+            MODULE.validate_find_coverage(result, "capacity-safe-extended-20s")
 
     def test_pool_header_requires_exact_geometry(self):
         header = bytearray(128)
@@ -809,10 +1460,12 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
                 "UNRELATED_SECRET": "must-not-appear",
             },
             Path("/runtime/lib/libbadfs_intercept.so"),
+            Path("/runtime/bin/io500"),
         )
         self.assertIn("BADFS_POSIX_DATA_PATH=lifecycle", values)
         self.assertIn("INTERCEPT_ALL_OBJS=1", values)
         self.assertIn("LD_PRELOAD=/runtime/lib/libbadfs_intercept.so", values)
+        self.assertIn("BADFS_INTERCEPT_EXECUTABLE=/runtime/bin/io500", values)
         self.assertFalse(any("UNRELATED_SECRET" in value for value in values))
 
     def test_mpi_runtime_uses_supported_local_transport_and_pmix_modules(self):
@@ -878,7 +1531,53 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
         self.assertEqual(
             launched_environment["LD_PRELOAD"], "/runtime/libbadfs_intercept.so"
         )
+        self.assertEqual(
+            launched_environment["BADFS_INTERCEPT_EXECUTABLE"],
+            str(Path(sys.executable).resolve()),
+        )
         self.assertTrue(record["record"]["cleaned"])
+
+    def test_cxl_directory_smoke_does_not_preload_numactl(self):
+        args = self.cxl_args()
+        paths = self.runtime_paths()
+        paths.directory_smoke = Path("/runtime/posix_directory_smoke.py")
+        completed = {
+            "rc": 0,
+            "stdout": json.dumps(
+                {
+                    "schema_version": "badfs.posix.directory-smoke.v1",
+                    "realpath": "/runtime/namespace/directory-smoke",
+                    "entry": "payload.bin",
+                    "size": 0,
+                    "cleaned": True,
+                }
+            )
+            + "\n",
+            "stderr": "",
+        }
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.object(
+            MODULE, "command_result", return_value=completed
+        ) as execute:
+            MODULE.run_directory_smoke(
+                args,
+                paths,
+                {"BADFS_POSIX_TRACE_DIR": "/runtime/rank-summaries"},
+                Path("/runtime/namespace"),
+                Path(temporary) / "directory-smoke.log",
+            )
+        command = execute.call_args.args[0]
+        launched_environment = execute.call_args.kwargs["env"]
+        env_index = command.index(str(paths.env))
+        preload_index = command.index(
+            "LD_PRELOAD=/opt/giga-native/lib/libbadfs_intercept.so"
+        )
+        scope_index = command.index(
+            f"BADFS_INTERCEPT_EXECUTABLE={Path(sys.executable).resolve()}"
+        )
+        self.assertGreater(env_index, command.index("--"))
+        self.assertGreater(preload_index, env_index)
+        self.assertGreater(scope_index, env_index)
+        self.assertNotIn("LD_PRELOAD", launched_environment)
 
     def test_owned_cleanup_rejects_wrong_token_and_removes_exact_root(self):
         with tempfile.TemporaryDirectory() as temporary:

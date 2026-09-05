@@ -3037,6 +3037,9 @@ pub enum DirectDirectoryLookupOutcome {
         producer_logical_sequence: u64,
     },
     NotFound,
+    /// Catalog admission is closed for a membership transition. Drop the
+    /// reader admission before waiting; retirement may be waiting on it.
+    MembershipChanging,
     Retry,
 }
 
@@ -3119,6 +3122,26 @@ impl DirectDirectoryReader {
         self.lookup_admitted(&admission, parent, name)
     }
 
+    /// Observe catalog admission only. This must not acquire a reader lane or
+    /// follow producer roots: the closing authority may already have sampled
+    /// that lane as inactive. An open catalog permits a fresh admitted lookup,
+    /// whose normal validation still protects against another transition.
+    pub fn membership_ready(&self, parent: FileId) -> Result<bool, DirectMutationError> {
+        let gate = self.gate.current().map_err(|_| DirectMutationError::GateMismatch)?;
+        if gate.state != ServingGateState::Serving
+            || gate.authority_id != self.authority_id
+            || gate.format_generation != self.format_generation
+            || gate.layout_digest != self.layout.layout_digest()
+        {
+            return Err(DirectMutationError::GateMismatch);
+        }
+        match self.catalog.lookup_all(parent) {
+            Err(DirectMutationError::MembershipChanging) => Ok(false),
+            Ok(_) => Ok(true),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Resolve one overlay leaf beneath an admission entered before any base
     /// RootAnchor or overlay catalog load. This is the primitive used by the
     /// base+overlay joint reader.
@@ -3129,6 +3152,11 @@ impl DirectDirectoryReader {
         name: &[u8],
     ) -> Result<DirectDirectoryLookupOutcome, DirectMutationError> {
         let key = DentryKey::new(parent, name).map_err(|_| DirectMutationError::InvalidBody)?;
+        let retry = |stage: &'static str| {
+            eprintln!("badfs_direct_directory_retry stage={} parent={} name={:?}",
+                stage, parent.local_ino, String::from_utf8_lossy(name));
+            DirectDirectoryLookupOutcome::Retry
+        };
         let gate_before = self
             .gate
             .current()
@@ -3138,16 +3166,31 @@ impl DirectDirectoryReader {
             || gate_before.format_generation != self.format_generation
             || gate_before.layout_digest != self.layout.layout_digest()
         {
-            return Ok(DirectDirectoryLookupOutcome::Retry);
+            return Ok(retry("gate"));
         }
         let catalogs_before = match self.catalog.lookup_all(parent) {
             Err(DirectMutationError::MembershipChanging) => {
-                return Ok(DirectDirectoryLookupOutcome::Retry);
+                return Ok(DirectDirectoryLookupOutcome::MembershipChanging);
             }
             result => result?,
         };
         let Some(first_catalog) = catalogs_before.first().copied() else {
-            return Ok(DirectDirectoryLookupOutcome::Retry);
+            // Retirement can leave a stable base-only directory. No producer
+            // is required to join again, so retrying cannot establish progress.
+            // Prove overlay absence under the same admission; the joint reader
+            // will still resolve and revalidate the authoritative base.
+            let catalogs_after = match self.catalog.lookup_all(parent) {
+                Err(DirectMutationError::MembershipChanging) => {
+                    return Ok(DirectDirectoryLookupOutcome::MembershipChanging);
+                }
+                result => result?,
+            };
+            let gate_after = self.gate.current().map_err(|_| DirectMutationError::GateMismatch)?;
+            return Ok(if catalogs_after.is_empty() && gate_after == gate_before {
+                DirectDirectoryLookupOutcome::NotFound
+            } else {
+                DirectDirectoryLookupOutcome::Retry
+            });
         };
         let shard = (key.name_digest & u64::from(DIRECT_DIRECTORY_SHARDS - 1)) as u32;
         let mut roots_before = Vec::with_capacity(catalogs_before.len());
@@ -3162,7 +3205,7 @@ impl DirectDirectoryReader {
                     .iter()
                     .any(|earlier| earlier.lane_id == catalog.lane_id)
             {
-                return Ok(DirectDirectoryLookupOutcome::Retry);
+                return Ok(retry("catalog-identity"));
             }
             admission
                 .capture(catalog.grace_sequence)
@@ -3172,20 +3215,20 @@ impl DirectDirectoryReader {
             }
             let lane = self.geometry.lane(catalog.lane_id)?;
             if catalog.root_vector_offset != lane.lane.offset + 4096 {
-                return Ok(DirectDirectoryLookupOutcome::Retry);
+                return Ok(retry("root-vector"));
             }
             let shard_offset = root_offset(lane, shard)?;
             let root = load_shard_root(&self.mapping, shard_offset)?;
             if root.lease_generation != catalog.lease_generation
                 || root.entry_count > lane.capacity()
             {
-                return Ok(DirectDirectoryLookupOutcome::Retry);
+                return Ok(retry("root-identity"));
             }
             match load_chain_hit(&self.mapping, lane, root, &key, catalog.into())? {
                 DirectChainResolution::Present(hit) => match &found {
                     Some((_, current)) if current.logical_sequence > hit.logical_sequence => {}
                     Some((_, current)) if current.logical_sequence == hit.logical_sequence => {
-                        return Ok(DirectDirectoryLookupOutcome::Retry);
+                        return Ok(retry("conflicting-live-versions"));
                     }
                     _ => found = Some((catalog.lane_id, hit)),
                 },
@@ -3197,7 +3240,7 @@ impl DirectDirectoryReader {
                 } => match &tombstone {
                     Some((_, _, current_logical, _, _)) if *current_logical > logical_sequence => {}
                     Some((_, _, current_logical, _, _)) if *current_logical == logical_sequence => {
-                        return Ok(DirectDirectoryLookupOutcome::Retry);
+                        return Ok(retry("conflicting-tombstone-versions"));
                     }
                     _ => {
                         tombstone = Some((
@@ -3216,12 +3259,12 @@ impl DirectDirectoryReader {
 
         for (offset, root) in &roots_before {
             if load_shard_root(&self.mapping, *offset)? != *root {
-                return Ok(DirectDirectoryLookupOutcome::Retry);
+                return Ok(retry("root-after-walk"));
             }
         }
         let catalogs_after = match self.catalog.lookup_all(parent) {
             Err(DirectMutationError::MembershipChanging) => {
-                return Ok(DirectDirectoryLookupOutcome::Retry);
+                return Ok(DirectDirectoryLookupOutcome::MembershipChanging);
             }
             result => result?,
         };
@@ -3230,7 +3273,7 @@ impl DirectDirectoryReader {
             .current()
             .map_err(|_| DirectMutationError::GateMismatch)?;
         if catalogs_after != catalogs_before || gate_after != gate_before {
-            return Ok(DirectDirectoryLookupOutcome::Retry);
+            return Ok(retry("catalog-or-gate-after"));
         }
         if found.is_some() || tombstone.is_some() {
             // Every returned overlay result participates in the same marker,
@@ -3255,7 +3298,7 @@ impl DirectDirectoryReader {
                 });
             let catalogs_final = match self.catalog.lookup_all(parent) {
                 Err(DirectMutationError::MembershipChanging) => {
-                    return Ok(DirectDirectoryLookupOutcome::Retry);
+                    return Ok(DirectDirectoryLookupOutcome::MembershipChanging);
                 }
                 result => result?,
             };
@@ -3272,7 +3315,7 @@ impl DirectDirectoryReader {
                     .map_err(|_| DirectMutationError::GateMismatch)?
                     != gate_before
             {
-                return Ok(DirectDirectoryLookupOutcome::Retry);
+                return Ok(retry("marker-root-catalog-or-gate-final"));
             }
         }
         match (found, tombstone) {
@@ -6977,7 +7020,7 @@ mod tests {
         );
         assert_eq!(
             reader.lookup(&lane, parent, b"membership-retry").unwrap(),
-            DirectDirectoryLookupOutcome::Retry
+            DirectDirectoryLookupOutcome::MembershipChanging
         );
         join_guard.validate(&join_dentry).unwrap();
         drop(join_guard);

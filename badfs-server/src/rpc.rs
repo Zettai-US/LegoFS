@@ -12,7 +12,7 @@ use badfs_common::fabric::{
 };
 use badfs_common::fabric_mapping::{FabricStagingServer, FabricTransferError};
 use badfs_common::lifecycle::{
-    lifecycle_remote_shard_identity, HostPersistReceipt, LifecycleAudit, LifecycleDirectGrant,
+    lifecycle_remote_shard_identity, HostPersistReceipt, LifecycleAudit, LifecycleAuditExtentStatesPage, LifecycleDirectGrant,
     LifecycleDirectPrepareResult, LifecycleDirectWriteBatchItem, LifecycleDirectWriteOutcome, LifecycleDurabilityProfile,
     LifecycleFailpointSpec, LifecycleFileAttributes, LifecycleFileInfo, LifecycleLease,
     LifecycleNamespaceEntry, LifecycleOperationIdGrant, LifecycleOperationResult,
@@ -398,6 +398,15 @@ impl ServerConfig {
             .filter(|path| !path.is_empty());
         let lifecycle_device_required = env_bool_strict("BADFS_LIFECYCLE_DEVICE_REQUIRED", false);
         let lifecycle_direct_required = env_bool_strict("BADFS_LIFECYCLE_DIRECT_REQUIRED", false);
+        let lifecycle_regular_file_model =
+            env_bool_strict("BADFS_LIFECYCLE_REGULAR_FILE_MODEL", false);
+        if lifecycle_regular_file_model
+            && std::env::var("BADFS_SERVING_TRANSPORT")
+                .map(|value| !value.trim().eq_ignore_ascii_case("cxl"))
+                .unwrap_or(true)
+        {
+            panic!("BADFS_LIFECYCLE_REGULAR_FILE_MODEL requires CXL serving transport");
+        }
         let lifecycle_direct_final =
             env_bool("BADFS_LIFECYCLE_DIRECT_FINAL", false) || lifecycle_direct_required;
         let lifecycle_direct_read_required =
@@ -510,6 +519,10 @@ impl ServerConfig {
         let lifecycle_run_id = std::env::var("BADFS_LIFECYCLE_RUN_ID")
             .unwrap_or_else(|_| "badfs-lifecycle".to_owned());
         let persistent_cxl_g3_required = env_bool("BADFS_REQUIRE_PERSISTENT_CXL_G3", false);
+        assert!(
+            !(lifecycle_regular_file_model && persistent_cxl_g3_required),
+            "regular-file CXL model cannot claim persistent CXL G3"
+        );
         let persistent_cxl_g3_contract = std::env::var("BADFS_PERSISTENT_CXL_G3_CONTRACT")
             .ok()
             .map(PathBuf::from);
@@ -612,6 +625,19 @@ fn env_bool_strict(name: &str, default: bool) -> bool {
         },
         Err(_) => default,
     }
+}
+
+fn lifecycle_regular_file_model_enabled() -> bool {
+    env_bool_strict("BADFS_LIFECYCLE_REGULAR_FILE_MODEL", false)
+}
+
+fn required_direct_file_type_allowed(
+    is_character_device: bool,
+    is_regular_file: bool,
+    required: bool,
+    regular_file_model: bool,
+) -> bool {
+    !required || is_character_device || (regular_file_model && is_regular_file)
 }
 
 pub fn build_range_persist_provider(
@@ -2768,7 +2794,13 @@ impl BadfsServerInner {
                             let metadata = std::fs::metadata(&path).map_err(|error| {
                                 format!("required lifecycle device {path} cannot be inspected: {error}")
                             })?;
-                            if !metadata.file_type().is_char_device() {
+                            let file_type = metadata.file_type();
+                            if !required_direct_file_type_allowed(
+                                file_type.is_char_device(),
+                                file_type.is_file(),
+                                true,
+                                lifecycle_regular_file_model_enabled(),
+                            ) {
                                 return Err(format!(
                                     "required lifecycle device {path} is not a character device"
                                 ));
@@ -7916,6 +7948,53 @@ impl BadfsServer {
         }
         Ok(results)
     }
+
+    async fn lifecycle_audit_snapshot(&self) -> RPCResult<LifecycleAudit> {
+        self.lifecycle_connection_owner()?;
+        self.run_storage_blocking(move |data| {
+            let mut audit = data.lifecycle()?.audit()?;
+            let wal = data.metadata_storage.wal_timing_snapshot();
+            audit.metadata_wal_persist_barriers = wal.persist_barriers;
+            audit.metadata_wal_persist_records = wal.persist_records;
+            audit.metadata_wal_persist_bytes = wal.persist_bytes;
+            audit.metadata_wal_persist_ns = wal.persist_ns;
+            audit.metadata_wal_deferred_appends = wal.deferred_appends;
+            audit.metadata_wal_deferred_records = wal.deferred_records;
+            audit.metadata_wal_deferred_bytes = wal.deferred_bytes;
+            audit.metadata_wal_pending_records = wal.pending_records;
+            audit.metadata_wal_durable_lsn = wal.durable_lsn;
+            audit.visibility_durability = data.visibility_durability.snapshot();
+            audit.direct_metadata = data
+                .direct_metadata
+                .read()
+                .map_err(|_| Error::Io)?
+                .as_ref()
+                .map(|store| store.audit().map_err(|_| Error::Io))
+                .transpose()?
+                .unwrap_or_default();
+            Ok(audit)
+        })
+        .await
+    }
+
+    pub(crate) async fn lifecycle_audit_summary(&self) -> RPCResult<LifecycleAudit> {
+        let mut audit = self.lifecycle_audit_snapshot().await?;
+        audit.extent_states.clear();
+        Ok(audit)
+    }
+
+    pub(crate) async fn lifecycle_audit_extent_states_page(
+        &self,
+        after_extent_id: Option<u64>,
+        limit: u32,
+    ) -> RPCResult<LifecycleAuditExtentStatesPage> {
+        self.lifecycle_connection_owner()?;
+        self.run_storage_blocking(move |data| {
+            data.lifecycle()?
+                .audit_extent_states_page(after_extent_id, limit)
+        })
+        .await
+    }
 }
 
 #[tarpc::server]
@@ -9610,31 +9689,7 @@ impl BadfsService for BadfsServer {
     }
 
     async fn lifecycle_audit(self, _: Context) -> RPCResult<LifecycleAudit> {
-        self.lifecycle_connection_owner()?;
-        self.run_storage_blocking(move |data| {
-            let mut audit = data.lifecycle()?.audit()?;
-            let wal = data.metadata_storage.wal_timing_snapshot();
-            audit.metadata_wal_persist_barriers = wal.persist_barriers;
-            audit.metadata_wal_persist_records = wal.persist_records;
-            audit.metadata_wal_persist_bytes = wal.persist_bytes;
-            audit.metadata_wal_persist_ns = wal.persist_ns;
-            audit.metadata_wal_deferred_appends = wal.deferred_appends;
-            audit.metadata_wal_deferred_records = wal.deferred_records;
-            audit.metadata_wal_deferred_bytes = wal.deferred_bytes;
-            audit.metadata_wal_pending_records = wal.pending_records;
-            audit.metadata_wal_durable_lsn = wal.durable_lsn;
-            audit.visibility_durability = data.visibility_durability.snapshot();
-            audit.direct_metadata = data
-                .direct_metadata
-                .read()
-                .map_err(|_| Error::Io)?
-                .as_ref()
-                .map(|store| store.audit().map_err(|_| Error::Io))
-                .transpose()?
-                .unwrap_or_default();
-            Ok(audit)
-        })
-        .await
+        self.lifecycle_audit_snapshot().await
     }
 
     async fn read_dirents(self, _: Context, father_path: String) -> Blob {
@@ -10403,6 +10458,17 @@ mod tests {
             assert!(error.contains("BADFS_LIFECYCLE_DIRECT_REQUIRED"));
             assert!(error.contains("BADFS_LIFECYCLE_DIRECT_READ_REQUIRED"));
         }
+    }
+
+    #[test]
+    fn regular_file_model_only_relaxes_the_required_device_file_type() {
+        assert!(required_direct_file_type_allowed(true, false, true, false));
+        assert!(!required_direct_file_type_allowed(false, true, true, false));
+        assert!(required_direct_file_type_allowed(false, true, true, true));
+        assert!(!required_direct_file_type_allowed(false, false, true, true));
+        assert!(required_direct_file_type_allowed(
+            false, false, false, false
+        ));
     }
 
     fn test_file() -> PathBuf {

@@ -7,7 +7,7 @@ use crate::fabric::FabricPathStats;
 #[cfg(test)]
 use crate::lifecycle::LifecyclePhysicalRef;
 use crate::lifecycle::{
-    HostPersistReceipt, LifecycleAudit, LifecycleDirectGrant, LifecycleDirectPrepareResult,
+    HostPersistReceipt, LifecycleAudit, LifecycleAuditExtentStatesPage, LifecycleDirectGrant, LifecycleDirectPrepareResult,
     LifecycleDirectWriteBatchItem, LifecycleDirectWriteOutcome, LifecycleFileInfo, LifecycleLease, LifecycleOperationIdGrant,
     LifecycleOperationResult, LifecycleReadGrant, LifecycleReadLease, LifecycleReadRelease,
     LifecycleReadResult, LifecycleReadSnapshotGrant, LifecycleReadSnapshotLease,
@@ -23,7 +23,7 @@ use crate::rpc::{
 use crate::serving_transport::internal::FileId;
 use crate::serving_transport::layout::{REQUEST_CELL_BYTES, RESPONSE_CELL_BYTES};
 
-pub const FS_OP_CODEC_VERSION: u16 = 23;
+pub const FS_OP_CODEC_VERSION: u16 = 25;
 /// Conservative fixed-cell bound for direct-read control vectors. It covers
 /// both the full grant response (including an optional publication descriptor)
 /// and the lease-release request/response pair.
@@ -110,6 +110,8 @@ pub mod opcode {
     pub const LIFECYCLE_WAIT_DURABLE: u16 = 64;
     pub const LIFECYCLE_PAYLOAD_PERSIST_RECEIPT: u16 = 65;
     pub const MATERIALIZE_DIRECT_OFD_PIN: u16 = 66;
+    pub const LIFECYCLE_AUDIT_SUMMARY: u16 = 67;
+    pub const LIFECYCLE_AUDIT_EXTENT_STATES_PAGE: u16 = 68;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -452,6 +454,13 @@ pub enum FsOp {
         slot_index: u32,
         slot_generation: u64,
     },
+    /// CXL-safe audit header. The extent-state map is intentionally empty and
+    /// is reconstructed from bounded page requests below.
+    LifecycleAuditSummary,
+    LifecycleAuditExtentStatesPage {
+        after_extent_id: Option<u64>,
+        limit: u32,
+    },
 }
 
 impl FsOp {
@@ -535,6 +544,10 @@ impl FsOp {
                 opcode::LIFECYCLE_PAYLOAD_PERSIST_RECEIPT
             }
             Self::MaterializeDirectOfdPin { .. } => opcode::MATERIALIZE_DIRECT_OFD_PIN,
+            Self::LifecycleAuditSummary => opcode::LIFECYCLE_AUDIT_SUMMARY,
+            Self::LifecycleAuditExtentStatesPage { .. } => {
+                opcode::LIFECYCLE_AUDIT_EXTENT_STATES_PAGE
+            }
         }
     }
 
@@ -564,6 +577,8 @@ pub const fn semantic_family_for_opcode(opcode: u16) -> Option<SemanticOperation
         | opcode::LIFECYCLE_RANGE_GENERATION
         | opcode::LIFECYCLE_STATUS
         | opcode::LIFECYCLE_AUDIT
+        | opcode::LIFECYCLE_AUDIT_SUMMARY
+        | opcode::LIFECYCLE_AUDIT_EXTENT_STATES_PAGE
         | opcode::FABRIC_STATS
         | opcode::LOCK_PROBE
         | opcode::LIFECYCLE_VALIDATE_READ
@@ -667,6 +682,7 @@ pub enum FsResponse {
     /// v23: per-result payload evidence; older operation-only replies cannot
     /// authorize skipping a writer-host persistence job.
     DirectWriteOutcomesResult(RPCResult<Vec<LifecycleDirectWriteOutcome>>),
+    LifecycleAuditExtentStatesPageResult(RPCResult<LifecycleAuditExtentStatesPage>),
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -1465,6 +1481,34 @@ mod tests {
                 direct_mutation_lease: Some(lease),
                 direct_mutation_retry: false,
             }) if lease == vec![0x5a; 256]
+        ));
+    }
+
+    #[test]
+    fn maximum_lifecycle_audit_page_fits_the_fixed_response_cell() {
+        use crate::lifecycle::{
+            ExtentLifecycleState, LifecycleAuditExtentStatesPage, LIFECYCLE_AUDIT_PAGE_MAX_EXTENTS,
+        };
+
+        let extent_states = (1..=u64::from(LIFECYCLE_AUDIT_PAGE_MAX_EXTENTS))
+            .map(|extent_id| (extent_id, ExtentLifecycleState::Free))
+            .collect();
+        let encoded = encode_response(&FsResponse::LifecycleAuditExtentStatesPageResult(Ok(
+            LifecycleAuditExtentStatesPage {
+                server_epoch: 1,
+                layout_epoch: 2,
+                namespace_epoch: 3,
+                metadata_lsn: 4,
+                total_extent_states: LIFECYCLE_AUDIT_PAGE_MAX_EXTENTS as usize + 1,
+                extent_states,
+                next_after_extent_id: Some(u64::from(LIFECYCLE_AUDIT_PAGE_MAX_EXTENTS)),
+            },
+        )))
+        .unwrap();
+        assert!(encoded.len() <= RESPONSE_CELL_BYTES);
+        assert!(matches!(
+            decode_response(&encoded).unwrap(),
+            FsResponse::LifecycleAuditExtentStatesPageResult(Ok(_))
         ));
     }
 }

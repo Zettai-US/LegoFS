@@ -19,7 +19,7 @@ use badfs_common::serving_transport::bootstrap::{
     MAX_BOOTSTRAP_BYTES,
 };
 use badfs_common::serving_transport::direct_metadata::{
-    CxlDirectMetadataReader, DirectFileOpenProofOutcome, DirectMetadataHint,
+    CxlDirectMetadataReader, DirectFileOpenProofOutcome, DirectMetadataFallbackReason, DirectMetadataHint,
     DirectMetadataReadOutcome, DirectPinnedFileOpenOutcome, DirectPinnedFileOpenView,
     DirectStatMetadata,
 };
@@ -50,7 +50,7 @@ use badfs_common::lifecycle::{
     LifecycleLease, LifecycleOperationIdGrant, LifecycleOperationResult, LifecycleReadGrant,
     LifecycleReadLease, LifecycleReadRelease, LifecycleReadResult, LifecycleReadSnapshotGrant,
     LifecycleReadSnapshotLease, LifecycleReadSnapshotRelease, LifecycleReadValidation,
-    LifecycleReserveRequest, LogicalRange, PayloadPublicationIdentity,
+    LifecycleReserveRequest, LogicalRange, LIFECYCLE_AUDIT_PAGE_MAX_EXTENTS, PayloadPublicationIdentity,
 };
 use badfs_common::locks::{LockKind, LockScope};
 use badfs_common::metadata::metadata::Metadata;
@@ -166,12 +166,15 @@ pub struct CxlServingEvidence {
     pub direct_metadata_cold_not_found_hits: u64,
     pub direct_metadata_cold_fallbacks: u64,
     pub direct_metadata_fallback_commands: u64,
+    pub direct_metadata_fallback_reasons: BTreeMap<&'static str, u64>,
     pub direct_metadata_commands_elided: u64,
     /// Metadata reads satisfied by a mutation-overlay lookup that completed
     /// its own gate/root/marker revalidation under one admission. These do
     /// not traverse the immutable base reader and therefore are intentionally
     /// absent from that reader's gate/root audit counters.
     pub direct_metadata_overlay_validated_hits: u64,
+    pub direct_metadata_membership_waits: u64,
+    pub direct_metadata_membership_wait_ns: u64,
     pub direct_metadata_read_ns: u64,
     pub direct_metadata_gate_loads: u64,
     pub direct_metadata_root_loads: u64,
@@ -196,6 +199,7 @@ pub struct CxlServingEvidence {
     pub direct_create_fallback_no_parent_writer: u64,
     pub direct_create_fallback_existing: u64,
     pub direct_create_fallback_inode_exhausted: u64,
+    pub direct_create_fallback_record_exhausted: u64,
     pub direct_create_fallback_unproven_namespace: u64,
     pub direct_create_errors: u64,
     pub direct_unlink_attempts: u64,
@@ -209,6 +213,7 @@ pub struct CxlServingEvidence {
     pub direct_unlink_fallback_base_unavailable: u64,
     pub direct_unlink_fallback_overlay_changed: u64,
     pub direct_unlink_fallback_unsupported_target: u64,
+    pub direct_unlink_fallback_record_capacity: u64,
     pub direct_unlink_fallback_live_ofd: u64,
     pub direct_unlink_not_found: u64,
     pub direct_unlink_membership_changing: u64,
@@ -238,6 +243,7 @@ pub enum DirectCreateOutcome {
     /// caller must send this exact runtime identity to the authority so only
     /// that lane can be applied, dependency-closed, retired, and regranted.
     LeaseCapacityExhausted(DirectMutationCapacitySignal),
+    RecordCapacityExhausted(DirectMutationCapacitySignal),
     /// A parent-scoped reader or mutation barrier currently owns the
     /// membership.  Drop read admission and retry through the CXL command
     /// path instead of spinning while the authority waits for grace.
@@ -305,6 +311,7 @@ pub enum CxlServingClientError {
     LaneRole,
     Configuration,
     DirectMutation,
+    MetadataMembershipChanging { parent: FileId },
     ApplyBackpressure { lane_id: u32, visible: u64, applied: u64 },
 }
 
@@ -854,7 +861,8 @@ impl ServingClient {
                                 direct_mutation_rollover_backoff(lease_retry_count).await;
                                 continue;
                             }
-                            DirectCreateOutcome::LeaseCapacityExhausted(signal) => {
+                            DirectCreateOutcome::LeaseCapacityExhausted(signal)
+                            | DirectCreateOutcome::RecordCapacityExhausted(signal) => {
                                 exhausted_direct_mutation = Some(signal);
                                 lease_retry_count = lease_retry_count.saturating_add(1);
                                 last_retry_reason = "post-grant-capacity-exhausted";
@@ -1701,8 +1709,99 @@ impl ServingClient {
                 .lifecycle_audit(context)
                 .await
                 .map_err(|_| ServingCallError::Legacy),
-            Self::Cxl(_) => match self.cxl_call(FsOp::LifecycleAudit).await? {
-                FsResponse::LifecycleAuditResult(result) => Ok(result),
+            Self::Cxl(_) => {
+                let mut audit = match self.lifecycle_audit_summary(context).await? {
+                    Ok(audit) => audit,
+                    Err(error) => return Ok(Err(error)),
+                };
+
+                let mut cursor = None;
+                let mut expected_total = None;
+                loop {
+                    let page = match self
+                        .cxl_call(FsOp::LifecycleAuditExtentStatesPage {
+                            after_extent_id: cursor,
+                            limit: LIFECYCLE_AUDIT_PAGE_MAX_EXTENTS,
+                        })
+                        .await?
+                    {
+                        FsResponse::LifecycleAuditExtentStatesPageResult(Ok(page)) => page,
+                        FsResponse::LifecycleAuditExtentStatesPageResult(Err(error)) => {
+                            return Ok(Err(error));
+                        }
+                        _ => return Err(ServingCallError::UnexpectedResponse),
+                    };
+                    if page.server_epoch != audit.server_epoch
+                        || page.layout_epoch != audit.layout_epoch
+                        || page.namespace_epoch != audit.namespace_epoch
+                        || page.metadata_lsn != audit.metadata_lsn
+                        || page.extent_states.len() > LIFECYCLE_AUDIT_PAGE_MAX_EXTENTS as usize
+                        || expected_total
+                            .map(|total| total != page.total_extent_states)
+                            .unwrap_or(false)
+                        || page
+                            .extent_states
+                            .keys()
+                            .next()
+                            .zip(cursor)
+                            .map(|(first, previous)| *first <= previous)
+                            .unwrap_or(false)
+                    {
+                        return Err(ServingCallError::UnexpectedResponse);
+                    }
+                    expected_total = Some(page.total_extent_states);
+                    let page_len = page.extent_states.len();
+                    let page_last = page.extent_states.keys().next_back().copied();
+                    for (extent_id, state) in page.extent_states {
+                        if audit.extent_states.insert(extent_id, state).is_some() {
+                            return Err(ServingCallError::UnexpectedResponse);
+                        }
+                    }
+                    match page.next_after_extent_id {
+                        Some(next)
+                            if page_len == LIFECYCLE_AUDIT_PAGE_MAX_EXTENTS as usize
+                                && page_last == Some(next)
+                                && cursor.map(|previous| next > previous).unwrap_or(true) =>
+                        {
+                            cursor = Some(next);
+                        }
+                        Some(_) => return Err(ServingCallError::UnexpectedResponse),
+                        None if audit.extent_states.len() == expected_total.unwrap_or_default() => {
+                            return Ok(Ok(audit));
+                        }
+                        None => return Err(ServingCallError::UnexpectedResponse),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Read the completion-fence fields in one authority snapshot. Unlike a
+    /// full diagnostic audit, this operation never spans extent-state pages,
+    /// so concurrent publishers cannot invalidate it between CXL commands.
+    pub async fn lifecycle_audit_summary(
+        &self,
+        context: tarpc::context::Context,
+    ) -> Result<RPCResult<LifecycleAudit>, ServingCallError> {
+        match self {
+            Self::Legacy(client) => {
+                let result = client
+                    .lifecycle_audit(context)
+                    .await
+                    .map_err(|_| ServingCallError::Legacy)?;
+                Ok(result.map(|mut audit| {
+                    audit.extent_states.clear();
+                    audit
+                }))
+            }
+            Self::Cxl(_) => match self.cxl_call(FsOp::LifecycleAuditSummary).await? {
+                FsResponse::LifecycleAuditResult(Ok(audit)) if audit.extent_states.is_empty() => {
+                    Ok(Ok(audit))
+                }
+                FsResponse::LifecycleAuditResult(Ok(_)) => {
+                    Err(ServingCallError::UnexpectedResponse)
+                }
+                FsResponse::LifecycleAuditResult(Err(error)) => Ok(Err(error)),
                 _ => Err(ServingCallError::UnexpectedResponse),
             },
         }
@@ -2629,6 +2728,26 @@ fn with_apply_credit_retry<T>(
 struct DirectMutationAllocationState {
     next_inode: u64,
     next_txid_sequence: u64,
+    // Every successful create owns one future terminal publication. Unlink
+    // and further creates may consume only records outside those reservations.
+    terminal_reservations: u64,
+}
+
+impl DirectMutationAllocationState {
+    fn available_records(&self, lease: DirectMutationLease) -> Result<u64, DirectMutationError> {
+        let capacity = lease.records.length
+            / badfs_common::serving_transport::direct_mutation::DIRECT_MUTATION_RECORD_BYTES as u64;
+        let used = self.next_txid_sequence.checked_sub(1)
+            .ok_or(DirectMutationError::InvalidTransition)?;
+        capacity.checked_sub(used).and_then(|free| free.checked_sub(self.terminal_reservations))
+            .ok_or(DirectMutationError::InvalidTransition)
+    }
+
+    fn complete_terminal(&mut self) -> Result<(), DirectMutationError> {
+        self.terminal_reservations = self.terminal_reservations.checked_sub(1)
+            .ok_or(DirectMutationError::InvalidTransition)?;
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -2657,6 +2776,7 @@ impl CachedDirectMutationWriter {
             allocation: Mutex::new(DirectMutationAllocationState {
                 next_inode: lease.inode_start,
                 next_txid_sequence: 1,
+                terminal_reservations: 0,
             }),
         }
     }
@@ -2704,6 +2824,9 @@ impl CachedDirectMutationWriter {
                     DirectDirectoryLookupOutcome::Tombstoned { .. } => {
                         return Ok(DirectCreateOutcome::Fallback);
                     }
+                    DirectDirectoryLookupOutcome::MembershipChanging => {
+                        return Ok(DirectCreateOutcome::MembershipChanging);
+                    }
                     DirectDirectoryLookupOutcome::Retry => {
                         drop(shard_guard);
                         std::thread::yield_now();
@@ -2734,7 +2857,7 @@ impl CachedDirectMutationWriter {
                                 return Ok(DirectCreateOutcome::Existing);
                             }
                             DirectMetadataReadOutcome::NotFound => None,
-                            DirectMetadataReadOutcome::Fallback => {
+                            DirectMetadataReadOutcome::Fallback(_) => {
                                 return Ok(DirectCreateOutcome::Fallback);
                             }
                         }
@@ -2746,6 +2869,20 @@ impl CachedDirectMutationWriter {
                 .ok_or(DirectMutationError::Capacity)?;
             if allocation.next_inode >= inode_end {
                 return Ok(DirectCreateOutcome::LeaseCapacityExhausted(
+                    DirectMutationCapacitySignal {
+                        lane_id: lease.lane_id,
+                        lease_generation: lease.lease_generation,
+                    },
+                ));
+            }
+            // Applied records remain immutable until the authority detaches
+            // this exact generation. Waiting for A does not create capacity.
+            // Reserve both this create and its terminal before publishing either.
+            if allocation.available_records(lease)? < 2 {
+                eprintln!("BADFS_DIRECT_MUTATION_RECORD_CAPACITY lane={} lease_generation={} issued={} terminal_reservations={}",
+                    lease.lane_id, lease.lease_generation, allocation.next_txid_sequence - 1,
+                    allocation.terminal_reservations);
+                return Ok(DirectCreateOutcome::RecordCapacityExhausted(
                     DirectMutationCapacitySignal {
                         lane_id: lease.lane_id,
                         lease_generation: lease.lease_generation,
@@ -2787,6 +2924,7 @@ impl CachedDirectMutationWriter {
             };
             let sealed = self.writer.seal_create(prepared)?;
             self.writer.publish_create_visible(&shard_guard, sealed)?;
+            allocation.terminal_reservations += 1;
             allocation.next_inode = allocation
                 .next_inode
                 .checked_add(1)
@@ -2857,6 +2995,7 @@ impl CachedDirectMutationWriter {
             .next_txid_sequence
             .checked_add(1)
             .ok_or(DirectMutationError::Capacity)?;
+        allocation.complete_terminal()?;
         Ok(visible)
     }
 
@@ -2951,6 +3090,7 @@ impl CachedDirectMutationWriter {
             .next_txid_sequence
             .checked_add(1)
             .ok_or(DirectMutationError::Capacity)?;
+        allocation.complete_terminal()?;
         Ok(PayloadPublicationIdentity::DirectMutation {
             lane_id: lease.lane_id,
             lane_generation: lease.lane_generation,
@@ -3017,8 +3157,11 @@ pub struct CxlServingClient {
     direct_metadata_cold_not_found_hits: AtomicU64,
     direct_metadata_cold_fallbacks: AtomicU64,
     direct_metadata_fallback_commands: AtomicU64,
+    direct_metadata_fallback_reasons: [AtomicU64; DirectMetadataFallbackReason::COUNT],
     direct_metadata_commands_elided: AtomicU64,
     direct_metadata_overlay_validated_hits: AtomicU64,
+    direct_metadata_membership_waits: AtomicU64,
+    direct_metadata_membership_wait_ns: AtomicU64,
     direct_metadata_read_ns: AtomicU64,
     direct_mutation_lease_installs: AtomicU64,
     direct_mutation_lease_replacements: AtomicU64,
@@ -3032,6 +3175,7 @@ pub struct CxlServingClient {
     direct_create_fallback_no_parent_writer: AtomicU64,
     direct_create_fallback_existing: AtomicU64,
     direct_create_fallback_inode_exhausted: AtomicU64,
+    direct_create_fallback_record_exhausted: AtomicU64,
     direct_create_fallback_unproven_namespace: AtomicU64,
     direct_create_errors: AtomicU64,
     direct_unlink_attempts: AtomicU64,
@@ -3045,6 +3189,7 @@ pub struct CxlServingClient {
     direct_unlink_fallback_base_unavailable: AtomicU64,
     direct_unlink_fallback_overlay_changed: AtomicU64,
     direct_unlink_fallback_unsupported_target: AtomicU64,
+    direct_unlink_fallback_record_capacity: AtomicU64,
     direct_unlink_fallback_live_ofd: AtomicU64,
     direct_unlink_not_found: AtomicU64,
     direct_unlink_membership_changing: AtomicU64,
@@ -3204,8 +3349,11 @@ impl CxlServingClient {
             direct_metadata_cold_not_found_hits: AtomicU64::new(0),
             direct_metadata_cold_fallbacks: AtomicU64::new(0),
             direct_metadata_fallback_commands: AtomicU64::new(0),
+            direct_metadata_fallback_reasons: std::array::from_fn(|_| AtomicU64::new(0)),
             direct_metadata_commands_elided: AtomicU64::new(0),
             direct_metadata_overlay_validated_hits: AtomicU64::new(0),
+            direct_metadata_membership_waits: AtomicU64::new(0),
+            direct_metadata_membership_wait_ns: AtomicU64::new(0),
             direct_metadata_read_ns: AtomicU64::new(0),
             direct_mutation_lease_installs: AtomicU64::new(0),
             direct_mutation_lease_replacements: AtomicU64::new(0),
@@ -3219,6 +3367,7 @@ impl CxlServingClient {
             direct_create_fallback_no_parent_writer: AtomicU64::new(0),
             direct_create_fallback_existing: AtomicU64::new(0),
             direct_create_fallback_inode_exhausted: AtomicU64::new(0),
+            direct_create_fallback_record_exhausted: AtomicU64::new(0),
             direct_create_fallback_unproven_namespace: AtomicU64::new(0),
             direct_create_errors: AtomicU64::new(0),
             direct_unlink_attempts: AtomicU64::new(0),
@@ -3232,6 +3381,7 @@ impl CxlServingClient {
             direct_unlink_fallback_base_unavailable: AtomicU64::new(0),
             direct_unlink_fallback_overlay_changed: AtomicU64::new(0),
             direct_unlink_fallback_unsupported_target: AtomicU64::new(0),
+            direct_unlink_fallback_record_capacity: AtomicU64::new(0),
             direct_unlink_fallback_live_ofd: AtomicU64::new(0),
             direct_unlink_not_found: AtomicU64::new(0),
             direct_unlink_membership_changing: AtomicU64::new(0),
@@ -3595,7 +3745,7 @@ impl CxlServingClient {
                             (file.home_authority == self.authority_id).then_some(file)
                         }
                         DirectMetadataReadOutcome::NotFound => None,
-                        DirectMetadataReadOutcome::Hit(_) | DirectMetadataReadOutcome::Fallback => {
+                        DirectMetadataReadOutcome::Hit(_) | DirectMetadataReadOutcome::Fallback(_) => {
                             return Err(CxlServingClientError::DirectMutation);
                         }
                     }
@@ -3729,7 +3879,7 @@ impl CxlServingClient {
             DirectDirectoryLookupOutcome::Tombstoned { .. } => {
                 return Ok(DirectFileOpenProofOutcome::NotFound);
             }
-            DirectDirectoryLookupOutcome::Retry => {
+            DirectDirectoryLookupOutcome::Retry | DirectDirectoryLookupOutcome::MembershipChanging => {
                 return Ok(DirectFileOpenProofOutcome::Fallback);
             }
             DirectDirectoryLookupOutcome::Hit { file, .. } => {
@@ -3755,7 +3905,7 @@ impl CxlServingClient {
             DirectDirectoryLookupOutcome::Tombstoned { .. } => {
                 Ok(DirectFileOpenProofOutcome::NotFound)
             }
-            DirectDirectoryLookupOutcome::Hit { .. } | DirectDirectoryLookupOutcome::Retry => {
+            DirectDirectoryLookupOutcome::Hit { .. } | DirectDirectoryLookupOutcome::Retry | DirectDirectoryLookupOutcome::MembershipChanging => {
                 Ok(DirectFileOpenProofOutcome::Fallback)
             }
         }
@@ -3788,9 +3938,17 @@ impl CxlServingClient {
         gate_scope.finish(ObservationResult::Success, 1, 0);
 
         let joint_started = Instant::now();
-        let joint = self
-            .direct_joint_metadata_read(&path)
-            .unwrap_or(Some(DirectMetadataReadOutcome::Fallback));
+        let joint = loop {
+            match self.direct_joint_metadata_read(&path) {
+                Err(CxlServingClientError::MetadataMembershipChanging { parent }) => {
+                    // The attempt's admission is gone before waiting: otherwise
+                    // the authority cannot finish retiring the captured readers.
+                    self.wait_direct_metadata_membership(parent).await?;
+                }
+                result => break result.unwrap_or(Some(DirectMetadataReadOutcome::Fallback(
+                    DirectMetadataFallbackReason::ReaderIo))),
+            }
+        };
         let joint_attempted = joint.is_some();
         if let Some(outcome) = joint {
             self.direct_metadata_attempts
@@ -3811,9 +3969,8 @@ impl CxlServingClient {
                         .fetch_add(1, Ordering::Relaxed);
                     return Ok(None);
                 }
-                DirectMetadataReadOutcome::Fallback => {
-                    self.direct_metadata_fallback_commands
-                        .fetch_add(1, Ordering::Relaxed);
+                DirectMetadataReadOutcome::Fallback(reason) => {
+                    self.record_direct_metadata_fallback(reason, &path);
                 }
             }
         }
@@ -3827,14 +3984,14 @@ impl CxlServingClient {
                 let hinted_outcome = match hint.as_ref() {
                     Some(hint) => reader
                         .read(&self.lane, &path, hint)
-                        .unwrap_or(DirectMetadataReadOutcome::Fallback),
+                        .unwrap_or(DirectMetadataReadOutcome::Fallback(DirectMetadataFallbackReason::ReaderIo)),
                     None => {
                         self.direct_metadata_no_hint.fetch_add(1, Ordering::Relaxed);
-                        DirectMetadataReadOutcome::Fallback
+                        DirectMetadataReadOutcome::Fallback(DirectMetadataFallbackReason::HintInvalid)
                     }
                 };
                 let outcome = match hinted_outcome {
-                    DirectMetadataReadOutcome::Fallback => {
+                    DirectMetadataReadOutcome::Fallback(_) => {
                         if hint.is_some() {
                             self.direct_metadata_stale.fetch_add(1, Ordering::Relaxed);
                         }
@@ -3842,7 +3999,7 @@ impl CxlServingClient {
                             .fetch_add(1, Ordering::Relaxed);
                         match reader
                             .read_cold(&self.lane, &path)
-                            .unwrap_or(DirectMetadataReadOutcome::Fallback)
+                            .unwrap_or(DirectMetadataReadOutcome::Fallback(DirectMetadataFallbackReason::ReaderIo))
                         {
                             DirectMetadataReadOutcome::Hit(metadata) => {
                                 self.direct_metadata_cold_hits
@@ -3854,10 +4011,10 @@ impl CxlServingClient {
                                     .fetch_add(1, Ordering::Relaxed);
                                 DirectMetadataReadOutcome::NotFound
                             }
-                            DirectMetadataReadOutcome::Fallback => {
+                            DirectMetadataReadOutcome::Fallback(reason) => {
                                 self.direct_metadata_cold_fallbacks
                                     .fetch_add(1, Ordering::Relaxed);
-                                DirectMetadataReadOutcome::Fallback
+                                DirectMetadataReadOutcome::Fallback(reason)
                             }
                         }
                     }
@@ -3879,9 +4036,8 @@ impl CxlServingClient {
                             .fetch_add(1, Ordering::Relaxed);
                         return Ok(None);
                     }
-                    DirectMetadataReadOutcome::Fallback => {
-                        self.direct_metadata_fallback_commands
-                            .fetch_add(1, Ordering::Relaxed);
+                    DirectMetadataReadOutcome::Fallback(reason) => {
+                        self.record_direct_metadata_fallback(reason, &path);
                     }
                 }
             }
@@ -4173,6 +4329,24 @@ impl CxlServingClient {
         Ok(removed)
     }
 
+    async fn wait_direct_metadata_membership(
+        &self,
+        parent: FileId,
+    ) -> Result<(), CxlServingClientError> {
+        let reader = self.direct_directory_reader
+            .lock().map_err(|_| CxlServingClientError::DirectMutation)?
+            .clone().ok_or(CxlServingClientError::DirectMutation)?;
+        self.direct_metadata_membership_waits.fetch_add(1, Ordering::Relaxed);
+        let started = Instant::now();
+        // Readiness is a protocol state, not a guessed number of fast retries.
+        // There is no admission, shard ticket or allocation guard across await.
+        while !reader.membership_ready(parent)? {
+            tokio::task::yield_now().await;
+        }
+        self.direct_metadata_membership_wait_ns.fetch_add(elapsed_ns(started), Ordering::Relaxed);
+        Ok(())
+    }
+
     /// Read one path against the mutation overlay and immutable base beneath
     /// a single lane admission. A base result is accepted only after a second
     /// overlay validation, preventing a create racing the base traversal from
@@ -4258,6 +4432,9 @@ impl CxlServingClient {
                     .map_err(|_| CxlServingClientError::DirectMutation)?;
                 let overlay_after =
                     overlay_reader.lookup_admitted(&admission, parent, name.as_bytes())?;
+                if overlay_after == DirectDirectoryLookupOutcome::MembershipChanging {
+                    return Err(CxlServingClientError::MetadataMembershipChanging { parent });
+                }
                 if overlay_after
                     != (DirectDirectoryLookupOutcome::Hit {
                         producer_lane_id,
@@ -4268,7 +4445,7 @@ impl CxlServingClient {
                         layout: None,
                     })
                 {
-                    return Ok(Some(DirectMetadataReadOutcome::Fallback));
+                    return Ok(Some(DirectMetadataReadOutcome::Fallback(DirectMetadataFallbackReason::SnapshotChanged)));
                 }
                 return match base {
                     DirectMetadataReadOutcome::Hit(metadata)
@@ -4291,13 +4468,19 @@ impl CxlServingClient {
                             .fetch_add(1, Ordering::Relaxed);
                         overlay_metadata(file, inode).map(Some)
                     }
-                    DirectMetadataReadOutcome::Hit(_) | DirectMetadataReadOutcome::Fallback => {
-                        Ok(Some(DirectMetadataReadOutcome::Fallback))
+                    DirectMetadataReadOutcome::Fallback(reason) => {
+                        Ok(Some(DirectMetadataReadOutcome::Fallback(reason)))
+                    }
+                    DirectMetadataReadOutcome::Hit(_) => {
+                        Ok(Some(DirectMetadataReadOutcome::Fallback(DirectMetadataFallbackReason::SnapshotChanged)))
                     }
                 };
             }
+            DirectDirectoryLookupOutcome::MembershipChanging => {
+                return Err(CxlServingClientError::MetadataMembershipChanging { parent });
+            }
             DirectDirectoryLookupOutcome::Retry => {
-                return Ok(Some(DirectMetadataReadOutcome::Fallback));
+                return Ok(Some(DirectMetadataReadOutcome::Fallback(DirectMetadataFallbackReason::SnapshotChanged)));
             }
             DirectDirectoryLookupOutcome::Tombstoned { .. } => {
                 return Ok(Some(DirectMetadataReadOutcome::NotFound));
@@ -4317,7 +4500,10 @@ impl CxlServingClient {
                 Ok(Some(DirectMetadataReadOutcome::NotFound))
             }
             DirectDirectoryLookupOutcome::NotFound => Ok(Some(base)),
-            DirectDirectoryLookupOutcome::Retry => Ok(Some(DirectMetadataReadOutcome::Fallback)),
+            DirectDirectoryLookupOutcome::MembershipChanging => {
+                return Err(CxlServingClientError::MetadataMembershipChanging { parent });
+            }
+            DirectDirectoryLookupOutcome::Retry => Ok(Some(DirectMetadataReadOutcome::Fallback(DirectMetadataFallbackReason::SnapshotChanged))),
         }
     }
 
@@ -4494,6 +4680,10 @@ impl CxlServingClient {
                 self.direct_create_fallback_unproven_namespace
                     .fetch_add(1, Ordering::Relaxed);
             }
+            Ok(DirectCreateOutcome::RecordCapacityExhausted(_)) => {
+                self.direct_create_fallbacks.fetch_add(1, Ordering::Relaxed);
+                self.direct_create_fallback_record_exhausted.fetch_add(1, Ordering::Relaxed);
+            }
             Ok(DirectCreateOutcome::LeaseCapacityExhausted(_)) => {
                 self.direct_create_fallbacks.fetch_add(1, Ordering::Relaxed);
                 self.direct_create_fallback_inode_exhausted
@@ -4623,7 +4813,7 @@ impl CxlServingClient {
                     self.direct_unlink_not_found.fetch_add(1, Ordering::Relaxed);
                     return Ok(DirectUnlinkOutcome::NotFound);
                 }
-                DirectDirectoryLookupOutcome::Retry => {
+                DirectDirectoryLookupOutcome::Retry | DirectDirectoryLookupOutcome::MembershipChanging => {
                     self.direct_unlink_membership_changing
                         .fetch_add(1, Ordering::Relaxed);
                     return Ok(DirectUnlinkOutcome::MembershipChanging);
@@ -4643,7 +4833,7 @@ impl CxlServingClient {
                             self.direct_unlink_not_found.fetch_add(1, Ordering::Relaxed);
                             return Ok(DirectUnlinkOutcome::NotFound);
                         }
-                        DirectDirectoryLookupOutcome::Retry => {
+                        DirectDirectoryLookupOutcome::Retry | DirectDirectoryLookupOutcome::MembershipChanging => {
                             self.direct_unlink_membership_changing
                                 .fetch_add(1, Ordering::Relaxed);
                             return Ok(DirectUnlinkOutcome::MembershipChanging);
@@ -4660,7 +4850,7 @@ impl CxlServingClient {
                             self.direct_unlink_not_found.fetch_add(1, Ordering::Relaxed);
                             return Ok(DirectUnlinkOutcome::NotFound);
                         }
-                        DirectMetadataReadOutcome::Fallback => {
+                        DirectMetadataReadOutcome::Fallback(_) => {
                             return Ok(self.direct_unlink_fallback(
                                 &self.direct_unlink_fallback_base_unavailable,
                             ));
@@ -4700,6 +4890,12 @@ impl CxlServingClient {
             .lock()
             .map_err(|_| CxlServingClientError::DirectMutation)?;
         let lease = writer.writer.lease();
+        if allocation.available_records(lease)? == 0 {
+            // Capacity is fixed until catalog retirement. The authoritative
+            // unlink barrier can detach this generation; polling under our
+            // reader/shard admission would prevent that transition.
+            return Ok(self.direct_unlink_fallback(&self.direct_unlink_fallback_record_capacity));
+        }
         let txid = TxId {
             coordinator_authority: lease.authority_id,
             coordinator_generation: lease.format_generation,
@@ -4802,6 +4998,9 @@ impl CxlServingClient {
         if state.file.local_ino != file_id || state.owner != owner || state.ofd_id != ofd_id {
             return Err(CxlServingClientError::DirectMutation);
         }
+        state.writer.allocation.lock()
+            .map_err(|_| CxlServingClientError::DirectMutation)?
+            .complete_terminal()?;
         drop(state);
         ofds.remove(&ofd_id);
         self.direct_mutation_generic_close_handoffs
@@ -5208,6 +5407,22 @@ impl CxlServingClient {
         }
     }
 
+    fn record_direct_metadata_fallback(&self, reason: DirectMetadataFallbackReason, path: &str) {
+        self.direct_metadata_fallback_commands
+            .fetch_add(1, Ordering::Relaxed);
+        self.direct_metadata_fallback_reasons[reason.index()]
+            .fetch_add(1, Ordering::Relaxed);
+        let mpi_rank = std::env::var("OMPI_COMM_WORLD_RANK")
+            .unwrap_or_else(|_| "unknown".to_owned());
+        eprintln!(
+            "badfs_direct_metadata_fallback mpi_rank={} lane={} reason={} path={:?}",
+            mpi_rank,
+            self.lane.lane_id(),
+            reason.as_str(),
+            path
+        );
+    }
+
     fn record_unsupported_call(&self) {
         self.unsupported_serving_calls
             .fetch_add(1, Ordering::Relaxed);
@@ -5235,6 +5450,15 @@ impl CxlServingClient {
             .filter_map(|(opcode, wait_ns)| {
                 let wait_ns = wait_ns.load(Ordering::Relaxed);
                 (wait_ns != 0).then_some((opcode as u16, wait_ns))
+            })
+            .collect();
+        let direct_metadata_fallback_reasons = DirectMetadataFallbackReason::ALL
+            .iter()
+            .copied()
+            .filter_map(|reason| {
+                let count =
+                    self.direct_metadata_fallback_reasons[reason.index()].load(Ordering::Relaxed);
+                (count != 0).then_some((reason.as_str(), count))
             })
             .collect();
         Ok(CxlServingEvidence {
@@ -5304,12 +5528,15 @@ impl CxlServingClient {
             direct_metadata_fallback_commands: self
                 .direct_metadata_fallback_commands
                 .load(Ordering::Relaxed),
+            direct_metadata_fallback_reasons,
             direct_metadata_commands_elided: self
                 .direct_metadata_commands_elided
                 .load(Ordering::Relaxed),
             direct_metadata_overlay_validated_hits: self
                 .direct_metadata_overlay_validated_hits
                 .load(Ordering::Relaxed),
+            direct_metadata_membership_waits: self.direct_metadata_membership_waits.load(Ordering::Relaxed),
+            direct_metadata_membership_wait_ns: self.direct_metadata_membership_wait_ns.load(Ordering::Relaxed),
             direct_metadata_read_ns: self.direct_metadata_read_ns.load(Ordering::Relaxed),
             direct_metadata_gate_loads: direct_read_audit.gate_loads,
             direct_metadata_root_loads: direct_read_audit.root_loads,
@@ -5349,6 +5576,7 @@ impl CxlServingClient {
             direct_create_fallback_existing: self
                 .direct_create_fallback_existing
                 .load(Ordering::Relaxed),
+            direct_create_fallback_record_exhausted: self.direct_create_fallback_record_exhausted.load(Ordering::Relaxed),
             direct_create_fallback_inode_exhausted: self
                 .direct_create_fallback_inode_exhausted
                 .load(Ordering::Relaxed),
@@ -5382,6 +5610,7 @@ impl CxlServingClient {
             direct_unlink_fallback_overlay_changed: self
                 .direct_unlink_fallback_overlay_changed
                 .load(Ordering::Relaxed),
+            direct_unlink_fallback_record_capacity: self.direct_unlink_fallback_record_capacity.load(Ordering::Relaxed),
             direct_unlink_fallback_unsupported_target: self
                 .direct_unlink_fallback_unsupported_target
                 .load(Ordering::Relaxed),
@@ -5639,6 +5868,15 @@ mod tests {
 
     #[test]
     fn cached_directory_lease_elides_create_sqe_and_publishes_complete_ofd() {
+        exercise_cached_directory_lease(false);
+    }
+
+    #[test]
+    fn mixed_mutation_record_exhaustion_preserves_open_file_close_credit() {
+        exercise_cached_directory_lease(true);
+    }
+
+    fn exercise_cached_directory_lease(record_pressure: bool) {
         let path = std::env::temp_dir().join(format!(
             "legofs-client-direct-create-{}-{}",
             std::process::id(),
@@ -5713,7 +5951,7 @@ mod tests {
             metadata: lane_geometry.metadata,
             layouts: lane_geometry.layouts,
             inode_start: 100,
-            inode_count: 64,
+            inode_count: if record_pressure { lane_geometry.capacity() as u32 } else { 64 },
             inode_home_generation: 3,
             start_sequence: 0,
         };
@@ -5944,6 +6182,7 @@ mod tests {
                 + after_fallback.direct_create_fallback_no_parent_writer
                 + after_fallback.direct_create_fallback_existing
                 + after_fallback.direct_create_fallback_inode_exhausted
+                + after_fallback.direct_create_fallback_record_exhausted
                 + after_fallback.direct_create_fallback_unproven_namespace);
         assert_eq!(after_fallback.direct_create_fallback_unproven_namespace,
             before_fallback.direct_create_fallback_unproven_namespace + 1);
@@ -6206,6 +6445,7 @@ mod tests {
         );
 
         let cached_writer = client.direct_mutation_writer(parent).unwrap();
+        let saved_next_inode = cached_writer.allocation.lock().unwrap().next_inode;
         cached_writer.allocation.lock().unwrap().next_inode =
             lease.inode_start + u64::from(lease.inode_count);
         assert_eq!(
@@ -6219,16 +6459,90 @@ mod tests {
             "inode exhaustion must identify the exact lease instead of becoming a generic fallback"
         );
 
+        cached_writer.allocation.lock().unwrap().next_inode = saved_next_inode;
+        if record_pressure {
+            // Fully apply each iteration, but retain its immutable published
+            // records. Faster apply cannot free this generation's physical slots.
+            let drain = || {
+                while let Some(record) = authority.next_visible().unwrap() {
+                    authority.mark_applied(record.sequence).unwrap();
+                    authority.mark_durable(record.sequence).unwrap();
+                }
+            };
+            drain();
+            let DirectCreateOutcome::Created(held) = client
+                .direct_create("/held-open", &race_metadata, 23, 5000).unwrap()
+            else { panic!("held-open create failed") };
+            let mut completed = 0;
+            for index in 0..lane_geometry.capacity() {
+                drain();
+                let path = format!("/mixed-{index}");
+                match client.direct_create(&path, &race_metadata, 23, 6000 + index).unwrap() {
+                    DirectCreateOutcome::Created(created) => {
+                        assert!(client.direct_release_empty_file(created.file.local_ino, 23, 6000 + index).unwrap());
+                        match client.direct_unlink(&path, 23).unwrap() {
+                            DirectUnlinkOutcome::Removed => {}
+                            DirectUnlinkOutcome::Fallback => {
+                                assert_eq!(cached_writer.allocation.lock().unwrap().available_records(lease).unwrap(), 0);
+                                assert_eq!(client.evidence(0).unwrap().direct_unlink_fallback_record_capacity, 1);
+                            }
+                            other => panic!("unexpected boundary unlink outcome: {:?}", other),
+                        }
+                        completed += 1;
+                    }
+                    DirectCreateOutcome::RecordCapacityExhausted(signal) => {
+                        assert_eq!(signal.lane_id, lease.lane_id);
+                        assert_eq!(signal.lease_generation, lease.lease_generation);
+                        break;
+                    }
+                    other => panic!("unexpected mixed mutation outcome: {:?}", other),
+                }
+            }
+            assert!(completed > 0);
+            assert!(cached_writer.allocation.lock().unwrap().next_inode
+                < lease.inode_start + u64::from(lease.inode_count));
+            assert_eq!(client.evidence(0).unwrap().direct_create_fallback_record_exhausted, 1);
+            drain();
+            // Consume any last unreserved slot with a closed, existing file.
+            // The next unlink must not steal held-open's terminal reservation.
+            if cached_writer.allocation.lock().unwrap().available_records(lease).unwrap() > 0 {
+                assert_eq!(client.direct_unlink("/post-grant", 23).unwrap(), DirectUnlinkOutcome::Removed);
+            }
+            let capacity_unlinks = client.evidence(0).unwrap().direct_unlink_fallback_record_capacity;
+            assert_eq!(client.direct_unlink("/alpha", 23).unwrap(), DirectUnlinkOutcome::Fallback);
+            assert_eq!(client.evidence(0).unwrap().direct_unlink_fallback_record_capacity, capacity_unlinks + 1);
+            assert!(client.direct_release_empty_file(held.file.local_ino, 23, 5000).unwrap());
+            assert_eq!(cached_writer.allocation.lock().unwrap().terminal_reservations, 0);
+            assert_eq!(client.counters().sqe_submitted, 0);
+            drain();
+        }
+
         // A successful authoritative namespace mutation retires the complete
         // captured membership.  Old writers must turn the tombstone into a
         // normal CXL fallback (once), never EIO or an infinite odd-sequence
         // spin, and must not retain a locator for the revoked parent.
         let catalog = DirectDirectoryCatalog::open(client.lane.mapping_arc(), layout).unwrap();
         let retire = catalog.begin_retire_lease(lease).unwrap();
+        assert!(matches!(client.direct_joint_metadata_read("/alpha"),
+            Err(CxlServingClientError::MetadataMembershipChanging { parent: observed }) if observed == parent));
+        assert_eq!(client.lane.direct_metadata_reader_state().unwrap(), (0, 0));
+        let mut waiter = Box::pin(client.wait_direct_metadata_membership(parent));
+        let waker = futures::task::noop_waker();
+        let mut context = std::task::Context::from_waker(&waker);
+        assert!(std::future::Future::poll(waiter.as_mut(), &mut context).is_pending());
+        assert_eq!(client.lane.direct_metadata_reader_state().unwrap(), (0, 0),
+            "membership waiting must release the reader captured by retirement");
         let mut retired_lanes = catalog.finish_retire_membership(retire).unwrap();
+        assert!(matches!(std::future::Future::poll(waiter.as_mut(), &mut context),
+            std::task::Poll::Ready(Ok(()))));
+        assert_eq!(client.evidence(0).unwrap().direct_metadata_membership_waits, 1);
         retired_lanes.sort_unstable();
         assert_eq!(retired_lanes, vec![0, 1]);
         assert_eq!(catalog.lookup_all(parent).unwrap(), Vec::new());
+        assert!(matches!(
+            client.direct_joint_metadata_read("/alpha").unwrap(),
+            Some(DirectMetadataReadOutcome::Hit(metadata)) if metadata.size == 1024 * 1024
+        ), "a retired overlay must resolve the stable base without command fallback");
         assert_eq!(
             client
                 .direct_create("/after-revoke", &race_metadata, 23, 35)

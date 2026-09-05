@@ -466,11 +466,15 @@ analyze_object(struct dl_phdr_info *info, size_t size, void *data)
 
 	patches->base_addr = (unsigned char *)info->dlpi_addr;
 	patches->path = path;
+
+#if defined(__riscv)
 	const char *name = get_lib_short_name(path);
-	if (strstr(name, "libc") == name || strstr(name, "ld-musl-") == name)
+	if (strstr(name, "libc") == name || strstr(name, "ld-musl-") == name) {
 		load_syscalls_from_fixed_manifest(patches);
-	else
-		find_syscalls(patches);
+		return 0;
+	}
+#endif
+	find_syscalls(patches);
 
 	return 0;
 }
@@ -539,11 +543,14 @@ intercept(void)
 		if (objs[i].count > 0 && is_asm_wrapper_space_full())
 			xabort("not enough space in asm_wrapper_space");
 		allocate_trampoline_table(objs + i);
-		if (objs[i].uses_fixed_manifest)
+#if defined(__riscv)
+		if (objs[i].uses_fixed_manifest) {
 			create_fixed_manifest_patch_wrappers(objs + i,
 				&next_asm_wrapper_space);
-		else
-			create_patch_wrappers(objs + i, &next_asm_wrapper_space);
+			continue;
+		}
+#endif
+		create_patch_wrappers(objs + i, &next_asm_wrapper_space);
 	}
 	mprotect_asm_wrappers();
 	for (unsigned i = 0; i < objs_count; ++i)

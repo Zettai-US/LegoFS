@@ -211,12 +211,16 @@ void mark_jump(const struct intercept_desc *desc, const unsigned char *addr);
 
 void allocate_trampoline_table(struct intercept_desc *desc);
 void find_syscalls(struct intercept_desc *desc);
+#if defined(__riscv)
 void load_syscalls_from_fixed_manifest(struct intercept_desc *desc);
+#endif
 
 void init_patcher(void);
 void create_patch_wrappers(struct intercept_desc *desc, unsigned char **dst);
+#if defined(__riscv)
 void create_fixed_manifest_patch_wrappers(struct intercept_desc *desc,
 		unsigned char **dst);
+#endif
 void mprotect_asm_wrappers(void);
 
 /*

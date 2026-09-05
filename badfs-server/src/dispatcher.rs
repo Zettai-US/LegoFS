@@ -908,6 +908,17 @@ impl CxlFsDispatcher {
                 };
                 FsResponse::Unit(result)
             }
+            FsOp::LifecycleAuditSummary => {
+                FsResponse::LifecycleAuditResult(server.lifecycle_audit_summary().await)
+            }
+            FsOp::LifecycleAuditExtentStatesPage {
+                after_extent_id,
+                limit,
+            } => FsResponse::LifecycleAuditExtentStatesPageResult(
+                server
+                    .lifecycle_audit_extent_states_page(after_extent_id, limit)
+                    .await,
+            ),
             FsOp::FabricStats => {
                 FsResponse::FabricStats(BadfsService::fabric_stats(server, context).await)
             }

@@ -132,6 +132,27 @@ class SyscallInterceptRiscvContractTest(unittest.TestCase):
         self.assertIn("keep_stackless_exit_native(desc, code - SYSCALL_INS_SIZE)", discovery)
         self.assertIn("fixed syscall patch manifest site bytes mismatch", discovery)
 
+    def test_fixed_musl_patch_manifest_is_riscv_only(self) -> None:
+        descriptor = (VENDORED_SOURCE / "src" / "intercept_desc.c").read_text(
+            encoding="ascii"
+        )
+        runtime = (VENDORED_SOURCE / "src" / "intercept.c").read_text(
+            encoding="ascii"
+        )
+        header = (VENDORED_SOURCE / "src" / "intercept.h").read_text(
+            encoding="ascii"
+        )
+        self.assertIn(
+            '#if defined(__riscv)\n#include "legofs_syscall_patch_manifest.h"',
+            descriptor,
+        )
+        self.assertIn(
+            "#if defined(__riscv)\n\tconst char *name", runtime
+        )
+        self.assertIn(
+            "#if defined(__riscv)\nvoid load_syscalls_from_fixed_manifest", header
+        )
+
     def test_source_lock_pins_alpha_unito_commit(self) -> None:
         self.assertTrue(LOCK.is_file(), f"missing lock file: {LOCK}")
         self.assertEqual(

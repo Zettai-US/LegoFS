@@ -2509,6 +2509,8 @@ impl BadfsConfig {
         let staged_io = env_bool("BADFS_FABRIC_STAGED_IO", false) && fabric_mmap_enabled;
         let batched_io = staged_io && env_bool("BADFS_FABRIC_BATCHED_IO", false);
         let lifecycle_direct_required = env_bool_checked("BADFS_LIFECYCLE_DIRECT_REQUIRED", false)?;
+        let lifecycle_regular_file_model =
+            env_bool_checked("BADFS_LIFECYCLE_REGULAR_FILE_MODEL", false)?;
         if lifecycle_direct_required && !fabric_mmap_enabled {
             return Err(Error::NotSupported);
         }
@@ -2631,6 +2633,9 @@ impl BadfsConfig {
             .map(PathBuf::from);
         let posix_data_path = PosixDataPath::from_env()?;
         let serving_transport = ServingTransport::from_env()?;
+        if lifecycle_regular_file_model && serving_transport != ServingTransport::Cxl {
+            return Err(Error::Invalid);
+        }
         let lifecycle_region_size = std::env::var("BADFS_LIFECYCLE_REGION_SIZE")
             .ok()
             .map(|value| value.parse::<u64>().map_err(|_| Error::Invalid))
@@ -2851,6 +2856,19 @@ fn env_bool_checked(name: &str, default: bool) -> Result<bool> {
         Err(std::env::VarError::NotPresent) => Ok(default),
         Err(std::env::VarError::NotUnicode(_)) => Err(Error::Invalid),
     }
+}
+
+fn lifecycle_regular_file_model_enabled() -> bool {
+    env_bool("BADFS_LIFECYCLE_REGULAR_FILE_MODEL", false)
+}
+
+fn required_direct_file_type_allowed(
+    is_character_device: bool,
+    is_regular_file: bool,
+    required: bool,
+    regular_file_model: bool,
+) -> bool {
+    !required || is_character_device || (regular_file_model && is_regular_file)
 }
 
 /// Report whether preload initialization is operating under a strict lifecycle
@@ -3895,7 +3913,13 @@ impl BadfsClient {
             .open(path)
             .map_err(|_| Error::Io)?;
         let metadata = file.metadata().map_err(|_| Error::Io)?;
-        if require_character_device && !metadata.file_type().is_char_device() {
+        let file_type = metadata.file_type();
+        if !required_direct_file_type_allowed(
+            file_type.is_char_device(),
+            file_type.is_file(),
+            require_character_device,
+            lifecycle_regular_file_model_enabled(),
+        ) {
             return Err(Error::Io);
         }
         let file_type = if metadata.file_type().is_char_device() {
@@ -4742,6 +4766,22 @@ impl BadfsClient {
         Ok(audits)
     }
 
+    /// Read only the atomic audit header required by a filesystem completion
+    /// fence. Full extent-state pagination is reserved for quiescent
+    /// diagnostics because another client may publish between pages.
+    async fn lifecycle_sync_audits(&self) -> Result<Vec<LifecycleAudit>> {
+        let mut audits = Vec::with_capacity(self.clients.len());
+        for client in &self.clients {
+            audits.push(
+                client
+                    .lifecycle_audit_summary(self.context())
+                    .await
+                    .map_err(|_| Error::Io)??,
+            );
+        }
+        Ok(audits)
+    }
+
     pub fn lifecycle_owner(&self) -> u64 {
         self.owner
     }
@@ -4962,7 +5002,12 @@ impl BadfsClient {
             file_type,
         };
         self.trace_direct_map_event("fstat", op_id, grant, Some(facts), &Ok(()))?;
-        if self.lifecycle_direct_required && !metadata.file_type().is_char_device() {
+        if !required_direct_file_type_allowed(
+            metadata.file_type().is_char_device(),
+            metadata.file_type().is_file(),
+            self.lifecycle_direct_required,
+            lifecycle_regular_file_model_enabled(),
+        ) {
             self.trace_direct_map_event(
                 "mmap",
                 op_id,
@@ -5171,7 +5216,12 @@ impl BadfsClient {
             file_type,
         };
         self.trace_direct_read_map_event("fstat", grant, Some(facts), &Ok(()))?;
-        if self.lifecycle_direct_read_required && !metadata.file_type().is_char_device() {
+        if !required_direct_file_type_allowed(
+            metadata.file_type().is_char_device(),
+            metadata.file_type().is_file(),
+            self.lifecycle_direct_read_required,
+            lifecycle_regular_file_model_enabled(),
+        ) {
             self.trace_direct_read_map_event(
                 "mmap",
                 grant,
@@ -9060,7 +9110,7 @@ impl BadfsClient {
         for result in durable {
             result.map_err(|_| Error::Io)??;
         }
-        let audits = self.lifecycle_audits().await?;
+        let audits = self.lifecycle_sync_audits().await?;
         if audits
             .iter()
             .any(|audit| audit.pending_operations != audit.pending_arena_slots)
@@ -9719,7 +9769,8 @@ impl BadfsClient {
                     | Err(crate::cxl_serving::ServingCallError::Unsupported) => {
                         direct_create_fell_back = true;
                     }
-                    Ok(DirectCreateOutcome::LeaseCapacityExhausted(signal)) => {
+                    Ok(DirectCreateOutcome::LeaseCapacityExhausted(signal)
+                        | DirectCreateOutcome::RecordCapacityExhausted(signal)) => {
                         direct_create_fell_back = true;
                         exhausted_direct_mutation = Some(signal);
                     }
@@ -13595,6 +13646,17 @@ mod test {
         assert_eq!(snapshot.small_segment_mapped_owner_segments, 1);
         assert_eq!(snapshot.small_segment_protection_calls, 1);
         assert!(snapshot.small_segment_protection_ns > 0);
+    }
+
+    #[test]
+    fn regular_file_model_only_relaxes_the_required_mapping_file_type() {
+        assert!(required_direct_file_type_allowed(true, false, true, false));
+        assert!(!required_direct_file_type_allowed(false, true, true, false));
+        assert!(required_direct_file_type_allowed(false, true, true, true));
+        assert!(!required_direct_file_type_allowed(false, false, true, true));
+        assert!(required_direct_file_type_allowed(
+            false, false, false, false
+        ));
     }
 
     #[test]

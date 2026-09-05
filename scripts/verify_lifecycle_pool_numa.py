@@ -17,7 +17,7 @@ from typing import Any, Iterable
 
 CXL_MAGIC = 0xBADF5C01
 CXL_VERSION = 6
-SUPPORTED_CXL_VERSIONS = (2, 3, 4, 5, 6)
+SUPPORTED_CXL_VERSIONS = (2, 3, 4, 5, 6, 7)
 SUPERBLOCK_BYTES = 4096
 GEOMETRY_BYTES = 104
 
@@ -88,7 +88,7 @@ def parse_pool_geometry(prefix: bytes, file_size: int) -> dict[str, int]:
             raise PlacementError(f"invalid lifecycle map alignment {map_alignment}")
         if header_bytes % map_alignment:
             raise PlacementError("lifecycle header is not mapping-aligned")
-        if version == 6:
+        if version in (6, 7):
             if slot_size != 0:
                 raise PlacementError("variable lifecycle layout has a fixed slot size")
             if data_bytes != logical_data_bytes:
@@ -98,9 +98,24 @@ def parse_pool_geometry(prefix: bytes, file_size: int) -> dict[str, int]:
                 raise PlacementError("invalid aligned lifecycle slot size")
             if descriptor_count * slot_size != data_bytes:
                 raise PlacementError("descriptor count does not match lifecycle slots")
-        if descriptor_count * logical_block_size != logical_data_bytes:
-            raise PlacementError("descriptor count does not match logical capacity")
+            if descriptor_count * logical_block_size != logical_data_bytes:
+                raise PlacementError("descriptor count does not match logical capacity")
     required_bytes = header_bytes + data_bytes
+    if version == 7:
+        if len(prefix) < 184:
+            raise PlacementError("packed lifecycle pool header is truncated")
+        # Share the current runner's v7 geometry and checksum validation.
+        from run_lifecycle_io500 import partition_pool_geometry, decode_pool_header, RunnerError
+        small_area_bytes = struct.unpack_from("<Q", prefix, 160)[0]
+        segment_count = struct.unpack_from("<Q", prefix, 128)[0]
+        required_bytes += small_area_bytes
+        if not segment_count:
+            raise PlacementError("packed lifecycle pool has no small segments")
+        try:
+            packed = partition_pool_geometry(required_bytes, descriptor_count, small_segment_count=segment_count)
+            decode_pool_header(prefix, required_bytes, packed)
+        except RunnerError as error:
+            raise PlacementError(str(error)) from error
     if required_bytes > file_size:
         raise PlacementError(
             f"pool file is {file_size} bytes but geometry requires {required_bytes}"
@@ -120,6 +135,22 @@ def parse_pool_geometry(prefix: bytes, file_size: int) -> dict[str, int]:
         "required_bytes": required_bytes,
         "file_size": file_size,
     }
+
+
+def validate_pool_window(
+    file_size: int, pool_offset: int, pool_length: int | None, page_size: int
+) -> tuple[int, int]:
+    if file_size <= 0 or page_size <= 0:
+        raise PlacementError("pool file and host page size must be positive")
+    if pool_offset < 0 or pool_offset % page_size:
+        raise PlacementError("pool offset must be a nonnegative page multiple")
+    effective_length = file_size - pool_offset if pool_length is None else pool_length
+    if effective_length <= 0 or effective_length % page_size:
+        raise PlacementError("pool length must be a positive page multiple")
+    pool_end = pool_offset + effective_length
+    if pool_end > file_size:
+        raise PlacementError("pool window extends beyond the shared region file")
+    return pool_offset, effective_length
 
 
 def linux_libraries() -> tuple[ctypes.CDLL, ctypes.CDLL]:
@@ -183,14 +214,32 @@ def query_mapping(
     return resident, list(statuses)
 
 
-def query_pool(path: Path, max_pages: int) -> tuple[dict[str, int], list[int], list[int]]:
+def query_pool(
+    path: Path,
+    max_pages: int,
+    pool_offset: int = 0,
+    pool_length: int | None = None,
+    whole_region: bool = False,
+) -> tuple[dict[str, int], list[int], list[int]]:
     if not path.is_file() or path.is_symlink():
         raise PlacementError(f"lifecycle pool is not a regular file: {path}")
     file_size = path.stat().st_size
-    with path.open("rb", buffering=0) as source:
-        geometry = parse_pool_geometry(source.read(GEOMETRY_BYTES), file_size)
-
     page_size = os.sysconf("SC_PAGE_SIZE")
+    pool_offset, pool_length = validate_pool_window(
+        file_size, pool_offset, pool_length, page_size
+    )
+    with path.open("rb", buffering=0) as source:
+        source.seek(pool_offset)
+        geometry = parse_pool_geometry(source.read(184), pool_length)
+    geometry.update(
+        {
+            "pool_offset": pool_offset,
+            "pool_length": pool_length,
+            "region_file_size": file_size,
+            "whole_region": whole_region,
+        }
+    )
+
     if page_size != geometry["page_size"]:
         raise PlacementError(
             f"host page size {page_size} does not match lifecycle extent page size "
@@ -199,23 +248,25 @@ def query_pool(path: Path, max_pages: int) -> tuple[dict[str, int], list[int], l
     libc, numa = linux_libraries()
     statuses: list[int] = []
     resident_offsets: list[int] = []
-    fd = os.open(path, os.O_RDONLY)
+    fd = os.open(path, os.O_RDWR)
     try:
         chunk_bytes = max_pages * page_size
-        for offset in range(0, file_size, chunk_bytes):
-            length = min(chunk_bytes, file_size - offset)
+        query_start = 0 if whole_region else pool_offset
+        query_length = file_size if whole_region else pool_length
+        for offset in range(0, query_length, chunk_bytes):
+            length = min(chunk_bytes, query_length - offset)
             mapping = mmap.mmap(
                 fd,
                 length,
-                flags=mmap.MAP_PRIVATE,
+                flags=mmap.MAP_SHARED,
                 prot=mmap.PROT_READ | mmap.PROT_WRITE,
-                offset=offset,
+                offset=query_start + offset,
             )
             try:
                 resident, chunk_status = query_mapping(
                     libc, numa, mapping, length, page_size
                 )
-                resident_offsets.extend(offset + index * page_size for index in resident)
+                resident_offsets.extend(query_start + offset + index * page_size - pool_offset for index in resident)
                 statuses.extend(chunk_status)
             finally:
                 mapping.close()
@@ -234,7 +285,7 @@ def build_verdict(
     min_data_pages: int,
 ) -> dict[str, Any]:
     verdict = evaluate_statuses(statuses, expected_node)
-    header_pages = sum(offset < geometry["header_bytes"] for offset in resident_offsets)
+    header_pages = sum(0 <= offset < geometry["header_bytes"] for offset in resident_offsets)
     data_pages = sum(
         geometry["header_bytes"] <= offset < geometry["required_bytes"]
         for offset in resident_offsets
@@ -253,6 +304,10 @@ def build_verdict(
             "data_resident_pages": data_pages,
             "minimum_data_pages": min_data_pages,
             "first_resident_offsets": resident_offsets[:64],
+            "first_resident_file_offsets": [
+                geometry.get("pool_offset", 0) + offset
+                for offset in resident_offsets[:64]
+            ],
         }
     )
     return verdict
@@ -263,8 +318,13 @@ def verify_pool(
     expected_node: int,
     min_data_pages: int = 1,
     max_pages: int = 16384,
+    pool_offset: int = 0,
+    pool_length: int | None = None,
+    whole_region: bool = False,
 ) -> dict[str, Any]:
-    geometry, resident_offsets, statuses = query_pool(path, max_pages)
+    geometry, resident_offsets, statuses = query_pool(
+        path, max_pages, pool_offset, pool_length, whole_region
+    )
     return build_verdict(
         path=path,
         geometry=geometry,
@@ -281,6 +341,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--expected-node", type=int, required=True)
     parser.add_argument("--min-data-pages", type=int, default=1)
     parser.add_argument("--max-pages", type=int, default=16384)
+    parser.add_argument("--pool-offset", type=int, default=0)
+    parser.add_argument("--pool-length", type=int)
+    parser.add_argument("--whole-region", action="store_true")
     parser.add_argument("--output")
     args = parser.parse_args(argv)
     if args.expected_node < 0:
@@ -292,6 +355,9 @@ def main(argv: list[str] | None = None) -> int:
         args.expected_node,
         args.min_data_pages,
         args.max_pages,
+        args.pool_offset,
+        args.pool_length,
+        args.whole_region,
     )
     text = json.dumps(result, indent=2, sort_keys=True) + "\n"
     if args.output:

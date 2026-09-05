@@ -26,7 +26,7 @@ use badfs_common::serving_transport::direct_metadata::{
     DirectDentryCell, DirectDentryRef, DirectDentryState, DirectDentryTarget,
     DirectFileLayoutEntry, DirectFileLayoutResolver, DirectFileLayoutRoot,
     DirectFileLayoutSnapshot, DirectFileOpenOutcome, DirectInodeRecord, DirectMetadataHint,
-    DirectMetadataMutation, DirectMetadataReadOutcome, DirectMetadataRootSnapshot,
+    DirectMetadataFallbackReason, DirectMetadataMutation, DirectMetadataReadOutcome, DirectMetadataRootSnapshot,
     DirectMetadataRootState, DirectPathComponent, DirectStatMetadata,
     DIRECT_FILE_LAYOUT_ENTRY_BYTES, DIRECT_METADATA_DENTRY_BYTES, DIRECT_METADATA_INODE_BYTES,
 };
@@ -774,7 +774,6 @@ fn direct_metadata_records_are_fixed_width_little_endian_and_range_bound() {
         publication_sequence: 2,
         grace_sequence: 1,
         root_file_id: root,
-        dentry_high_water: 1,
         dentry_capacity: layout.metadata_dentry_length / DIRECT_METADATA_DENTRY_BYTES,
         inode_capacity: layout.metadata_inode_length / DIRECT_METADATA_INODE_BYTES,
         state: DirectMetadataRootState::Ready,
@@ -1092,49 +1091,39 @@ fn direct_metadata_reader_hits_and_tombstones_under_stable_root() {
 }
 
 #[test]
-fn direct_metadata_reader_retries_a_changed_root_before_fallback() {
-    let fixture = Fixture::new("direct-metadata-reader-root-retry");
-    let (_gate, store, reader, _hint) = initialize_direct_metadata(&fixture);
+fn direct_metadata_root_descriptor_is_immutable_and_unrelated_reads_need_no_retry() {
+    let fixture = Fixture::new("direct-metadata-root-atomic-cut");
+    let (_gate, store, reader, hint) = initialize_direct_metadata(&fixture);
+    let descriptor_offset = fixture.layout.metadata_anchor_offset + 64;
+    let descriptor = fixture.client.mapping().read(descriptor_offset, 128).unwrap();
     let root = store.root_snapshot().unwrap();
-    fixture
-        .client
-        .mapping()
-        .store_u64(
-            fixture.layout.metadata_anchor_offset,
-            root.publication_sequence + 1,
-            std::sync::atomic::Ordering::Release,
-        )
-        .unwrap();
-
-    let reader = Arc::new(reader);
-    let observer = Arc::clone(&reader);
-    let mapping = fixture.client.mapping_arc();
-    let anchor = fixture.layout.metadata_anchor_offset;
-    let publisher = std::thread::spawn(move || {
-        while observer.audit().unstable_read_retries == 0 {
-            std::thread::yield_now();
-        }
-        mapping
-            .store_u64(
-                anchor,
-                root.publication_sequence,
-                std::sync::atomic::Ordering::Release,
-            )
-            .unwrap();
-    });
-    assert!(matches!(
-        reader.read_cold(&fixture.client, "/dir/file").unwrap(),
-        DirectMetadataReadOutcome::Hit(_)
-    ));
-    publisher.join().unwrap();
-    let audit = reader.audit();
-    assert!(audit.unstable_read_retries > 0);
-    assert_eq!(audit.unstable_read_recoveries, 1);
-    assert_eq!(audit.unstable_read_exhaustions, 0);
-    assert_eq!(audit.unstable_root_unavailable, audit.unstable_read_retries);
-    assert_eq!(audit.unstable_dentry_decode, 0);
-    assert_eq!(audit.unstable_inode_decode, 0);
-    assert_eq!(audit.unstable_snapshot_changed, 0);
+    let other = local_file_id(4);
+    let offset = inode_record_offset(fixture.layout, other.local_ino).unwrap();
+    let mut metadata = Metadata::new_file(0o640, 1000, 1000, 20);
+    metadata.ino = other.local_ino;
+    // Pause a publisher logically after preparing an unrelated future inode.
+    // Its old even root remains available for any duration, without OS progress.
+    let future = DirectInodeRecord {
+        file_id: other, version: root.publication_sequence + 2,
+        metadata: DirectStatMetadata::from_metadata(&metadata).unwrap(),
+        file_version_ref: offset + 64, layout_root: 0,
+    };
+    fixture.client.mapping().write(offset, &future.encode_le().unwrap()).unwrap();
+    assert!(matches!(reader.read(&fixture.client, "/dir/file", &hint).unwrap(), DirectMetadataReadOutcome::Hit(_)));
+    assert_eq!(reader.audit().unstable_read_retries, 0);
+    store.publish_batch(&[DirectMetadataMutation::Inode { file: other, metadata, layout_root: 0 }]).unwrap();
+    assert_eq!(fixture.client.mapping().read(descriptor_offset, 128).unwrap(), descriptor);
+    assert_eq!(fixture.client.mapping().load_u64(fixture.layout.metadata_anchor_offset, std::sync::atomic::Ordering::Acquire).unwrap(), root.publication_sequence + 2);
+    assert!(matches!(reader.read_cold(&fixture.client, "/dir/file").unwrap(), DirectMetadataReadOutcome::Hit(_)));
+    assert_eq!(reader.audit().unstable_read_retries, 0);
+    assert_eq!(store.audit().unwrap().root_odd_ns, 0);
+    store.disable().unwrap();
+    assert_eq!(reader.read_cold(&fixture.client, "/dir/file").unwrap(),
+        DirectMetadataReadOutcome::Fallback(DirectMetadataFallbackReason::RootUnavailableOrIncompatible));
+    assert_eq!(reader.audit().unstable_read_retries, 0);
+    assert!(store.publish_batch(&[DirectMetadataMutation::Inode {
+        file: other, metadata: Metadata::new_file(0o600, 1000, 1000, 21), layout_root: 0,
+    }]).is_err());
 }
 
 #[test]
@@ -1158,7 +1147,7 @@ fn direct_metadata_reader_rejects_future_dentry_before_root_commit() {
 
     assert_eq!(
         reader.read(&fixture.client, "/dir/file", &hint).unwrap(),
-        DirectMetadataReadOutcome::Fallback
+        DirectMetadataReadOutcome::Fallback(DirectMetadataFallbackReason::SnapshotChanged)
     );
     let audit = reader.audit();
     assert!(audit.unstable_snapshot_changed > 0);
@@ -1187,7 +1176,7 @@ fn direct_metadata_reader_rejects_future_inode_before_root_commit() {
 
     assert_eq!(
         reader.read(&fixture.client, "/dir/file", &hint).unwrap(),
-        DirectMetadataReadOutcome::Fallback
+        DirectMetadataReadOutcome::Fallback(DirectMetadataFallbackReason::InodeInvalid)
     );
     let audit = reader.audit();
     assert!(audit.unstable_inode_decode > 0);
@@ -1257,7 +1246,9 @@ fn direct_metadata_reader_fails_closed_for_stale_corrupt_or_unstable_state() {
     stale.segment_generation += 1;
     assert_eq!(
         reader.read(&fixture.client, "/dir/file", &stale).unwrap(),
-        DirectMetadataReadOutcome::Fallback
+        DirectMetadataReadOutcome::Fallback(
+            DirectMetadataFallbackReason::RootUnavailableOrIncompatible
+        )
     );
 
     let first_offset = hint.components[0].offset;
@@ -1276,7 +1267,7 @@ fn direct_metadata_reader_fails_closed_for_stale_corrupt_or_unstable_state() {
         .unwrap();
     assert_eq!(
         reader.read(&fixture.client, "/dir/file", &hint).unwrap(),
-        DirectMetadataReadOutcome::Fallback
+        DirectMetadataReadOutcome::Fallback(DirectMetadataFallbackReason::SnapshotChanged)
     );
     assert_eq!(
         fixture.client.direct_metadata_reader_state().unwrap(),
@@ -1288,7 +1279,7 @@ fn direct_metadata_reader_fails_closed_for_stale_corrupt_or_unstable_state() {
         .unwrap();
     assert_eq!(
         reader.read(&fixture.client, "/dir/file", &hint).unwrap(),
-        DirectMetadataReadOutcome::Fallback
+        DirectMetadataReadOutcome::Fallback(DirectMetadataFallbackReason::GateUnavailable)
     );
 
     let root = store.root_snapshot().unwrap();
@@ -1303,7 +1294,11 @@ fn direct_metadata_reader_fails_closed_for_stale_corrupt_or_unstable_state() {
         .unwrap();
     assert_eq!(
         reader.read(&fixture.client, "/dir/file", &hint).unwrap(),
-        DirectMetadataReadOutcome::Fallback
+        DirectMetadataReadOutcome::Fallback(DirectMetadataFallbackReason::GateUnavailable)
+    );
+    assert_eq!(
+        reader.read_cold(&fixture.client, "relative/path").unwrap(),
+        DirectMetadataReadOutcome::Fallback(DirectMetadataFallbackReason::PathUnsupported)
     );
     assert_eq!(
         fixture.client.direct_metadata_reader_state().unwrap(),

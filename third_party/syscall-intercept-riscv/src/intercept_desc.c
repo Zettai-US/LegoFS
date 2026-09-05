@@ -45,7 +45,9 @@
 #include "intercept.h"
 #include "intercept_util.h"
 #include "disasm_wrapper.h"
+#if defined(__riscv)
 #include "legofs_syscall_patch_manifest.h"
+#endif
 #if defined(__riscv)
 #include "arch/riscv/stackless_exit.h"
 #endif
@@ -96,13 +98,14 @@ open_orig_file(const struct intercept_desc *desc)
 	return fd;
 }
 
+static void find_sections(struct intercept_desc *desc, int fd);
+
+#if defined(__riscv)
 static size_t
 align_up_4(size_t value)
 {
 	return (value + 3U) & ~3U;
 }
-
-static void find_sections(struct intercept_desc *desc, int fd);
 
 static bool
 fixed_manifest_build_id_matches(int fd)
@@ -198,6 +201,7 @@ load_syscalls_from_fixed_manifest(struct intercept_desc *desc)
 		patch->preceding_ins.length = 4;
 	}
 }
+#endif
 
 static void
 add_table_info(struct section_list *list, const Elf64_Shdr *header)

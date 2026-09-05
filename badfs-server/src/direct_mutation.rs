@@ -835,7 +835,20 @@ impl DirectMutationCoordinator {
             inode_home_generation: self.format_generation,
             start_sequence: claim.start_sequence,
         };
-        self.catalog.publish_lease(lease, grace_sequence)?;
+        if let Err(error) = self.catalog.publish_lease(lease, grace_sequence) {
+            if error == DirectMutationError::MembershipChanging {
+                // publish_lease reports this only while scanning the catalog,
+                // before initializing or publishing this lane. Another closed
+                // directory can occupy the same probe chain. The failed claim
+                // has no publishing actor left; retaining it would make every
+                // future barrier wait forever for a fixed pending reservation.
+                drop(state);
+                self.cancel_directory_grant(&claim)?;
+                eprintln!("BADFS_DIRECT_MUTATION_GRANT_CANCELLED lane={} parent={} lease_generation={} reason=catalog-membership-changing",
+                    claim.lane.lane_id, claim.parent.local_ino, claim.lease_generation);
+            }
+            return Err(error);
+        }
         let reader = AuthorityMutationReader::open(
             Arc::clone(&self.mapping),
             self.layout,
@@ -2220,9 +2233,15 @@ impl DirectMutationService {
                 return Ok(DirectMutationGrantOutcome::Unavailable);
             }
         };
-        self.coordinator
-            .finish_directory_grant(claim, inode_start, inode_count)
-            .map(DirectMutationGrantOutcome::Granted)
+        match self.coordinator.finish_directory_grant(claim, inode_start, inode_count) {
+            Ok(lease) => Ok(DirectMutationGrantOutcome::Granted(lease)),
+            Err(DirectMutationError::MembershipChanging) => Ok(DirectMutationGrantOutcome::Retry),
+            Err(error) => {
+                eprintln!("BADFS_DIRECT_MUTATION_GRANT_FAILED stage=publication parent={} error={:?}",
+                    parent.local_ino, error);
+                Err(error)
+            }
+        }
     }
 
     async fn progress_capacity_rollover(
@@ -3328,6 +3347,94 @@ mod tests {
         writer
             .publish_writer_release_visible(&release_guard, &dentry, release)
             .unwrap();
+    }
+
+    #[test]
+    fn rejected_catalog_publication_cancels_only_its_pending_grant() {
+        let root = std::env::temp_dir().join(format!(
+            "legofs-direct-mutation-cancel-grant-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let region_path = root.join("region");
+        let layout =
+            ServingRegionLayout::new(0, 256 * 1024 * 1024, 8, DEFAULT_LANE_DEPTH, 4096).unwrap();
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&region_path)
+            .unwrap();
+        file.set_len(layout.region_length).unwrap();
+        drop(file);
+        let mapping = Arc::new(
+            FabricRegionMapping::open(
+                &region_path,
+                0,
+                layout.region_length,
+                FabricMapAccess::ReadWrite,
+            )
+            .unwrap(),
+        );
+        let gate = CxlServingGate::initialize_genesis(Arc::clone(&mapping), layout, 0, 10, 1, 1, 1)
+            .unwrap();
+        let closed = gate.current().unwrap();
+        gate.transition(closed, ServingGateState::Serving, 1)
+            .unwrap();
+        let coordinator =
+            DirectMutationCoordinator::open(Arc::clone(&mapping), layout, 0, 10).unwrap();
+        let requester = |lane_id| DirectMutationLaneIdentity {
+            lane_id, session_generation: 11, lane_generation: 13,
+        };
+        let parent = |local_ino| FileId { home_authority: 0, home_generation: 10, local_ino };
+        let capacity = coordinator.geometry.directory_catalog.length
+            / badfs_common::serving_transport::direct_mutation::DIRECT_DIRECTORY_CATALOG_ENTRY_BYTES;
+        let bucket = |file: FileId| {
+            let mut bytes = [0u8; 16];
+            bytes[..4].copy_from_slice(&file.home_authority.to_le_bytes());
+            bytes[4..8].copy_from_slice(&file.home_generation.to_le_bytes());
+            bytes[8..].copy_from_slice(&file.local_ino.to_le_bytes());
+            badfs_common::fabric::fabric_checksum(&bytes) % capacity
+        };
+        let first = parent(1);
+        let second = (2..100_000).map(parent).find(|p| bucket(*p) == bucket(first)).unwrap();
+        let grant = coordinator.begin_directory_grant(requester(0), first,
+            "/first".to_owned(), Cred::root(), true).unwrap().unwrap();
+        let first_lease = coordinator.finish_directory_grant(grant, 100, 16).unwrap();
+        let pending = coordinator.begin_directory_grant(requester(1), second,
+            "/second".to_owned(), Cred::root(), true).unwrap().unwrap();
+        let pending_lane = pending.lane.lane_id;
+        // The peer wins publication while the first reservation is in flight.
+        let peer = coordinator.begin_directory_grant(requester(2), second,
+            "/second".to_owned(), Cred::root(), true).unwrap().unwrap();
+        let peer = coordinator.finish_directory_grant(peer, 200, 16).unwrap();
+        let closing = coordinator.catalog.begin_retire_lease(first_lease).unwrap();
+        let lane = coordinator.geometry.lane(pending_lane).unwrap();
+        let roots_before = mapping.read(lane.lane.offset + 4096, 4096).unwrap();
+        assert_eq!(coordinator.finish_directory_grant(pending, 300, 16),
+            Err(DirectMutationError::MembershipChanging));
+        assert_eq!(mapping.read(lane.lane.offset + 4096, 4096).unwrap(), roots_before,
+            "collision rejection must precede lane initialization/publication");
+        {
+            let state = coordinator.state.lock().unwrap();
+            assert!(!state.pending_by_lane.contains_key(&pending_lane));
+            let membership = state.by_parent.get(&second).unwrap();
+            assert!(membership.pending_lanes.is_empty());
+            assert_eq!(membership.active_lanes.iter().copied().collect::<Vec<_>>(), vec![peer.lane_id]);
+        }
+        coordinator.catalog.abort_retire_lease(closing).unwrap();
+        let barrier = coordinator.begin_mutation_conflict(second).unwrap().unwrap();
+        coordinator.abort_mutation_conflict(barrier).unwrap();
+        let replacement = coordinator.begin_directory_grant(requester(1), second,
+            "/second".to_owned(), Cred::root(), true).unwrap().unwrap();
+        assert_eq!(replacement.lane.lane_id, pending_lane);
+        let replacement = coordinator.finish_directory_grant(replacement, 400, 16).unwrap();
+        assert_eq!(coordinator.lease_for_lane(pending_lane), Some(replacement));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

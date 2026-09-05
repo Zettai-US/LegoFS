@@ -2,6 +2,7 @@
 extern crate log;
 
 use std::cell::{Cell, RefCell};
+use std::ffi::{CStr, OsStr};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -11,7 +12,7 @@ use std::time::Instant;
 use ctor::{ctor, dtor};
 use once_cell::sync::{Lazy, OnceCell};
 
-use libc::{c_char, c_long};
+use libc::{c_char, c_int, c_long};
 
 use badfs_client::{
     reject_retired_trusted_direct_final_from_env, strict_lifecycle_direct_requested_from_env,
@@ -30,6 +31,10 @@ static FIRST_BADFS_ERROR: FirstBadfsErrorLatch = FirstBadfsErrorLatch::new();
 static FIRST_BADFS_NON_NOT_FOUND_ERROR: FirstBadfsErrorLatch = FirstBadfsErrorLatch::new();
 static FIRST_BADFS_MUTATION_ERROR: FirstBadfsErrorLatch = FirstBadfsErrorLatch::new();
 const STRICT_LIFECYCLE_INIT_TOKEN: &str = "BADFS_STRICT_LIFECYCLE_DIRECT_INIT_FAILED";
+const INTERCEPT_EXECUTABLE_ENV: &str = "BADFS_INTERCEPT_EXECUTABLE";
+const INTERCEPT_SCOPE_INVALID_TOKEN: &str = "BADFS_INTERCEPT_EXECUTABLE_INVALID";
+const INTERCEPT_SCOPE_SKIPPED_TOKEN: &str = "BADFS_INTERCEPT_EXECUTABLE_SKIPPED\n";
+const SYSTEM_SYNC_BRIDGED_TOKEN: &str = "BADFS_SYSTEM_SYNC_BRIDGED\n";
 
 struct FirstBadfsErrorLatch {
     claimed: AtomicBool,
@@ -260,6 +265,38 @@ fn fail_closed_strict_lifecycle_init(error: &Error) -> ! {
     unsafe { libc::_exit(78) }
 }
 
+fn fail_closed_intercept_scope(error: &str) -> ! {
+    write_stderr(&format!("{INTERCEPT_SCOPE_INVALID_TOKEN}: {error}\n"));
+    unsafe { libc::_exit(78) }
+}
+
+fn executable_scope_matches(configured: Option<&OsStr>, current: &Path) -> Result<bool, String> {
+    let Some(configured) = configured else {
+        return Ok(true);
+    };
+    if configured.is_empty() {
+        return Err(format!("{INTERCEPT_EXECUTABLE_ENV} is empty"));
+    }
+    let expected = std::fs::canonicalize(Path::new(configured)).map_err(|error| {
+        format!(
+            "cannot resolve {INTERCEPT_EXECUTABLE_ENV}={}: {error}",
+            Path::new(configured).display()
+        )
+    })?;
+    let actual = std::fs::canonicalize(current)
+        .map_err(|error| format!("cannot resolve current executable: {error}"))?;
+    Ok(actual == expected)
+}
+
+fn intercept_scope_allows_current_executable() -> Result<bool, String> {
+    let Some(configured) = std::env::var_os(INTERCEPT_EXECUTABLE_ENV) else {
+        return Ok(true);
+    };
+    let current = std::env::current_exe()
+        .map_err(|error| format!("cannot identify current executable: {error}"))?;
+    executable_scope_matches(Some(configured.as_os_str()), &current)
+}
+
 fn configured_strict_lifecycle_direct() -> bool {
     match strict_lifecycle_direct_requested_from_env() {
         Ok(strict) => strict,
@@ -273,6 +310,14 @@ fn strict_lifecycle_direct_contract() -> bool {
 
 #[ctor]
 fn init() {
+    match intercept_scope_allows_current_executable() {
+        Ok(true) => {}
+        Ok(false) => {
+            write_stderr(INTERCEPT_SCOPE_SKIPPED_TOKEN);
+            return;
+        }
+        Err(error) => fail_closed_intercept_scope(&error),
+    }
     let _ = INTERCEPT_STARTED.set(Instant::now());
     // General client-init failures keep the historical safe behavior below:
     // disable interception and forward to the kernel. An explicitly retired
@@ -447,18 +492,39 @@ fn write_posix_path_summary_record(
 #[cfg(test)]
 mod tests {
     use super::{
-        badfs_enable_intercept_for_current_thread, observation_result,
+        badfs_enable_intercept_for_current_thread, executable_scope_matches, is_exact_sync_command, observation_result,
         write_posix_path_summary_record, FirstBadfsErrorLatch, PosixPathStats,
         SyscallDispositionSummary,
     };
     use badfs_common::{error::Error, observation::ObservationResult};
-    use std::ffi::OsString;
+    use std::ffi::{CString, OsString};
     use std::os::unix::ffi::OsStringExt;
     use std::process::Command;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     const RETIRED_TOKEN: &str = "BADFS_TRUSTED_DIRECT_FINAL_RETIRED";
     const STRICT_INIT_TOKEN: &str = "BADFS_STRICT_LIFECYCLE_DIRECT_INIT_FAILED";
+
+    #[test]
+    fn executable_scope_is_unrestricted_when_unconfigured_and_exact_when_configured() {
+        let current = std::env::current_exe().unwrap();
+        assert!(executable_scope_matches(None, &current).unwrap());
+        assert!(executable_scope_matches(Some(current.as_os_str()), &current).unwrap());
+        assert!(
+            !executable_scope_matches(Some(OsString::from("/bin/sh").as_os_str()), &current)
+                .unwrap()
+        );
+        assert!(executable_scope_matches(Some(OsString::new().as_os_str()), &current).is_err());
+    }
+
+    #[test]
+    fn system_sync_bridge_matches_only_the_pinned_exact_command() {
+        let sync = CString::new("sync").unwrap();
+        let other = CString::new("sync -f").unwrap();
+        assert!(is_exact_sync_command(sync.as_ptr()));
+        assert!(!is_exact_sync_command(other.as_ptr()));
+        assert!(!is_exact_sync_command(std::ptr::null()));
+    }
 
     #[test]
     fn observation_keeps_kernel_forward_distinct_from_filesystem_errors() {
@@ -991,6 +1057,51 @@ unsafe fn next_realpath(pathname: *const c_char, resolved_path: *mut c_char) -> 
     }
     let function: Next = std::mem::transmute(symbol);
     function(pathname, resolved_path)
+}
+
+fn is_exact_sync_command(command: *const c_char) -> bool {
+    !command.is_null() && unsafe { CStr::from_ptr(command).to_bytes() == b"sync" }
+}
+
+unsafe fn next_system(command: *const c_char) -> c_int {
+    type Next = unsafe extern "C" fn(*const c_char) -> c_int;
+    let symbol = libc::dlsym(libc::RTLD_NEXT, b"system\0".as_ptr().cast());
+    if symbol.is_null() {
+        *libc::__errno_location() = libc::ENOSYS;
+        return -1;
+    }
+    let function: Next = std::mem::transmute(symbol);
+    function(command)
+}
+
+/// IOR implements its POSIX `sync` backend with `system("sync")`. Forking a
+/// second strict BadFS client would contend for the parent's CXL lane, while
+/// scoping the child out entirely would omit BadFS from the requested global
+/// sync. Bridge the exact command through the live parent's syscall path
+/// first, then retain libc's host-wide sync command for the benchmark's
+/// original semantics. All other commands remain untouched.
+#[no_mangle]
+pub unsafe extern "C" fn system(command: *const c_char) -> c_int {
+    let enabled = ENABLE_INTERCEPT
+        .try_with(|intercept| intercept.get())
+        .unwrap_or(false);
+    if !enabled || !is_exact_sync_command(command) {
+        return next_system(command);
+    }
+    match dispatch_syscall(libc::SYS_sync as c_long, 0, 0, 0, 0, 0, 0) {
+        DispatchResult::Handled(0) => {
+            write_stderr(SYSTEM_SYNC_BRIDGED_TOKEN);
+            next_system(command)
+        }
+        DispatchResult::Handled(_) | DispatchResult::Forward => {
+            *libc::__errno_location() = libc::EIO;
+            -1
+        }
+        DispatchResult::Errno(errno) => {
+            *libc::__errno_location() = errno as c_int;
+            -1
+        }
+    }
 }
 
 unsafe fn next_realpath_chk(

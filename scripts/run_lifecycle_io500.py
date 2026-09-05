@@ -9,6 +9,7 @@ import configparser
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
+import hashlib
 import os
 from pathlib import Path
 import platform
@@ -44,9 +45,19 @@ DEFAULT_WRITE_ARENA_SLOTS = 64
 DEFAULT_READ_CACHE_ENTRIES = 2048
 DEFAULT_RUNNER_WATCHDOG_SECONDS = 12 * 60 * 60
 MAX_MPI_RANKS = 256
+DEFAULT_REGION_SIZE_GIB = 64
+DEFAULT_SERVING_MAX_CLIENTS = 64
+CXL_ROLE_SEPARATED_CONTROL_LANES = 20
+CXL_DIAGNOSTIC_LANES = 3
 CONFIG_SOURCE = Path(__file__).with_name("lifecycle-io500-all-bounded.ini")
 FIND_VALID_CONFIG_SOURCE = Path(__file__).with_name(
     "lifecycle-io500-find-valid-bounded.ini"
+)
+CAPACITY_SAFE_5S_CONFIG_SOURCE = Path(__file__).with_name(
+    "lifecycle-io500-capacity-safe-5s.ini"
+)
+CAPACITY_SAFE_CONFIG_SOURCE = Path(__file__).with_name(
+    "lifecycle-io500-capacity-safe-20s.ini"
 )
 OFFICIAL_CONFIG_SOURCE = Path(__file__).with_name(
     "lifecycle-io500-official-300s.ini"
@@ -84,6 +95,8 @@ FIND_TASKS = ("find-easy", "find", "find-hard")
 BOUNDED_CONFIG_PROFILES = {
     (1, 64, 32): "quick",
     (15, 1024, 256): "find-valid",
+    (5, 1_000_000, 1_000_000): "capacity-safe-extended-5s",
+    (20, 1_000_000, 1_000_000): "capacity-safe-extended-20s",
     (300, 1_000_000, 1_000_000): "official-extended-300s",
 }
 REQUIRED_TRACE_EVENTS = (
@@ -119,6 +132,21 @@ RAS_PATTERN = re.compile(
     r"oom-kill|out of memory",
     re.IGNORECASE,
 )
+CXL_SERVER_LAYOUT_PATTERN = re.compile(
+    r"BADFS_SERVER_INIT_STAGE=cxl_bootstrap_bound\s+"
+    r"address=\S+\s+authority=(\d+)\s+region=\S+\s+layout_digest=\d+\s+"
+    r"data_pool_offset=(\d+)\s+data_pool_length=(\d+)"
+)
+SYSTEM_SYNC_BRIDGED_TOKEN = "BADFS_SYSTEM_SYNC_BRIDGED"
+INTERCEPT_EXECUTABLE_SKIPPED_TOKEN = "BADFS_INTERCEPT_EXECUTABLE_SKIPPED"
+FORBIDDEN_CXL_COUNTERS = (
+    "unsupported_serving_calls_after_cxl_ready",
+    "filesystem_tcp_requests_after_cxl_ready",
+    "legacy_tarpc_calls_after_cxl_ready",
+    "blob_tcp_bytes_after_cxl_ready",
+    "transport_fallbacks_after_cxl_ready",
+)
+EXPECTED_GIGA_LLC_IDS = {1: 0, 7: 1, 13: 2, 19: 3}
 
 
 class RunnerError(RuntimeError):
@@ -301,6 +329,8 @@ POOL_BYTES = DEFAULT_POOL_GEOMETRY.file_bytes
 
 def configured_pool_geometry(args: argparse.Namespace) -> PoolGeometry:
     data_bytes = getattr(args, "pool_data_gib", DEFAULT_POOL_DATA_GIB) * GIB
+    if getattr(args, "serving_transport", "legacy") == "cxl":
+        data_bytes = args.region_size_gib * GIB
     max_extents = getattr(args, "pool_max_extents", DEFAULT_LIFECYCLE_MAX_EXTENTS)
     if getattr(args, "packed_small_segments", "off") == "on":
         requested = getattr(args, "small_segment_count", 0)
@@ -310,6 +340,27 @@ def configured_pool_geometry(args: argparse.Namespace) -> PoolGeometry:
             None if requested == 0 else requested,
         )
     return make_pool_geometry(data_bytes, max_extents)
+
+
+def partition_pool_geometry(
+    pool_length: int, max_extents: int, *, small_segment_count: int = 0,
+) -> PoolGeometry:
+    if small_segment_count:
+        # Header capacity depends on descriptor and small-cell counts, not
+        # the region's general data capacity. Use the server's actual partition.
+        probe = make_packed_pool_geometry(
+            (small_segment_count + 1) * MIN_SMALL_SEGMENT_BYTES,
+            max_extents, small_segment_count,
+        )
+        geometry = make_packed_pool_geometry(
+            pool_length - probe.header_bytes, max_extents, small_segment_count,
+        )
+    else:
+        probe = make_pool_geometry(EXTENT_PAGE_BYTES, max_extents)
+        geometry = make_pool_geometry(pool_length - probe.header_bytes, max_extents)
+    if geometry.file_bytes != pool_length:
+        raise RunnerError("CXL data-pool length does not exactly fit lifecycle geometry")
+    return geometry
 
 
 @dataclass(frozen=True)
@@ -329,6 +380,7 @@ class RuntimePaths:
     directory_smoke: Path
     placement_verifier: Path | None
     numactl: Path | None
+    rank_launcher: Path | None
 
 
 def utc_now() -> str:
@@ -452,6 +504,53 @@ def parse_linux_list(value: str) -> set[int]:
     return nodes
 
 
+def parse_physical_cpu_map(value: str | None) -> tuple[int, ...]:
+    if value is None:
+        raise RunnerError("CXL serving requires --client-cpus")
+    fields = value.split(",")
+    if not fields or any(re.fullmatch(r"[0-9]+", field) is None for field in fields):
+        raise RunnerError("--client-cpus must contain comma-separated physical CPU IDs")
+    cpus = tuple(int(field, 10) for field in fields)
+    if len(set(cpus)) != len(cpus):
+        raise RunnerError("--client-cpus contains duplicate physical CPU IDs")
+    return cpus
+
+
+def serving_client_lane_count(max_clients: int) -> int:
+    if max_clients > CXL_ROLE_SEPARATED_CONTROL_LANES:
+        return max_clients - CXL_ROLE_SEPARATED_CONTROL_LANES
+    return max_clients
+
+
+def validate_native_cxl_topology(args: argparse.Namespace) -> tuple[int, ...]:
+    if getattr(args, "serving_transport", "legacy") != "cxl":
+        return ()
+    if args.claim != "cxl-numa-samehost":
+        raise RunnerError("native CXL serving requires --claim cxl-numa-samehost")
+    if args.server_count != 1:
+        raise RunnerError("native CXL serving currently requires exactly one server")
+    cpus = parse_physical_cpu_map(getattr(args, "client_cpus", None))
+    if len(cpus) != args.mpi_ranks:
+        raise RunnerError("--client-cpus count must equal --mpi-ranks")
+    server_cpu = getattr(args, "server_cpu", None)
+    if server_cpu is None or server_cpu < 0:
+        raise RunnerError("native CXL serving requires a nonnegative --server-cpu")
+    if server_cpu in cpus:
+        raise RunnerError("server and client physical CPUs must not overlap")
+    region_size_gib = getattr(args, "region_size_gib", 0)
+    if not 1 <= region_size_gib <= 1024:
+        raise RunnerError("--region-size-gib must be between 1 and 1024")
+    max_clients = getattr(args, "serving_max_clients", 0)
+    if not 1 <= max_clients <= 4096:
+        raise RunnerError("--serving-max-clients must be between 1 and 4096")
+    required_lanes = args.mpi_ranks + CXL_DIAGNOSTIC_LANES
+    if required_lanes > serving_client_lane_count(max_clients):
+        raise RunnerError(
+            "CXL serving layout lacks distinct rank and diagnostic CLIENT_FS lanes"
+        )
+    return cpus
+
+
 def read_optional(path: Path) -> str | None:
     try:
         return path.read_text(encoding="ascii", errors="replace").strip()
@@ -467,6 +566,133 @@ def status_list(status: str, key: str) -> set[int] | None:
     if len(values) != 1:
         raise RunnerError(f"duplicate {key} in process status")
     return parse_linux_list(values[0])
+
+
+def cpu_llc_id(cpu: int) -> int:
+    value = read_optional(Path(f"/sys/devices/system/cpu/cpu{cpu}/cache/index3/id"))
+    try:
+        llc_id = int(value, 10) if value is not None else -1
+    except ValueError as error:
+        raise RunnerError(f"CPU {cpu} LLC ID is malformed: {value!r}") from error
+    if llc_id < 0:
+        raise RunnerError(f"CPU {cpu} has no readable index3 LLC ID")
+    return llc_id
+
+
+def requested_giga_cpu_llcs(args: argparse.Namespace) -> dict[str, Any]:
+    clients = validate_native_cxl_topology(args)
+    reviewed = {
+        1: ((1,), 7),
+        2: ((1, 7), 13),
+        3: ((1, 7, 13), 19),
+    }
+    if args.mpi_ranks not in reviewed:
+        raise RunnerError("giga native topology supports only 1C1S, 2C1S, or 3C1S")
+    expected_clients, expected_server = reviewed[args.mpi_ranks]
+    if clients != expected_clients or args.server_cpu != expected_server:
+        raise RunnerError("requested CPUs do not match the reviewed giga topology")
+    records = [
+        {
+            "role": f"client{rank}",
+            "requested_cpu": cpu,
+            "llc_id": cpu_llc_id(cpu),
+        }
+        for rank, cpu in enumerate(clients)
+    ]
+    records.append(
+        {
+            "role": "server0",
+            "requested_cpu": args.server_cpu,
+            "llc_id": cpu_llc_id(args.server_cpu),
+        }
+    )
+    for record in records:
+        expected = EXPECTED_GIGA_LLC_IDS[record["requested_cpu"]]
+        if record["llc_id"] != expected:
+            raise RunnerError(
+                f"giga {record['role']} LLC changed: {record['llc_id']} != {expected}"
+            )
+    if len({record["llc_id"] for record in records}) != len(records):
+        raise RunnerError("giga native roles do not occupy distinct LLC IDs")
+    return {"accepted": True, "roles": records}
+
+
+def process_cpu_placement(pid: int, role: str, requested_cpu: int) -> dict[str, Any]:
+    process_root = Path(f"/proc/{pid}")
+    try:
+        status = (process_root / "status").read_text(
+            encoding="ascii", errors="replace"
+        )
+        task_statuses = [
+            task.read_text(encoding="ascii", errors="replace")
+            for task in sorted((process_root / "task").glob("*/status"))
+        ]
+    except (FileNotFoundError, PermissionError) as error:
+        raise RunnerError(f"cannot inspect {role} process affinity: {error}") from error
+    allowed = status_list(status, "Cpus_allowed_list")
+    task_allowed = [status_list(task, "Cpus_allowed_list") for task in task_statuses]
+    if allowed != {requested_cpu} or not task_allowed or any(
+        item != {requested_cpu} for item in task_allowed
+    ):
+        raise RunnerError(f"{role} process or task affinity escaped CPU {requested_cpu}")
+    return {
+        "role": role,
+        "pid": pid,
+        "requested_cpu": requested_cpu,
+        "allowed_cpus": sorted(allowed),
+        "task_count": len(task_allowed),
+        "task_allowed_cpus": [sorted(item or set()) for item in task_allowed],
+        "llc_id": cpu_llc_id(requested_cpu),
+    }
+
+
+def validate_cpu_llc_placement(
+    args: argparse.Namespace,
+    server: dict[str, Any],
+    clients: list[dict[str, Any]],
+) -> dict[str, Any]:
+    expected_client_cpus = parse_physical_cpu_map(args.client_cpus)
+    if len(clients) != args.mpi_ranks:
+        raise RunnerError("client placement records do not cover every MPI rank")
+    by_rank = {record.get("rank"): record for record in clients}
+    if set(by_rank) != set(range(args.mpi_ranks)):
+        raise RunnerError("client placement rank identities are missing or duplicated")
+    ordered = [by_rank[rank] for rank in range(args.mpi_ranks)]
+    roles = [server, *ordered]
+    expected_cpus = [args.server_cpu, *expected_client_cpus]
+    expected_roles = ["server0", *(f"client{rank}" for rank in range(args.mpi_ranks))]
+    for record, role, cpu in zip(roles, expected_roles, expected_cpus):
+        if (
+            record.get("role") != role
+            or record.get("requested_cpu") != cpu
+            or record.get("allowed_cpus") != [cpu]
+            or record.get("llc_id") != EXPECTED_GIGA_LLC_IDS.get(cpu)
+        ):
+            raise RunnerError(f"{role} CPU/LLC placement evidence is inconsistent")
+    if len({record["llc_id"] for record in roles}) != len(roles):
+        raise RunnerError("server/client roles share an LLC ID")
+    for record in ordered:
+        begin = record.get("begin_ns")
+        end = record.get("end_ns")
+        if (
+            not isinstance(begin, int)
+            or not isinstance(end, int)
+            or begin < 0
+            or end <= begin
+            or record.get("rc") != 0
+        ):
+            raise RunnerError("client placement record lacks a successful execution interval")
+    overlap = min(record["end_ns"] for record in ordered) - max(
+        record["begin_ns"] for record in ordered
+    )
+    if overlap <= 0:
+        raise RunnerError("MPI client execution intervals did not overlap")
+    return {
+        "accepted": True,
+        "server": server,
+        "clients": ordered,
+        "client_overlap_ns": overlap,
+    }
 
 
 def mount_record(path: Path) -> dict[str, str]:
@@ -567,7 +793,12 @@ def validate_host(args: argparse.Namespace, snapshot: dict[str, Any]) -> None:
         raise RunnerError(
             f"host architecture {snapshot['architecture']} does not match {expected_arch}"
         )
-    if int(snapshot["run_disk"]["free"]) < pool.file_bytes + 512 * MIB:
+    required_run_bytes = (
+        getattr(args, "region_size_gib", DEFAULT_REGION_SIZE_GIB) * GIB
+        if getattr(args, "serving_transport", "legacy") == "cxl"
+        else pool.file_bytes
+    )
+    if int(snapshot["run_disk"]["free"]) < required_run_bytes + 512 * MIB:
         raise RunnerError("run filesystem lacks the bounded pool safety margin")
     if int(snapshot["allowed_root_disk"]["free"]) < 512 * MIB:
         raise RunnerError("bundle filesystem lacks the result safety margin")
@@ -600,6 +831,14 @@ def validate_host(args: argparse.Namespace, snapshot: dict[str, Any]) -> None:
         raise RunnerError("requested CPU node has no CPUs")
     if not parse_linux_list(node_cpus) & set(snapshot["allowed_cpus"]):
         raise RunnerError("requested CPU node has no CPU in the allowed set")
+    if getattr(args, "serving_transport", "legacy") == "cxl":
+        role_cpus = {*validate_native_cxl_topology(args), args.server_cpu}
+        allowed_cpus = set(snapshot["allowed_cpus"])
+        node_cpu_set = parse_linux_list(node_cpus)
+        if not role_cpus <= allowed_cpus:
+            raise RunnerError("requested role CPU is outside the process allowed CPU set")
+        if not role_cpus <= node_cpu_set:
+            raise RunnerError("requested role CPU is outside --cpu-node")
     cxl_cpus = read_optional(Path(f"/sys/devices/system/node/node{args.memory_node}/cpulist"))
     if cxl_cpus not in (None, ""):
         raise RunnerError(
@@ -633,22 +872,29 @@ def validate_config_source(path: Path) -> dict[str, Any]:
         raise RunnerError(
             "IO500 config must match a reviewed stonewall/metadata profile"
         )
-    if profile == "official-extended-300s":
+    official_geometry = profile in (
+        "capacity-safe-extended-5s",
+        "capacity-safe-extended-20s",
+        "official-extended-300s",
+    )
+    if official_geometry:
         if config.getboolean("global", "scc", fallback=True):
-            raise RunnerError("official 300-second profile must not use SCC rules")
+            raise RunnerError("official-geometry profile must not use SCC rules")
         if config.get("ior-easy", "transferSize", fallback=None) != "2m":
-            raise RunnerError("official IO500 easy transfer size changed")
+            raise RunnerError("official-geometry IO500 easy transfer size changed")
         if config.get("ior-easy", "blockSize", fallback=None) != "9920000m":
-            raise RunnerError("official IO500 easy block size changed")
+            raise RunnerError("official-geometry IO500 easy block size changed")
         if config.get("ior-hard", "segmentCount", fallback=None) != "10000000":
-            raise RunnerError("official IO500 hard segment count changed")
+            raise RunnerError("official-geometry IO500 hard segment count changed")
         for section in ("ior-rnd4K", "ior-rnd1MB"):
             if config.get(section, "blockSize", fallback=None) != "1073741824":
-                raise RunnerError(f"official IO500 {section} block size changed")
+                raise RunnerError(
+                    f"official-geometry IO500 {section} block size changed"
+                )
         for option in ("precreatePerSet", "filesPerProc"):
             if config.get("mdworkbench", option, fallback=None) != "":
                 raise RunnerError(
-                    f"official IO500 mdworkbench {option} must remain adaptive"
+                    f"official-geometry IO500 mdworkbench {option} must remain adaptive"
                 )
     else:
         if config.get("ior-easy", "blockSize", fallback=None) != "64m":
@@ -747,6 +993,7 @@ def resolve_paths(args: argparse.Namespace) -> RuntimePaths:
         raise RunnerError("strings is required to validate IO500 binaries")
     placement: Path | None = None
     numactl: Path | None = None
+    rank_launcher: Path | None = None
     if args.claim == "cxl-numa-samehost":
         if args.placement_verifier is None:
             raise RunnerError("CXL-NUMA run requires --placement-verifier")
@@ -754,6 +1001,10 @@ def resolve_paths(args: argparse.Namespace) -> RuntimePaths:
             args.placement_verifier, "lifecycle placement verifier", executable=False
         )
         numactl = resolve_file(args.numactl, "numactl", executable=True)
+        if getattr(args, "serving_transport", "legacy") == "cxl":
+            rank_launcher = resolve_file(
+                args.rank_launcher, "native MPI rank launcher", executable=True
+            )
     elif any(value is not None for value in (args.cpu_node, args.memory_node, args.wrong_node)):
         raise RunnerError("file-backed runs must not set NUMA node options")
 
@@ -775,11 +1026,39 @@ def resolve_paths(args: argparse.Namespace) -> RuntimePaths:
         ),
         placement_verifier=placement,
         numactl=numactl,
+        rank_launcher=rank_launcher,
     )
+
+
+def validate_build_manifest(path: Path, artifacts: dict[str, Path]) -> dict[str, Any]:
+    record = read_json(path)
+    if record.get("schema_version") != "giga.native-build.v1":
+        raise RunnerError("native build manifest schema mismatch")
+    for name, artifact in artifacts.items():
+        expected = record.get("artifacts", {}).get(name, {})
+        if expected.get("path") != str(artifact) or hashlib.sha256(artifact.read_bytes()).hexdigest() != expected.get("sha256"):
+            raise RunnerError(f"native build artifact identity mismatch: {name}")
+    source_manifest = path.with_name("source-files.sha256").read_bytes()
+    if hashlib.sha256(source_manifest).hexdigest() != record.get("source_manifest_sha256"):
+        raise RunnerError("native source manifest identity mismatch")
+    source_root = Path(record["source_root"])
+    for line in source_manifest.decode().splitlines():
+        digest, relative = line.split(maxsplit=1)
+        if hashlib.sha256((source_root / relative).read_bytes()).hexdigest() != digest:
+            raise RunnerError(f"native source changed since build: {relative}")
+    return record
 
 
 def preflight(args: argparse.Namespace, paths: RuntimePaths) -> dict[str, Any]:
     pool = configured_pool_geometry(args)
+    build_manifest = None
+    if getattr(args, "build_manifest", None):
+        build_manifest = validate_build_manifest(Path(args.build_manifest), {
+            "badfs_server": paths.server, "badfs_bench": paths.inspector,
+            "badfs_intercept": paths.intercept, "io500": paths.io500,
+            "io500_verify": paths.verifier,
+        })
+    validate_native_cxl_topology(args)
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", args.run_id):
         raise RunnerError("--run-id contains unsupported characters")
     ports = [args.server_port + server for server in range(args.server_count)]
@@ -809,12 +1088,23 @@ def preflight(args: argparse.Namespace, paths: RuntimePaths) -> dict[str, Any]:
             "path": str(path),
             "file": required_command(["file", str(path)])["stdout"].strip(),
         }
+    if paths.rank_launcher is not None:
+        artifacts["rank_launcher"] = {
+            "path": str(paths.rank_launcher),
+            "file": required_command(["file", str(paths.rank_launcher)])["stdout"].strip(),
+        }
     mpi_version = required_command([str(paths.mpirun), "--version"], timeout=60)
     io500_version = require_embedded_version(paths.strings, paths.io500)
     verifier_version = require_embedded_version(paths.strings, paths.verifier)
     require_matching_io500_identities(io500_version, verifier_version)
+    cpu_llc = (
+        requested_giga_cpu_llcs(args)
+        if getattr(args, "serving_transport", "legacy") == "cxl"
+        else None
+    )
     return {
         "schema_version": RUN_SCHEMA,
+        "build_manifest": build_manifest,
         "verdict": "accepted",
         "claim": args.claim,
         "run_id": args.run_id,
@@ -845,8 +1135,14 @@ def preflight(args: argparse.Namespace, paths: RuntimePaths) -> dict[str, Any]:
             "small_area_offset": pool.small_area_offset,
             "small_area_bytes": pool.small_area_bytes,
             "general_data_offset": pool.general_data_offset,
+            "shared_region_bytes": (
+                args.region_size_gib * GIB
+                if getattr(args, "serving_transport", "legacy") == "cxl"
+                else None
+            ),
         },
         "host": snapshot,
+        "cpu_llc": cpu_llc,
         "artifacts": artifacts,
         "versions": {
             "io500": io500_version,
@@ -876,6 +1172,53 @@ def numa_prefix(args: argparse.Namespace, paths: RuntimePaths) -> list[str]:
         f"--membind={args.memory_node}",
         "--",
     ]
+
+
+def physical_cpu_prefix(
+    args: argparse.Namespace, paths: RuntimePaths, physical_cpu: int
+) -> list[str]:
+    if getattr(args, "serving_transport", "legacy") != "cxl":
+        return numa_prefix(args, paths)
+    if physical_cpu < 0 or paths.numactl is None:
+        raise RunnerError("native CXL role placement is incomplete")
+    return [
+        str(paths.numactl),
+        f"--physcpubind={physical_cpu}",
+        f"--membind={args.memory_node}",
+        "--",
+    ]
+
+
+def provision_shared_region(path: Path, size: int) -> dict[str, Any]:
+    if size <= 0 or size % EXTENT_PAGE_BYTES:
+        raise RunnerError("shared CXL region size must be a positive 4 KiB multiple")
+    descriptor = None
+    try:
+        descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+        os.ftruncate(descriptor, size)
+    except OSError as error:
+        raise RunnerError(f"cannot provision fresh shared CXL region {path}: {error}") from error
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+    status = path.stat()
+    if not path.is_file() or path.is_symlink() or status.st_size != size:
+        raise RunnerError("shared CXL region is not a regular file of the requested size")
+    return {"path": str(path), "size": size, "sparse": True}
+
+
+def diagnostic_client_environment(
+    args: argparse.Namespace, environment: dict[str, str], diagnostic_index: int
+) -> dict[str, str]:
+    configured = dict(environment)
+    if getattr(args, "serving_transport", "legacy") == "cxl":
+        if not 0 <= diagnostic_index < CXL_DIAGNOSTIC_LANES:
+            raise RunnerError("CXL diagnostic lane index is out of range")
+        endpoint = args.mpi_ranks + diagnostic_index
+        if endpoint >= serving_client_lane_count(args.serving_max_clients):
+            raise RunnerError("CXL diagnostic endpoint is outside CLIENT_FS lanes")
+        configured["BADFS_CLIENT_ENDPOINT_ID"] = str(endpoint)
+    return configured
 
 
 def server_environment(
@@ -923,6 +1266,36 @@ def server_environment(
             "RUST_LOG": "warn,tarpc=error",
         }
     )
+    if getattr(args, "serving_transport", "legacy") == "cxl":
+        region_bytes = args.region_size_gib * GIB
+        environment.update(
+            {
+                "BADFS_SERVING_TRANSPORT": "cxl",
+                "BADFS_LIFECYCLE_DURABILITY_PROFILE": args.durability_profile.replace("-", "_"),
+                "BADFS_PAYLOAD_PERSISTENCE_OWNER": args.payload_persistence_owner.replace("-", "_"),
+                "BADFS_WRITER_PERSIST_PROVIDER": "msync",
+                "BADFS_LIFECYCLE_CLOSE_BATCH": "1" if args.close_batch_mode == "batched" else "0",
+                "BADFS_SNAPSHOT_INTERVAL_SECS": "0",
+                "BADFS_SERVING_CURSOR_MODE": args.serving_cursor_mode,
+                "BADFS_SERVING_CQ_WAIT_MODE": args.serving_cq_wait_mode,
+                "BADFS_SERVING_MAX_CLIENTS": str(args.serving_max_clients),
+                "BADFS_LIFECYCLE_REGION_SIZE": str(region_bytes),
+                "BADFS_CXL_MAP_ALIGNMENT": str(EXTENT_PAGE_BYTES),
+                "BADFS_SERVER_COUNT": "1",
+                "BADFS_SERVER_INDEX": "0",
+                "BADFS_CLUSTER_GENERATION": "1",
+                "BADFS_LOG_STREAM_GENERATION": "1",
+                "BADFS_START_MODE": "genesis",
+                "BADFS_LIFECYCLE_BLOB": "0",
+                "BADFS_LIFECYCLE_DIRECT_REQUIRED": "1",
+                "BADFS_LIFECYCLE_DIRECT_READ_REQUIRED": "1",
+                "BADFS_LIFECYCLE_DEVICE_REQUIRED": "1",
+                "BADFS_LIFECYCLE_REGULAR_FILE_MODEL": "1",
+                "BADFS_LIFECYCLE_POOL_OFFSET": "0",
+                "BADFS_LIFECYCLE_POOL_SIZE": str(region_bytes),
+                "RUST_LOG": "warn,badfs_server=info,tarpc=error",
+            }
+        )
     return environment
 
 
@@ -975,7 +1348,35 @@ def client_environment(
             "RUST_LOG": "warn,tarpc=error",
         }
     )
-    if len(configured_pools) == 1:
+    if getattr(args, "serving_transport", "legacy") == "cxl":
+        region_bytes = args.region_size_gib * GIB
+        environment.update(
+            {
+                "BADFS_SERVING_TRANSPORT": "cxl",
+                "BADFS_LIFECYCLE_DURABILITY_PROFILE": args.durability_profile.replace("-", "_"),
+                "BADFS_PAYLOAD_PERSISTENCE_OWNER": args.payload_persistence_owner.replace("-", "_"),
+                "BADFS_WRITER_PERSIST_PROVIDER": "msync",
+                "BADFS_LIFECYCLE_CLOSE_BATCH": "1" if args.close_batch_mode == "batched" else "0",
+                "BADFS_SNAPSHOT_INTERVAL_SECS": "0",
+                "BADFS_SERVING_CURSOR_MODE": args.serving_cursor_mode,
+                "BADFS_SERVING_CQ_WAIT_MODE": args.serving_cq_wait_mode,
+                "BADFS_SERVING_MAX_CLIENTS": str(args.serving_max_clients),
+                "BADFS_LIFECYCLE_REGION_SIZE": str(region_bytes),
+                "BADFS_CXL_MAP_ALIGNMENT": str(EXTENT_PAGE_BYTES),
+                "BADFS_SERVER_COUNT": "1",
+                "BADFS_CLUSTER_GENERATION": "1",
+                "BADFS_LOG_STREAM_GENERATION": "1",
+                "BADFS_LIFECYCLE_BLOB": "0",
+                "BADFS_LIFECYCLE_DIRECT_REQUIRED": "1",
+                "BADFS_LIFECYCLE_DIRECT_READ_REQUIRED": "1",
+                "BADFS_LIFECYCLE_DEVICE_REQUIRED": "1",
+                "BADFS_LIFECYCLE_REGULAR_FILE_MODEL": "1",
+                "BADFS_LIFECYCLE_DEVICES": ",".join(
+                    str(configured_pool) for configured_pool in configured_pools
+                ),
+            }
+        )
+    elif len(configured_pools) == 1:
         environment["BADFS_LIFECYCLE_DEVICE"] = str(configured_pools[0])
     else:
         environment["BADFS_LIFECYCLE_DEVICES"] = ",".join(
@@ -1002,6 +1403,49 @@ def wait_for_server(process: subprocess.Popen[Any], port: int, timeout: int = 30
                 return
         time.sleep(0.1)
     raise RunnerError(f"BadFS server did not listen on port {port}")
+
+
+def parse_cxl_server_layout(text: str) -> dict[str, int]:
+    matches = list(CXL_SERVER_LAYOUT_PATTERN.finditer(text))
+    if len(matches) != 1:
+        raise RunnerError(
+            f"expected exactly one CXL bootstrap-bound layout marker, found {len(matches)}"
+        )
+    authority, pool_offset, pool_length = (
+        int(value, 10) for value in matches[0].groups()
+    )
+    if authority != 0:
+        raise RunnerError("native CXL server did not publish authority zero")
+    if (
+        pool_offset <= 0
+        or pool_length <= 0
+        or pool_offset % EXTENT_PAGE_BYTES
+        or pool_length % EXTENT_PAGE_BYTES
+    ):
+        raise RunnerError("CXL data-pool partition is not a positive page-aligned range")
+    return {"data_pool_offset": pool_offset, "data_pool_length": pool_length}
+
+
+def wait_for_cxl_server_layout(
+    process: subprocess.Popen[Any], log: Path, region_bytes: int, timeout: int = 30
+) -> dict[str, int]:
+    deadline = time.monotonic() + timeout
+    last_text = ""
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise RunnerError(f"BadFS CXL server exited during startup rc={process.returncode}")
+        try:
+            last_text = log.read_text(encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            last_text = ""
+        if CXL_SERVER_LAYOUT_PATTERN.search(last_text):
+            layout = parse_cxl_server_layout(last_text)
+            end = layout["data_pool_offset"] + layout["data_pool_length"]
+            if end != region_bytes:
+                raise RunnerError("CXL data-pool partition does not end at the shared region")
+            return layout
+        time.sleep(0.05)
+    raise RunnerError("BadFS CXL server did not publish a serving layout marker")
 
 
 def stop_owned_process(process: subprocess.Popen[Any] | None, timeout: int = 10) -> dict[str, Any]:
@@ -1042,15 +1486,29 @@ def run_directory_smoke(
     base_path: Path,
     output_path: Path,
 ) -> dict[str, Any]:
-    command = [
-        *numa_prefix(args, paths),
-        sys.executable,
-        str(paths.directory_smoke),
-        str(base_path),
-    ]
     smoke_environment = dict(environment)
     smoke_environment.pop("BADFS_POSIX_TRACE_DIR", None)
-    smoke_environment["LD_PRELOAD"] = str(paths.intercept)
+    intercept_executable = str(Path(sys.executable).resolve())
+    if getattr(args, "serving_transport", "legacy") == "cxl":
+        command = [
+            *numa_prefix(args, paths),
+            str(paths.env),
+            f"LD_PRELOAD={paths.intercept}",
+            f"BADFS_INTERCEPT_EXECUTABLE={intercept_executable}",
+            sys.executable,
+            str(paths.directory_smoke),
+            str(base_path),
+        ]
+        smoke_environment.pop("LD_PRELOAD", None)
+    else:
+        command = [
+            *numa_prefix(args, paths),
+            sys.executable,
+            str(paths.directory_smoke),
+            str(base_path),
+        ]
+        smoke_environment["LD_PRELOAD"] = str(paths.intercept)
+        smoke_environment["BADFS_INTERCEPT_EXECUTABLE"] = intercept_executable
     result = command_result(command, env=smoke_environment, timeout=120)
     output_path.write_text(result["stdout"], encoding="utf-8")
     output_path.with_suffix(".stderr").write_text(result["stderr"], encoding="utf-8")
@@ -1251,6 +1709,32 @@ def validate_final_inspection(
     return {"fabric": fabric, "audit": audit}
 
 
+def validate_current_protocol(record: dict[str, Any]) -> dict[str, Any]:
+    rows = []
+    for server in inspection_servers(record):
+        audit = server["audit"]
+        if audit.get("payload_persistence_owner") != "WRITER_RECEIPT":
+            raise RunnerError("current protocol did not use writer receipts")
+        created = counter_value(audit, "deferred_payload_dependencies_created")
+        completed = counter_value(audit, "deferred_payload_dependencies_completed")
+        writer = counter_value(audit, "writer_payload_dependencies_completed")
+        accepted = counter_value(audit, "host_persist_receipts_accepted")
+        if created <= 0 or created != completed or writer != completed or accepted < writer:
+            raise RunnerError("writer payload dependency accounting is not closed")
+        for key in ("pending_payload_dependencies", "pending_payload_bytes", "host_persist_receipts_rejected", "host_persist_receipts_duplicate"):
+            if counter_value(audit, key) != 0:
+                raise RunnerError(f"writer receipt protocol has nonzero {key}")
+        visibility = audit.get("visibility_durability", {})
+        if visibility.get("provider_profile") != "COHERENT_SEAL_NO_WRITEBACK":
+            raise RunnerError("current protocol visibility profile changed")
+        if counter_value(visibility, "v_to_d_lag") != 0 or counter_value(visibility, "visible_sequence") != counter_value(visibility, "durable_sequence"):
+            raise RunnerError("current protocol has an unclosed durable prefix")
+        rows.append({"dependencies_created": created, "dependencies_completed": completed,
+                     "writer_completed": writer, "receipts_accepted": accepted,
+                     "visible_sequence": visibility["visible_sequence"], "durable_sequence": visibility["durable_sequence"]})
+    return {"accepted": True, "servers": rows}
+
+
 def decode_pool_header(
     prefix: bytes,
     file_size: int,
@@ -1329,13 +1813,36 @@ def decode_pool_header(
 
 
 def pool_snapshot(
-    path: Path, geometry: PoolGeometry = DEFAULT_POOL_GEOMETRY
+    path: Path,
+    geometry: PoolGeometry = DEFAULT_POOL_GEOMETRY,
+    *,
+    pool_offset: int = 0,
+    pool_length: int | None = None,
 ) -> dict[str, int]:
     if not path.is_file() or path.is_symlink():
         raise RunnerError(f"lifecycle pool is not a regular file: {path}")
+    region_file_size = path.stat().st_size
+    effective_length = region_file_size - pool_offset if pool_length is None else pool_length
+    if (
+        pool_offset < 0
+        or pool_offset % EXTENT_PAGE_BYTES
+        or effective_length <= 0
+        or effective_length % EXTENT_PAGE_BYTES
+        or pool_offset + effective_length > region_file_size
+    ):
+        raise RunnerError("lifecycle pool window is outside the shared region")
     with path.open("rb", buffering=0) as source:
+        source.seek(pool_offset)
         prefix = source.read(184)
-    return decode_pool_header(prefix, path.stat().st_size, geometry)
+    record = decode_pool_header(prefix, effective_length, geometry)
+    record.update(
+        {
+            "pool_offset": pool_offset,
+            "pool_length": effective_length,
+            "region_file_size": region_file_size,
+        }
+    )
+    return record
 
 
 def parse_trace(path: Path, run_id: str) -> dict[str, Any]:
@@ -1400,19 +1907,29 @@ def parse_trace(path: Path, run_id: str) -> dict[str, Any]:
                 )
             return indexes[0]
 
-        cursor = advance("reserve")
-        cursor = advance("prepare")
+        small_grant = None
+        if "grant_small_cell" in names:
+            cursor = advance("grant_small_cell")
+            small_grant = operation_events[cursor]
+            cursor = advance("store_direct_begin")
+            begin = operation_events[cursor]
+            for key in ("op_id", "owner", "extent_id", "extent_generation", "lease_epoch", "mapping_offset", "mapping_length"):
+                value = small_grant.get(key)
+                if not isinstance(value, int) or isinstance(value, bool) or value <= 0 or begin.get(key) != value:
+                    raise RunnerError(f"packed lifecycle operation {op_id} has mismatched grant {key}")
+        else:
+            cursor = advance("reserve")
+            cursor = advance("prepare")
         store_index = advance("store", ("store", "store_direct"))
-        if names[store_index] == "store_direct":
+        if small_grant is not None and names[store_index] != "store_direct":
+            raise RunnerError(f"packed lifecycle operation {op_id} did not store directly")
+        if names[store_index] == "store_direct" and small_grant is None:
             grants = [
-                index
-                for index, name in enumerate(names)
+                index for index, name in enumerate(names)
                 if name == "grant_direct" and cursor < index < store_index
             ]
             if not grants:
-                raise RunnerError(
-                    f"published lifecycle operation {op_id} lacks an ordered direct grant"
-                )
+                raise RunnerError(f"published lifecycle operation {op_id} lacks an ordered direct grant")
         cursor = store_index
         for required in ("persist", "commit", "publish"):
             cursor = advance(required)
@@ -1515,6 +2032,59 @@ def parse_trace(path: Path, run_id: str) -> dict[str, Any]:
     }
 
 
+CURRENT_POSIX_ADDITIONAL_COUNTERS = frozenset({
+    "direct_ro_close_commands_elided",
+    "direct_ro_epoch_acquires",
+    "direct_ro_epoch_releases",
+    "direct_ro_layout_entries_loaded",
+    "direct_ro_layout_roots_loaded",
+    "direct_ro_open_attempts",
+    "direct_ro_open_commands_elided",
+    "direct_ro_open_fallbacks",
+    "direct_ro_open_hits",
+    "read_ns",
+    "small_segment_cache_hits",
+    "small_segment_dynamic_mmap_calls",
+    "small_segment_dynamic_mmap_ns",
+    "small_segment_mapped_owner_segments",
+    "small_segment_protection_calls",
+    "small_segment_protection_ns",
+    "write_ns",
+    "writer_host_authority_apply_wait_ns",
+    "writer_host_authority_apply_wait_polls",
+    "writer_host_cohort_jobs",
+    "writer_host_local_clean_ns",
+    "writer_host_local_drain_ns",
+    "writer_host_local_persist_bytes",
+    "writer_host_local_persist_ns",
+    "writer_host_local_persist_ranges",
+    "writer_host_max_cohort_jobs",
+    "writer_host_max_pending_bytes",
+    "writer_host_max_pending_jobs",
+    "writer_host_msync_persist_jobs",
+    "writer_host_persist_cohorts",
+    "writer_host_persist_jobs_completed",
+    "writer_host_persist_jobs_failed",
+    "writer_host_persist_jobs_queued",
+    "writer_host_pipeline_drain_wait_ns",
+    "writer_host_pipeline_drain_waits",
+    "writer_host_provider_drains",
+    "writer_host_queue_wait_ns",
+    "writer_host_receipt_batches_submitted",
+    "writer_host_receipt_items_submitted",
+    "writer_host_receipt_submit_ns",
+    "writer_host_zicbom_persist_jobs",
+})
+
+POSIX_MAX_COUNTERS = frozenset({
+    "read_max_bytes",
+    "write_max_bytes",
+    "writer_host_max_cohort_jobs",
+    "writer_host_max_pending_bytes",
+    "writer_host_max_pending_jobs",
+})
+
+
 def parse_posix_summaries(directory: Path, mpi_ranks: int = 2) -> dict[str, Any]:
     files = sorted(directory.glob("posix-path-*.json"))
     expected_ranks = set(range(mpi_ranks))
@@ -1558,6 +2128,8 @@ def parse_posix_summaries(directory: Path, mpi_ranks: int = 2) -> dict[str, Any]
         "direct_read_cache_invalidations",
         "direct_read_descriptor_loads",
         "direct_read_data_maps",
+        "direct_read_region_mmap_calls",
+        "direct_read_dynamic_mmap_calls",
         "direct_read_acquire_rpcs",
         "direct_read_acquire_ns",
         "direct_read_release_rpcs",
@@ -1632,13 +2204,25 @@ def parse_posix_summaries(directory: Path, mpi_ranks: int = 2) -> dict[str, Any]
         identities.add((pid, tid, owner))
         ranks.add(mpi_rank)
         stats = record.get("stats")
-        if not isinstance(stats, dict) or set(stats) != required_keys:
-            raise RunnerError(f"POSIX summary has an unexpected counter set: {path}")
+        expected_keys = required_keys | (
+            CURRENT_POSIX_ADDITIONAL_COUNTERS
+            if record["schema_version"] == "badfs.posix.path-summary.v4" else set()
+        )
+        if not isinstance(stats, dict) or set(stats) != expected_keys:
+            actual = set(stats) if isinstance(stats, dict) else set()
+            raise RunnerError(
+                f"POSIX summary has an unexpected counter set: {path}; "
+                f"missing={sorted(expected_keys - actual)}, extra={sorted(actual - expected_keys)}"
+            )
         for key, value in stats.items():
-            if not isinstance(value, int) or value < 0:
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
                 raise RunnerError(f"invalid POSIX counter {key} in {path}")
-            aggregate[key] += value
-            rank_aggregates[mpi_rank][key] += value
+            if key in POSIX_MAX_COUNTERS:
+                aggregate[key] = max(aggregate[key], value)
+                rank_aggregates[mpi_rank][key] = max(rank_aggregates[mpi_rank][key], value)
+            else:
+                aggregate[key] += value
+                rank_aggregates[mpi_rank][key] += value
 
         classification = record.get("syscall_classification")
         if not isinstance(classification, dict) or set(classification) != {
@@ -1703,15 +2287,28 @@ def parse_posix_summaries(directory: Path, mpi_ranks: int = 2) -> dict[str, Any]
             active_file_counts[mpi_rank] += 1
             if totals["handled"] <= 0:
                 raise RunnerError(f"active POSIX thread handled no BadFS syscall: {path}")
+        cxl_evidence = record.get("cxl_serving_evidence")
+        endpoint = record.get("endpoint")
+        if endpoint is None and record.get("schema_version") == "badfs.posix.path-summary.v4":
+            lane_ids = {
+                item.get("lane_id")
+                for item in cxl_evidence or []
+                if isinstance(item, dict)
+            }
+            if len(lane_ids) == 1:
+                endpoint = lane_ids.pop()
         records.append(
             {
+                "schema_version": record.get("schema_version"),
                 "path": str(path),
                 "pid": pid,
                 "tid": tid,
                 "owner": owner,
                 "mpi_rank": mpi_rank,
+                "endpoint": endpoint,
                 "stats": stats,
                 "syscall_classification": classification,
+                "cxl_serving_evidence": cxl_evidence,
             }
         )
     if ranks != expected_ranks:
@@ -1765,6 +2362,222 @@ def parse_posix_summaries(directory: Path, mpi_ranks: int = 2) -> dict[str, Any]
     }
 
 
+def _nonnegative_integer(record: dict[str, Any], key: str, context: str) -> int:
+    value = record.get(key)
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        raise RunnerError(f"{context} has invalid nonnegative counter {key}: {value!r}")
+    return value
+
+
+METADATA_RETRY_COUNTERS = (
+    "direct_metadata_unstable_read_retries",
+    "direct_metadata_unstable_read_recoveries",
+    "direct_metadata_unstable_read_exhaustions",
+    "direct_metadata_unstable_root_unavailable",
+    "direct_metadata_unstable_dentry_decode",
+    "direct_metadata_unstable_inode_decode",
+    "direct_metadata_unstable_snapshot_changed",
+)
+
+
+METADATA_ADMISSION_COUNTERS = (
+    "direct_metadata_membership_waits",
+    "direct_metadata_membership_wait_ns",
+)
+
+def validate_native_writer_persistence(summary: dict[str, Any]) -> dict[str, Any]:
+    totals: Counter[str] = Counter()
+    for record in summary["records"]:
+        stats = record["stats"]
+        values = {key: _nonnegative_integer(stats, key, "native writer") for key in (
+            "writer_host_persist_jobs_queued", "writer_host_persist_jobs_completed",
+            "writer_host_persist_jobs_failed", "writer_host_receipt_items_submitted",
+            "writer_host_msync_persist_jobs", "writer_host_zicbom_persist_jobs",
+        )}
+        completed = values["writer_host_persist_jobs_completed"]
+        if (values["writer_host_persist_jobs_failed"] != 0
+                or values["writer_host_zicbom_persist_jobs"] != 0
+                or any(values[key] != completed for key in (
+                    "writer_host_persist_jobs_queued", "writer_host_receipt_items_submitted",
+                    "writer_host_msync_persist_jobs"))):
+            raise RunnerError(f"native writer jobs/receipts are not complete: {values}")
+        totals.update(values)
+    if totals["writer_host_persist_jobs_completed"] <= 0:
+        raise RunnerError("native writer produced no persistence receipt")
+    return {"accepted": True, "provider": "msync", "volatile_model": True, **totals}
+
+
+def validate_cxl_serving_records(
+    records: list[dict[str, Any]],
+    mpi_ranks: int,
+    cursor_mode: str,
+    cq_wait_mode: str,
+) -> dict[str, Any]:
+    expected_ranks = set(range(mpi_ranks))
+    active_ranks: set[int] = set()
+    totals: Counter[str] = Counter()
+    per_rank: list[dict[str, Any]] = []
+    for record in records:
+        rank = record.get("mpi_rank")
+        if rank not in expected_ranks or record.get("endpoint") != rank:
+            raise RunnerError("CXL POSIX summary rank/endpoint identity is inconsistent")
+        if record.get("schema_version") != "badfs.posix.path-summary.v4":
+            raise RunnerError("native CXL run requires POSIX summary schema v4")
+        evidence = record.get("cxl_serving_evidence")
+        if not isinstance(evidence, list) or len(evidence) != 1:
+            raise RunnerError("native 1S run requires exactly one CXL authority record")
+        lane = evidence[0]
+        if not isinstance(lane, dict) or lane.get("authority_id") != 0:
+            raise RunnerError("CXL serving evidence does not identify authority zero")
+        if lane.get("lane_id") != rank or lane.get("lane_role") != "client_fs":
+            raise RunnerError("CXL serving evidence does not use the rank CLIENT_FS lane")
+        for generation in ("format_generation", "session_generation", "lane_generation"):
+            if _nonnegative_integer(lane, generation, "CXL lane") <= 0:
+                raise RunnerError(f"CXL lane has a nonpositive {generation}")
+        for bootstrap in ("bootstrap_tcp_connections", "bootstrap_tcp_exchanges"):
+            if _nonnegative_integer(lane, bootstrap, "CXL lane") != 1:
+                raise RunnerError(f"CXL lane {bootstrap} is not exactly one")
+        if _nonnegative_integer(lane, "bootstrap_tcp_bytes", "CXL lane") <= 0:
+            raise RunnerError("CXL bootstrap byte evidence is missing")
+        submitted = _nonnegative_integer(lane, "sqe_submitted", "CXL lane")
+        completed = _nonnegative_integer(lane, "cqe_consumed", "CXL lane")
+        if submitted <= 0 or completed != submitted:
+            raise RunnerError("CXL local SQE/CQE counters are not positive and balanced")
+        sequences = lane.get("shared_sequences")
+        if not isinstance(sequences, dict) or any(
+            _nonnegative_integer(sequences, key, "CXL shared lane") != submitted
+            for key in ("sq_produced", "sq_consumed", "cq_produced", "cq_consumed")
+        ):
+            raise RunnerError("CXL shared SQ/CQ sequences are not balanced")
+        authority_timing = lane.get("authority_timing")
+        if not isinstance(authority_timing, dict):
+            raise RunnerError("CXL authority timing evidence is missing")
+        if (
+            _nonnegative_integer(authority_timing, "sqe_consumed", "authority timing")
+            != submitted
+            or _nonnegative_integer(
+                authority_timing, "cqe_published", "authority timing"
+            )
+            != submitted
+            or _nonnegative_integer(
+                authority_timing, "successful_request_poll_ns", "authority timing"
+            )
+            <= 0
+            or _nonnegative_integer(
+                authority_timing, "dispatcher_backend_ns", "authority timing"
+            )
+            <= 0
+        ):
+            raise RunnerError("CXL authority timing does not cover every request")
+        client_timing = lane.get("client_timing")
+        if not isinstance(client_timing, dict):
+            raise RunnerError("CXL client timing evidence is missing")
+        if (
+            _nonnegative_integer(client_timing, "calls", "client timing") != submitted
+            or _nonnegative_integer(client_timing, "sq_publish_ns", "client timing") <= 0
+            or _nonnegative_integer(client_timing, "cq_wait_ns", "client timing") <= 0
+        ):
+            raise RunnerError("CXL client timing does not cover every request")
+        if lane.get("cursor_mode") != cursor_mode:
+            raise RunnerError("CXL cursor mode differs from the requested mode")
+        if lane.get("cq_wait_mode") != cq_wait_mode:
+            raise RunnerError("CXL CQ wait mode differs from the requested mode")
+        if lane.get("direct_metadata_capability") is not True:
+            raise RunnerError("direct CXL metadata capability is absent")
+        attempts = _nonnegative_integer(lane, "direct_metadata_attempts", "direct metadata")
+        hits = _nonnegative_integer(lane, "direct_metadata_hits", "direct metadata")
+        not_found = _nonnegative_integer(
+            lane, "direct_metadata_not_found_hits", "direct metadata"
+        )
+        fallbacks = _nonnegative_integer(
+            lane, "direct_metadata_fallback_commands", "direct metadata"
+        )
+        fallback_reasons = lane.get("direct_metadata_fallback_reasons")
+        if (
+            not isinstance(fallback_reasons, dict)
+            or any(
+                not isinstance(reason, str)
+                or not reason
+                or not isinstance(count, int)
+                or isinstance(count, bool)
+                or count <= 0
+                for reason, count in fallback_reasons.items()
+            )
+            or sum(fallback_reasons.values()) != fallbacks
+        ):
+            raise RunnerError("direct metadata fallback-reason accounting is inconsistent")
+        elided = _nonnegative_integer(
+            lane, "direct_metadata_commands_elided", "direct metadata"
+        )
+        if (
+            attempts <= 0
+            or hits + not_found <= 0
+            or fallbacks != 0
+            or attempts != hits + not_found + fallbacks
+            or elided != hits + not_found
+        ):
+            raise RunnerError(
+                "direct CXL metadata accounting is not complete and fallback-free: "
+                f"reasons={fallback_reasons}"
+            )
+        retry_counts = {key: _nonnegative_integer(lane, key, "direct metadata")
+                        for key in METADATA_RETRY_COUNTERS + METADATA_ADMISSION_COUNTERS}
+        if retry_counts["direct_metadata_unstable_read_exhaustions"] != 0:
+            raise RunnerError("direct metadata exhausted its stable-read bound")
+        for key in FORBIDDEN_CXL_COUNTERS:
+            if _nonnegative_integer(lane, key, "CXL lane") != 0:
+                raise RunnerError(f"nonzero forbidden post-ready CXL counter: {key}")
+        region_mmap_calls = _nonnegative_integer(
+            record["stats"], "direct_read_region_mmap_calls", "POSIX summary"
+        )
+        dynamic_mmap_calls = _nonnegative_integer(
+            record["stats"], "direct_read_dynamic_mmap_calls", "POSIX summary"
+        )
+        if region_mmap_calls != 1 or dynamic_mmap_calls != 0:
+            raise RunnerError(
+                "native CXL direct reads did not use exactly one premapped region"
+            )
+        active = sum(
+            _nonnegative_integer(record["stats"], key, "POSIX summary")
+            for key in ("open_ops", "read_ops", "write_ops")
+        )
+        if active <= 0:
+            continue
+        active_ranks.add(rank)
+        row = {
+            "mpi_rank": rank,
+            "endpoint": rank,
+            "sqe_submitted": submitted,
+            "cqe_consumed": completed,
+            "bootstrap_tcp_connections": 1,
+            "bootstrap_tcp_exchanges": 1,
+            **retry_counts,
+            "direct_metadata_fallback_commands": fallbacks,
+            "direct_metadata_attempts": attempts,
+            "direct_metadata_hits": hits,
+            "direct_metadata_not_found_hits": not_found,
+            "direct_metadata_commands_elided": elided,
+            "direct_read_region_mmap_calls": region_mmap_calls,
+            "direct_read_dynamic_mmap_calls": dynamic_mmap_calls,
+            "forbidden_post_ready": {key: lane[key] for key in FORBIDDEN_CXL_COUNTERS},
+        }
+        per_rank.append(row)
+        for key, value in row.items():
+            if key not in ("mpi_rank", "endpoint", "forbidden_post_ready"):
+                totals[key] += value
+    if active_ranks != expected_ranks or len(per_rank) != mpi_ranks:
+        raise RunnerError("active CXL evidence does not cover exactly one record per MPI rank")
+    per_rank.sort(key=lambda row: row["mpi_rank"])
+    return {
+        "accepted": True,
+        "transport": "cxl",
+        "cursor_mode": cursor_mode,
+        "cq_wait_mode": cq_wait_mode,
+        **dict(totals),
+        "per_rank": per_rank,
+    }
+
+
 def validate_extended_posix_coverage(
     summary: dict[str, Any], mpi_ranks: int = 2
 ) -> dict[str, int]:
@@ -1798,6 +2611,29 @@ def validate_extended_posix_coverage(
     return {name: handled_by_name[name] for name in required}
 
 
+def validate_system_sync_bridge(
+    io500_text: str, summary: dict[str, Any], mpi_ranks: int
+) -> dict[str, int | bool]:
+    expected = 2 * mpi_ranks
+    handled_sync = sum(
+        row.get("handled", 0)
+        for row in summary["syscalls"]
+        if row.get("name") == "sync"
+    )
+    bridged = io500_text.count(SYSTEM_SYNC_BRIDGED_TOKEN)
+    skipped = io500_text.count(INTERCEPT_EXECUTABLE_SKIPPED_TOKEN)
+    if handled_sync != expected or bridged != expected:
+        raise RunnerError("IO500 system syncs did not all cross the parent CXL lane")
+    if skipped != 2 * expected:
+        raise RunnerError("IO500 host-sync children did not obey executable scoping")
+    return {
+        "accepted": True,
+        "handled_cxl_syncs": handled_sync,
+        "bridge_markers": bridged,
+        "scoped_child_initializations": skipped,
+    }
+
+
 def validate_coherent_read_cache(summary: dict[str, Any]) -> dict[str, Any]:
     aggregate = summary["aggregate"]
     hits = counter_value(aggregate, "direct_read_cache_hits")
@@ -1805,6 +2641,8 @@ def validate_coherent_read_cache(summary: dict[str, Any]) -> dict[str, Any]:
     cold_bypasses = counter_value(aggregate, "direct_read_cache_cold_bypasses")
     descriptor_loads = counter_value(aggregate, "direct_read_descriptor_loads")
     data_maps = counter_value(aggregate, "direct_read_data_maps")
+    region_mmap_calls = counter_value(aggregate, "direct_read_region_mmap_calls")
+    dynamic_mmap_calls = counter_value(aggregate, "direct_read_dynamic_mmap_calls")
     acquire_rpcs = counter_value(aggregate, "direct_read_acquire_rpcs")
     release_rpcs = counter_value(aggregate, "direct_read_release_rpcs")
     release_leases = counter_value(aggregate, "direct_read_release_leases")
@@ -1819,12 +2657,25 @@ def validate_coherent_read_cache(summary: dict[str, Any]) -> dict[str, Any]:
         raise RunnerError("coherent direct-read cache produced no hit or no miss")
     if descriptor_loads + cold_bypasses < hits + misses:
         raise RunnerError("publication descriptor loads do not cover cache lookups")
-    if snapshot_release_rpcs != snapshot_acquires:
+    # A close batch releases one snapshot per item, while the POSIX RPC counter
+    # counts the batch once. Direct read-only opens pin an epoch and load their
+    # layout without taking a server snapshot/range lease.
+    lanes = [lane for record in summary.get("records", [])
+             for lane in record.get("cxl_serving_evidence") or []]
+    batch_commands = sum(_nonnegative_integer(lane, "batched_close_commands", "CXL close") for lane in lanes)
+    batch_items = sum(_nonnegative_integer(lane, "batched_close_items", "CXL close") for lane in lanes)
+    if batch_items < batch_commands or batch_commands > snapshot_release_rpcs:
+        raise RunnerError("invalid batched snapshot close accounting")
+    snapshot_releases = snapshot_release_rpcs + batch_items - batch_commands
+    direct_entries = aggregate.get("direct_ro_layout_entries_loaded", 0)
+    if aggregate.get("direct_ro_epoch_acquires", 0) != aggregate.get("direct_ro_epoch_releases", 0):
+        raise RunnerError("direct read-only epoch lifetime is not balanced")
+    if snapshot_releases != snapshot_acquires:
         raise RunnerError("direct-read snapshot lifetime is not balanced")
-    range_leases = release_leases - snapshot_release_rpcs
-    if range_leases < 0 or data_maps > snapshot_entries + range_leases:
+    range_leases = release_leases - snapshot_releases
+    if range_leases < 0 or data_maps > snapshot_entries + range_leases + direct_entries:
         raise RunnerError("direct-read mappings exceed their protected generations")
-    if snapshot_acquires == 0 and data_maps != range_leases:
+    if snapshot_acquires == 0 and direct_entries == 0 and data_maps != range_leases:
         raise RunnerError("direct-read range mapping/lease lifecycle is not balanced")
     if release_rpcs <= 0 or release_rpcs > release_leases:
         raise RunnerError("direct-read release batching counters are invalid")
@@ -1840,12 +2691,18 @@ def validate_coherent_read_cache(summary: dict[str, Any]) -> dict[str, Any]:
         ),
         "descriptor_loads": descriptor_loads,
         "data_maps": data_maps,
+        "region_mmap_calls": region_mmap_calls,
+        "dynamic_mmap_calls": dynamic_mmap_calls,
         "acquire_rpcs": acquire_rpcs,
         "release_rpcs": release_rpcs,
         "release_leases": release_leases,
         "snapshot_acquires": snapshot_acquires,
         "snapshot_entries": snapshot_entries,
         "snapshot_release_rpcs": snapshot_release_rpcs,
+        "snapshot_releases": snapshot_releases,
+        "direct_ro_layout_entries": direct_entries,
+        "batched_close_commands": batch_commands,
+        "batched_close_items": batch_items,
         "release_batch_ratio": release_leases / release_rpcs,
         "hit_ratio": hits / (hits + misses),
         "rpc_elimination_ratio": 1.0 - acquire_rpcs / (hits + misses),
@@ -1938,6 +2795,8 @@ def validate_uncached_direct_read(summary: dict[str, Any]) -> dict[str, Any]:
     invalidations = counter_value(aggregate, "direct_read_cache_invalidations")
     descriptor_loads = counter_value(aggregate, "direct_read_descriptor_loads")
     data_maps = counter_value(aggregate, "direct_read_data_maps")
+    region_mmap_calls = counter_value(aggregate, "direct_read_region_mmap_calls")
+    dynamic_mmap_calls = counter_value(aggregate, "direct_read_dynamic_mmap_calls")
     acquire_rpcs = counter_value(aggregate, "direct_read_acquire_rpcs")
     release_rpcs = counter_value(aggregate, "direct_read_release_rpcs")
     release_leases = counter_value(aggregate, "direct_read_release_leases")
@@ -1958,6 +2817,8 @@ def validate_uncached_direct_read(summary: dict[str, Any]) -> dict[str, Any]:
         "invalidations": invalidations,
         "descriptor_loads": descriptor_loads,
         "data_maps": data_maps,
+        "region_mmap_calls": region_mmap_calls,
+        "dynamic_mmap_calls": dynamic_mmap_calls,
         "acquire_rpcs": acquire_rpcs,
         "release_rpcs": release_rpcs,
         "release_leases": release_leases,
@@ -2003,7 +2864,11 @@ def parse_io500_result(path: Path, mpi_ranks: int = 2) -> dict[str, Any]:
 
 
 def validate_find_coverage(result: dict[str, Any], profile: str) -> None:
-    if profile not in ("find-valid", "official-extended-300s"):
+    if profile not in (
+        "find-valid",
+        "capacity-safe-extended-20s",
+        "official-extended-300s",
+    ):
         return
     missing = [
         task
@@ -2062,7 +2927,9 @@ def validate_workload_axes(
     }
 
 
-def workload_rank_environment(environment: dict[str, str], intercept: Path) -> list[str]:
+def workload_rank_environment(
+    environment: dict[str, str], intercept: Path, executable: Path
+) -> list[str]:
     rank_values = {
         key: value
         for key, value in environment.items()
@@ -2071,6 +2938,7 @@ def workload_rank_environment(environment: dict[str, str], intercept: Path) -> l
         or key in ("LD_LIBRARY_PATH", "RUST_LOG")
     }
     rank_values["LD_PRELOAD"] = str(intercept)
+    rank_values["BADFS_INTERCEPT_EXECUTABLE"] = str(executable.resolve())
     return [f"{key}={value}" for key, value in sorted(rank_values.items())]
 
 
@@ -2098,7 +2966,9 @@ def run_io500(
     workdir: Path,
     log: Path,
 ) -> tuple[int, list[str]]:
-    rank_environment = workload_rank_environment(environment, paths.intercept)
+    rank_environment = workload_rank_environment(
+        environment, paths.intercept, paths.io500
+    )
     command = [
         str(paths.mpirun),
         "--oversubscribe",
@@ -2111,16 +2981,36 @@ def run_io500(
     ]
     if os.geteuid() == 0:
         command.append("--allow-run-as-root")
-    command.extend(
-        [
-            *numa_prefix(args, paths),
-            str(paths.env),
-            *rank_environment,
-            str(paths.io500),
-            str(config),
-            "--mode=extended",
-        ]
-    )
+    application = [
+        str(paths.env),
+        *rank_environment,
+        str(paths.io500),
+        str(config),
+        "--mode=extended",
+    ]
+    if getattr(args, "serving_transport", "legacy") == "cxl":
+        if paths.rank_launcher is None or paths.numactl is None:
+            raise RunnerError("native CXL MPI launcher paths are unavailable")
+        command.extend(
+            [
+                sys.executable,
+                str(paths.rank_launcher),
+                "--client-cpus",
+                args.client_cpus,
+                "--memory-node",
+                str(args.memory_node),
+                "--endpoint-base",
+                "0",
+                "--numactl",
+                str(paths.numactl),
+                "--placement-dir",
+                str(log.parent / "client-placement"),
+                "--",
+                *application,
+            ]
+        )
+    else:
+        command.extend([*numa_prefix(args, paths), *application])
     mpi_environment = mpi_runtime_environment()
     with log.open("wb", buffering=0) as output:
         process = subprocess.Popen(
@@ -2144,12 +3034,28 @@ def run_io500(
     return rc, command
 
 
+def load_client_placement_records(
+    directory: Path, mpi_ranks: int
+) -> list[dict[str, Any]]:
+    files = sorted(directory.glob("rank-*.json"))
+    if len(files) != mpi_ranks:
+        raise RunnerError(
+            f"expected {mpi_ranks} client placement records, found {len(files)}"
+        )
+    records = [read_json(path) for path in files]
+    if any(record.get("schema_version") != "badfs.giga-rank-placement.v1" for record in records):
+        raise RunnerError("client placement record has an unexpected schema")
+    return records
+
+
 def run_placement(
     paths: RuntimePaths,
     pool: Path,
     expected_node: int,
     output: Path,
     min_data_pages: int,
+    pool_offset: int = 0,
+    pool_length: int | None = None,
 ) -> dict[str, Any]:
     assert paths.placement_verifier is not None
     command = [
@@ -2161,12 +3067,57 @@ def run_placement(
         str(expected_node),
         "--min-data-pages",
         str(max(1, min_data_pages)),
+        "--pool-offset",
+        str(pool_offset),
         "--output",
         str(output),
     ]
+    if pool_length is not None:
+        command.extend(["--pool-length", str(pool_length)])
+    if pool_offset:
+        command.append("--whole-region")
     result = command_result(command, timeout=300)
-    record = read_json(output) if output.is_file() else None
-    return {"command": command, "rc": result["rc"], "record": record}
+    output_created = output.is_file()
+    write_json(
+        output.with_name(f"{output.stem}-command.json"),
+        {
+            "command": command,
+            "rc": result["rc"],
+            "stdout": result["stdout"],
+            "stderr": result["stderr"],
+            "output": str(output),
+            "output_created": output_created,
+        },
+    )
+    record = read_json(output) if output_created else None
+    return {**result, "record": record}
+
+
+def placement_rejection_detail(result: dict[str, Any]) -> str:
+    record = result.get("record")
+    if isinstance(record, dict):
+        return (
+            f"rc={result.get('rc')} nodes={record.get('nodes')} "
+            f"errors={record.get('query_errors')} "
+            f"resident={record.get('data_resident_pages')}/"
+            f"{record.get('minimum_data_pages')}"
+        )
+    stderr = str(result.get("stderr", "")).strip().splitlines()
+    reason = stderr[-1] if stderr else "verifier produced no JSON record"
+    return f"rc={result.get('rc')} {reason}"
+
+
+def placement_minimum_data_pages(snapshot: dict[str, int]) -> int:
+    allocated_pages = counter_value(snapshot, "allocated_pages")
+    live_extents = counter_value(snapshot, "live_extents")
+    if live_extents == 0 or live_extents > allocated_pages:
+        raise RunnerError("pool placement witness has invalid live-extent coverage")
+    # mincore intentionally reports only pages that are currently resident.
+    # Allocator-reserved pages may be sparse or swapped and therefore have no
+    # queryable NUMA node. Requiring one resident data page per live extent is
+    # the established non-degenerate witness; every reported page must still
+    # be on the expected node, with the wrong-node run serving as a control.
+    return live_extents
 
 
 def copy_server_state(data_dir: Path, destination: Path, pool: Path) -> None:
@@ -2212,6 +3163,9 @@ def run_workload(args: argparse.Namespace, paths: RuntimePaths, preflight_record
     write_json(paths.run_root / ".badfs-lifecycle-io500-owned.json", marker_record)
     write_json(paths.bundle / "ownership.json", marker_record)
     write_json(paths.bundle / "preflight.json", preflight_record)
+    if preflight_record.get("build_manifest") is not None:
+        write_json(paths.bundle / "build-manifest.json", preflight_record["build_manifest"])
+        shutil.copy2(Path(args.build_manifest).with_name("source-files.sha256"), paths.bundle / "source-files.sha256")
 
     server_dirs = (
         [paths.run_root / "server"]
@@ -2222,9 +3176,24 @@ def run_workload(args: argparse.Namespace, paths: RuntimePaths, preflight_record
     client_work = paths.run_root / "client-work"
     results = paths.bundle / "io500-results"
     posix_dir = paths.bundle / "posix-path-summaries"
-    for directory in (*server_dirs, base_path / "io500", client_work, results, posix_dir):
+    client_placement_dir = paths.bundle / "client-placement"
+    for directory in (
+        *server_dirs,
+        base_path / "io500",
+        client_work,
+        results,
+        posix_dir,
+        client_placement_dir,
+    ):
         directory.mkdir(parents=True)
-    pools = [server_dir / "lifecycle.pool" for server_dir in server_dirs]
+    if getattr(args, "serving_transport", "legacy") == "cxl":
+        pools = [paths.run_root / "cxl-region"]
+        shared_region = provision_shared_region(
+            pools[0], args.region_size_gib * GIB
+        )
+        write_json(paths.bundle / "shared-region.json", shared_region)
+    else:
+        pools = [server_dir / "lifecycle.pool" for server_dir in server_dirs]
     traces = (
         [paths.bundle / "lifecycle-trace.jsonl"]
         if args.server_count == 1
@@ -2287,11 +3256,19 @@ def run_workload(args: argparse.Namespace, paths: RuntimePaths, preflight_record
     )
     io500_log = paths.bundle / "io500.log"
     server_processes: list[subprocess.Popen[Any]] = []
+    pool_offsets = [0 for _ in pools]
+    pool_lengths = [pool_geometry.file_bytes for _ in pools]
+    cxl_layout: dict[str, int] | None = None
+    cpu_llc_placement: dict[str, Any] | None = None
+    server_cpu_record: dict[str, Any] | None = None
     cleanup: dict[str, Any] | None = None
     result: dict[str, Any] | None = None
     failure: Exception | None = None
     try:
-        server_command = [*numa_prefix(args, paths), str(paths.server)]
+        server_command = [
+            *physical_cpu_prefix(args, paths, getattr(args, "server_cpu", -1)),
+            str(paths.server),
+        ]
         for server, (server_log, server_env) in enumerate(zip(server_logs, server_envs)):
             with server_log.open("wb", buffering=0) as output:
                 server_processes.append(
@@ -2304,7 +3281,25 @@ def run_workload(args: argparse.Namespace, paths: RuntimePaths, preflight_record
                         start_new_session=True,
                     )
                 )
-            wait_for_server(server_processes[-1], args.server_port + server)
+            if getattr(args, "serving_transport", "legacy") == "cxl":
+                cxl_layout = wait_for_cxl_server_layout(
+                    server_processes[-1],
+                    server_log,
+                    args.region_size_gib * GIB,
+                )
+                pool_offsets[server] = cxl_layout["data_pool_offset"]
+                pool_lengths[server] = cxl_layout["data_pool_length"]
+                pool_geometry = partition_pool_geometry(
+                    pool_lengths[server], args.pool_max_extents,
+                    small_segment_count=pool_geometry.small_segment_count,
+                )
+            else:
+                wait_for_server(server_processes[-1], args.server_port + server)
+        if getattr(args, "serving_transport", "legacy") == "cxl":
+            server_cpu_record = process_cpu_placement(
+                server_processes[0].pid, "server0", args.server_cpu
+            )
+            write_json(paths.bundle / "server-cpu-llc.json", server_cpu_record)
         write_json(
             paths.bundle
             / ("server-command.json" if args.server_count == 1 else "server-commands.json"),
@@ -2324,17 +3319,28 @@ def run_workload(args: argparse.Namespace, paths: RuntimePaths, preflight_record
         )
 
         fresh = run_inspector(
-            args, paths, client_env, paths.bundle / "inspection-before.log"
+            args,
+            paths,
+            diagnostic_client_environment(args, client_env, 0),
+            paths.bundle / "inspection-before.log",
         )
         validate_fresh_inspection(fresh)
         directory_smoke = run_directory_smoke(
             args,
             paths,
-            client_env,
+            diagnostic_client_environment(args, client_env, 1),
             base_path,
             paths.bundle / "posix-directory-smoke.log",
         )
-        pool_before_snapshots = [pool_snapshot(pool, pool_geometry) for pool in pools]
+        pool_before_snapshots = [
+            pool_snapshot(
+                pool,
+                pool_geometry,
+                pool_offset=pool_offsets[server],
+                pool_length=pool_lengths[server],
+            )
+            for server, pool in enumerate(pools)
+        ]
         pool_before = aggregate_pool_snapshots(pool_before_snapshots)
         if pool_before["allocated_pages"] != 0 or pool_before["live_extents"] != 0:
             raise RunnerError("fresh lifecycle pool is already allocated")
@@ -2347,6 +3353,9 @@ def run_workload(args: argparse.Namespace, paths: RuntimePaths, preflight_record
             workdir=client_work,
             log=io500_log,
         )
+        write_json(paths.bundle / "io500-command.json", {"command": io500_command, "rc": io500_rc})
+        if io500_rc != 0:
+            raise RunnerError(f"IO500 exited with rc={io500_rc}; see io500.log and server.log")
         failed_servers = [
             {"server": server, "rc": process.returncode}
             for server, process in enumerate(server_processes)
@@ -2354,8 +3363,25 @@ def run_workload(args: argparse.Namespace, paths: RuntimePaths, preflight_record
         ]
         if failed_servers:
             raise RunnerError(f"BadFS servers exited during IO500: {failed_servers}")
+        if getattr(args, "serving_transport", "legacy") == "cxl":
+            assert server_cpu_record is not None
+            client_cpu_records = load_client_placement_records(
+                client_placement_dir, args.mpi_ranks
+            )
+            cpu_llc_placement = validate_cpu_llc_placement(
+                args, server_cpu_record, client_cpu_records
+            )
+            write_json(paths.bundle / "cpu-llc-placement.json", cpu_llc_placement)
         final = run_inspector(
-            args, paths, client_env, paths.bundle / "inspection-after.log"
+            args,
+            paths,
+            diagnostic_client_environment(args, client_env, 2),
+            paths.bundle / "inspection-after.log",
+        )
+        current_protocol = (
+            validate_current_protocol(final)
+            if args.serving_transport == "cxl" and args.payload_persistence_owner == "writer-receipt"
+            else None
         )
         semantic = validate_final_inspection(
             final,
@@ -2363,7 +3389,15 @@ def run_workload(args: argparse.Namespace, paths: RuntimePaths, preflight_record
             pool_geometry.max_extents,
             args.lifecycle_trace == "full",
         )
-        pool_after_snapshots = [pool_snapshot(pool, pool_geometry) for pool in pools]
+        pool_after_snapshots = [
+            pool_snapshot(
+                pool,
+                pool_geometry,
+                pool_offset=pool_offsets[server],
+                pool_length=pool_lengths[server],
+            )
+            for server, pool in enumerate(pools)
+        ]
         pool_after = aggregate_pool_snapshots(pool_after_snapshots)
         live = semantic["audit"]["backend_live_extents"]
         if pool_after["live_extents"] != live:
@@ -2404,7 +3438,9 @@ def run_workload(args: argparse.Namespace, paths: RuntimePaths, preflight_record
                     pool,
                     args.memory_node,
                     paths.bundle / f"pool-placement{suffix}.json",
-                    pool_after_snapshots[server]["allocated_pages"],
+                    placement_minimum_data_pages(pool_after_snapshots[server]),
+                    pool_offsets[server],
+                    pool_lengths[server],
                 )
                 if (
                     current["rc"] != 0
@@ -2412,7 +3448,8 @@ def run_workload(args: argparse.Namespace, paths: RuntimePaths, preflight_record
                     or not current["record"].get("accepted")
                 ):
                     raise RunnerError(
-                        f"server {server} expected-node lifecycle pool placement was rejected"
+                        f"server {server} expected-node lifecycle pool placement was rejected: "
+                        f"{placement_rejection_detail(current)}"
                     )
                 negative = run_placement(
                     paths,
@@ -2420,6 +3457,8 @@ def run_workload(args: argparse.Namespace, paths: RuntimePaths, preflight_record
                     args.wrong_node,
                     paths.bundle / f"pool-placement-negative{suffix}.json",
                     1,
+                    pool_offsets[server],
+                    pool_lengths[server],
                 )
                 if (
                     negative["rc"] != 2
@@ -2427,7 +3466,8 @@ def run_workload(args: argparse.Namespace, paths: RuntimePaths, preflight_record
                     or negative["record"].get("accepted")
                 ):
                     raise RunnerError(
-                        f"server {server} wrong-node placement control did not reject with rc 2"
+                        f"server {server} wrong-node placement control did not reject with rc 2: "
+                        f"{placement_rejection_detail(negative)}"
                     )
                 placements.append(current)
                 negative_placements.append(negative)
@@ -2462,6 +3502,19 @@ def run_workload(args: argparse.Namespace, paths: RuntimePaths, preflight_record
             if counter_value(inspection["audit"], "trace_events") != summary["event_count"]:
                 raise RunnerError(f"server {server} trace event count disagrees with audit")
         posix_summary = parse_posix_summaries(posix_dir, args.mpi_ranks)
+        cxl_serving = (
+            validate_cxl_serving_records(
+                posix_summary["records"],
+                args.mpi_ranks,
+                args.serving_cursor_mode,
+                args.serving_cq_wait_mode,
+            )
+            if getattr(args, "serving_transport", "legacy") == "cxl"
+            else None
+        )
+        native_writer_persistence = (
+            validate_native_writer_persistence(posix_summary) if cxl_serving else None
+        )
         posix_coverage = validate_extended_posix_coverage(posix_summary, args.mpi_ranks)
         coherent_read_cache = (
             validate_coherent_read_cache(posix_summary)
@@ -2495,6 +3548,11 @@ def run_workload(args: argparse.Namespace, paths: RuntimePaths, preflight_record
             str(preflight_record["config"]["profile"]),
         )
         io500_text = io500_log.read_text(encoding="utf-8", errors="replace")
+        system_sync_bridge = (
+            validate_system_sync_bridge(io500_text, posix_summary, args.mpi_ranks)
+            if getattr(args, "serving_transport", "legacy") == "cxl"
+            else None
+        )
         if CLIENT_ERROR_PATTERN.search(io500_text):
             raise RunnerError("IO500 log contains a client error signature")
         for server, server_log in enumerate(server_logs):
@@ -2545,6 +3603,8 @@ def run_workload(args: argparse.Namespace, paths: RuntimePaths, preflight_record
         result = {
             "schema_version": RUN_SCHEMA,
             "verdict": "accepted",
+            "current_protocol": current_protocol,
+            "native_writer_persistence": native_writer_persistence,
             "claim": args.claim,
             "run_id": args.run_id,
             "io500_command": io500_command,
@@ -2565,6 +3625,10 @@ def run_workload(args: argparse.Namespace, paths: RuntimePaths, preflight_record
             "posix_directory_smoke": directory_smoke,
             "trace": trace_summary,
             "posix_path": posix_summary,
+            "cxl_serving": cxl_serving,
+            "system_sync_bridge": system_sync_bridge,
+            "cxl_layout": cxl_layout,
+            "cpu_llc_placement": cpu_llc_placement,
             "posix_coverage": posix_coverage,
             "coherent_read_cache": coherent_read_cache,
             "lifecycle_rpc": lifecycle_rpc,
@@ -2663,6 +3727,10 @@ def add_common_arguments(parser: argparse.ArgumentParser) -> None:
         default=DEFAULT_LIFECYCLE_MAX_EXTENTS,
         help="extent/publication descriptor capacity of each lifecycle pool",
     )
+    parser.add_argument("--build-manifest", help="verify and retain native source and binary identities")
+    parser.add_argument("--durability-profile", choices=("d-before-v", "coherent-seal-no-writeback"), default="d-before-v")
+    parser.add_argument("--payload-persistence-owner", choices=("writer-before-visibility", "writer-receipt"), default="writer-before-visibility")
+    parser.add_argument("--close-batch-mode", choices=("immediate", "batched"), default="batched")
     parser.add_argument(
         "--packed-small-segments",
         choices=("off", "on"),
@@ -2719,6 +3787,29 @@ def add_common_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--cpu-node", type=int)
     parser.add_argument("--memory-node", type=int)
     parser.add_argument("--wrong-node", type=int)
+    parser.add_argument(
+        "--serving-transport", choices=("legacy", "cxl"), default="legacy"
+    )
+    parser.add_argument(
+        "--serving-cursor-mode", choices=("legacy_shared", "owned"), default="owned"
+    )
+    parser.add_argument(
+        "--serving-cq-wait-mode",
+        choices=("timer_sleep", "cooperative_yield"),
+        default="timer_sleep",
+    )
+    parser.add_argument(
+        "--serving-max-clients", type=int, default=DEFAULT_SERVING_MAX_CLIENTS
+    )
+    parser.add_argument(
+        "--region-size-gib", type=int, default=DEFAULT_REGION_SIZE_GIB
+    )
+    parser.add_argument("--server-cpu", type=int)
+    parser.add_argument("--client-cpus")
+    parser.add_argument(
+        "--rank-launcher",
+        default=str(Path(__file__).with_name("giga_native_rank.py")),
+    )
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -2738,6 +3829,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         raise RunnerError("--small-segment-count must be between 0 and 2^32-1")
     if args.packed_small_segments == "off" and args.small_segment_count != 0:
         raise RunnerError("--small-segment-count requires --packed-small-segments=on")
+    if (args.payload_persistence_owner == "writer-receipt") != (args.durability_profile == "coherent-seal-no-writeback"):
+        raise RunnerError("writer-receipt requires coherent-seal-no-writeback and vice versa")
     configured_pool_geometry(args)
     if not 0 <= args.write_arena_slots <= 256:
         raise RunnerError("--write-arena-slots must be between 0 and 256")
@@ -2750,6 +3843,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                 raise RunnerError(f"CXL-NUMA run requires non-negative --{name.replace('_', '-')}")
         if args.memory_node == args.wrong_node:
             raise RunnerError("--wrong-node must differ from --memory-node")
+    validate_native_cxl_topology(args)
     return args
 
 

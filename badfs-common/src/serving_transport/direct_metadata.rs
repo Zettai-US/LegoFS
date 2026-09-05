@@ -39,7 +39,7 @@ pub const DIRECT_METADATA_MAX_PROBES: usize = 64;
 const DIRECT_FILE_LAYOUT_QUEUE_DEPTH: usize = 4096;
 
 const ROOT_MAGIC: u64 = 0x3154_4f4f_524d_444c; // "LDMROOT1"
-const ROOT_VERSION: u32 = 1;
+const ROOT_VERSION: u32 = 2;
 const DENTRY_MAGIC: u64 = 0x3159_5254_4e45_444c; // "LDENTRY1"
 const DENTRY_VERSION: u32 = 1;
 const DENTRY_PRESENT: u32 = 1;
@@ -53,7 +53,6 @@ const FILE_LAYOUT_LEGACY_WINDOW: u32 = 1;
 const FILE_LAYOUT_SMALL_CELL: u32 = 2;
 const ROOT_SEQUENCE_RELATIVE: u64 = 0;
 const ROOT_PAYLOAD_RELATIVE: u64 = 64;
-const MAX_ROOT_READ_ATTEMPTS: usize = 128;
 const MAX_STABLE_READ_ATTEMPTS: usize = 16;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -84,7 +83,6 @@ pub struct DirectMetadataRootSnapshot {
     pub publication_sequence: u64,
     pub grace_sequence: u64,
     pub root_file_id: FileId,
-    pub dentry_high_water: u64,
     pub dentry_capacity: u64,
     pub inode_capacity: u64,
     pub state: DirectMetadataRootState,
@@ -104,7 +102,6 @@ impl DirectMetadataRootSnapshot {
         bytes[40..48].copy_from_slice(&self.publication_sequence.to_le_bytes());
         bytes[48..56].copy_from_slice(&self.grace_sequence.to_le_bytes());
         encode_file_id(self.root_file_id, &mut bytes[56..72]);
-        bytes[72..80].copy_from_slice(&self.dentry_high_water.to_le_bytes());
         bytes[80..88].copy_from_slice(&self.dentry_capacity.to_le_bytes());
         bytes[88..96].copy_from_slice(&self.inode_capacity.to_le_bytes());
         let digest: [u8; 32] = Sha256::digest(&bytes[..96]).into();
@@ -116,6 +113,7 @@ impl DirectMetadataRootSnapshot {
         if bytes.len() != DIRECT_METADATA_ROOT_BYTES
             || u64::from_le_bytes(bytes[0..8].try_into().unwrap()) != ROOT_MAGIC
             || u32::from_le_bytes(bytes[8..12].try_into().unwrap()) != ROOT_VERSION
+            || bytes[72..80].iter().any(|byte| *byte != 0)
             || Sha256::digest(&bytes[..96]).as_slice() != &bytes[96..128]
         {
             return Err(invalid("corrupt direct metadata root"));
@@ -131,7 +129,6 @@ impl DirectMetadataRootSnapshot {
             publication_sequence: u64::from_le_bytes(bytes[40..48].try_into().unwrap()),
             grace_sequence: u64::from_le_bytes(bytes[48..56].try_into().unwrap()),
             root_file_id: decode_file_id(&bytes[56..72]),
-            dentry_high_water: u64::from_le_bytes(bytes[72..80].try_into().unwrap()),
             dentry_capacity: u64::from_le_bytes(bytes[80..88].try_into().unwrap()),
             inode_capacity: u64::from_le_bytes(bytes[88..96].try_into().unwrap()),
         };
@@ -149,7 +146,6 @@ impl DirectMetadataRootSnapshot {
             || self.publication_sequence == 0
             || self.publication_sequence & 1 != 0
             || self.grace_sequence == 0
-            || self.dentry_high_water > self.dentry_capacity
             || self.dentry_capacity == 0
             || self.inode_capacity == 0
         {
@@ -698,11 +694,69 @@ impl DirectMetadataHint {
     }
 }
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum DirectMetadataFallbackReason {
+    HintInvalid,
+    PathUnsupported,
+    AdmissionRejected,
+    GateUnavailable,
+    RootUnavailableOrIncompatible,
+    HintDentryOutOfRange,
+    DentryInvalid,
+    ProbeExhausted,
+    DentryMarkedFallback,
+    ChildInvalid,
+    InodeInvalid,
+    SnapshotChanged,
+    ReaderIo,
+}
+
+impl DirectMetadataFallbackReason {
+    pub const COUNT: usize = 13;
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::HintInvalid,
+        Self::PathUnsupported,
+        Self::AdmissionRejected,
+        Self::GateUnavailable,
+        Self::RootUnavailableOrIncompatible,
+        Self::HintDentryOutOfRange,
+        Self::DentryInvalid,
+        Self::ProbeExhausted,
+        Self::DentryMarkedFallback,
+        Self::ChildInvalid,
+        Self::InodeInvalid,
+        Self::SnapshotChanged,
+        Self::ReaderIo,
+    ];
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HintInvalid => "hint_invalid",
+            Self::PathUnsupported => "path_unsupported",
+            Self::AdmissionRejected => "admission_rejected",
+            Self::GateUnavailable => "gate_unavailable",
+            Self::RootUnavailableOrIncompatible => "root_unavailable_or_incompatible",
+            Self::HintDentryOutOfRange => "hint_dentry_out_of_range",
+            Self::DentryInvalid => "dentry_invalid",
+            Self::ProbeExhausted => "probe_exhausted",
+            Self::DentryMarkedFallback => "dentry_marked_fallback",
+            Self::ChildInvalid => "child_invalid",
+            Self::InodeInvalid => "inode_invalid",
+            Self::SnapshotChanged => "snapshot_changed",
+            Self::ReaderIo => "reader_io",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum DirectMetadataReadOutcome {
     Hit(Metadata),
     NotFound,
-    Fallback,
+    Fallback(DirectMetadataFallbackReason),
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -766,7 +820,7 @@ enum DirectMetadataRecordOutcome {
     },
     NotFound,
     Retry(DirectMetadataRetryReason),
-    Fallback,
+    Fallback(DirectMetadataFallbackReason),
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -777,6 +831,17 @@ enum DirectMetadataRetryReason {
     SnapshotChanged,
 }
 
+impl DirectMetadataRetryReason {
+    fn fallback_reason(self) -> DirectMetadataFallbackReason {
+        match self {
+            Self::RootUnavailable => DirectMetadataFallbackReason::RootUnavailableOrIncompatible,
+            Self::DentryDecode => DirectMetadataFallbackReason::DentryInvalid,
+            Self::InodeDecode => DirectMetadataFallbackReason::InodeInvalid,
+            Self::SnapshotChanged => DirectMetadataFallbackReason::SnapshotChanged,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DirectMetadataAudit {
     pub publication_batches: u64,
@@ -785,10 +850,11 @@ pub struct DirectMetadataAudit {
     /// Time spent preparing future-version records while the currently
     /// published RootAnchor remains readable.
     pub record_prepare_ns: u64,
-    /// Time for which the RootAnchor sequence is actually odd. Payload
-    /// preparation is deliberately excluded from this interval.
+    /// Legacy fields: v2 publication never exposes an odd commit window.
     pub root_odd_ns: u64,
     pub root_odd_max_ns: u64,
+    pub root_commit_ns: u64,
+    pub root_commit_max_ns: u64,
     pub registered_hints: u64,
     pub capacity_failures: u64,
     pub publication_failures: u64,
@@ -980,7 +1046,6 @@ impl CxlDirectMetadataStore {
             publication_sequence: 2,
             grace_sequence: 1,
             root_file_id,
-            dentry_high_water: 0,
             dentry_capacity,
             inode_capacity,
             state: DirectMetadataRootState::Ready,
@@ -1256,12 +1321,6 @@ impl CxlDirectMetadataStore {
             .checked_add(1)
             .filter(|sequence| sequence & 1 == 1)
             .ok_or_else(|| invalid("direct metadata sequence exhausted"))?;
-        let even = state
-            .root
-            .publication_sequence
-            .checked_add(2)
-            .filter(|sequence| sequence & 1 == 0)
-            .ok_or_else(|| invalid("direct metadata sequence exhausted"))?;
         if self
             .mapping
             .compare_exchange_u64(
@@ -1277,27 +1336,15 @@ impl CxlDirectMetadataStore {
             // reader fail closed. Never guess that it is safe to repair here.
             return Ok(());
         }
-        let mut disabled = state.root;
-        disabled.publication_sequence = even;
-        disabled.state = DirectMetadataRootState::Disabled;
-        self.mapping.write(
-            self.layout.metadata_anchor_offset + ROOT_PAYLOAD_RELATIVE,
-            &disabled.encode_le()?,
-        )?;
-        self.mapping.store_u64(
-            self.layout.metadata_anchor_offset + ROOT_SEQUENCE_RELATIVE,
-            even,
-            Ordering::Release,
-        )?;
-        state.root = disabled;
+        state.root.state = DirectMetadataRootState::Disabled;
         state.audit.publication_failures = state.audit.publication_failures.saturating_add(1);
         Ok(())
     }
 
-    /// Publish one complete metadata after-image group beneath one odd/even
-    /// RootAnchor window.  All validation and allocation happens before the
-    /// root is made odd; an I/O failure after that point deliberately leaves
-    /// the direct path fail-closed.
+    /// Prepare versioned records, then publish their visibility cut with one
+    /// atomic even-to-even word. The root descriptor is immutable for the
+    /// serving incarnation, so a preempted publisher cannot hide it from
+    /// unrelated readers. Odd words are reserved for initialization/disable.
     pub fn publish_batch(&self, mutations: &[DirectMetadataMutation]) -> io::Result<()> {
         if mutations.is_empty() {
             return Ok(());
@@ -1306,12 +1353,9 @@ impl CxlDirectMetadataStore {
             .writer
             .lock()
             .map_err(|_| invalid("direct metadata publisher state poisoned"))?;
-        let odd = state
-            .root
-            .publication_sequence
-            .checked_add(1)
-            .filter(|sequence| sequence & 1 == 1)
-            .ok_or_else(|| invalid("direct metadata sequence exhausted"))?;
+        if state.root.state != DirectMetadataRootState::Ready {
+            return Err(invalid("direct metadata publisher is disabled"));
+        }
         let even = state
             .root
             .publication_sequence
@@ -1593,52 +1637,22 @@ impl CxlDirectMetadataStore {
         }
         let record_prepare_ns = elapsed_ns(record_prepare_started);
 
-        // Only the RootAnchor commit itself uses the odd sequence. The
-        // release of the final even word publishes every future-version
-        // record prepared above as one complete visibility cut.
-        if self
-            .mapping
-            .compare_exchange_u64(
-                self.layout.metadata_anchor_offset + ROOT_SEQUENCE_RELATIVE,
-                state.root.publication_sequence,
-                odd,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )?
-            .is_err()
-        {
-            state.audit.publication_failures = state.audit.publication_failures.saturating_add(1);
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "direct metadata RootAnchor changed",
-            ));
-        }
-        let root_odd_started = Instant::now();
-
+        // A single release publication changes the cut. No checksum, copy,
+        // allocation or scheduler preemption can leave an odd root behind.
         let mut next_root = state.root;
         next_root.publication_sequence = even;
-        next_root.dentry_high_water = state
-            .dentries
-            .len()
-            .checked_add(reserved_slots.len())
-            .and_then(|count| u64::try_from(count).ok())
-            .ok_or_else(|| invalid("direct dentry count overflow"))?;
-        if let Err(error) = self.mapping.write(
-            self.layout.metadata_anchor_offset + ROOT_PAYLOAD_RELATIVE,
-            &next_root.encode_le()?,
-        ) {
-            state.audit.publication_failures = state.audit.publication_failures.saturating_add(1);
-            return Err(error);
-        }
-        if let Err(error) = self.mapping.store_u64(
+        let commit_started = Instant::now();
+        if self.mapping.compare_exchange_u64(
             self.layout.metadata_anchor_offset + ROOT_SEQUENCE_RELATIVE,
+            state.root.publication_sequence,
             even,
-            Ordering::Release,
-        ) {
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )?.is_err() {
             state.audit.publication_failures = state.audit.publication_failures.saturating_add(1);
-            return Err(error);
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "direct metadata RootAnchor changed"));
         }
-        let root_odd_ns = elapsed_ns(root_odd_started);
+        let commit_ns = elapsed_ns(commit_started);
 
         state.root = next_root;
         state.dentries.extend(planned_dentries);
@@ -1652,8 +1666,8 @@ impl CxlDirectMetadataStore {
             .audit
             .record_prepare_ns
             .saturating_add(record_prepare_ns);
-        state.audit.root_odd_ns = state.audit.root_odd_ns.saturating_add(root_odd_ns);
-        state.audit.root_odd_max_ns = state.audit.root_odd_max_ns.max(root_odd_ns);
+        state.audit.root_commit_ns = state.audit.root_commit_ns.saturating_add(commit_ns);
+        state.audit.root_commit_max_ns = state.audit.root_commit_max_ns.max(commit_ns);
         state.audit.dentry_writes = state
             .audit
             .dentry_writes
@@ -1685,7 +1699,7 @@ impl CxlDirectMetadataStore {
             .audit
             .layout_publish_completions
             .saturating_add(conditional_layout_writes);
-        state.audit.dentry_high_water = state.root.dentry_high_water;
+        state.audit.dentry_high_water = state.dentries.len() as u64;
         Ok(())
     }
 
@@ -1975,11 +1989,11 @@ impl CxlDirectMetadataReader {
             || hint.format_generation != self.format_generation
             || hint.validate(self.layout).is_err()
         {
-            return Ok(DirectMetadataReadOutcome::Fallback);
+            return Ok(DirectMetadataReadOutcome::Fallback(DirectMetadataFallbackReason::HintInvalid));
         }
         let names = match direct_path_names(path) {
             Some(names) if names.len() == hint.components.len() => names,
-            _ => return Ok(DirectMetadataReadOutcome::Fallback),
+            _ => return Ok(DirectMetadataReadOutcome::Fallback(DirectMetadataFallbackReason::PathUnsupported)),
         };
         self.read_names_record(lane, &names, Some(hint))
             .and_then(|outcome| self.metadata_outcome(outcome))
@@ -1995,7 +2009,7 @@ impl CxlDirectMetadataReader {
     ) -> io::Result<DirectMetadataReadOutcome> {
         let names = match direct_path_names(path) {
             Some(names) => names,
-            None => return Ok(DirectMetadataReadOutcome::Fallback),
+            None => return Ok(DirectMetadataReadOutcome::Fallback(DirectMetadataFallbackReason::PathUnsupported)),
         };
         self.read_names_record(lane, &names, None)
             .and_then(|outcome| self.metadata_outcome(outcome))
@@ -2008,7 +2022,7 @@ impl CxlDirectMetadataReader {
     ) -> io::Result<DirectMetadataReadOutcome> {
         let names = match direct_path_names(path) {
             Some(names) => names,
-            None => return Ok(DirectMetadataReadOutcome::Fallback),
+            None => return Ok(DirectMetadataReadOutcome::Fallback(DirectMetadataFallbackReason::PathUnsupported)),
         };
         self.read_names_record_retrying(admission, &names, None)
             .and_then(|outcome| self.metadata_outcome(outcome))
@@ -2025,8 +2039,8 @@ impl CxlDirectMetadataReader {
                     .to_metadata(record.file_id, self.authority_id)?,
             )),
             DirectMetadataRecordOutcome::NotFound => Ok(DirectMetadataReadOutcome::NotFound),
-            DirectMetadataRecordOutcome::Retry(_) => Ok(DirectMetadataReadOutcome::Fallback),
-            DirectMetadataRecordOutcome::Fallback => Ok(DirectMetadataReadOutcome::Fallback),
+            DirectMetadataRecordOutcome::Retry(reason) => Ok(DirectMetadataReadOutcome::Fallback(reason.fallback_reason())),
+            DirectMetadataRecordOutcome::Fallback(reason) => Ok(DirectMetadataReadOutcome::Fallback(reason)),
         }
     }
 
@@ -2082,7 +2096,7 @@ impl CxlDirectMetadataReader {
                 DirectMetadataRecordOutcome::NotFound => {
                     return Ok(DirectFileOpenProofOutcome::NotFound);
                 }
-                DirectMetadataRecordOutcome::Retry(_) | DirectMetadataRecordOutcome::Fallback => {
+                DirectMetadataRecordOutcome::Retry(_) | DirectMetadataRecordOutcome::Fallback(_) => {
                     return Ok(DirectFileOpenProofOutcome::Fallback);
                 }
             };
@@ -2238,9 +2252,12 @@ impl CxlDirectMetadataReader {
         names: &[&[u8]],
         hint: Option<&DirectMetadataHint>,
     ) -> io::Result<DirectMetadataRecordOutcome> {
-        let admission = lane
-            .enter_direct_metadata_read()
-            .map_err(|_| invalid("cannot enter direct metadata read admission"))?;
+        let admission = match lane.enter_direct_metadata_read() {
+            Ok(admission) => admission,
+            Err(_) => return Ok(DirectMetadataRecordOutcome::Fallback(
+                DirectMetadataFallbackReason::AdmissionRejected,
+            )),
+        };
         self.read_names_record_retrying(&admission, names, hint)
     }
 
@@ -2250,44 +2267,25 @@ impl CxlDirectMetadataReader {
         names: &[&[u8]],
         hint: Option<&DirectMetadataHint>,
     ) -> io::Result<DirectMetadataRecordOutcome> {
-        let mut retried = false;
-        for attempt in 0..MAX_STABLE_READ_ATTEMPTS {
-            match self.read_names_record_once(admission, names, hint)? {
-                DirectMetadataRecordOutcome::Retry(reason) => {
-                    retried = true;
-                    self.unstable_read_retries.fetch_add(1, Ordering::Relaxed);
-                    match reason {
-                        DirectMetadataRetryReason::RootUnavailable => {
-                            self.unstable_root_unavailable
-                                .fetch_add(1, Ordering::Relaxed);
-                        }
-                        DirectMetadataRetryReason::DentryDecode => {
-                            self.unstable_dentry_decode.fetch_add(1, Ordering::Relaxed);
-                        }
-                        DirectMetadataRetryReason::InodeDecode => {
-                            self.unstable_inode_decode.fetch_add(1, Ordering::Relaxed);
-                        }
-                        DirectMetadataRetryReason::SnapshotChanged => {
-                            self.unstable_snapshot_changed
-                                .fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                    if attempt + 1 != MAX_STABLE_READ_ATTEMPTS {
-                        std::thread::yield_now();
-                    }
-                }
-                outcome => {
-                    if retried {
-                        self.unstable_read_recoveries
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                    return Ok(outcome);
-                }
-            }
+        let result = retry_metadata_read(
+            || self.read_names_record_once(admission, names, hint),
+            |reason| {
+                self.unstable_read_retries.fetch_add(1, Ordering::Relaxed);
+                let counter = match reason {
+                    DirectMetadataRetryReason::RootUnavailable => &self.unstable_root_unavailable,
+                    DirectMetadataRetryReason::DentryDecode => &self.unstable_dentry_decode,
+                    DirectMetadataRetryReason::InodeDecode => &self.unstable_inode_decode,
+                    DirectMetadataRetryReason::SnapshotChanged => &self.unstable_snapshot_changed,
+                };
+                counter.fetch_add(1, Ordering::Relaxed);
+            },
+        )?;
+        if result.exhausted {
+            self.unstable_read_exhaustions.fetch_add(1, Ordering::Relaxed);
+        } else if result.retried {
+            self.unstable_read_recoveries.fetch_add(1, Ordering::Relaxed);
         }
-        self.unstable_read_exhaustions
-            .fetch_add(1, Ordering::Relaxed);
-        Ok(DirectMetadataRecordOutcome::Fallback)
+        Ok(result.outcome)
     }
 
     fn read_names_record_once(
@@ -2299,7 +2297,7 @@ impl CxlDirectMetadataReader {
         self.gate_loads.fetch_add(1, Ordering::Relaxed);
         let gate_before = match self.gate.current() {
             Ok(gate) if gate.state == ServingGateState::Serving => gate,
-            _ => return Ok(DirectMetadataRecordOutcome::Fallback),
+            _ => return Ok(DirectMetadataRecordOutcome::Fallback(DirectMetadataFallbackReason::GateUnavailable)),
         };
         self.root_loads.fetch_add(1, Ordering::Relaxed);
         let root_before = match load_root(&self.mapping, self.layout)? {
@@ -2319,7 +2317,7 @@ impl CxlDirectMetadataReader {
                     DirectMetadataRetryReason::RootUnavailable,
                 ));
             }
-            Some(_) => return Ok(DirectMetadataRecordOutcome::Fallback),
+            Some(_) => return Ok(DirectMetadataRecordOutcome::Fallback(DirectMetadataFallbackReason::RootUnavailableOrIncompatible)),
         };
         admission
             .capture(root_before.grace_sequence)
@@ -2335,7 +2333,7 @@ impl CxlDirectMetadataReader {
                     let index = (reference.offset - self.layout.metadata_dentry_offset)
                         / DIRECT_METADATA_DENTRY_BYTES;
                     if index >= root_before.dentry_capacity {
-                        return Ok(DirectMetadataRecordOutcome::Fallback);
+                        return Ok(DirectMetadataRecordOutcome::Fallback(DirectMetadataFallbackReason::HintDentryOutOfRange));
                     }
                     self.dentry_cell_loads.fetch_add(1, Ordering::Relaxed);
                     let bytes = self
@@ -2357,7 +2355,7 @@ impl CxlDirectMetadataReader {
                         {
                             cell
                         }
-                        _ => return Ok(DirectMetadataRecordOutcome::Fallback),
+                        _ => return Ok(DirectMetadataRecordOutcome::Fallback(DirectMetadataFallbackReason::DentryInvalid)),
                     }
                 }
                 None => {
@@ -2410,7 +2408,7 @@ impl CxlDirectMetadataReader {
                     }
                     match found {
                         Some(cell) => cell,
-                        None => return Ok(DirectMetadataRecordOutcome::Fallback),
+                        None => return Ok(DirectMetadataRecordOutcome::Fallback(DirectMetadataFallbackReason::ProbeExhausted)),
                     }
                 }
             };
@@ -2419,11 +2417,11 @@ impl CxlDirectMetadataReader {
                     preliminary = Some(DirectMetadataRecordOutcome::NotFound);
                     break;
                 }
-                DirectDentryState::Fallback => return Ok(DirectMetadataRecordOutcome::Fallback),
+                DirectDentryState::Fallback => return Ok(DirectMetadataRecordOutcome::Fallback(DirectMetadataFallbackReason::DentryMarkedFallback)),
                 DirectDentryState::Present => {}
             }
             if cell.child.home_authority != self.authority_id || cell.child.validate().is_err() {
-                return Ok(DirectMetadataRecordOutcome::Fallback);
+                return Ok(DirectMetadataRecordOutcome::Fallback(DirectMetadataFallbackReason::ChildInvalid));
             }
             current = cell.child;
         }
@@ -2432,7 +2430,7 @@ impl CxlDirectMetadataReader {
             self.inode_record_loads.fetch_add(1, Ordering::Relaxed);
             let inode_offset = match inode_record_offset(self.layout, current.local_ino) {
                 Ok(offset) => offset,
-                Err(_) => return Ok(DirectMetadataRecordOutcome::Fallback),
+                Err(_) => return Ok(DirectMetadataRecordOutcome::Fallback(DirectMetadataFallbackReason::InodeInvalid)),
             };
             let bytes = self
                 .mapping
@@ -2482,7 +2480,7 @@ impl CxlDirectMetadataReader {
                 DirectMetadataRetryReason::SnapshotChanged,
             ));
         }
-        Ok(preliminary.unwrap_or(DirectMetadataRecordOutcome::Fallback))
+        Ok(preliminary.unwrap_or(DirectMetadataRecordOutcome::Fallback(DirectMetadataFallbackReason::PathUnsupported)))
     }
 }
 
@@ -2490,25 +2488,30 @@ fn load_root(
     mapping: &FabricRegionMapping,
     layout: ServingRegionLayout,
 ) -> io::Result<Option<DirectMetadataRootSnapshot>> {
-    let sequence_offset = layout.metadata_anchor_offset + ROOT_SEQUENCE_RELATIVE;
-    for _ in 0..MAX_ROOT_READ_ATTEMPTS {
-        let before = mapping.load_u64(sequence_offset, Ordering::Acquire)?;
-        if before == 0 || before & 1 != 0 {
-            std::hint::spin_loop();
-            continue;
-        }
-        let bytes = mapping.read(
-            layout.metadata_anchor_offset + ROOT_PAYLOAD_RELATIVE,
-            DIRECT_METADATA_ROOT_BYTES,
-        )?;
-        let after = mapping.load_u64(sequence_offset, Ordering::Acquire)?;
-        if before == after && after & 1 == 0 {
-            return Ok(DirectMetadataRootSnapshot::decode_le(&bytes)
-                .ok()
-                .filter(|root| root.publication_sequence == after));
-        }
+    let sequence = mapping.load_u64(
+        layout.metadata_anchor_offset + ROOT_SEQUENCE_RELATIVE, Ordering::Acquire,
+    )?;
+    if sequence < 2 {
+        return Ok(None);
     }
-    Ok(None)
+    let bytes = mapping.read(
+        layout.metadata_anchor_offset + ROOT_PAYLOAD_RELATIVE,
+        DIRECT_METADATA_ROOT_BYTES,
+    )?;
+    let Some(mut root) = DirectMetadataRootSnapshot::decode_le(&bytes).ok().filter(|root| {
+        root.publication_sequence == 2 && root.state == DirectMetadataRootState::Ready
+    }) else {
+        return Ok(None);
+    };
+    // The descriptor was release-published once at initialization and is never
+    // overwritten in this serving incarnation. Reader admission protects that
+    // incarnation. The caller still validates record versions and its final
+    // publication cut/gate; removing the odd window does not admit future data.
+    root.publication_sequence = sequence & !1;
+    if sequence & 1 != 0 {
+        root.state = DirectMetadataRootState::Disabled;
+    }
+    Ok(Some(root))
 }
 
 fn direct_path_names(path: &str) -> Option<Vec<&[u8]>> {
@@ -2748,4 +2751,72 @@ fn elapsed_ns(started: Instant) -> u64 {
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+struct StableMetadataRead {
+    outcome: DirectMetadataRecordOutcome,
+    retried: bool,
+    exhausted: bool,
+}
+
+// Keep the production retry bound independent of scheduler timing. Separating
+// the attempt makes recovery and exhaustion testable without racing a thread.
+fn retry_metadata_read(
+    mut read_once: impl FnMut() -> io::Result<DirectMetadataRecordOutcome>,
+    mut on_retry: impl FnMut(DirectMetadataRetryReason),
+) -> io::Result<StableMetadataRead> {
+    let mut retried = false;
+    let mut last_reason = DirectMetadataRetryReason::SnapshotChanged;
+    for attempt in 0..MAX_STABLE_READ_ATTEMPTS {
+        match read_once()? {
+            DirectMetadataRecordOutcome::Retry(reason) => {
+                retried = true;
+                last_reason = reason;
+                on_retry(reason);
+                if attempt + 1 != MAX_STABLE_READ_ATTEMPTS {
+                    std::thread::yield_now();
+                }
+            }
+            outcome => return Ok(StableMetadataRead { outcome, retried, exhausted: false }),
+        }
+    }
+    Ok(StableMetadataRead {
+        outcome: DirectMetadataRecordOutcome::Fallback(last_reason.fallback_reason()),
+        retried, exhausted: true,
+    })
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    #[test]
+    fn stable_metadata_retry_recovers_within_the_same_call() {
+        let mut attempts = 0;
+        let mut retries = 0;
+        let result = retry_metadata_read(|| {
+            attempts += 1;
+            Ok(if attempts == 1 {
+                DirectMetadataRecordOutcome::Retry(DirectMetadataRetryReason::RootUnavailable)
+            } else {
+                DirectMetadataRecordOutcome::NotFound
+            })
+        }, |_| retries += 1).unwrap();
+        assert!(matches!(result.outcome, DirectMetadataRecordOutcome::NotFound));
+        assert!(result.retried);
+        assert!(!result.exhausted);
+        assert_eq!((attempts, retries), (2, 1));
+    }
+
+    #[test]
+    fn stable_metadata_retry_stops_at_the_bound_and_keeps_the_last_reason() {
+        let mut attempts = 0;
+        let result = retry_metadata_read(|| {
+            attempts += 1;
+            Ok(DirectMetadataRecordOutcome::Retry(DirectMetadataRetryReason::InodeDecode))
+        }, |_| {}).unwrap();
+        assert_eq!(attempts, MAX_STABLE_READ_ATTEMPTS);
+        assert!(result.exhausted && result.retried);
+        assert!(matches!(result.outcome, DirectMetadataRecordOutcome::Fallback(DirectMetadataFallbackReason::InodeInvalid)));
+    }
 }

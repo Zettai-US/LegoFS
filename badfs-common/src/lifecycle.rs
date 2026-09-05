@@ -28,6 +28,7 @@ use std::convert::{TryFrom, TryInto};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::iter::FromIterator;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -67,6 +68,9 @@ pub const LIFECYCLE_READ_RELEASE_MAX: usize = LIFECYCLE_READ_BATCH_MAX;
 /// error and falls back to bounded per-read grants without moving payload off
 /// the shared CXL mapping.
 pub const LIFECYCLE_READ_SNAPSHOT_MAX_RANGES: usize = 64;
+/// Extent-state inspection is paged so the authoritative audit remains within
+/// one fixed CXL completion cell regardless of the configured pool capacity.
+pub const LIFECYCLE_AUDIT_PAGE_MAX_EXTENTS: u32 = 2_048;
 pub const LIFECYCLE_RECOVERY_OWNER: u64 = u64::MAX;
 /// Direct production I/O uses coherence and lifecycle identity for correctness;
 /// zero marks the absence of an optional caller-side payload observation tag.
@@ -952,6 +956,12 @@ pub enum PayloadPersistenceOwner {
     WriterBeforeVisibility,
 }
 
+impl Default for PayloadPersistenceOwner {
+    fn default() -> Self {
+        Self::default_for(LifecycleDurabilityProfile::DBeforeV)
+    }
+}
+
 impl PayloadPersistenceOwner {
     pub fn parse(value: &str) -> Result<Self, Error> {
         match value.trim().to_ascii_lowercase().replace('-', "_").as_str() {
@@ -1098,7 +1108,7 @@ pub struct LifecycleVisibilityDurabilityAudit {
     pub dependency_closure_wait_ns: u64,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, Eq, PartialEq)]
 pub struct LifecycleAudit {
     pub server_epoch: u64,
     pub payload_persistence_owner: PayloadPersistenceOwner,
@@ -1284,6 +1294,18 @@ pub struct LifecycleAudit {
     /// visibility acceleration only; they are neither durable state nor
     /// recovery authority.
     pub direct_metadata: DirectMetadataAudit,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
+pub struct LifecycleAuditExtentStatesPage {
+    pub server_epoch: u64,
+    pub layout_epoch: u64,
+    pub namespace_epoch: u64,
+    pub metadata_lsn: u64,
+    pub total_extent_states: usize,
+    pub extent_states: BTreeMap<u64, ExtentLifecycleState>,
+    /// Exclusive cursor for the next request. `None` denotes the final page.
+    pub next_after_extent_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
@@ -5784,6 +5806,41 @@ impl LifecycleStore {
             direct_metadata: DirectMetadataAudit::default(),
         })
     }
+
+    pub fn audit_extent_states_page(
+        &self,
+        after_extent_id: Option<u64>,
+        limit: u32,
+    ) -> Result<LifecycleAuditExtentStatesPage, Error> {
+        if limit == 0 || limit > LIFECYCLE_AUDIT_PAGE_MAX_EXTENTS {
+            return Err(Error::Invalid);
+        }
+        let state = self.lock_state()?;
+        let lower = after_extent_id.map_or(Bound::Unbounded, Bound::Excluded);
+        let mut entries = state
+            .extents
+            .entries
+            .range((lower, Bound::Unbounded))
+            .take(limit as usize + 1)
+            .map(|(extent_id, extent)| (*extent_id, extent.state))
+            .collect::<Vec<_>>();
+        let has_more = entries.len() > limit as usize;
+        entries.truncate(limit as usize);
+        let next_after_extent_id = if has_more {
+            Some(entries.last().ok_or(Error::Io)?.0)
+        } else {
+            None
+        };
+        Ok(LifecycleAuditExtentStatesPage {
+            server_epoch: state.server_epoch,
+            layout_epoch: state.layout_epoch,
+            namespace_epoch: state.namespace_epoch,
+            metadata_lsn: state.metadata_lsn,
+            total_extent_states: state.extents.len(),
+            extent_states: entries.into_iter().collect(),
+            next_after_extent_id,
+        })
+    }
 }
 
 impl LifecycleStore {
@@ -7889,6 +7946,28 @@ impl LifecycleStore {
             .as_nanos()
             .min(u64::MAX as u128) as u64;
         drop(state);
+        if self.trace.enabled() {
+            for grant in &grants {
+                let lease = grant.lease;
+                let before = ExtentRecord::free(
+                    lease.extent_generation, lease.lease_epoch, grant.physical,
+                );
+                let mut prepared = before.clone();
+                prepared.state = ExtentLifecycleState::Prepared;
+                prepared.owner = lease.owner;
+                prepared.file_id = lease.file_id;
+                prepared.range = lease.range;
+                prepared.op_id = lease.op_id;
+                prepared.live_lease = true;
+                prepared.direct_mapped = true;
+                self.emit_transition_with_physical_range(
+                    "grant_small_cell", &before, &prepared, lease.extent_id,
+                    "packed_small_cell", LifecycleOperationStatus::Success, "", None,
+                    BackendDirectMapping { offset: grant.mapping_offset, length: grant.mapping_length },
+                    lease.prepared_layout_epoch,
+                )?;
+            }
+        }
         let allocator_barriers_after = self.backend.persist_stats().allocator_barriers;
         let allocator_barriers = allocator_barriers_after.saturating_sub(allocator_barriers_before);
         let claim_count = claims.len() as u64;
@@ -13492,6 +13571,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn audit_extent_state_pages_use_an_exclusive_bounded_cursor() {
+        let fixture = Fixture::new("audit-extent-pages");
+        let (store, _pool) = fixture.open_direct_bounded("audit-extent-pages", 8);
+        store
+            .acquire_direct_write_arena(
+                22,
+                5,
+                LIFECYCLE_DIRECT_ARENA_SLOT_BYTES,
+                FabricRegionId::from_u128(0x4401),
+            )
+            .unwrap();
+        let expected = store.audit().unwrap().extent_states;
+        assert_eq!(expected.len(), 5);
+
+        let mut actual = BTreeMap::new();
+        let mut cursor = None;
+        loop {
+            let page = store.audit_extent_states_page(cursor, 2).unwrap();
+            assert_eq!(page.total_extent_states, expected.len());
+            assert!(page.extent_states.len() <= 2);
+            actual.extend(page.extent_states);
+            match page.next_after_extent_id {
+                Some(next) => {
+                    assert!(cursor.map_or(true, |previous| next > previous));
+                    cursor = Some(next);
+                }
+                None => break,
+            }
+        }
+        assert_eq!(actual, expected);
+        assert!(store.audit_extent_states_page(None, 0).is_err());
+        assert!(store
+            .audit_extent_states_page(None, LIFECYCLE_AUDIT_PAGE_MAX_EXTENTS + 1)
+            .is_err());
+    }
+
     fn request(
         store: &LifecycleStore,
         op_id: u64,
@@ -14867,6 +14983,29 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn packed_arena_trace_records_each_grant_identity_before_return() {
+        let fixture = Fixture::new("packed-arena-trace");
+        let (store, _) = fixture.open_packed("packed-arena-trace", 2);
+        let grants = store.acquire_direct_write_arena(
+            22, 2, LIFECYCLE_DIRECT_ARENA_SLOT_BYTES, FabricRegionId::from_u128(7),
+        ).unwrap();
+        assert!(store.audit().unwrap().trace_events >= grants.len() as u64);
+        drop(store); // Flush buffered trace output; issuance preceded return.
+        let events = read_lifecycle_trace(&fixture.root.join("packed-trace.jsonl"));
+        let issued = events.iter().filter(|event| event.event == "grant_small_cell").collect::<Vec<_>>();
+        assert_eq!(issued.len(), grants.len());
+        for (event, grant) in issued.iter().zip(&grants) {
+            assert_eq!(event.op_id, grant.lease.op_id);
+            assert_eq!(event.owner, grant.lease.owner);
+            assert_eq!(event.extent_id, grant.lease.extent_id);
+            assert_eq!(event.extent_generation, grant.lease.extent_generation);
+            assert_eq!(event.lease_epoch, grant.lease.lease_epoch);
+            assert_eq!(event.mapping_offset, grant.mapping_offset);
+            assert_eq!(event.mapping_length, grant.mapping_length);
+        }
+    }
+
     #[test]
     fn packed_cell_commit_read_and_restart_preserve_composite_identity() {
         let fixture = Fixture::new("packed-cell-commit");
