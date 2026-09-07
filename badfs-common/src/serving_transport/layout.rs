@@ -1,3 +1,4 @@
+use std::convert::TryFrom;
 use std::io;
 
 use serde::{Deserialize, Serialize};
@@ -11,12 +12,24 @@ pub const REQUEST_CELL_BYTES: usize = 8 * 1024;
 pub const RESPONSE_CELL_BYTES: usize = 64 * 1024;
 pub const TXN_MARKER_SEGMENT_BYTES: u64 = 16 * 1024 * 1024;
 pub const TXN_DURABLE_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
-pub const DIRECT_METADATA_SEGMENT_MAX_BYTES: u64 = 256 * 1024 * 1024;
+// The native 64-GiB profile can publish several hundred thousand immutable
+// file-layout records during one IO500 run.  A 256-MiB segment leaves only
+// about 58 MiB for layouts after mutation arenas, dentries, and inodes, which
+// turns a capacity event into authoritative-open serialization.  Keep the
+// proportional 1/16 sizing for smaller regions while allowing large regions
+// to retain the complete metadata working set.
+pub const DIRECT_METADATA_SEGMENT_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 pub const DIRECT_METADATA_SEGMENT_MIN_BYTES: u64 = 16 * 1024 * 1024;
 // One 64-file mutation lease needs at least a create and a final
 // FileVersion/release record per file before retirement can advance. Keep the
 // minimum independent of a provider's larger protection granule.
 pub const DIRECT_MUTATION_LANE_MIN_BYTES: u64 = 256 * 1024;
+pub const DIRECT_MUTATION_ARENAS_PER_CLIENT: u32 = 8;
+pub const DIRECT_WRITE_RING_DEPTH: u32 = 64;
+pub const DIRECT_WRITE_RING_RECORD_BYTES: u64 = 512;
+pub const DIRECT_WRITE_RING_PROOF_BYTES: u64 = 128;
+pub const DIRECT_WRITE_RING_ALIGNMENT: u64 = 4096;
+const DIRECT_MUTATION_RUNTIME_BASE_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_AUTHORITY_LANES: u32 = 4;
 const AUTHORITY_INTERNAL_LANES: u32 = MAX_AUTHORITY_LANES * MAX_AUTHORITY_LANES;
 const RECOVERY_CONTROL_LANES: u32 = MAX_AUTHORITY_LANES;
@@ -44,6 +57,7 @@ pub struct LaneLayout {
     pub cq_consumer_offset: u64,
     pub client_ready_offset: u64,
     pub direct_reader_active_offset: u64,
+    pub direct_mutation_handoff_offset: u64,
     pub direct_reader_grace_offset: u64,
     pub direct_ofd_pin_header_offset: u64,
     pub direct_ofd_pin_records_offset: u64,
@@ -67,6 +81,36 @@ pub struct LaneLayout {
     pub cq_entries_offset: u64,
     pub response_cells_offset: u64,
     pub depth: u32,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DirectWriteLaneLayout {
+    pub lane_id: u32,
+    pub producer_control_offset: u64,
+    pub records_offset: u64,
+    pub proofs_offset: u64,
+    pub authority_control_offset: u64,
+    pub depth: u32,
+}
+
+impl DirectWriteLaneLayout {
+    pub fn record_offset(self, sequence: u64) -> io::Result<u64> {
+        slot_offset(
+            self.records_offset,
+            sequence,
+            self.depth,
+            DIRECT_WRITE_RING_RECORD_BYTES,
+        )
+    }
+
+    pub fn proof_offset(self, sequence: u64) -> io::Result<u64> {
+        slot_offset(
+            self.proofs_offset,
+            sequence,
+            self.depth,
+            DIRECT_WRITE_RING_PROOF_BYTES,
+        )
+    }
 }
 
 impl LaneLayout {
@@ -137,6 +181,9 @@ pub struct ServingRegionLayout {
     pub direct_mutation_arena_length: u64,
     pub direct_durable_cursor_offset: u64,
     pub direct_durable_cursor_length: u64,
+    pub direct_write_ring_offset: u64,
+    pub direct_write_ring_length: u64,
+    pub direct_write_lane_stride: u64,
     pub metadata_dentry_offset: u64,
     pub metadata_dentry_length: u64,
     pub metadata_inode_offset: u64,
@@ -263,9 +310,11 @@ impl ServingRegionLayout {
         let metadata_anchor_length = protection_granularity;
         let metadata_payload_length = metadata_segment_length - metadata_anchor_length;
         // Direct-mutation publication is page-owner separated: the authority
-        // owns the directory catalog and D/R cursors, while every client lane
-        // receives one whole provider protection granule (at least 64 KiB)
-        // containing its immutable records, markers and after-images.
+        // owns the directory catalog and D/R cursors. Mutation arenas are a
+        // bounded PGAS resource pool independent of transport lanes; one
+        // process may hold live files in several directories concurrently.
+        // Use up to eight arenas per client lane while reserving at least half
+        // of the metadata payload for ordinary dentry/inode/layout records.
         let direct_directory_catalog_offset = metadata_anchor_offset
             .checked_add(metadata_anchor_length)
             .ok_or_else(|| invalid("direct directory catalog offset overflow"))?;
@@ -273,23 +322,94 @@ impl ServingRegionLayout {
             align_up(DIRECT_MUTATION_LANE_MIN_BYTES, protection_granularity)?;
         let direct_mutation_lane_stride =
             align_up(DIRECT_MUTATION_LANE_MIN_BYTES, protection_granularity)?;
+        let client_lane_count = Self::client_lane_count_for(max_clients);
+        let target_mutation_lanes = client_lane_count
+            .checked_mul(DIRECT_MUTATION_ARENAS_PER_CLIENT)
+            .ok_or_else(|| invalid("direct mutation lane target overflow"))?;
+        // More ordinary metadata capacity must not silently multiply the
+        // fixed pool of mutation arenas.  The original 256-MiB segment
+        // already budgeted 128 MiB for those arenas; retain that bound and
+        // give additional capacity to immutable dentry/inode/layout state.
+        let direct_runtime_budget = (metadata_payload_length / 2)
+            .min(DIRECT_MUTATION_RUNTIME_BASE_BYTES.saturating_sub(protection_granularity) / 2);
+        let direct_write_records_length = align_up(
+            u64::from(DIRECT_WRITE_RING_DEPTH)
+                .checked_mul(DIRECT_WRITE_RING_RECORD_BYTES)
+                .ok_or_else(|| invalid("direct write record range overflow"))?,
+            DIRECT_WRITE_RING_ALIGNMENT,
+        )?;
+        let direct_write_proofs_length = align_up(
+            u64::from(DIRECT_WRITE_RING_DEPTH)
+                .checked_mul(DIRECT_WRITE_RING_PROOF_BYTES)
+                .ok_or_else(|| invalid("direct write proof range overflow"))?,
+            DIRECT_WRITE_RING_ALIGNMENT,
+        )?;
+        let direct_write_lane_stride = DIRECT_WRITE_RING_ALIGNMENT
+            .checked_add(direct_write_records_length)
+            .and_then(|value| value.checked_add(direct_write_proofs_length))
+            .and_then(|value| value.checked_add(DIRECT_WRITE_RING_ALIGNMENT))
+            .ok_or_else(|| invalid("direct write lane stride overflow"))?;
+        let direct_write_ring_length = align_up(
+            direct_write_lane_stride
+                .checked_mul(u64::from(max_clients))
+                .ok_or_else(|| invalid("direct write ring range overflow"))?,
+            protection_granularity,
+        )?;
+        let available_arena_budget = direct_runtime_budget
+            .checked_sub(direct_directory_catalog_length)
+            .and_then(|value| value.checked_sub(direct_write_ring_length))
+            .ok_or_else(|| invalid("direct mutation catalog exceeds runtime budget"))?;
+        let mut direct_mutation_lane_count = target_mutation_lanes.min(
+            u32::try_from(available_arena_budget / direct_mutation_lane_stride)
+                .map_err(|_| invalid("direct mutation lane capacity overflow"))?,
+        );
+        while direct_mutation_lane_count >= client_lane_count {
+            let arena_bytes = direct_mutation_lane_stride
+                .checked_mul(u64::from(direct_mutation_lane_count))
+                .ok_or_else(|| invalid("direct mutation arena overflow"))?;
+            let cursor_bytes = align_up(
+                u64::from(direct_mutation_lane_count)
+                    .checked_mul(64)
+                    .ok_or_else(|| invalid("direct durable cursor overflow"))?
+                    .max(4096),
+                protection_granularity,
+            )?;
+            if direct_directory_catalog_length
+                .checked_add(arena_bytes)
+                .and_then(|bytes| bytes.checked_add(cursor_bytes))
+                .and_then(|bytes| bytes.checked_add(direct_write_ring_length))
+                .is_some_and(|bytes| bytes <= direct_runtime_budget)
+            {
+                break;
+            }
+            direct_mutation_lane_count -= 1;
+        }
+        if direct_mutation_lane_count < client_lane_count {
+            return Err(invalid(
+                "direct mutation runtime budget cannot cover client lanes",
+            ));
+        }
         let direct_mutation_arena_offset = direct_directory_catalog_offset
             .checked_add(direct_directory_catalog_length)
             .ok_or_else(|| invalid("direct mutation arena offset overflow"))?;
         let direct_mutation_arena_length = direct_mutation_lane_stride
-            .checked_mul(u64::from(Self::client_lane_count_for(max_clients)))
+            .checked_mul(u64::from(direct_mutation_lane_count))
             .ok_or_else(|| invalid("direct mutation arena overflow"))?;
         let direct_durable_cursor_offset = direct_mutation_arena_offset
             .checked_add(direct_mutation_arena_length)
             .ok_or_else(|| invalid("direct durable cursor offset overflow"))?;
-        let direct_durable_cursor_raw = u64::from(Self::client_lane_count_for(max_clients))
+        let direct_durable_cursor_raw = u64::from(direct_mutation_lane_count)
             .checked_mul(64)
             .ok_or_else(|| invalid("direct durable cursor overflow"))?;
         let direct_durable_cursor_length =
             align_up(direct_durable_cursor_raw.max(4096), protection_granularity)?;
+        let direct_write_ring_offset = direct_durable_cursor_offset
+            .checked_add(direct_durable_cursor_length)
+            .ok_or_else(|| invalid("direct write ring offset overflow"))?;
         let direct_runtime_length = direct_directory_catalog_length
             .checked_add(direct_mutation_arena_length)
             .and_then(|length| length.checked_add(direct_durable_cursor_length))
+            .and_then(|length| length.checked_add(direct_write_ring_length))
             .ok_or_else(|| invalid("direct mutation runtime ranges overflow"))?;
         let ordinary_metadata_payload_length = metadata_payload_length
             .checked_sub(direct_runtime_length)
@@ -311,8 +431,8 @@ impl ServingRegionLayout {
         {
             return Err(invalid("direct metadata subranges are empty"));
         }
-        let metadata_dentry_offset = direct_durable_cursor_offset
-            .checked_add(direct_durable_cursor_length)
+        let metadata_dentry_offset = direct_write_ring_offset
+            .checked_add(direct_write_ring_length)
             .ok_or_else(|| invalid("direct metadata dentry offset overflow"))?;
         let metadata_inode_offset = metadata_dentry_offset
             .checked_add(metadata_dentry_length)
@@ -356,6 +476,9 @@ impl ServingRegionLayout {
             direct_mutation_arena_length,
             direct_durable_cursor_offset,
             direct_durable_cursor_length,
+            direct_write_ring_offset,
+            direct_write_ring_length,
+            direct_write_lane_stride,
             metadata_dentry_offset,
             metadata_dentry_length,
             metadata_inode_offset,
@@ -414,6 +537,7 @@ impl ServingRegionLayout {
             cq_consumer_offset: client_header_offset + 64,
             client_ready_offset: client_header_offset + 128,
             direct_reader_active_offset: client_header_offset + 192,
+            direct_mutation_handoff_offset: client_header_offset + 200,
             direct_reader_grace_offset: client_header_offset + 256,
             direct_ofd_pin_header_offset: client_header_offset + 448,
             direct_ofd_pin_records_offset: client_header_offset + 512,
@@ -437,6 +561,41 @@ impl ServingRegionLayout {
             cq_entries_offset,
             response_cells_offset,
             depth: self.depth,
+        })
+    }
+
+    pub fn direct_write_lane(self, lane_id: u32) -> io::Result<DirectWriteLaneLayout> {
+        if lane_id >= self.max_clients {
+            return Err(invalid("direct write lane id is out of range"));
+        }
+        let producer_control_offset = self
+            .direct_write_ring_offset
+            .checked_add(u64::from(lane_id) * self.direct_write_lane_stride)
+            .ok_or_else(|| invalid("direct write lane offset overflow"))?;
+        let records_offset = producer_control_offset
+            .checked_add(DIRECT_WRITE_RING_ALIGNMENT)
+            .ok_or_else(|| invalid("direct write record offset overflow"))?;
+        let records_length = align_up(
+            u64::from(DIRECT_WRITE_RING_DEPTH) * DIRECT_WRITE_RING_RECORD_BYTES,
+            DIRECT_WRITE_RING_ALIGNMENT,
+        )?;
+        let proofs_offset = records_offset
+            .checked_add(records_length)
+            .ok_or_else(|| invalid("direct write proof offset overflow"))?;
+        let proofs_length = align_up(
+            u64::from(DIRECT_WRITE_RING_DEPTH) * DIRECT_WRITE_RING_PROOF_BYTES,
+            DIRECT_WRITE_RING_ALIGNMENT,
+        )?;
+        let authority_control_offset = proofs_offset
+            .checked_add(proofs_length)
+            .ok_or_else(|| invalid("direct write authority offset overflow"))?;
+        Ok(DirectWriteLaneLayout {
+            lane_id,
+            producer_control_offset,
+            records_offset,
+            proofs_offset,
+            authority_control_offset,
+            depth: DIRECT_WRITE_RING_DEPTH,
         })
     }
 
@@ -508,7 +667,7 @@ impl ServingRegionLayout {
 
     pub fn layout_digest(self) -> u64 {
         let mut encoded = Vec::with_capacity(128);
-        encoded.extend_from_slice(b"legofs-serving-transport-v14-persistence-handoff");
+        encoded.extend_from_slice(b"legofs-serving-transport-v15-mutation-arena-pool");
         encoded.extend_from_slice(b"bincode-1.3.3-fixint-le-reject-trailing");
         encoded.extend_from_slice(&FS_OP_CODEC_VERSION.to_le_bytes());
         for value in [
@@ -540,6 +699,9 @@ impl ServingRegionLayout {
             self.direct_mutation_arena_length,
             self.direct_durable_cursor_offset,
             self.direct_durable_cursor_length,
+            self.direct_write_ring_offset,
+            self.direct_write_ring_length,
+            self.direct_write_lane_stride,
             self.metadata_dentry_offset,
             self.metadata_dentry_length,
             self.metadata_inode_offset,

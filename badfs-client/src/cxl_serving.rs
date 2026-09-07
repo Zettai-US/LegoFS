@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::convert::TryFrom;
 use std::fmt;
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,15 +19,19 @@ use badfs_common::serving_transport::bootstrap::{
     MAX_BOOTSTRAP_BYTES,
 };
 use badfs_common::serving_transport::direct_metadata::{
-    CxlDirectMetadataReader, DirectFileOpenProofOutcome, DirectMetadataFallbackReason, DirectMetadataHint,
-    DirectMetadataReadOutcome, DirectPinnedFileOpenOutcome, DirectPinnedFileOpenView,
-    DirectStatMetadata,
+    CxlDirectMetadataReader, DirectFileOpenProofOutcome, DirectMetadataFallbackReason,
+    DirectMetadataHint, DirectMetadataReadOutcome, DirectPinnedFileOpenOutcome,
+    DirectPinnedFileOpenView, DirectStatMetadata,
 };
 use badfs_common::serving_transport::direct_mutation::{
     direct_ofd_token, DirectDirectoryLookupOutcome, DirectDirectoryReader,
     DirectDirectorySnapshotEntry, DirectMutationError, DirectMutationLease, DirectMutationWriter,
+    DirectWriteDisposition, DirectWriteProofCell,
 };
 use badfs_common::serving_transport::direct_ofd::DirectOfdPinToken;
+use badfs_common::serving_transport::direct_write::{
+    DirectWriteRingProducer, DirectWriteRingPublication, DirectWriteRingSnapshot,
+};
 use badfs_common::serving_transport::internal::{DentryKey, FileId, TxId};
 use badfs_common::serving_transport::lane::{
     ClientLane, DirectMetadataReadAdmission, DirectReadEpochToken, LaneAuthorityTimingSnapshot,
@@ -46,11 +50,13 @@ use badfs_common::cred::Cred;
 use badfs_common::fabric::FabricPathStats;
 use badfs_common::lifecycle::{
     HostPersistReceipt, LifecycleAudit, LifecycleDirectGrant, LifecycleDirectPrepareResult,
-    LifecycleDirectWriteBatchItem, LifecycleDirectWriteOutcome, LifecyclePayloadDisposition, LifecycleDirtySpan, LifecycleFailpointSpec, LifecycleFileInfo,
-    LifecycleLease, LifecycleOperationIdGrant, LifecycleOperationResult, LifecycleReadGrant,
-    LifecycleReadLease, LifecycleReadRelease, LifecycleReadResult, LifecycleReadSnapshotGrant,
+    LifecycleDirectWriteBatchItem, LifecycleDirectWriteOutcome, LifecycleDirtySpan,
+    LifecycleFailpointSpec, LifecycleFileInfo, LifecycleLease, LifecycleOperationIdGrant,
+    LifecycleOperationResult, LifecyclePayloadDisposition, LifecycleReadGrant, LifecycleReadLease,
+    LifecycleReadRelease, LifecycleReadResult, LifecycleReadSnapshotGrant,
     LifecycleReadSnapshotLease, LifecycleReadSnapshotRelease, LifecycleReadValidation,
-    LifecycleReserveRequest, LogicalRange, LIFECYCLE_AUDIT_PAGE_MAX_EXTENTS, PayloadPublicationIdentity,
+    LifecycleReserveRequest, LogicalRange, PayloadPublicationIdentity,
+    LIFECYCLE_AUDIT_PAGE_MAX_EXTENTS,
 };
 use badfs_common::locks::{LockKind, LockScope};
 use badfs_common::metadata::metadata::Metadata;
@@ -77,6 +83,14 @@ fn cq_stall_diagnostic_checkpoint(sleep_calls: u64) -> bool {
 const DIRECT_MUTATION_READ_RETRY_LIMIT: u32 = 64;
 const DIRECT_MUTATION_ROLLOVER_YIELDS: u64 = 8;
 const DIRECT_MUTATION_ROLLOVER_MAX_BACKOFF_US: u64 = 1_000;
+static DIRECT_MUTATION_APPLY_PROGRESS_SAMPLES: AtomicU64 = AtomicU64::new(0);
+
+fn sample_direct_mutation_apply_progress() -> bool {
+    DIRECT_MUTATION_APPLY_PROGRESS_SAMPLES
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1)
+        .is_power_of_two()
+}
 
 tokio::task_local! {
     static CURRENT_OBSERVATION_CONTEXT: ObservationContext;
@@ -190,6 +204,19 @@ pub struct CxlServingEvidence {
     pub direct_mutation_lease_installs: u64,
     pub direct_mutation_lease_replacements: u64,
     pub direct_mutation_generic_close_handoffs: u64,
+    pub direct_write_delta_eligibility_checks: u64,
+    pub direct_write_delta_eligible_windows: u64,
+    pub direct_write_delta_eligible_records: u64,
+    pub direct_write_delta_publications: u64,
+    pub direct_write_ring_publications: u64,
+    pub direct_write_ring_state: DirectWriteRingSnapshot,
+    pub direct_write_apply_waits: u64,
+    pub direct_write_apply_wait_yields: u64,
+    pub direct_write_apply_wait_ns: u64,
+    pub direct_write_proof_required: u64,
+    pub direct_write_proof_not_required: u64,
+    pub direct_write_proofs_published: u64,
+    pub direct_write_ring_proofs_published: u64,
     pub direct_create_attempts: u64,
     pub direct_create_hits: u64,
     pub direct_create_fallbacks: u64,
@@ -232,6 +259,9 @@ pub struct CxlServingEvidence {
 pub struct DirectCreateResult {
     pub file: FileId,
     pub metadata: Metadata,
+    pub mutation_lane_id: u32,
+    pub mutation_lease_generation: u64,
+    pub create_record_sequence: u64,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -271,6 +301,7 @@ pub enum DirectUnlinkOutcome {
     Removed,
     NotFound,
     Fallback,
+    RecordCapacityExhausted(DirectMutationCapacitySignal),
     MembershipChanging,
     LeaseRevoked,
 }
@@ -311,8 +342,15 @@ pub enum CxlServingClientError {
     LaneRole,
     Configuration,
     DirectMutation,
-    MetadataMembershipChanging { parent: FileId },
-    ApplyBackpressure { lane_id: u32, visible: u64, applied: u64 },
+    MetadataMembershipChanging {
+        parent: FileId,
+    },
+    DirectMetadataSnapshotChanged,
+    ApplyBackpressure {
+        lane_id: u32,
+        visible: u64,
+        applied: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -392,7 +430,8 @@ impl ServingClient {
                 .map_err(|_| ServingCallError::Cxl),
             Self::Legacy(_) => match identity {
                 PayloadPublicationIdentity::LayoutEpoch(_) => Ok(true),
-                PayloadPublicationIdentity::DirectMutation { .. } => {
+                PayloadPublicationIdentity::DirectMutation { .. }
+                | PayloadPublicationIdentity::DirectWriteRing { .. } => {
                     Err(ServingCallError::UnexpectedResponse)
                 }
             },
@@ -519,7 +558,6 @@ impl ServingClient {
         match self {
             Self::Legacy(_) => Err(ServingCallError::Unsupported),
             Self::Cxl(client) => client
-                .lane
                 .commit_direct_ofd_pin(token)
                 .map_err(|_| ServingCallError::Cxl),
         }
@@ -539,7 +577,6 @@ impl ServingClient {
         match self {
             Self::Legacy(_) => Err(ServingCallError::Unsupported),
             Self::Cxl(client) => client
-                .lane
                 .release_direct_ofd_pin(token)
                 .map_err(|_| ServingCallError::Cxl),
         }
@@ -630,6 +667,120 @@ impl ServingClient {
         }
     }
 
+    pub fn direct_first_version_eligible(&self, file_id: u64, owner: u64, ofd_id: u64) -> bool {
+        match self {
+            Self::Cxl(client) => client.direct_first_version_eligible(file_id, owner, ofd_id),
+            Self::Legacy(_) => false,
+        }
+    }
+
+    pub fn direct_write_delta_ofd(
+        &self,
+        file_id: u64,
+        owner: u64,
+        required_records: u64,
+    ) -> Option<u64> {
+        match self {
+            Self::Cxl(client) => client.direct_write_delta_ofd(file_id, owner, required_records),
+            Self::Legacy(_) => None,
+        }
+    }
+
+    pub fn record_direct_write_delta_selection(&self, records: u64) {
+        if let Self::Cxl(client) = self {
+            client
+                .direct_write_delta_eligible_windows
+                .fetch_add(1, Ordering::Relaxed);
+            client
+                .direct_write_delta_eligible_records
+                .fetch_add(records, Ordering::Relaxed);
+        }
+    }
+
+    pub async fn wait_direct_mutation_publication_applied(
+        &self,
+        identity: PayloadPublicationIdentity,
+    ) -> Result<(), ServingCallError> {
+        match self {
+            Self::Cxl(client) => client
+                .wait_direct_mutation_publication_applied(identity)
+                .await
+                .map_err(|_| ServingCallError::Cxl),
+            Self::Legacy(_) => Ok(()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn direct_publish_write_delta(
+        &self,
+        cred: &Cred,
+        file_id: u64,
+        owner: u64,
+        ofd_id: u64,
+        grant: LifecycleDirectGrant,
+        file_range: LogicalRange,
+        dirty_span: LifecycleDirtySpan,
+        new_file_size: u64,
+        zero_initialized: bool,
+        writer_persisted: bool,
+    ) -> Result<Option<PayloadPublicationIdentity>, ServingCallError> {
+        match self {
+            Self::Cxl(client) => client
+                .direct_publish_write_delta(
+                    cred,
+                    file_id,
+                    owner,
+                    ofd_id,
+                    grant,
+                    file_range,
+                    dirty_span,
+                    new_file_size,
+                    zero_initialized,
+                    writer_persisted,
+                )
+                .await
+                .map_err(|_| ServingCallError::Cxl),
+            Self::Legacy(_) => Ok(None),
+        }
+    }
+
+    pub fn publish_direct_write_proof(
+        &self,
+        receipt: HostPersistReceipt,
+    ) -> Result<bool, ServingCallError> {
+        match self {
+            Self::Cxl(client) => client
+                .publish_direct_write_proof(receipt)
+                .map_err(|_| ServingCallError::Cxl),
+            Self::Legacy(_) => Err(ServingCallError::UnexpectedResponse),
+        }
+    }
+
+    pub fn direct_write_disposition(
+        &self,
+        receipt: &HostPersistReceipt,
+    ) -> Result<Option<DirectWriteDisposition>, ServingCallError> {
+        match self {
+            Self::Cxl(client) => client
+                .direct_write_disposition(receipt)
+                .map_err(|_| ServingCallError::Cxl),
+            Self::Legacy(_) => Ok(Some(DirectWriteDisposition::WriterProofRequired)),
+        }
+    }
+
+    pub fn begin_authoritative_write(
+        &self,
+        file_id: u64,
+        owner: u64,
+    ) -> Result<(), ServingCallError> {
+        match self {
+            Self::Cxl(client) => client
+                .begin_authoritative_write(file_id, owner)
+                .map_err(|_| ServingCallError::Cxl),
+            Self::Legacy(_) => Ok(()),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn direct_finalize_small_file(
         &self,
@@ -708,6 +859,7 @@ impl ServingClient {
         let Self::Cxl(client) = self else {
             return Err(ServingCallError::Unsupported);
         };
+        let _direct_mutation_command = client.enter_direct_mutation_command().await;
         client.fused_open_attempts.fetch_add(1, Ordering::Relaxed);
         let mut lease_retry_count = 0u64;
         let mut last_retry_reason = "none";
@@ -789,13 +941,10 @@ impl ServingClient {
                             return Err(ServingCallError::Cxl);
                         }
                         exhausted_direct_mutation = None;
-                        let direct_create = match client.direct_create_with_origin(
-                            &path,
-                            &metadata,
-                            owner,
-                            ofd_id,
-                            DirectCreateOrigin::PostGrantRetry,
-                        ) {
+                        let direct_create = match client
+                            .direct_create_after_grant(&path, &metadata, owner, ofd_id)
+                            .await
+                        {
                             Ok(outcome) => outcome,
                             Err(error) => {
                                 eprintln!(
@@ -869,12 +1018,9 @@ impl ServingClient {
                                 direct_mutation_rollover_backoff(lease_retry_count).await;
                                 continue;
                             }
-                            DirectCreateOutcome::MembershipChanging => {
-                                lease_retry_count = lease_retry_count.saturating_add(1);
-                                last_retry_reason = "post-grant-membership-changing";
-                                direct_mutation_rollover_backoff(lease_retry_count).await;
-                                continue;
-                            }
+                            DirectCreateOutcome::MembershipChanging => unreachable!(
+                                "post-grant membership transitions are resolved before dispatch retry"
+                            ),
                             DirectCreateOutcome::LeaseRevoked => {
                                 lease_retry_count = lease_retry_count.saturating_add(1);
                                 last_retry_reason = "post-grant-lease-revoked";
@@ -1001,7 +1147,20 @@ impl ServingClient {
         &self,
         context: tarpc::context::Context,
         cred: Cred,
+        owner: u64,
         path: String,
+    ) -> Result<RPCResult<()>, ServingCallError> {
+        self.remove_metadata_with_direct_capacity(context, cred, owner, path, None)
+            .await
+    }
+
+    pub async fn remove_metadata_with_direct_capacity(
+        &self,
+        context: tarpc::context::Context,
+        cred: Cred,
+        owner: u64,
+        path: String,
+        exhausted_direct_mutation: Option<DirectMutationCapacitySignal>,
     ) -> Result<RPCResult<()>, ServingCallError> {
         match self {
             Self::Legacy(client) => client
@@ -1009,31 +1168,93 @@ impl ServingClient {
                 .await
                 .map_err(|_| ServingCallError::Legacy),
             Self::Cxl(client) => {
+                let _direct_mutation_command = client.enter_direct_mutation_command().await;
                 let response_path = path.clone();
-                match client
-                    .call(FsOp::RemoveMetadata { cred, path })
+                let response = match client
+                    .call(FsOp::RemoveMetadata {
+                        cred,
+                        path,
+                        exhausted_direct_mutation,
+                    })
                     .await
-                    .map_err(|_| ServingCallError::Cxl)?
                 {
+                    Ok(response) => response,
+                    Err(error) => {
+                        eprintln!(
+                            "BADFS_REMOVE_METADATA_FAILED stage=cxl-call path={:?} error={:?}",
+                            response_path, error
+                        );
+                        return Err(ServingCallError::Cxl);
+                    }
+                };
+                match response {
                     FsResponse::Unit(result) => Ok(result),
                     FsResponse::UnitWithDirectMutationLease(response) => {
-                        if response.direct_mutation_retry
-                            || response.direct_metadata_hint.is_some()
+                        if response.direct_metadata_hint.is_some()
                             || response.direct_mutation_lease.is_none()
                         {
+                            eprintln!(
+                                "BADFS_REMOVE_METADATA_FAILED stage=response-contract path={:?} retry={} hint={} lease={}",
+                                response_path,
+                                response.direct_mutation_retry,
+                                response.direct_metadata_hint.is_some(),
+                                response.direct_mutation_lease.is_some(),
+                            );
                             return Err(ServingCallError::UnexpectedResponse);
                         }
+                        if response.direct_mutation_retry {
+                            if response.result.is_err() {
+                                return Err(ServingCallError::UnexpectedResponse);
+                            }
+                            if let Err(error) = client.install_direct_mutation_lease(
+                                &response_path,
+                                response.direct_mutation_lease,
+                            ) {
+                                eprintln!(
+                                    "BADFS_REMOVE_METADATA_FAILED stage=install-redirect-lease path={:?} error={:?}",
+                                    response_path, error
+                                );
+                                return Err(ServingCallError::Cxl);
+                            }
+                            return match client
+                                .direct_unlink_after_grant(&response_path, owner)
+                                .await
+                                .map_err(|_| ServingCallError::Cxl)?
+                            {
+                                DirectUnlinkOutcome::Removed => Ok(Ok(())),
+                                DirectUnlinkOutcome::NotFound => {
+                                    Ok(Err(badfs_common::error::Error::NotFound))
+                                }
+                                outcome => {
+                                    eprintln!(
+                                        "BADFS_REMOVE_METADATA_FAILED stage=redirect-unlink path={:?} outcome={:?}",
+                                        response_path, outcome
+                                    );
+                                    Err(ServingCallError::Cxl)
+                                }
+                            };
+                        }
                         if response.result.is_ok() {
-                            client
-                                .install_direct_mutation_lease(
-                                    &response_path,
-                                    response.direct_mutation_lease,
-                                )
-                                .map_err(|_| ServingCallError::Cxl)?;
+                            if let Err(error) = client.install_direct_mutation_lease(
+                                &response_path,
+                                response.direct_mutation_lease,
+                            ) {
+                                eprintln!(
+                                    "BADFS_REMOVE_METADATA_FAILED stage=install-lease path={:?} error={:?}",
+                                    response_path, error
+                                );
+                                return Err(ServingCallError::Cxl);
+                            }
                         }
                         Ok(response.result)
                     }
-                    _ => Err(ServingCallError::UnexpectedResponse),
+                    unexpected => {
+                        eprintln!(
+                            "BADFS_REMOVE_METADATA_FAILED stage=response-kind path={:?} response={:?}",
+                            response_path, unexpected
+                        );
+                        Err(ServingCallError::UnexpectedResponse)
+                    }
                 }
             }
         }
@@ -1359,11 +1580,21 @@ impl ServingClient {
                     items,
                 )
                 .await
-                .map(|result| result.map(|operations| operations.into_iter().map(|operation| {
-                    // Operation-only legacy replies supply no proof for
-                    // skipping writer persistence. Keep the conservative path.
-                    LifecycleDirectWriteOutcome { operation, payload: LifecyclePayloadDisposition::Deferred }
-                }).collect()))
+                .map(|result| {
+                    result.map(|operations| {
+                        operations
+                            .into_iter()
+                            .map(|operation| {
+                                // Operation-only legacy replies supply no proof for
+                                // skipping writer persistence. Keep the conservative path.
+                                LifecycleDirectWriteOutcome {
+                                    operation,
+                                    payload: LifecyclePayloadDisposition::Deferred,
+                                }
+                            })
+                            .collect()
+                    })
+                })
                 .map_err(|_| ServingCallError::Legacy),
             Self::Cxl(_) => match self
                 .cxl_call(FsOp::LifecycleCommitDirectWriteArenaBatch {
@@ -1714,12 +1945,16 @@ impl ServingClient {
                     Ok(audit) => audit,
                     Err(error) => return Ok(Err(error)),
                 };
+                if audit.audit_snapshot_id == 0 {
+                    return Err(ServingCallError::UnexpectedResponse);
+                }
 
                 let mut cursor = None;
                 let mut expected_total = None;
                 loop {
                     let page = match self
                         .cxl_call(FsOp::LifecycleAuditExtentStatesPage {
+                            audit_snapshot_id: audit.audit_snapshot_id,
                             after_extent_id: cursor,
                             limit: LIFECYCLE_AUDIT_PAGE_MAX_EXTENTS,
                         })
@@ -1731,7 +1966,8 @@ impl ServingClient {
                         }
                         _ => return Err(ServingCallError::UnexpectedResponse),
                     };
-                    if page.server_epoch != audit.server_epoch
+                    if page.audit_snapshot_id != audit.audit_snapshot_id
+                        || page.server_epoch != audit.server_epoch
                         || page.layout_epoch != audit.layout_epoch
                         || page.namespace_epoch != audit.namespace_epoch
                         || page.metadata_lsn != audit.metadata_lsn
@@ -1992,6 +2228,10 @@ impl ServingClient {
             return Err(ServingCallError::Unsupported);
         };
         let item_count = items.len() as u64;
+        let identities = items
+            .iter()
+            .map(|item| (item.file_id, item.ofd_id))
+            .collect::<Vec<_>>();
         client
             .fused_close_attempts
             .fetch_add(item_count, Ordering::Relaxed);
@@ -2004,6 +2244,11 @@ impl ServingClient {
             _ => return Err(ServingCallError::UnexpectedResponse),
         };
         if response.is_ok() {
+            for (file_id, ofd_id) in identities {
+                client
+                    .complete_direct_generic_close_handoff(file_id, owner, ofd_id, "")
+                    .map_err(|_| ServingCallError::Cxl)?;
+            }
             client
                 .batched_close_commands
                 .fetch_add(1, Ordering::Relaxed);
@@ -2684,8 +2929,15 @@ impl From<ServingTransportError> for CxlServingClientError {
 impl From<DirectMutationError> for CxlServingClientError {
     fn from(error: DirectMutationError) -> Self {
         match error {
-            DirectMutationError::ApplyBackpressure { lane_id, visible, applied } =>
-                Self::ApplyBackpressure { lane_id, visible, applied },
+            DirectMutationError::ApplyBackpressure {
+                lane_id,
+                visible,
+                applied,
+            } => Self::ApplyBackpressure {
+                lane_id,
+                visible,
+                applied,
+            },
             _ => Self::DirectMutation,
         }
     }
@@ -2694,27 +2946,35 @@ impl From<DirectMutationError> for CxlServingClientError {
 /// Each attempt owns its read admission and all mutation guards. They have
 /// been dropped when this closure returns a denial, before any wait occurs.
 /// Only the authority's A cursor grants credit; neither time nor D does so.
-fn with_apply_credit_retry<T>(
+fn with_apply_credit_progress<T>(
     kind: &str,
+    mut wait_for_progress: impl FnMut(u32, u64, u64) -> Result<u64, CxlServingClientError>,
     mut attempt: impl FnMut() -> Result<T, CxlServingClientError>,
 ) -> Result<T, CxlServingClientError> {
     let mut started = None;
-    let mut retries = 0u64;
+    let mut progress_events = 0u64;
     loop {
         match attempt() {
-            Err(CxlServingClientError::ApplyBackpressure { lane_id, visible, applied }) => {
+            Err(CxlServingClientError::ApplyBackpressure {
+                lane_id,
+                visible,
+                applied,
+            }) => {
                 let started = *started.get_or_insert_with(Instant::now);
-                retries = retries.saturating_add(1);
-                if retries.is_power_of_two() {
-                    eprintln!("BADFS_DIRECT_MUTATION_APPLY_BACKPRESSURE kind={} lane={} visible={} applied={} retries={} elapsed_ns={}",
-                        kind, lane_id, visible, applied, retries, started.elapsed().as_nanos());
+                let advanced_applied = wait_for_progress(lane_id, visible, applied)?;
+                progress_events = progress_events.saturating_add(1);
+                if sample_direct_mutation_apply_progress() {
+                    eprintln!("BADFS_DIRECT_MUTATION_APPLY_PROGRESS kind={} lane={} visible={} applied={} advanced_applied={} progress_events={} elapsed_ns={}",
+                        kind, lane_id, visible, applied, advanced_applied, progress_events,
+                        started.elapsed().as_nanos());
                 }
-                std::thread::sleep(std::time::Duration::from_millis(1));
             }
             result => {
                 if let Some(started) = started {
-                    eprintln!("BADFS_DIRECT_MUTATION_APPLY_ADMISSION_COMPLETE kind={} retries={} elapsed_ns={} success={}",
-                        kind, retries, started.elapsed().as_nanos(), result.is_ok());
+                    if result.is_err() || sample_direct_mutation_apply_progress() {
+                        eprintln!("BADFS_DIRECT_MUTATION_APPLY_RESUME_COMPLETE kind={} progress_events={} elapsed_ns={} success={}",
+                            kind, progress_events, started.elapsed().as_nanos(), result.is_ok());
+                    }
                 }
                 return result;
             }
@@ -2737,14 +2997,20 @@ impl DirectMutationAllocationState {
     fn available_records(&self, lease: DirectMutationLease) -> Result<u64, DirectMutationError> {
         let capacity = lease.records.length
             / badfs_common::serving_transport::direct_mutation::DIRECT_MUTATION_RECORD_BYTES as u64;
-        let used = self.next_txid_sequence.checked_sub(1)
+        let used = self
+            .next_txid_sequence
+            .checked_sub(1)
             .ok_or(DirectMutationError::InvalidTransition)?;
-        capacity.checked_sub(used).and_then(|free| free.checked_sub(self.terminal_reservations))
+        capacity
+            .checked_sub(used)
+            .and_then(|free| free.checked_sub(self.terminal_reservations))
             .ok_or(DirectMutationError::InvalidTransition)
     }
 
     fn complete_terminal(&mut self) -> Result<(), DirectMutationError> {
-        self.terminal_reservations = self.terminal_reservations.checked_sub(1)
+        self.terminal_reservations = self
+            .terminal_reservations
+            .checked_sub(1)
             .ok_or(DirectMutationError::InvalidTransition)?;
         Ok(())
     }
@@ -2754,6 +3020,8 @@ impl DirectMutationAllocationState {
 struct CachedDirectMutationWriter {
     writer: DirectMutationWriter,
     allocation: Mutex<DirectMutationAllocationState>,
+    publication_gate: Mutex<()>,
+    grant_publication_reserved: AtomicBool,
 }
 
 #[derive(Debug)]
@@ -2766,6 +3034,9 @@ struct DirectMutationOFDState {
     ofd_id: u64,
     ofd_token: [u8; 32],
     version: u64,
+    /// Generic write publication owns disposition from this point onward.
+    /// A later close cannot promise a new direct FileVersion dependency.
+    first_version_eligible: bool,
 }
 
 impl CachedDirectMutationWriter {
@@ -2778,7 +3049,57 @@ impl CachedDirectMutationWriter {
                 next_txid_sequence: 1,
                 terminal_reservations: 0,
             }),
+            publication_gate: Mutex::new(()),
+            grant_publication_reserved: AtomicBool::new(true),
         }
+    }
+
+    fn exhausted_create_capacity(
+        &self,
+    ) -> Result<Option<DirectCreateOutcome>, DirectMutationError> {
+        let allocation = self
+            .allocation
+            .lock()
+            .map_err(|_| DirectMutationError::InvalidTransition)?;
+        let lease = self.writer.lease();
+        let inode_end = lease
+            .inode_start
+            .checked_add(u64::from(lease.inode_count))
+            .ok_or(DirectMutationError::Capacity)?;
+        if allocation.next_inode >= inode_end {
+            return Ok(Some(DirectCreateOutcome::LeaseCapacityExhausted(
+                DirectMutationCapacitySignal {
+                    lane_id: lease.lane_id,
+                    lease_generation: lease.lease_generation,
+                },
+            )));
+        }
+        if allocation.available_records(lease)? < 2 {
+            return Ok(Some(DirectCreateOutcome::RecordCapacityExhausted(
+                DirectMutationCapacitySignal {
+                    lane_id: lease.lane_id,
+                    lease_generation: lease.lease_generation,
+                },
+            )));
+        }
+        Ok(None)
+    }
+
+    fn exhausted_record_capacity(
+        &self,
+        required: u64,
+    ) -> Result<Option<DirectMutationCapacitySignal>, DirectMutationError> {
+        let allocation = self
+            .allocation
+            .lock()
+            .map_err(|_| DirectMutationError::InvalidTransition)?;
+        let lease = self.writer.lease();
+        Ok((allocation.available_records(lease)? < required).then_some(
+            DirectMutationCapacitySignal {
+                lane_id: lease.lane_id,
+                lease_generation: lease.lease_generation,
+            },
+        ))
     }
 
     fn create_if_absent(
@@ -2923,7 +3244,10 @@ impl CachedDirectMutationWriter {
                 )?,
             };
             let sealed = self.writer.seal_create(prepared)?;
-            self.writer.publish_create_visible(&shard_guard, sealed)?;
+            let create_visible = self.writer.publish_create_visible(&shard_guard, sealed)?;
+            let create_record_sequence = create_visible
+                .checked_sub(1)
+                .ok_or(DirectMutationError::InvalidTransition)?;
             allocation.terminal_reservations += 1;
             allocation.next_inode = allocation
                 .next_inode
@@ -2940,6 +3264,9 @@ impl CachedDirectMutationWriter {
             return Ok(DirectCreateOutcome::Created(DirectCreateResult {
                 file,
                 metadata,
+                mutation_lane_id: lease.lane_id,
+                mutation_lease_generation: lease.lease_generation,
+                create_record_sequence,
             }));
         }
     }
@@ -2997,6 +3324,64 @@ impl CachedDirectMutationWriter {
             .ok_or(DirectMutationError::Capacity)?;
         allocation.complete_terminal()?;
         Ok(visible)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_write_delta(
+        &self,
+        state: &DirectMutationOFDState,
+        grant: LifecycleDirectGrant,
+        file_range: LogicalRange,
+        dirty_span: LifecycleDirtySpan,
+        new_file_size: u64,
+        zero_initialized: bool,
+        writer_persisted: bool,
+    ) -> Result<PayloadPublicationIdentity, DirectMutationError> {
+        let mut allocation = self
+            .allocation
+            .lock()
+            .map_err(|_| DirectMutationError::InvalidTransition)?;
+        let lease = self.writer.lease();
+        if state.file.home_authority != lease.authority_id
+            || state.dentry.parent != lease.parent
+            || state.owner != grant.lease.owner
+            || state.ofd_token == [0; 32]
+            || allocation.available_records(lease)? == 0
+        {
+            return Err(DirectMutationError::Capacity);
+        }
+        let txid = TxId {
+            coordinator_authority: lease.authority_id,
+            coordinator_generation: lease.format_generation,
+            sequence: allocation.next_txid_sequence,
+        };
+        let prepared = self.writer.prepare_write_delta(
+            state.file,
+            state.owner,
+            state.ofd_id,
+            state.ofd_token,
+            grant,
+            file_range,
+            dirty_span,
+            new_file_size,
+            zero_initialized,
+            writer_persisted,
+            txid,
+        )?;
+        let sealed = self.writer.seal_write_delta(prepared)?;
+        let visible = self.writer.publish_write_delta_visible(sealed)?;
+        let record_sequence = visible
+            .checked_sub(1)
+            .ok_or(DirectMutationError::InvalidTransition)?;
+        allocation.next_txid_sequence = allocation
+            .next_txid_sequence
+            .checked_add(1)
+            .ok_or(DirectMutationError::Capacity)?;
+        Ok(PayloadPublicationIdentity::DirectMutation {
+            lane_id: lease.lane_id,
+            lane_generation: lease.lane_generation,
+            record_sequence,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3064,28 +3449,33 @@ impl CachedDirectMutationWriter {
                 Err(error) => return Err(fail("shard-lock", error)),
             }
         };
-        let prepared = self.writer.prepare_file_version_and_release(
-            &shard_guard,
-            &state.dentry,
-            state.file,
-            direct_metadata,
-            next_version,
-            txid,
-            state.owner,
-            state.ofd_id,
-            state.ofd_token,
-            grant,
-            file_range,
-            dirty_span,
-            zero_initialized,
-            writer_persisted,
-        ).map_err(|error| fail("prepare", error))?;
-        let sealed = self.writer.seal_file_version(prepared)
+        let prepared = self
+            .writer
+            .prepare_file_version_and_release(
+                &shard_guard,
+                &state.dentry,
+                state.file,
+                direct_metadata,
+                next_version,
+                txid,
+                state.owner,
+                state.ofd_id,
+                state.ofd_token,
+                grant,
+                file_range,
+                dirty_span,
+                zero_initialized,
+                writer_persisted,
+            )
+            .map_err(|error| fail("prepare", error))?;
+        let sealed = self
+            .writer
+            .seal_file_version(prepared)
             .map_err(|error| fail("seal", error))?;
-        let visible =
-            self.writer
-                .publish_file_version_visible(&shard_guard, &state.dentry, sealed)
-                .map_err(|error| fail("publish-visible", error))?;
+        let visible = self
+            .writer
+            .publish_file_version_visible(&shard_guard, &state.dentry, sealed)
+            .map_err(|error| fail("publish-visible", error))?;
         allocation.next_txid_sequence = allocation
             .next_txid_sequence
             .checked_add(1)
@@ -3113,11 +3503,18 @@ pub struct CxlServingClient {
     direct_mutation_writers: Mutex<HashMap<FileId, Arc<CachedDirectMutationWriter>>>,
     direct_mutation_parents: Mutex<HashMap<String, FileId>>,
     direct_mutation_ofds: Mutex<HashMap<u64, Arc<Mutex<DirectMutationOFDState>>>>,
+    direct_write_ring: Option<Arc<DirectWriteRingProducer>>,
+    direct_write_pins: Mutex<HashMap<u64, DirectOfdPinToken>>,
+    direct_write_publication_gate: tokio::sync::Mutex<()>,
     direct_directory_reader: Mutex<Option<Arc<DirectDirectoryReader>>>,
     direct_metadata_hint_capacity: usize,
     lane_role: ServingLaneRole,
     cq_wait_mode: CqWaitMode,
     call_gate: tokio::sync::Mutex<()>,
+    directory_read_gate: tokio::sync::Mutex<()>,
+    direct_mutation_command_gate: tokio::sync::Mutex<()>,
+    direct_mutation_command_participants: AtomicU64,
+    direct_mutation_fast_participants: AtomicU64,
     persistence_handoff_requests: AtomicU64,
     persistence_handoff_grants: AtomicU64,
     persistence_handoff_releases: AtomicU64,
@@ -3166,6 +3563,18 @@ pub struct CxlServingClient {
     direct_mutation_lease_installs: AtomicU64,
     direct_mutation_lease_replacements: AtomicU64,
     direct_mutation_generic_close_handoffs: AtomicU64,
+    direct_write_delta_eligibility_checks: AtomicU64,
+    direct_write_delta_eligible_windows: AtomicU64,
+    direct_write_delta_eligible_records: AtomicU64,
+    direct_write_delta_publications: AtomicU64,
+    direct_write_ring_publications: AtomicU64,
+    direct_write_apply_waits: AtomicU64,
+    direct_write_apply_wait_yields: AtomicU64,
+    direct_write_apply_wait_ns: AtomicU64,
+    direct_write_proof_required: AtomicU64,
+    direct_write_proof_not_required: AtomicU64,
+    direct_write_proofs_published: AtomicU64,
+    direct_write_ring_proofs_published: AtomicU64,
     direct_create_attempts: AtomicU64,
     direct_create_hits: AtomicU64,
     direct_create_fallbacks: AtomicU64,
@@ -3201,6 +3610,27 @@ pub(crate) struct CxlPersistenceHandoff<'a> {
     _call_gate: tokio::sync::MutexGuard<'a, ()>,
     generation: u64,
     released: bool,
+}
+
+struct DirectMutationCommandParticipant<'a>(&'a AtomicU64);
+
+impl Drop for DirectMutationCommandParticipant<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct DirectMutationFastParticipant<'a>(&'a AtomicU64);
+
+impl Drop for DirectMutationFastParticipant<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct DirectMutationCommandAdmission<'a> {
+    _participant: DirectMutationCommandParticipant<'a>,
+    _guard: tokio::sync::MutexGuard<'a, ()>,
 }
 
 impl CxlPersistenceHandoff<'_> {
@@ -3240,6 +3670,46 @@ impl Drop for CxlPersistenceHandoff<'_> {
 }
 
 impl CxlServingClient {
+    fn enter_direct_mutation_fast(&self) -> Option<DirectMutationFastParticipant<'_>> {
+        self.direct_mutation_fast_participants
+            .fetch_add(1, Ordering::AcqRel);
+        let participant = DirectMutationFastParticipant(&self.direct_mutation_fast_participants);
+        if self
+            .direct_mutation_command_participants
+            .load(Ordering::Acquire)
+            != 0
+        {
+            drop(participant);
+            None
+        } else {
+            Some(participant)
+        }
+    }
+
+    async fn enter_direct_mutation_command(&self) -> DirectMutationCommandAdmission<'_> {
+        self.direct_mutation_command_participants
+            .fetch_add(1, Ordering::AcqRel);
+        let participant =
+            DirectMutationCommandParticipant(&self.direct_mutation_command_participants);
+        let guard = self.direct_mutation_command_gate.lock().await;
+        // A command closes admission before waiting here. Operations that
+        // entered the direct path first finish their bounded publication;
+        // later operations observe the command participant and join the
+        // serialized command path. This is a state transition, not a retry
+        // timer, and closes the last-capacity-credit race around a grant.
+        while self
+            .direct_mutation_fast_participants
+            .load(Ordering::Acquire)
+            != 0
+        {
+            tokio::task::yield_now().await;
+        }
+        DirectMutationCommandAdmission {
+            _participant: participant,
+            _guard: guard,
+        }
+    }
+
     pub fn from_lane(lane: ClientLane) -> Self {
         Self::from_lane_with_bootstrap(
             lane,
@@ -3294,6 +3764,19 @@ impl CxlServingClient {
         process_id: u32,
         exec_incarnation: u64,
     ) -> Self {
+        let direct_write_ring = (lane_role == ServingLaneRole::CLIENT_FS)
+            .then(|| {
+                DirectWriteRingProducer::open(
+                    lane.mapping_arc(),
+                    lane.region_layout(),
+                    lane.lane_id(),
+                    lane.format_generation(),
+                    lane.session_generation(),
+                    lane.lane_generation(),
+                )
+                .map(Arc::new)
+            })
+            .and_then(Result::ok);
         Self {
             lane,
             observer: ObserverHandle::off(),
@@ -3305,11 +3788,18 @@ impl CxlServingClient {
             direct_mutation_writers: Mutex::new(HashMap::new()),
             direct_mutation_parents: Mutex::new(HashMap::new()),
             direct_mutation_ofds: Mutex::new(HashMap::new()),
+            direct_write_ring,
+            direct_write_pins: Mutex::new(HashMap::new()),
+            direct_write_publication_gate: tokio::sync::Mutex::new(()),
             direct_directory_reader: Mutex::new(None),
             direct_metadata_hint_capacity,
             lane_role,
             cq_wait_mode,
             call_gate: tokio::sync::Mutex::new(()),
+            directory_read_gate: tokio::sync::Mutex::new(()),
+            direct_mutation_command_gate: tokio::sync::Mutex::new(()),
+            direct_mutation_command_participants: AtomicU64::new(0),
+            direct_mutation_fast_participants: AtomicU64::new(0),
             persistence_handoff_requests: AtomicU64::new(0),
             persistence_handoff_grants: AtomicU64::new(0),
             persistence_handoff_releases: AtomicU64::new(0),
@@ -3358,6 +3848,18 @@ impl CxlServingClient {
             direct_mutation_lease_installs: AtomicU64::new(0),
             direct_mutation_lease_replacements: AtomicU64::new(0),
             direct_mutation_generic_close_handoffs: AtomicU64::new(0),
+            direct_write_delta_eligibility_checks: AtomicU64::new(0),
+            direct_write_delta_eligible_windows: AtomicU64::new(0),
+            direct_write_delta_eligible_records: AtomicU64::new(0),
+            direct_write_delta_publications: AtomicU64::new(0),
+            direct_write_ring_publications: AtomicU64::new(0),
+            direct_write_apply_waits: AtomicU64::new(0),
+            direct_write_apply_wait_yields: AtomicU64::new(0),
+            direct_write_apply_wait_ns: AtomicU64::new(0),
+            direct_write_proof_required: AtomicU64::new(0),
+            direct_write_proof_not_required: AtomicU64::new(0),
+            direct_write_proofs_published: AtomicU64::new(0),
+            direct_write_ring_proofs_published: AtomicU64::new(0),
             direct_create_attempts: AtomicU64::new(0),
             direct_create_hits: AtomicU64::new(0),
             direct_create_fallbacks: AtomicU64::new(0),
@@ -3687,20 +4189,66 @@ impl CxlServingClient {
     /// immutable direct-mutation overlay while the caller's authority-local
     /// read admission prevents retirement or reuse. No network fallback and
     /// no synchronous authority materialization are permitted on this path.
+    async fn read_directory_base(&self, father_path: &str) -> Result<Blob, CxlServingClientError> {
+        let mut bytes = Vec::new();
+        let mut snapshot_id = 0;
+        let mut total = None;
+        loop {
+            let response = self
+                .call(FsOp::ReadDirentsPage {
+                    father_path: father_path.to_owned(),
+                    snapshot_id,
+                    offset: bytes.len() as u64,
+                })
+                .await?;
+            let page = match response {
+                FsResponse::DirectoryPageResult(Ok(page)) => page,
+                FsResponse::DirectoryPageResult(Err(error)) => {
+                    eprintln!(
+                        "BADFS_READ_DIRECTORY_FAILED stage=base-page path={:?} error={:?}",
+                        father_path, error
+                    );
+                    return Err(CxlServingClientError::DirectMutation);
+                }
+                _ => return Err(CxlServingClientError::UnsupportedOpcode),
+            };
+            let end = page
+                .offset
+                .checked_add(page.bytes.len() as u64)
+                .ok_or(CxlServingClientError::DirectMutation)?;
+            if page.snapshot_id == 0
+                || (snapshot_id != 0 && snapshot_id != page.snapshot_id)
+                || page.offset != bytes.len() as u64
+                || total.is_some_and(|expected| expected != page.total_bytes)
+                || end > page.total_bytes
+                || page.bytes.len() > badfs_common::fs_ops::DIRECTORY_PAGE_BYTES
+                || (page.bytes.is_empty() && end != page.total_bytes)
+            {
+                return Err(CxlServingClientError::DirectMutation);
+            }
+            snapshot_id = page.snapshot_id;
+            total = Some(page.total_bytes);
+            bytes.extend_from_slice(&page.bytes);
+            if end == page.total_bytes {
+                return Ok(Blob::new(bytes));
+            }
+        }
+    }
+
     pub async fn read_dirents(&self, father_path: String) -> Result<Blob, CxlServingClientError> {
         if self.lane_role != ServingLaneRole::CLIENT_FS {
             return Err(CxlServingClientError::LaneRole);
         }
+        // A lane owns one base snapshot. Serializing complete walks prevents
+        // concurrent opens from replacing each other's continuation state.
+        let _directory = self.directory_read_gate.lock().await;
         let overlay_reader = self
             .direct_directory_reader
             .lock()
             .map_err(|_| CxlServingClientError::DirectMutation)?
             .clone();
         let Some(overlay_reader) = overlay_reader else {
-            return match self.call(FsOp::ReadDirents { father_path }).await? {
-                FsResponse::Blob(result) => Ok(result),
-                _ => Err(CxlServingClientError::UnsupportedOpcode),
-            };
+            return self.read_directory_base(&father_path).await;
         };
 
         let cached_parent = self
@@ -3709,7 +4257,7 @@ impl CxlServingClient {
             .map_err(|_| CxlServingClientError::DirectMutation)?
             .get(&father_path)
             .copied();
-        for _ in 0..DIRECT_MUTATION_READ_RETRY_LIMIT {
+        for attempt in 0..DIRECT_MUTATION_READ_RETRY_LIMIT {
             // Admission must precede both the parent MetaRef lookup and the
             // base command. In particular, an authority cannot retire a
             // catalog that existed before the base read and thereby hide the
@@ -3745,31 +4293,31 @@ impl CxlServingClient {
                             (file.home_authority == self.authority_id).then_some(file)
                         }
                         DirectMetadataReadOutcome::NotFound => None,
-                        DirectMetadataReadOutcome::Hit(_) | DirectMetadataReadOutcome::Fallback(_) => {
+                        outcome @ (DirectMetadataReadOutcome::Hit(_)
+                        | DirectMetadataReadOutcome::Fallback(_)) => {
+                            eprintln!("BADFS_READ_DIRECTORY_FAILED stage=parent-metadata path={:?} outcome={:?}", father_path, outcome);
                             return Err(CxlServingClientError::DirectMutation);
                         }
                     }
                 }
             };
-            let base = match self
-                .call(FsOp::ReadDirents {
-                    father_path: father_path.clone(),
-                })
-                .await?
-            {
-                FsResponse::Blob(result) => result,
-                _ => return Err(CxlServingClientError::UnsupportedOpcode),
-            };
+            let base = self.read_directory_base(&father_path).await?;
             let Some(parent) = parent else {
                 return Ok(base);
             };
-            if let Some(snapshot) = overlay_reader.snapshot_admitted(&admission, parent)? {
+            if let Some(snapshot) = overlay_reader.snapshot_admitted(&admission, parent).map_err(|error| {
+                eprintln!("BADFS_READ_DIRECTORY_FAILED stage=overlay path={:?} parent={:?} error={:?}", father_path, parent, error);
+                error
+            })? {
                 return merge_direct_directory_snapshot(base, snapshot.entries);
             }
             // An odd membership generation cannot reopen while this reader is
             // admitted. Drop it and retry the complete base+overlay read;
             // retaining admission while spinning would create a grace-cycle.
             drop(admission);
+            if (attempt + 1).is_power_of_two() {
+                eprintln!("BADFS_READ_DIRECTORY_PENDING path={:?} parent={:?} attempt={} membership_ready={:?}", father_path, parent, attempt + 1, overlay_reader.membership_ready(parent));
+            }
             tokio::task::yield_now().await;
         }
         Err(CxlServingClientError::DirectMutation)
@@ -3838,6 +4386,98 @@ impl CxlServingClient {
         }))
     }
 
+    fn commit_direct_ofd_pin(
+        &self,
+        token: DirectOfdPinToken,
+    ) -> Result<DirectOfdPinToken, CxlServingClientError> {
+        let live = self
+            .lane
+            .commit_direct_ofd_pin(token)
+            .map_err(CxlServingClientError::Transport)?;
+        let mut pins = self
+            .direct_write_pins
+            .lock()
+            .map_err(|_| CxlServingClientError::DirectMutation)?;
+        if pins.insert(live.record.ofd_id, live).is_some() {
+            return Err(CxlServingClientError::DirectMutation);
+        }
+        Ok(live)
+    }
+
+    fn release_direct_ofd_pin(
+        &self,
+        token: DirectOfdPinToken,
+    ) -> Result<(), CxlServingClientError> {
+        self.lane
+            .release_direct_ofd_pin(token)
+            .map_err(CxlServingClientError::Transport)?;
+        let mut pins = self
+            .direct_write_pins
+            .lock()
+            .map_err(|_| CxlServingClientError::DirectMutation)?;
+        match pins.remove(&token.record.ofd_id) {
+            Some(current) if current == token => Ok(()),
+            _ => Err(CxlServingClientError::DirectMutation),
+        }
+    }
+
+    /// Give a command-free create the same FileId-bound authority proof used
+    /// by a command-free existing-file open. The create publication and this
+    /// provisional pin are protected by one direct-metadata grace admission,
+    /// so catalog retirement can observe neither an unpinned live OFD nor a
+    /// pin for a reusable FileId.
+    fn install_direct_created_write_pin(
+        &self,
+        admission: &DirectMetadataReadAdmission<'_>,
+        lease: DirectMutationLease,
+        file: FileId,
+        owner: u64,
+        ofd_id: u64,
+        create_record_sequence: u64,
+    ) -> Result<(), CxlServingClientError> {
+        if self.direct_write_ring.is_none() {
+            return Ok(());
+        }
+        let captured_grace_sequence = admission
+            .captured_grace_sequence()
+            .map_err(|_| CxlServingClientError::DirectMutation)?;
+        let Some(provisional) = self
+            .lane
+            .publish_provisional_direct_created_ofd_pin(
+                owner,
+                ofd_id,
+                file,
+                lease.lane_id,
+                lease.lease_generation,
+                create_record_sequence,
+                lease.serving_incarnation,
+                lease.gate_publication_generation,
+                captured_grace_sequence,
+            )
+            .map_err(CxlServingClientError::Transport)?
+        else {
+            // Pin-table capacity is a fixed state, not a reason to retry a
+            // create that is already visible. This OFD safely retains the
+            // established direct-mutation write path.
+            return Ok(());
+        };
+        self.commit_direct_ofd_pin(provisional)?;
+        Ok(())
+    }
+
+    fn release_direct_created_write_pin(&self, ofd_id: u64) -> Result<(), CxlServingClientError> {
+        let pin = self
+            .direct_write_pins
+            .lock()
+            .map_err(|_| CxlServingClientError::DirectMutation)?
+            .get(&ofd_id)
+            .copied();
+        match pin {
+            Some(pin) => self.release_direct_ofd_pin(pin),
+            None => Ok(()),
+        }
+    }
+
     fn direct_joint_open_proof_admitted(
         &self,
         admission: &DirectMetadataReadAdmission<'_>,
@@ -3879,7 +4519,8 @@ impl CxlServingClient {
             DirectDirectoryLookupOutcome::Tombstoned { .. } => {
                 return Ok(DirectFileOpenProofOutcome::NotFound);
             }
-            DirectDirectoryLookupOutcome::Retry | DirectDirectoryLookupOutcome::MembershipChanging => {
+            DirectDirectoryLookupOutcome::Retry
+            | DirectDirectoryLookupOutcome::MembershipChanging => {
                 return Ok(DirectFileOpenProofOutcome::Fallback);
             }
             DirectDirectoryLookupOutcome::Hit { file, .. } => {
@@ -3905,7 +4546,9 @@ impl CxlServingClient {
             DirectDirectoryLookupOutcome::Tombstoned { .. } => {
                 Ok(DirectFileOpenProofOutcome::NotFound)
             }
-            DirectDirectoryLookupOutcome::Hit { .. } | DirectDirectoryLookupOutcome::Retry | DirectDirectoryLookupOutcome::MembershipChanging => {
+            DirectDirectoryLookupOutcome::Hit { .. }
+            | DirectDirectoryLookupOutcome::Retry
+            | DirectDirectoryLookupOutcome::MembershipChanging => {
                 Ok(DirectFileOpenProofOutcome::Fallback)
             }
         }
@@ -3945,8 +4588,17 @@ impl CxlServingClient {
                     // the authority cannot finish retiring the captured readers.
                     self.wait_direct_metadata_membership(parent).await?;
                 }
-                result => break result.unwrap_or(Some(DirectMetadataReadOutcome::Fallback(
-                    DirectMetadataFallbackReason::ReaderIo))),
+                Err(CxlServingClientError::DirectMetadataSnapshotChanged) => {
+                    // A seqlock/catalog validation proved that shared state
+                    // changed during this attempt. Drop admission, yield to
+                    // the publisher, and read the new state once it is visible.
+                    tokio::task::yield_now().await;
+                }
+                result => {
+                    break result.unwrap_or(Some(DirectMetadataReadOutcome::Fallback(
+                        DirectMetadataFallbackReason::ReaderIo,
+                    )))
+                }
             }
         };
         let joint_attempted = joint.is_some();
@@ -3982,12 +4634,14 @@ impl CxlServingClient {
                 let direct_started = Instant::now();
                 let hint = self.cached_direct_metadata_hint(&path);
                 let hinted_outcome = match hint.as_ref() {
-                    Some(hint) => reader
-                        .read(&self.lane, &path, hint)
-                        .unwrap_or(DirectMetadataReadOutcome::Fallback(DirectMetadataFallbackReason::ReaderIo)),
+                    Some(hint) => reader.read(&self.lane, &path, hint).unwrap_or(
+                        DirectMetadataReadOutcome::Fallback(DirectMetadataFallbackReason::ReaderIo),
+                    ),
                     None => {
                         self.direct_metadata_no_hint.fetch_add(1, Ordering::Relaxed);
-                        DirectMetadataReadOutcome::Fallback(DirectMetadataFallbackReason::HintInvalid)
+                        DirectMetadataReadOutcome::Fallback(
+                            DirectMetadataFallbackReason::HintInvalid,
+                        )
                     }
                 };
                 let outcome = match hinted_outcome {
@@ -3997,10 +4651,11 @@ impl CxlServingClient {
                         }
                         self.direct_metadata_cold_attempts
                             .fetch_add(1, Ordering::Relaxed);
-                        match reader
-                            .read_cold(&self.lane, &path)
-                            .unwrap_or(DirectMetadataReadOutcome::Fallback(DirectMetadataFallbackReason::ReaderIo))
-                        {
+                        match reader.read_cold(&self.lane, &path).unwrap_or(
+                            DirectMetadataReadOutcome::Fallback(
+                                DirectMetadataFallbackReason::ReaderIo,
+                            ),
+                        ) {
                             DirectMetadataReadOutcome::Hit(metadata) => {
                                 self.direct_metadata_cold_hits
                                     .fetch_add(1, Ordering::Relaxed);
@@ -4242,13 +4897,28 @@ impl CxlServingClient {
         &self,
         identity: PayloadPublicationIdentity,
     ) -> Result<bool, CxlServingClientError> {
-        let PayloadPublicationIdentity::DirectMutation {
-            lane_id,
-            lane_generation,
-            record_sequence,
-        } = identity
-        else {
-            return Ok(true);
+        let (lane_id, lane_generation, record_sequence) = match identity {
+            PayloadPublicationIdentity::LayoutEpoch(_) => return Ok(true),
+            PayloadPublicationIdentity::DirectWriteRing {
+                lane_id,
+                lane_generation,
+                record_sequence,
+            } => {
+                let ring = self
+                    .direct_write_ring
+                    .as_ref()
+                    .ok_or(CxlServingClientError::DirectMutation)?;
+                return Ok(ring.publication_applied(DirectWriteRingPublication {
+                    lane_id,
+                    lane_generation,
+                    record_sequence,
+                })?);
+            }
+            PayloadPublicationIdentity::DirectMutation {
+                lane_id,
+                lane_generation,
+                record_sequence,
+            } => (lane_id, lane_generation, record_sequence),
         };
         let writers = self
             .direct_mutation_writers
@@ -4265,6 +4935,33 @@ impl CxlServingClient {
             return Err(CxlServingClientError::DirectMutation);
         }
         Ok(writer.writer.publication_applied(record_sequence)?)
+    }
+
+    async fn wait_direct_mutation_publication_applied(
+        &self,
+        identity: PayloadPublicationIdentity,
+    ) -> Result<(), CxlServingClientError> {
+        let mut started = None;
+        let mut yields = 0u64;
+        loop {
+            if self.direct_mutation_publication_applied(identity)? {
+                if let Some(started) = started {
+                    self.direct_write_apply_waits
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.direct_write_apply_wait_yields
+                        .fetch_add(yields, Ordering::Relaxed);
+                    self.direct_write_apply_wait_ns.fetch_add(
+                        u64::try_from(Instant::now().duration_since(started).as_nanos())
+                            .unwrap_or(u64::MAX),
+                        Ordering::Relaxed,
+                    );
+                }
+                return Ok(());
+            }
+            started.get_or_insert_with(Instant::now);
+            yields = yields.saturating_add(1);
+            tokio::task::yield_now().await;
+        }
     }
 
     fn direct_mutation_writer_for_path(
@@ -4333,18 +5030,48 @@ impl CxlServingClient {
         &self,
         parent: FileId,
     ) -> Result<(), CxlServingClientError> {
-        let reader = self.direct_directory_reader
-            .lock().map_err(|_| CxlServingClientError::DirectMutation)?
-            .clone().ok_or(CxlServingClientError::DirectMutation)?;
-        self.direct_metadata_membership_waits.fetch_add(1, Ordering::Relaxed);
+        let reader = self
+            .direct_directory_reader
+            .lock()
+            .map_err(|_| CxlServingClientError::DirectMutation)?
+            .clone()
+            .ok_or(CxlServingClientError::DirectMutation)?;
+        self.direct_metadata_membership_waits
+            .fetch_add(1, Ordering::Relaxed);
         let started = Instant::now();
         // Readiness is a protocol state, not a guessed number of fast retries.
         // There is no admission, shard ticket or allocation guard across await.
+        tokio::task::yield_now().await;
         while !reader.membership_ready(parent)? {
             tokio::task::yield_now().await;
         }
-        self.direct_metadata_membership_wait_ns.fetch_add(elapsed_ns(started), Ordering::Relaxed);
+        self.direct_metadata_membership_wait_ns
+            .fetch_add(elapsed_ns(started), Ordering::Relaxed);
         Ok(())
+    }
+
+    fn wait_direct_mutation_apply_progress(
+        &self,
+        lane_id: u32,
+        observed_visible: u64,
+        observed_applied: u64,
+    ) -> Result<u64, CxlServingClientError> {
+        let reader = self
+            .direct_directory_reader
+            .lock()
+            .map_err(|_| CxlServingClientError::DirectMutation)?
+            .clone()
+            .ok_or(CxlServingClientError::DirectMutation)?;
+        loop {
+            let (visible, applied) = reader.lane_apply_progress(lane_id)?;
+            if visible < observed_visible || applied < observed_applied {
+                return Err(CxlServingClientError::DirectMutation);
+            }
+            if applied > observed_applied {
+                return Ok(applied);
+            }
+            std::thread::yield_now();
+        }
     }
 
     /// Read one path against the mutation overlay and immutable base beneath
@@ -4445,7 +5172,7 @@ impl CxlServingClient {
                         layout: None,
                     })
                 {
-                    return Ok(Some(DirectMetadataReadOutcome::Fallback(DirectMetadataFallbackReason::SnapshotChanged)));
+                    return Err(CxlServingClientError::DirectMetadataSnapshotChanged);
                 }
                 return match base {
                     DirectMetadataReadOutcome::Hit(metadata)
@@ -4472,7 +5199,9 @@ impl CxlServingClient {
                         Ok(Some(DirectMetadataReadOutcome::Fallback(reason)))
                     }
                     DirectMetadataReadOutcome::Hit(_) => {
-                        Ok(Some(DirectMetadataReadOutcome::Fallback(DirectMetadataFallbackReason::SnapshotChanged)))
+                        Ok(Some(DirectMetadataReadOutcome::Fallback(
+                            DirectMetadataFallbackReason::SnapshotChanged,
+                        )))
                     }
                 };
             }
@@ -4480,7 +5209,7 @@ impl CxlServingClient {
                 return Err(CxlServingClientError::MetadataMembershipChanging { parent });
             }
             DirectDirectoryLookupOutcome::Retry => {
-                return Ok(Some(DirectMetadataReadOutcome::Fallback(DirectMetadataFallbackReason::SnapshotChanged)));
+                return Err(CxlServingClientError::DirectMetadataSnapshotChanged);
             }
             DirectDirectoryLookupOutcome::Tombstoned { .. } => {
                 return Ok(Some(DirectMetadataReadOutcome::NotFound));
@@ -4503,7 +5232,9 @@ impl CxlServingClient {
             DirectDirectoryLookupOutcome::MembershipChanging => {
                 return Err(CxlServingClientError::MetadataMembershipChanging { parent });
             }
-            DirectDirectoryLookupOutcome::Retry => Ok(Some(DirectMetadataReadOutcome::Fallback(DirectMetadataFallbackReason::SnapshotChanged))),
+            DirectDirectoryLookupOutcome::Retry => {
+                Err(CxlServingClientError::DirectMetadataSnapshotChanged)
+            }
         }
     }
 
@@ -4531,11 +5262,17 @@ impl CxlServingClient {
         ofd_id: u64,
         origin: DirectCreateOrigin,
     ) -> Result<DirectCreateOutcome, CxlServingClientError> {
-        // One logical attempt may retry admission without becoming a failed
-        // or fallback operation. Preserve the existing outcome accounting.
+        // One logical attempt may resume admission after observed A progress
+        // without becoming a failed or fallback operation. Preserve the
+        // existing outcome accounting.
         self.direct_create_attempts.fetch_add(1, Ordering::Relaxed);
-        with_apply_credit_retry("create", ||
-            self.try_direct_create_with_origin(path, metadata, owner, ofd_id, origin))
+        with_apply_credit_progress(
+            "create",
+            |lane_id, visible, applied| {
+                self.wait_direct_mutation_apply_progress(lane_id, visible, applied)
+            },
+            || self.try_direct_create_with_origin(path, metadata, owner, ofd_id, origin),
+        )
     }
 
     fn try_direct_create_with_origin(
@@ -4587,6 +5324,62 @@ impl CxlServingClient {
                 .fetch_add(1, Ordering::Relaxed);
             return Ok(DirectCreateOutcome::Fallback);
         };
+        if origin == DirectCreateOrigin::PreCommand {
+            match writer.writer.lease_is_catalog_member() {
+                Ok(false) => {
+                    let lease = writer.writer.lease();
+                    self.evict_revoked_direct_mutation_writer(parent, lease.lease_generation)?;
+                    self.direct_create_fallbacks.fetch_add(1, Ordering::Relaxed);
+                    self.direct_create_fallback_no_parent_writer
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Ok(DirectCreateOutcome::LeaseRevoked);
+                }
+                Ok(true) | Err(DirectMutationError::MembershipChanging) => {}
+                Err(error) => return Err(error.into()),
+            }
+            // Both inode and record capacity only decrease within one lease
+            // generation, and every create needs one inode plus its create and
+            // terminal records. Report fixed exhaustion before consulting the
+            // directory membership state; a concurrent catalog transition must
+            // not mask the generation that the first SQE needs to retire.
+            if let Some(outcome) = writer.exhausted_create_capacity()? {
+                self.direct_create_fallbacks.fetch_add(1, Ordering::Relaxed);
+                match outcome {
+                    DirectCreateOutcome::RecordCapacityExhausted(_) => {
+                        self.direct_create_fallback_record_exhausted
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    DirectCreateOutcome::LeaseCapacityExhausted(_) => {
+                        self.direct_create_fallback_inode_exhausted
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ => unreachable!("capacity probe returned a non-capacity outcome"),
+                }
+                return Ok(outcome);
+            }
+        }
+        let fast_participant = (origin == DirectCreateOrigin::PreCommand)
+            .then(|| self.enter_direct_mutation_fast())
+            .flatten();
+        let command_waiting =
+            origin == DirectCreateOrigin::PreCommand && fast_participant.is_none();
+        let publication_reserved = writer.grant_publication_reserved.load(Ordering::Acquire);
+        if origin == DirectCreateOrigin::PreCommand && (command_waiting || publication_reserved) {
+            return Ok(DirectCreateOutcome::MembershipChanging);
+        }
+        let _publication = writer
+            .publication_gate
+            .lock()
+            .map_err(|_| CxlServingClientError::DirectMutation)?;
+        if origin == DirectCreateOrigin::PreCommand
+            && writer.grant_publication_reserved.load(Ordering::Acquire)
+        {
+            return Ok(DirectCreateOutcome::MembershipChanging);
+        }
+        let consumed_grant_reservation = origin == DirectCreateOrigin::PostGrantRetry
+            && writer
+                .grant_publication_reserved
+                .swap(false, Ordering::AcqRel);
         let result = (|| {
             let reader = self
                 .direct_directory_reader
@@ -4639,6 +5432,7 @@ impl CxlServingClient {
                     ofd_id,
                     ofd_token: direct_ofd_token(lease, created.file, owner, ofd_id)?,
                     version: 1,
+                    first_version_eligible: true,
                 }));
                 if self
                     .direct_mutation_ofds
@@ -4649,9 +5443,24 @@ impl CxlServingClient {
                 {
                     return Err(CxlServingClientError::DirectMutation);
                 }
+                self.install_direct_created_write_pin(
+                    &admission,
+                    lease,
+                    created.file,
+                    owner,
+                    ofd_id,
+                    created.create_record_sequence,
+                )?;
             }
             Ok(result)
         })();
+        if consumed_grant_reservation
+            && matches!(&result, Ok(DirectCreateOutcome::MembershipChanging))
+        {
+            writer
+                .grant_publication_reserved
+                .store(true, Ordering::Release);
+        }
         match &result {
             Ok(DirectCreateOutcome::Created(_)) => {
                 self.direct_create_hits.fetch_add(1, Ordering::Relaxed);
@@ -4682,7 +5491,8 @@ impl CxlServingClient {
             }
             Ok(DirectCreateOutcome::RecordCapacityExhausted(_)) => {
                 self.direct_create_fallbacks.fetch_add(1, Ordering::Relaxed);
-                self.direct_create_fallback_record_exhausted.fetch_add(1, Ordering::Relaxed);
+                self.direct_create_fallback_record_exhausted
+                    .fetch_add(1, Ordering::Relaxed);
             }
             Ok(DirectCreateOutcome::LeaseCapacityExhausted(_)) => {
                 self.direct_create_fallbacks.fetch_add(1, Ordering::Relaxed);
@@ -4715,6 +5525,59 @@ impl CxlServingClient {
         result
     }
 
+    async fn direct_create_after_grant(
+        &self,
+        path: &str,
+        metadata: &Metadata,
+        owner: u64,
+        ofd_id: u64,
+    ) -> Result<DirectCreateOutcome, CxlServingClientError> {
+        loop {
+            let result = self.direct_create_with_origin(
+                path,
+                metadata,
+                owner,
+                ofd_id,
+                DirectCreateOrigin::PostGrantRetry,
+            );
+            match result {
+                Ok(DirectCreateOutcome::MembershipChanging) => {
+                    // The grant is already installed and the create command
+                    // has not been published. Wait for the catalog's odd/even
+                    // state to stabilize, then retry only the local direct
+                    // publication. Resubmitting an authority SQE would
+                    // duplicate a command whose input state has not changed.
+                    let Some((parent, _)) = self.direct_mutation_writer_for_path(path) else {
+                        return Err(CxlServingClientError::DirectMutation);
+                    };
+                    self.wait_direct_metadata_membership(parent).await?;
+                }
+                terminal => {
+                    self.accept_direct_mutation_grant_handoff()?;
+                    return terminal;
+                }
+            }
+        }
+    }
+
+    /// Finish one server-published CQ-to-direct-publication handoff. Entering
+    /// a fresh reader epoch before decrementing preserves continuous
+    /// protection even when the publication attempt dropped its own epoch.
+    fn accept_direct_mutation_grant_handoff(&self) -> Result<(), CxlServingClientError> {
+        let admission = self
+            .lane
+            .enter_direct_metadata_read()
+            .map_err(|_| CxlServingClientError::DirectMutation)?;
+        if !admission
+            .accept_direct_mutation_handoff()
+            .map_err(|_| CxlServingClientError::DirectMutation)?
+        {
+            eprintln!("BADFS_DIRECT_MUTATION_HANDOFF_FAILED stage=client-accept reason=missing");
+            return Err(CxlServingClientError::DirectMutation);
+        }
+        Ok(())
+    }
+
     /// Publish a name tombstone without submitting an SQE. A shard guard
     /// serializes the proof against direct writers and against the authority's
     /// generic-mutation barrier. The target may be owned by this lane's
@@ -4732,14 +5595,52 @@ impl CxlServingClient {
         path: &str,
         owner: u64,
     ) -> Result<DirectUnlinkOutcome, CxlServingClientError> {
+        self.direct_unlink_with_apply_progress(path, owner, false)
+    }
+
+    fn direct_unlink_with_apply_progress(
+        &self,
+        path: &str,
+        owner: u64,
+        post_grant: bool,
+    ) -> Result<DirectUnlinkOutcome, CxlServingClientError> {
         self.direct_unlink_attempts.fetch_add(1, Ordering::Relaxed);
-        with_apply_credit_retry("unlink", || self.try_direct_unlink(path, owner))
+        with_apply_credit_progress(
+            "unlink",
+            |lane_id, visible, applied| {
+                self.wait_direct_mutation_apply_progress(lane_id, visible, applied)
+            },
+            || self.try_direct_unlink(path, owner, post_grant),
+        )
+    }
+
+    async fn direct_unlink_after_grant(
+        &self,
+        path: &str,
+        owner: u64,
+    ) -> Result<DirectUnlinkOutcome, CxlServingClientError> {
+        loop {
+            let result = self.direct_unlink_with_apply_progress(path, owner, true);
+            match result {
+                Ok(DirectUnlinkOutcome::MembershipChanging) => {
+                    let Some((parent, _)) = self.direct_mutation_writer_for_path(path) else {
+                        return Err(CxlServingClientError::DirectMutation);
+                    };
+                    self.wait_direct_metadata_membership(parent).await?;
+                }
+                terminal => {
+                    self.accept_direct_mutation_grant_handoff()?;
+                    return terminal;
+                }
+            }
+        }
     }
 
     fn try_direct_unlink(
         &self,
         path: &str,
         owner: u64,
+        post_grant: bool,
     ) -> Result<DirectUnlinkOutcome, CxlServingClientError> {
         if owner == 0 {
             return Ok(self.direct_unlink_fallback(&self.direct_unlink_fallback_ineligible));
@@ -4753,6 +5654,39 @@ impl CxlServingClient {
         let Some((parent, writer)) = self.direct_mutation_writer_for_path(path) else {
             return Ok(self.direct_unlink_fallback(&self.direct_unlink_fallback_no_parent_writer));
         };
+        let fast_participant = (!post_grant)
+            .then(|| self.enter_direct_mutation_fast())
+            .flatten();
+        if !post_grant && fast_participant.is_none() {
+            if let Some(signal) = writer.exhausted_record_capacity(1)? {
+                self.direct_unlink_fallbacks.fetch_add(1, Ordering::Relaxed);
+                self.direct_unlink_fallback_record_capacity
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(DirectUnlinkOutcome::RecordCapacityExhausted(signal));
+            }
+            self.direct_unlink_membership_changing
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(DirectUnlinkOutcome::MembershipChanging);
+        }
+        let _publication = writer
+            .publication_gate
+            .lock()
+            .map_err(|_| CxlServingClientError::DirectMutation)?;
+        if !post_grant && writer.grant_publication_reserved.load(Ordering::Acquire) {
+            if let Some(signal) = writer.exhausted_record_capacity(1)? {
+                self.direct_unlink_fallbacks.fetch_add(1, Ordering::Relaxed);
+                self.direct_unlink_fallback_record_capacity
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(DirectUnlinkOutcome::RecordCapacityExhausted(signal));
+            }
+            self.direct_unlink_membership_changing
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(DirectUnlinkOutcome::MembershipChanging);
+        }
+        let consumed_grant_reservation = post_grant
+            && writer
+                .grant_publication_reserved
+                .swap(false, Ordering::AcqRel);
         let reader = self
             .direct_directory_reader
             .lock()
@@ -4765,6 +5699,11 @@ impl CxlServingClient {
         let shard_guard = match writer.writer.lock_create(&dentry) {
             Ok(guard) => guard,
             Err(DirectMutationError::MembershipChanging) => {
+                if consumed_grant_reservation {
+                    writer
+                        .grant_publication_reserved
+                        .store(true, Ordering::Release);
+                }
                 self.direct_unlink_membership_changing
                     .fetch_add(1, Ordering::Relaxed);
                 return Ok(DirectUnlinkOutcome::MembershipChanging);
@@ -4813,7 +5752,13 @@ impl CxlServingClient {
                     self.direct_unlink_not_found.fetch_add(1, Ordering::Relaxed);
                     return Ok(DirectUnlinkOutcome::NotFound);
                 }
-                DirectDirectoryLookupOutcome::Retry | DirectDirectoryLookupOutcome::MembershipChanging => {
+                DirectDirectoryLookupOutcome::Retry
+                | DirectDirectoryLookupOutcome::MembershipChanging => {
+                    if consumed_grant_reservation {
+                        writer
+                            .grant_publication_reserved
+                            .store(true, Ordering::Release);
+                    }
                     self.direct_unlink_membership_changing
                         .fetch_add(1, Ordering::Relaxed);
                     return Ok(DirectUnlinkOutcome::MembershipChanging);
@@ -4833,7 +5778,13 @@ impl CxlServingClient {
                             self.direct_unlink_not_found.fetch_add(1, Ordering::Relaxed);
                             return Ok(DirectUnlinkOutcome::NotFound);
                         }
-                        DirectDirectoryLookupOutcome::Retry | DirectDirectoryLookupOutcome::MembershipChanging => {
+                        DirectDirectoryLookupOutcome::Retry
+                        | DirectDirectoryLookupOutcome::MembershipChanging => {
+                            if consumed_grant_reservation {
+                                writer
+                                    .grant_publication_reserved
+                                    .store(true, Ordering::Release);
+                            }
                             self.direct_unlink_membership_changing
                                 .fetch_add(1, Ordering::Relaxed);
                             return Ok(DirectUnlinkOutcome::MembershipChanging);
@@ -4891,10 +5842,18 @@ impl CxlServingClient {
             .map_err(|_| CxlServingClientError::DirectMutation)?;
         let lease = writer.writer.lease();
         if allocation.available_records(lease)? == 0 {
-            // Capacity is fixed until catalog retirement. The authoritative
-            // unlink barrier can detach this generation; polling under our
-            // reader/shard admission would prevent that transition.
-            return Ok(self.direct_unlink_fallback(&self.direct_unlink_fallback_record_capacity));
+            // Capacity is fixed until catalog retirement. Carry the exact
+            // generation on the original remove command so the authority can
+            // park that SQE through rollover and return a fresh producer.
+            self.direct_unlink_fallbacks.fetch_add(1, Ordering::Relaxed);
+            self.direct_unlink_fallback_record_capacity
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(DirectUnlinkOutcome::RecordCapacityExhausted(
+                DirectMutationCapacitySignal {
+                    lane_id: lease.lane_id,
+                    lease_generation: lease.lease_generation,
+                },
+            ));
         }
         let txid = TxId {
             coordinator_authority: lease.authority_id,
@@ -4978,6 +5937,379 @@ impl CxlServingClient {
             .unwrap_or(false)
     }
 
+    fn direct_write_delta_ofd(
+        &self,
+        file_id: u64,
+        owner: u64,
+        required_records: u64,
+    ) -> Option<u64> {
+        if required_records == 0 {
+            return None;
+        }
+        if self
+            .direct_write_ring
+            .as_ref()
+            .is_some_and(|ring| required_records <= ring.capacity())
+        {
+            let pins = self.direct_write_pins.lock().ok()?;
+            let mut matches = pins.values().filter_map(|pin| {
+                (pin.record.state
+                    == badfs_common::serving_transport::direct_ofd::DirectOfdPinState::Live
+                    && pin.record.file.local_ino == file_id
+                    && pin.record.owner == owner)
+                    .then_some(pin.record.ofd_id)
+            });
+            if let Some(ofd_id) = matches.next().filter(|_| matches.next().is_none()) {
+                self.direct_write_delta_eligibility_checks
+                    .fetch_add(1, Ordering::Relaxed);
+                return Some(ofd_id);
+            }
+        }
+        let ofds = self.direct_mutation_ofds.lock().ok()?;
+        let mut matches = ofds.values().filter_map(|state| {
+            let state = state.lock().ok()?;
+            (state.file.local_ino == file_id
+                && state.owner == owner
+                && state
+                    .writer
+                    .exhausted_record_capacity(required_records)
+                    .ok()
+                    .flatten()
+                    .is_none())
+            .then_some(state.ofd_id)
+        });
+        let result = matches.next().filter(|_| matches.next().is_none());
+        self.direct_write_delta_eligibility_checks
+            .fetch_add(1, Ordering::Relaxed);
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn direct_publish_write_delta(
+        &self,
+        cred: &Cred,
+        file_id: u64,
+        owner: u64,
+        ofd_id: u64,
+        grant: LifecycleDirectGrant,
+        file_range: LogicalRange,
+        dirty_span: LifecycleDirtySpan,
+        new_file_size: u64,
+        zero_initialized: bool,
+        writer_persisted: bool,
+    ) -> Result<Option<PayloadPublicationIdentity>, CxlServingClientError> {
+        let ring_pin = self
+            .direct_write_pins
+            .lock()
+            .map_err(|_| CxlServingClientError::DirectMutation)?
+            .get(&ofd_id)
+            .copied()
+            .filter(|pin| {
+                pin.record.file.local_ino == file_id
+                    && pin.record.owner == owner
+                    && pin.record.ofd_id == ofd_id
+                    && grant.lease.owner == owner
+            });
+        if let (Some(ring), Some(pin)) = (self.direct_write_ring.as_ref(), ring_pin) {
+            // Serialize the one logical producer before observing reclaim.
+            // Capacity is an authority-owned state transition, not a timed
+            // publication retry. Once this guard observes one credit, no
+            // peer producer can consume it before this record reaches V.
+            let _producer = self.direct_write_publication_gate.lock().await;
+            loop {
+                let still_live = self
+                    .direct_write_pins
+                    .lock()
+                    .map_err(|_| CxlServingClientError::DirectMutation)?
+                    .get(&ofd_id)
+                    .is_some_and(|current| *current == pin);
+                if !still_live {
+                    return Err(CxlServingClientError::DirectMutation);
+                }
+                if ring.has_capacity(1)? {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            // Direct publication bypasses SQ/CQ, but it still mutates the
+            // client endpoint. Share the endpoint gate with persistence
+            // handoff so a request cannot race a half-published V record.
+            let published = {
+                let _endpoint = self.call_gate.lock().await;
+                ring.publish(
+                    pin,
+                    cred.uid,
+                    cred.gid,
+                    grant,
+                    file_range,
+                    dirty_span,
+                    new_file_size,
+                    zero_initialized,
+                    writer_persisted,
+                )
+            };
+            match published {
+                Ok(publication) => {
+                    self.direct_write_delta_publications
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.direct_write_ring_publications
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Ok(Some(publication.payload_identity()));
+                }
+                Err(error) => {
+                    eprintln!(
+                        "BADFS_DIRECT_WRITE_RING_CLIENT_PUBLISH_FAILED lane={} file={} ofd={} op={} error={:?}",
+                        self.lane.lane_id(),
+                        file_id,
+                        ofd_id,
+                        grant.lease.op_id,
+                        error,
+                    );
+                    return Err(error.into());
+                }
+            }
+        }
+        with_apply_credit_progress(
+            "write-delta",
+            |lane_id, visible, applied| {
+                self.wait_direct_mutation_apply_progress(lane_id, visible, applied)
+            },
+            || {
+                let ofds = self
+                    .direct_mutation_ofds
+                    .lock()
+                    .map_err(|_| CxlServingClientError::DirectMutation)?;
+                let Some(state) = ofds.get(&ofd_id).cloned() else {
+                    return Ok(None);
+                };
+                let mut state = state
+                    .lock()
+                    .map_err(|_| CxlServingClientError::DirectMutation)?;
+                if state.file.local_ino != file_id
+                    || state.owner != owner
+                    || state.ofd_id != ofd_id
+                    || grant.lease.owner != owner
+                {
+                    return Err(CxlServingClientError::DirectMutation);
+                }
+                let identity = state.writer.publish_write_delta(
+                    &state,
+                    grant,
+                    file_range,
+                    dirty_span,
+                    new_file_size,
+                    zero_initialized,
+                    writer_persisted,
+                )?;
+                state.first_version_eligible = false;
+                if new_file_size != 0 {
+                    state.metadata.size = usize::try_from(new_file_size)
+                        .map_err(|_| CxlServingClientError::DirectMutation)?;
+                }
+                self.direct_write_delta_publications
+                    .fetch_add(1, Ordering::Relaxed);
+                Ok(Some(identity))
+            },
+        )
+    }
+
+    fn publish_direct_write_proof(
+        &self,
+        receipt: HostPersistReceipt,
+    ) -> Result<bool, CxlServingClientError> {
+        receipt
+            .validate()
+            .map_err(|_| CxlServingClientError::DirectMutation)?;
+        let (lane_id, lane_generation, record_sequence) = match receipt.ticket.publication_identity
+        {
+            PayloadPublicationIdentity::DirectWriteRing {
+                lane_id,
+                lane_generation,
+                record_sequence,
+            } => {
+                let ring = self
+                    .direct_write_ring
+                    .as_ref()
+                    .ok_or(CxlServingClientError::DirectMutation)?;
+                if lane_id != self.lane.lane_id() || lane_generation != self.lane.lane_generation()
+                {
+                    return Err(CxlServingClientError::DirectMutation);
+                }
+                ring.publish_proof(DirectWriteProofCell {
+                    record_sequence,
+                    provider_generation: receipt.provider_generation,
+                    completion_sequence: receipt.completion_sequence,
+                    evidence_digest: receipt.evidence_digest,
+                })?;
+                self.direct_write_proofs_published
+                    .fetch_add(1, Ordering::Relaxed);
+                self.direct_write_ring_proofs_published
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(true);
+            }
+            PayloadPublicationIdentity::DirectMutation {
+                lane_id,
+                lane_generation,
+                record_sequence,
+            } => (lane_id, lane_generation, record_sequence),
+            PayloadPublicationIdentity::LayoutEpoch(_) => {
+                return Err(CxlServingClientError::DirectMutation)
+            }
+        };
+        let writers = self
+            .direct_mutation_writers
+            .lock()
+            .map_err(|_| CxlServingClientError::DirectMutation)?;
+        let mut matches = writers.values().filter(|writer| {
+            let lease = writer.writer.lease();
+            lease.lane_id == lane_id && lease.lane_generation == lane_generation
+        });
+        let writer = matches
+            .next()
+            .ok_or(CxlServingClientError::DirectMutation)?;
+        if matches.next().is_some() {
+            return Err(CxlServingClientError::DirectMutation);
+        }
+        if !writer.writer.write_proof_supported(record_sequence)? {
+            return Ok(false);
+        }
+        writer.writer.publish_write_proof(DirectWriteProofCell {
+            record_sequence,
+            provider_generation: receipt.provider_generation,
+            completion_sequence: receipt.completion_sequence,
+            evidence_digest: receipt.evidence_digest,
+        })?;
+        self.direct_write_proofs_published
+            .fetch_add(1, Ordering::Relaxed);
+        Ok(true)
+    }
+
+    fn direct_write_disposition(
+        &self,
+        receipt: &HostPersistReceipt,
+    ) -> Result<Option<DirectWriteDisposition>, CxlServingClientError> {
+        receipt
+            .validate()
+            .map_err(|_| CxlServingClientError::DirectMutation)?;
+        if let PayloadPublicationIdentity::DirectWriteRing {
+            lane_id,
+            lane_generation,
+            record_sequence,
+        } = receipt.ticket.publication_identity
+        {
+            let ring = self
+                .direct_write_ring
+                .as_ref()
+                .ok_or(CxlServingClientError::DirectMutation)?;
+            let disposition = ring.write_disposition_at(DirectWriteRingPublication {
+                lane_id,
+                lane_generation,
+                record_sequence,
+            })?;
+            match disposition {
+                Some(DirectWriteDisposition::WriterProofRequired) => {
+                    self.direct_write_proof_required
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                Some(DirectWriteDisposition::ProofNotRequired) => {
+                    self.direct_write_proof_not_required
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                None => {}
+            }
+            return Ok(disposition);
+        }
+        let PayloadPublicationIdentity::DirectMutation {
+            lane_id,
+            lane_generation,
+            record_sequence,
+        } = receipt.ticket.publication_identity
+        else {
+            return Ok(Some(DirectWriteDisposition::WriterProofRequired));
+        };
+        let writers = self
+            .direct_mutation_writers
+            .lock()
+            .map_err(|_| CxlServingClientError::DirectMutation)?;
+        let mut matches = writers.values().filter(|writer| {
+            let lease = writer.writer.lease();
+            lease.lane_id == lane_id && lease.lane_generation == lane_generation
+        });
+        let writer = matches
+            .next()
+            .ok_or(CxlServingClientError::DirectMutation)?;
+        if matches.next().is_some() {
+            return Err(CxlServingClientError::DirectMutation);
+        }
+        if !writer.writer.write_proof_supported(record_sequence)? {
+            return Ok(Some(DirectWriteDisposition::WriterProofRequired));
+        }
+        let disposition = writer.writer.write_disposition_at(record_sequence)?;
+        match disposition {
+            Some(disposition) => match disposition {
+                DirectWriteDisposition::WriterProofRequired => {
+                    self.direct_write_proof_required
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                DirectWriteDisposition::ProofNotRequired => {
+                    writer
+                        .writer
+                        .acknowledge_proof_not_required(record_sequence)?;
+                    self.direct_write_proof_not_required
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            None => {
+                static PENDING: AtomicU64 = AtomicU64::new(0);
+                let occurrence = PENDING.fetch_add(1, Ordering::Relaxed) + 1;
+                if occurrence.is_power_of_two() {
+                    let (visible, applied) = writer.writer.apply_progress()?;
+                    eprintln!(
+                        "BADFS_DIRECT_WRITE_DISPOSITION_PENDING lane={} sequence={} visible={} applied={} occurrence={}",
+                        lane_id, record_sequence, visible, applied, occurrence
+                    );
+                }
+            }
+        }
+        Ok(disposition)
+    }
+
+    fn direct_first_version_eligible(&self, file_id: u64, owner: u64, ofd_id: u64) -> bool {
+        self.direct_mutation_ofds
+            .lock()
+            .ok()
+            .and_then(|ofds| ofds.get(&ofd_id).cloned())
+            .and_then(|state| {
+                state.lock().ok().map(|state| {
+                    state.file.local_ino == file_id
+                        && state.owner == owner
+                        && state.ofd_id == ofd_id
+                        && state.first_version_eligible
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    fn begin_authoritative_write(
+        &self,
+        file_id: u64,
+        owner: u64,
+    ) -> Result<(), CxlServingClientError> {
+        let ofds = self
+            .direct_mutation_ofds
+            .lock()
+            .map_err(|_| CxlServingClientError::DirectMutation)?;
+        for state in ofds.values() {
+            let mut state = state
+                .lock()
+                .map_err(|_| CxlServingClientError::DirectMutation)?;
+            if state.file.local_ino == file_id && state.owner == owner {
+                state.first_version_eligible = false;
+            }
+        }
+        Ok(())
+    }
+
     fn complete_direct_generic_close_handoff(
         &self,
         file_id: u64,
@@ -4998,11 +6330,16 @@ impl CxlServingClient {
         if state.file.local_ino != file_id || state.owner != owner || state.ofd_id != ofd_id {
             return Err(CxlServingClientError::DirectMutation);
         }
-        state.writer.allocation.lock()
+        state
+            .writer
+            .allocation
+            .lock()
             .map_err(|_| CxlServingClientError::DirectMutation)?
             .complete_terminal()?;
         drop(state);
         ofds.remove(&ofd_id);
+        drop(ofds);
+        self.release_direct_created_write_pin(ofd_id)?;
         self.direct_mutation_generic_close_handoffs
             .fetch_add(1, Ordering::Relaxed);
         Ok(true)
@@ -5014,7 +6351,13 @@ impl CxlServingClient {
         owner: u64,
         ofd_id: u64,
     ) -> Result<bool, CxlServingClientError> {
-        with_apply_credit_retry("empty-close", || self.try_direct_release_empty_file(file_id, owner, ofd_id))
+        with_apply_credit_progress(
+            "empty-close",
+            |lane_id, visible, applied| {
+                self.wait_direct_mutation_apply_progress(lane_id, visible, applied)
+            },
+            || self.try_direct_release_empty_file(file_id, owner, ofd_id),
+        )
     }
 
     fn try_direct_release_empty_file(
@@ -5053,6 +6396,8 @@ impl CxlServingClient {
             return Err(CxlServingClientError::DirectMutation);
         }
         ofds.remove(&ofd_id);
+        drop(ofds);
+        self.release_direct_created_write_pin(ofd_id)?;
         Ok(true)
     }
 
@@ -5071,9 +6416,27 @@ impl CxlServingClient {
         zero_initialized: bool,
         writer_persisted: bool,
     ) -> Result<Option<PayloadPublicationIdentity>, CxlServingClientError> {
-        with_apply_credit_retry("small-close", || self.try_direct_finalize_small_file(
-            file_id, owner, ofd_id, grant, file_range, dirty_span, final_size,
-            mtime, ctime, zero_initialized, writer_persisted))
+        with_apply_credit_progress(
+            "small-close",
+            |lane_id, visible, applied| {
+                self.wait_direct_mutation_apply_progress(lane_id, visible, applied)
+            },
+            || {
+                self.try_direct_finalize_small_file(
+                    file_id,
+                    owner,
+                    ofd_id,
+                    grant,
+                    file_range,
+                    dirty_span,
+                    final_size,
+                    mtime,
+                    ctime,
+                    zero_initialized,
+                    writer_persisted,
+                )
+            },
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5113,6 +6476,9 @@ impl CxlServingClient {
         {
             return Err(CxlServingClientError::DirectMutation);
         }
+        if !state_guard.first_version_eligible {
+            return Ok(None);
+        }
         let publication_identity = state_guard.writer.finalize_small_file(
             &state_guard,
             grant,
@@ -5132,6 +6498,8 @@ impl CxlServingClient {
             return Err(CxlServingClientError::DirectMutation);
         }
         ofds.remove(&ofd_id);
+        drop(ofds);
+        self.release_direct_created_write_pin(ofd_id)?;
         Ok(Some(publication_identity))
     }
 
@@ -5295,7 +6663,10 @@ impl CxlServingClient {
                             sleep_calls,
                             elapsed.as_nanos(),
                         );
-                        let _ = std::io::Write::write_all(&mut std::io::stderr().lock(), line.as_bytes());
+                        let _ = std::io::Write::write_all(
+                            &mut std::io::stderr().lock(),
+                            line.as_bytes(),
+                        );
                     }
                 }
                 let sleep_started = request_context.duration_sampled.then(Instant::now);
@@ -5410,10 +6781,9 @@ impl CxlServingClient {
     fn record_direct_metadata_fallback(&self, reason: DirectMetadataFallbackReason, path: &str) {
         self.direct_metadata_fallback_commands
             .fetch_add(1, Ordering::Relaxed);
-        self.direct_metadata_fallback_reasons[reason.index()]
-            .fetch_add(1, Ordering::Relaxed);
-        let mpi_rank = std::env::var("OMPI_COMM_WORLD_RANK")
-            .unwrap_or_else(|_| "unknown".to_owned());
+        self.direct_metadata_fallback_reasons[reason.index()].fetch_add(1, Ordering::Relaxed);
+        let mpi_rank =
+            std::env::var("OMPI_COMM_WORLD_RANK").unwrap_or_else(|_| "unknown".to_owned());
         eprintln!(
             "badfs_direct_metadata_fallback mpi_rank={} lane={} reason={} path={:?}",
             mpi_rank,
@@ -5461,6 +6831,12 @@ impl CxlServingClient {
                 (count != 0).then_some((reason.as_str(), count))
             })
             .collect();
+        let direct_write_ring_state = self
+            .direct_write_ring
+            .as_ref()
+            .ok_or(ServingTransportError::Protocol)?
+            .snapshot()
+            .map_err(|_| ServingTransportError::Protocol)?;
         Ok(CxlServingEvidence {
             authority_id,
             lane_id: self.lane.lane_id(),
@@ -5535,8 +6911,12 @@ impl CxlServingClient {
             direct_metadata_overlay_validated_hits: self
                 .direct_metadata_overlay_validated_hits
                 .load(Ordering::Relaxed),
-            direct_metadata_membership_waits: self.direct_metadata_membership_waits.load(Ordering::Relaxed),
-            direct_metadata_membership_wait_ns: self.direct_metadata_membership_wait_ns.load(Ordering::Relaxed),
+            direct_metadata_membership_waits: self
+                .direct_metadata_membership_waits
+                .load(Ordering::Relaxed),
+            direct_metadata_membership_wait_ns: self
+                .direct_metadata_membership_wait_ns
+                .load(Ordering::Relaxed),
             direct_metadata_read_ns: self.direct_metadata_read_ns.load(Ordering::Relaxed),
             direct_metadata_gate_loads: direct_read_audit.gate_loads,
             direct_metadata_root_loads: direct_read_audit.root_loads,
@@ -5558,6 +6938,37 @@ impl CxlServingClient {
             direct_mutation_generic_close_handoffs: self
                 .direct_mutation_generic_close_handoffs
                 .load(Ordering::Relaxed),
+            direct_write_delta_eligibility_checks: self
+                .direct_write_delta_eligibility_checks
+                .load(Ordering::Relaxed),
+            direct_write_delta_eligible_windows: self
+                .direct_write_delta_eligible_windows
+                .load(Ordering::Relaxed),
+            direct_write_delta_eligible_records: self
+                .direct_write_delta_eligible_records
+                .load(Ordering::Relaxed),
+            direct_write_delta_publications: self
+                .direct_write_delta_publications
+                .load(Ordering::Relaxed),
+            direct_write_ring_publications: self
+                .direct_write_ring_publications
+                .load(Ordering::Relaxed),
+            direct_write_ring_state,
+            direct_write_apply_waits: self.direct_write_apply_waits.load(Ordering::Relaxed),
+            direct_write_apply_wait_yields: self
+                .direct_write_apply_wait_yields
+                .load(Ordering::Relaxed),
+            direct_write_apply_wait_ns: self.direct_write_apply_wait_ns.load(Ordering::Relaxed),
+            direct_write_proof_required: self.direct_write_proof_required.load(Ordering::Relaxed),
+            direct_write_proof_not_required: self
+                .direct_write_proof_not_required
+                .load(Ordering::Relaxed),
+            direct_write_proofs_published: self
+                .direct_write_proofs_published
+                .load(Ordering::Relaxed),
+            direct_write_ring_proofs_published: self
+                .direct_write_ring_proofs_published
+                .load(Ordering::Relaxed),
             direct_create_attempts: self.direct_create_attempts.load(Ordering::Relaxed),
             direct_create_hits: self.direct_create_hits.load(Ordering::Relaxed),
             direct_create_fallbacks: self.direct_create_fallbacks.load(Ordering::Relaxed),
@@ -5576,7 +6987,9 @@ impl CxlServingClient {
             direct_create_fallback_existing: self
                 .direct_create_fallback_existing
                 .load(Ordering::Relaxed),
-            direct_create_fallback_record_exhausted: self.direct_create_fallback_record_exhausted.load(Ordering::Relaxed),
+            direct_create_fallback_record_exhausted: self
+                .direct_create_fallback_record_exhausted
+                .load(Ordering::Relaxed),
             direct_create_fallback_inode_exhausted: self
                 .direct_create_fallback_inode_exhausted
                 .load(Ordering::Relaxed),
@@ -5610,7 +7023,9 @@ impl CxlServingClient {
             direct_unlink_fallback_overlay_changed: self
                 .direct_unlink_fallback_overlay_changed
                 .load(Ordering::Relaxed),
-            direct_unlink_fallback_record_capacity: self.direct_unlink_fallback_record_capacity.load(Ordering::Relaxed),
+            direct_unlink_fallback_record_capacity: self
+                .direct_unlink_fallback_record_capacity
+                .load(Ordering::Relaxed),
             direct_unlink_fallback_unsupported_target: self
                 .direct_unlink_fallback_unsupported_target
                 .load(Ordering::Relaxed),
@@ -5762,7 +7177,10 @@ mod tests {
         let checkpoints = (0..=100_000)
             .filter(|count| super::cq_stall_diagnostic_checkpoint(*count))
             .collect::<Vec<_>>();
-        assert_eq!(checkpoints, vec![1024, 2048, 4096, 8192, 16384, 32768, 65536, 100000]);
+        assert_eq!(
+            checkpoints,
+            vec![1024, 2048, 4096, 8192, 16384, 32768, 65536, 100000]
+        );
     }
 
     use std::fs::OpenOptions;
@@ -5782,28 +7200,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn apply_credit_retry_drops_attempt_guards_and_preserves_real_errors() {
+    fn apply_credit_waits_for_authority_progress_and_preserves_real_errors() {
         let admission = Mutex::new(());
         let mut attempts = 0;
-        let value = with_apply_credit_retry("test", || {
-            // Re-entry would fail if a previous attempt retained admission.
-            let _guard = admission.try_lock().expect("previous admission must be released");
-            attempts += 1;
-            if attempts == 1 {
-                Err(DirectMutationError::ApplyBackpressure {
-                    lane_id: 3, visible: 64, applied: 0,
-                }.into())
-            } else {
-                Ok(17)
-            }
-        }).unwrap();
-        assert_eq!((value, attempts), (17, 2));
+        let mut progress_waits = 0;
+        let value = with_apply_credit_progress(
+            "test",
+            |lane_id, visible, applied| {
+                assert_eq!((lane_id, visible, applied), (3, 64, 0));
+                progress_waits += 1;
+                Ok(1)
+            },
+            || {
+                // Re-entry would fail if a previous attempt retained admission.
+                let _guard = admission
+                    .try_lock()
+                    .expect("previous admission must be released");
+                attempts += 1;
+                if attempts == 1 {
+                    Err(DirectMutationError::ApplyBackpressure {
+                        lane_id: 3,
+                        visible: 64,
+                        applied: 0,
+                    }
+                    .into())
+                } else {
+                    Ok(17)
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!((value, attempts, progress_waits), (17, 2, 1));
         assert!(admission.try_lock().is_ok());
         let mut attempts = 0;
-        let failed: Result<(), _> = with_apply_credit_retry("test-failed", || {
-            attempts += 1;
-            Err(CxlServingClientError::DirectMutation)
-        });
+        let failed: Result<(), _> = with_apply_credit_progress(
+            "test-failed",
+            |_, _, _| panic!("ordinary errors must not wait for apply progress"),
+            || {
+                attempts += 1;
+                Err(CxlServingClientError::DirectMutation)
+            },
+        );
         assert_eq!(failed, Err(CxlServingClientError::DirectMutation));
         assert_eq!(attempts, 1);
     }
@@ -5951,7 +7388,11 @@ mod tests {
             metadata: lane_geometry.metadata,
             layouts: lane_geometry.layouts,
             inode_start: 100,
-            inode_count: if record_pressure { lane_geometry.capacity() as u32 } else { 64 },
+            inode_count: if record_pressure {
+                lane_geometry.capacity() as u32
+            } else {
+                64
+            },
             inode_home_generation: 3,
             start_sequence: 0,
         };
@@ -5999,6 +7440,11 @@ mod tests {
         client
             .install_direct_mutation_lease("/seed", Some(lease.encode_le().unwrap().to_vec()))
             .unwrap();
+        client
+            .direct_mutation_writer(parent)
+            .unwrap()
+            .grant_publication_reserved
+            .store(false, Ordering::Release);
         let installs_before_replay = client
             .direct_mutation_lease_installs
             .load(Ordering::Relaxed);
@@ -6018,7 +7464,31 @@ mod tests {
             panic!("cached lease did not create directly")
         };
         assert_eq!(created.file.local_ino, 100);
+        assert_eq!(created.mutation_lane_id, lease.lane_id);
+        assert_eq!(created.mutation_lease_generation, lease.lease_generation);
+        assert_eq!(created.create_record_sequence, 0);
         assert_eq!(client.counters().sqe_submitted, 0);
+        assert_eq!(
+            client.direct_write_delta_ofd(created.file.local_ino, 7, 1),
+            Some(9),
+            "a production direct-create OFD must own a live ring pin"
+        );
+        assert_eq!(
+            client.direct_write_pins.lock().unwrap().get(&9).map(|pin| (
+                pin.record.state,
+                pin.record.direct_create_dependency().unwrap()
+            )),
+            Some((
+                badfs_common::serving_transport::direct_ofd::DirectOfdPinState::Live,
+                Some(
+                    badfs_common::serving_transport::direct_ofd::DirectOfdCreateDependency {
+                        lane_id: lease.lane_id,
+                        lease_generation: lease.lease_generation,
+                        record_sequence: 0,
+                    }
+                )
+            ))
+        );
         let mut lifecycle_metadata = created.metadata.clone();
         lifecycle_metadata.size = 1024 * 1024;
         base_store
@@ -6099,6 +7569,7 @@ mod tests {
             .unwrap()
             .is_some());
         assert!(!client.has_direct_mutation_ofd(created.file.local_ino, 7, 9));
+        assert!(!client.direct_write_pins.lock().unwrap().contains_key(&9));
         assert_eq!(client.counters().sqe_submitted, 0);
         assert!(matches!(
             client.direct_joint_metadata_read("/alpha").unwrap(),
@@ -6173,19 +7644,29 @@ mod tests {
         // An unapplied tombstone cannot authorize recreation. This normal
         // pre-command fallback must have exactly one diagnostic reason.
         let before_fallback = client.evidence(0).unwrap();
-        assert_eq!(client.direct_create("/empty", &metadata, 7, 50).unwrap(), DirectCreateOutcome::Fallback);
+        assert_eq!(
+            client.direct_create("/empty", &metadata, 7, 50).unwrap(),
+            DirectCreateOutcome::Fallback
+        );
         let after_fallback = client.evidence(0).unwrap();
-        assert_eq!(after_fallback.direct_create_fallbacks, before_fallback.direct_create_fallbacks + 1);
+        assert_eq!(
+            after_fallback.direct_create_fallbacks,
+            before_fallback.direct_create_fallbacks + 1
+        );
         assert_eq!(after_fallback.sqe_submitted, before_fallback.sqe_submitted);
-        assert_eq!(after_fallback.direct_create_fallbacks,
+        assert_eq!(
+            after_fallback.direct_create_fallbacks,
             after_fallback.direct_create_fallback_ineligible
                 + after_fallback.direct_create_fallback_no_parent_writer
                 + after_fallback.direct_create_fallback_existing
                 + after_fallback.direct_create_fallback_inode_exhausted
                 + after_fallback.direct_create_fallback_record_exhausted
-                + after_fallback.direct_create_fallback_unproven_namespace);
-        assert_eq!(after_fallback.direct_create_fallback_unproven_namespace,
-            before_fallback.direct_create_fallback_unproven_namespace + 1);
+                + after_fallback.direct_create_fallback_unproven_namespace
+        );
+        assert_eq!(
+            after_fallback.direct_create_fallback_unproven_namespace,
+            before_fallback.direct_create_fallback_unproven_namespace + 1
+        );
         authority.mark_applied(4).unwrap();
         authority.mark_durable(4).unwrap();
 
@@ -6307,6 +7788,11 @@ mod tests {
                 Some(lane_one_lease.encode_le().unwrap().to_vec()),
             )
             .unwrap();
+        lane_one_client
+            .direct_mutation_writer(parent)
+            .unwrap()
+            .grant_publication_reserved
+            .store(false, Ordering::Release);
 
         // Two independent SPSC lanes racing one DentryKey must serialize at
         // the directory shard. Exactly one lane publishes; the loser observes
@@ -6411,6 +7897,15 @@ mod tests {
             }
         }
         let evidence_before_retry = client.evidence(0).unwrap();
+        client
+            .lane
+            .mapping()
+            .store_u64(
+                layout.lane(0).unwrap().direct_mutation_handoff_offset,
+                1,
+                Ordering::Release,
+            )
+            .unwrap();
         let post_grant = client
             .direct_create_with_origin(
                 "/post-grant",
@@ -6420,6 +7915,7 @@ mod tests {
                 DirectCreateOrigin::PostGrantRetry,
             )
             .unwrap();
+        client.accept_direct_mutation_grant_handoff().unwrap();
         let DirectCreateOutcome::Created(post_grant) = post_grant else {
             panic!("post-grant retry did not create directly")
         };
@@ -6436,6 +7932,42 @@ mod tests {
             .complete_direct_generic_close_handoff(post_grant.file.local_ino, 23, 34, "/post-grant")
             .unwrap());
         assert!(!client.has_direct_mutation_ofd(post_grant.file.local_ino, 23, 34));
+        let catalog = DirectDirectoryCatalog::open(client.lane.mapping_arc(), layout).unwrap();
+        let transient_membership = catalog.begin_retire_lease(lease).unwrap();
+        let sqe_before_membership = client.counters().sqe_submitted;
+        client
+            .lane
+            .mapping()
+            .store_u64(
+                layout.lane(0).unwrap().direct_mutation_handoff_offset,
+                1,
+                Ordering::Release,
+            )
+            .unwrap();
+        let mut create_after_membership = Box::pin(client.direct_create_after_grant(
+            "/stable-after-membership",
+            &race_metadata,
+            23,
+            340,
+        ));
+        let membership_waker = futures::task::noop_waker();
+        let mut membership_context = std::task::Context::from_waker(&membership_waker);
+        assert!(std::future::Future::poll(
+            create_after_membership.as_mut(),
+            &mut membership_context,
+        )
+        .is_pending());
+        catalog.abort_retire_lease(transient_membership).unwrap();
+        let std::task::Poll::Ready(Ok(DirectCreateOutcome::Created(stable_created))) =
+            std::future::Future::poll(create_after_membership.as_mut(), &mut membership_context)
+        else {
+            panic!("stable catalog did not resume the same local create")
+        };
+        drop(create_after_membership);
+        assert_eq!(client.counters().sqe_submitted, sqe_before_membership);
+        assert!(client
+            .direct_release_empty_file(stable_created.file.local_ino, 23, 340)
+            .unwrap());
         assert!(
             client
                 .evidence(0)
@@ -6448,6 +7980,7 @@ mod tests {
         let saved_next_inode = cached_writer.allocation.lock().unwrap().next_inode;
         cached_writer.allocation.lock().unwrap().next_inode =
             lease.inode_start + u64::from(lease.inode_count);
+        let capacity_membership = catalog.begin_retire_lease(lease).unwrap();
         assert_eq!(
             client
                 .direct_create("/capacity-signal", &race_metadata, 23, 35)
@@ -6456,8 +7989,9 @@ mod tests {
                 lane_id: lease.lane_id,
                 lease_generation: lease.lease_generation,
             }),
-            "inode exhaustion must identify the exact lease instead of becoming a generic fallback"
+            "membership transition must not mask the exact exhausted lease generation"
         );
+        catalog.abort_retire_lease(capacity_membership).unwrap();
 
         cached_writer.allocation.lock().unwrap().next_inode = saved_next_inode;
         if record_pressure {
@@ -6471,20 +8005,49 @@ mod tests {
             };
             drain();
             let DirectCreateOutcome::Created(held) = client
-                .direct_create("/held-open", &race_metadata, 23, 5000).unwrap()
-            else { panic!("held-open create failed") };
+                .direct_create("/held-open", &race_metadata, 23, 5000)
+                .unwrap()
+            else {
+                panic!("held-open create failed")
+            };
             let mut completed = 0;
             for index in 0..lane_geometry.capacity() {
                 drain();
                 let path = format!("/mixed-{index}");
-                match client.direct_create(&path, &race_metadata, 23, 6000 + index).unwrap() {
+                match client
+                    .direct_create(&path, &race_metadata, 23, 6000 + index)
+                    .unwrap()
+                {
                     DirectCreateOutcome::Created(created) => {
-                        assert!(client.direct_release_empty_file(created.file.local_ino, 23, 6000 + index).unwrap());
+                        assert!(client
+                            .direct_release_empty_file(created.file.local_ino, 23, 6000 + index)
+                            .unwrap());
                         match client.direct_unlink(&path, 23).unwrap() {
                             DirectUnlinkOutcome::Removed => {}
-                            DirectUnlinkOutcome::Fallback => {
-                                assert_eq!(cached_writer.allocation.lock().unwrap().available_records(lease).unwrap(), 0);
-                                assert_eq!(client.evidence(0).unwrap().direct_unlink_fallback_record_capacity, 1);
+                            DirectUnlinkOutcome::RecordCapacityExhausted(signal) => {
+                                assert_eq!(
+                                    signal,
+                                    DirectMutationCapacitySignal {
+                                        lane_id: lease.lane_id,
+                                        lease_generation: lease.lease_generation,
+                                    }
+                                );
+                                assert_eq!(
+                                    cached_writer
+                                        .allocation
+                                        .lock()
+                                        .unwrap()
+                                        .available_records(lease)
+                                        .unwrap(),
+                                    0
+                                );
+                                assert_eq!(
+                                    client
+                                        .evidence(0)
+                                        .unwrap()
+                                        .direct_unlink_fallback_record_capacity,
+                                    1
+                                );
                             }
                             other => panic!("unexpected boundary unlink outcome: {:?}", other),
                         }
@@ -6499,20 +8062,85 @@ mod tests {
                 }
             }
             assert!(completed > 0);
-            assert!(cached_writer.allocation.lock().unwrap().next_inode
-                < lease.inode_start + u64::from(lease.inode_count));
-            assert_eq!(client.evidence(0).unwrap().direct_create_fallback_record_exhausted, 1);
+            assert!(
+                cached_writer.allocation.lock().unwrap().next_inode
+                    < lease.inode_start + u64::from(lease.inode_count)
+            );
+            assert_eq!(
+                client
+                    .evidence(0)
+                    .unwrap()
+                    .direct_create_fallback_record_exhausted,
+                1
+            );
+            cached_writer
+                .grant_publication_reserved
+                .store(true, Ordering::Release);
+            assert_eq!(
+                client
+                    .direct_create("/capacity-while-command-parked", &race_metadata, 23, 6999)
+                    .unwrap(),
+                DirectCreateOutcome::RecordCapacityExhausted(DirectMutationCapacitySignal {
+                    lane_id: lease.lane_id,
+                    lease_generation: lease.lease_generation,
+                }),
+                "fixed exhaustion must survive grant-publication admission parking"
+            );
+            cached_writer
+                .grant_publication_reserved
+                .store(false, Ordering::Release);
+            assert_eq!(
+                client
+                    .evidence(0)
+                    .unwrap()
+                    .direct_create_fallback_record_exhausted,
+                2
+            );
             drain();
             // Consume any last unreserved slot with a closed, existing file.
             // The next unlink must not steal held-open's terminal reservation.
-            if cached_writer.allocation.lock().unwrap().available_records(lease).unwrap() > 0 {
-                assert_eq!(client.direct_unlink("/post-grant", 23).unwrap(), DirectUnlinkOutcome::Removed);
+            if cached_writer
+                .allocation
+                .lock()
+                .unwrap()
+                .available_records(lease)
+                .unwrap()
+                > 0
+            {
+                assert_eq!(
+                    client.direct_unlink("/post-grant", 23).unwrap(),
+                    DirectUnlinkOutcome::Removed
+                );
             }
-            let capacity_unlinks = client.evidence(0).unwrap().direct_unlink_fallback_record_capacity;
-            assert_eq!(client.direct_unlink("/alpha", 23).unwrap(), DirectUnlinkOutcome::Fallback);
-            assert_eq!(client.evidence(0).unwrap().direct_unlink_fallback_record_capacity, capacity_unlinks + 1);
-            assert!(client.direct_release_empty_file(held.file.local_ino, 23, 5000).unwrap());
-            assert_eq!(cached_writer.allocation.lock().unwrap().terminal_reservations, 0);
+            let capacity_unlinks = client
+                .evidence(0)
+                .unwrap()
+                .direct_unlink_fallback_record_capacity;
+            assert_eq!(
+                client.direct_unlink("/alpha", 23).unwrap(),
+                DirectUnlinkOutcome::RecordCapacityExhausted(DirectMutationCapacitySignal {
+                    lane_id: lease.lane_id,
+                    lease_generation: lease.lease_generation,
+                })
+            );
+            assert_eq!(
+                client
+                    .evidence(0)
+                    .unwrap()
+                    .direct_unlink_fallback_record_capacity,
+                capacity_unlinks + 1
+            );
+            assert!(client
+                .direct_release_empty_file(held.file.local_ino, 23, 5000)
+                .unwrap());
+            assert_eq!(
+                cached_writer
+                    .allocation
+                    .lock()
+                    .unwrap()
+                    .terminal_reservations,
+                0
+            );
             assert_eq!(client.counters().sqe_submitted, 0);
             drain();
         }
@@ -6521,28 +8149,39 @@ mod tests {
         // captured membership.  Old writers must turn the tombstone into a
         // normal CXL fallback (once), never EIO or an infinite odd-sequence
         // spin, and must not retain a locator for the revoked parent.
-        let catalog = DirectDirectoryCatalog::open(client.lane.mapping_arc(), layout).unwrap();
         let retire = catalog.begin_retire_lease(lease).unwrap();
         assert!(matches!(client.direct_joint_metadata_read("/alpha"),
             Err(CxlServingClientError::MetadataMembershipChanging { parent: observed }) if observed == parent));
         assert_eq!(client.lane.direct_metadata_reader_state().unwrap(), (0, 0));
+        let membership_waits_before = client.evidence(0).unwrap().direct_metadata_membership_waits;
         let mut waiter = Box::pin(client.wait_direct_metadata_membership(parent));
         let waker = futures::task::noop_waker();
         let mut context = std::task::Context::from_waker(&waker);
         assert!(std::future::Future::poll(waiter.as_mut(), &mut context).is_pending());
-        assert_eq!(client.lane.direct_metadata_reader_state().unwrap(), (0, 0),
-            "membership waiting must release the reader captured by retirement");
+        assert_eq!(
+            client.lane.direct_metadata_reader_state().unwrap(),
+            (0, 0),
+            "membership waiting must release the reader captured by retirement"
+        );
         let mut retired_lanes = catalog.finish_retire_membership(retire).unwrap();
-        assert!(matches!(std::future::Future::poll(waiter.as_mut(), &mut context),
-            std::task::Poll::Ready(Ok(()))));
-        assert_eq!(client.evidence(0).unwrap().direct_metadata_membership_waits, 1);
+        assert!(matches!(
+            std::future::Future::poll(waiter.as_mut(), &mut context),
+            std::task::Poll::Ready(Ok(()))
+        ));
+        assert_eq!(
+            client.evidence(0).unwrap().direct_metadata_membership_waits,
+            membership_waits_before + 1
+        );
         retired_lanes.sort_unstable();
         assert_eq!(retired_lanes, vec![0, 1]);
         assert_eq!(catalog.lookup_all(parent).unwrap(), Vec::new());
-        assert!(matches!(
-            client.direct_joint_metadata_read("/alpha").unwrap(),
-            Some(DirectMetadataReadOutcome::Hit(metadata)) if metadata.size == 1024 * 1024
-        ), "a retired overlay must resolve the stable base without command fallback");
+        assert!(
+            matches!(
+                client.direct_joint_metadata_read("/alpha").unwrap(),
+                Some(DirectMetadataReadOutcome::Hit(metadata)) if metadata.size == 1024 * 1024
+            ),
+            "a retired overlay must resolve the stable base without command fallback"
+        );
         assert_eq!(
             client
                 .direct_create("/after-revoke", &race_metadata, 23, 35)

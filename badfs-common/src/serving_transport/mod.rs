@@ -4,6 +4,7 @@ pub mod clean_restart;
 pub mod direct_metadata;
 pub mod direct_mutation;
 pub mod direct_ofd;
+pub mod direct_write;
 pub mod durable_journal;
 pub mod gate;
 pub mod internal;

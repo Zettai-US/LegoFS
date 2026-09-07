@@ -12,8 +12,9 @@ use badfs_common::fabric::{
 };
 use badfs_common::fabric_mapping::{FabricStagingServer, FabricTransferError};
 use badfs_common::lifecycle::{
-    lifecycle_remote_shard_identity, HostPersistReceipt, LifecycleAudit, LifecycleAuditExtentStatesPage, LifecycleDirectGrant,
-    LifecycleDirectPrepareResult, LifecycleDirectWriteBatchItem, LifecycleDirectWriteOutcome, LifecycleDurabilityProfile,
+    lifecycle_remote_shard_identity, HostPersistReceipt, LifecycleAudit,
+    LifecycleAuditExtentStatesPage, LifecycleDirectGrant, LifecycleDirectPrepareResult,
+    LifecycleDirectWriteBatchItem, LifecycleDirectWriteOutcome, LifecycleDurabilityProfile,
     LifecycleFailpointSpec, LifecycleFileAttributes, LifecycleFileInfo, LifecycleLease,
     LifecycleNamespaceEntry, LifecycleOperationIdGrant, LifecycleOperationResult,
     LifecycleOperationStatus, LifecyclePublicationMode, LifecycleReadGrant, LifecycleReadLease,
@@ -21,7 +22,8 @@ use badfs_common::lifecycle::{
     LifecycleReadSnapshotLease, LifecycleReadSnapshotRelease, LifecycleReadValidation,
     LifecycleReserveRequest, LifecycleStore, LifecycleVisibilityDurabilityAudit,
     LifecycleWritePrecondition, LogicalRange, PayloadPersistenceOwner, PayloadPublicationIdentity,
-    LIFECYCLE_DIRECT_ARENA_MAX_SLOTS, LIFECYCLE_READ_SNAPSHOT_MAX_RANGES, LIFECYCLE_RECOVERY_OWNER,
+    LIFECYCLE_AUDIT_PAGE_MAX_EXTENTS, LIFECYCLE_DIRECT_ARENA_MAX_SLOTS,
+    LIFECYCLE_READ_SNAPSHOT_MAX_RANGES, LIFECYCLE_RECOVERY_OWNER,
 };
 use badfs_common::locks::{LockError, LockKind, LockManager, LockScope};
 use badfs_common::metadata::metadata_storage::{
@@ -46,6 +48,8 @@ use badfs_common::rpc::*;
 use badfs_common::serving_transport::direct_metadata::{
     CxlDirectMetadataStore, DirectFileLayoutResolver, DirectMetadataHint,
 };
+use badfs_common::serving_transport::direct_mutation::DirectWriteDeltaBody;
+use badfs_common::serving_transport::direct_write::DirectWriteRingRecord;
 use badfs_common::serving_transport::internal::{
     AuthorityInternalOp, AuthorityInternalResponse, DentryKey, DentryPublication, FileId,
     NamespaceMutationIntent, NamespaceMutationKind, NamespaceParticipantPublication,
@@ -57,6 +61,7 @@ use badfs_common::serving_transport::recovery::{
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::convert::TryFrom;
+use std::ops::Bound;
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -66,7 +71,7 @@ use tarpc::context::Context;
 
 use crate::direct_mutation::{
     DirectMutationApplyCreate, DirectMutationApplyFileVersion, DirectMutationApplyUnlink,
-    DirectMutationApplyWriterRelease,
+    DirectMutationApplyWriteDelta, DirectMutationApplyWriterRelease,
 };
 
 use log::{info, trace, warn};
@@ -78,7 +83,6 @@ use crate::authority_transaction::{AuthorityTransactionError, AuthorityTransacti
 static SESSION_ID: AtomicU64 = AtomicU64::new(1);
 static SERVER_EPOCH_NONCE: AtomicU64 = AtomicU64::new(1);
 const STORAGE_EXECUTOR_QUEUE_DEPTH: usize = 64;
-const LIFECYCLE_WRITE_GROUP_WAIT: Duration = Duration::from_millis(1);
 
 type StorageJob = Box<dyn FnOnce() + Send + 'static>;
 
@@ -1745,7 +1749,75 @@ struct LifecycleWriteGroupRequest {
     new_file_size: Option<usize>,
     dirty_bytes: usize,
     items: Vec<LifecycleDirectWriteBatchItem>,
-    publication_identity: Option<PayloadPublicationIdentity>,
+    publication_identities: Vec<(u64, PayloadPublicationIdentity)>,
+}
+
+type DirectWriteRingExpectation = (DirectWriteDeltaBody, LifecycleDirectWriteBatchItem);
+
+fn prepare_direct_write_ring_groups(
+    lane_id: u32,
+    lane_generation: u64,
+    records: &[DirectWriteRingRecord],
+) -> RPCResult<(
+    Vec<LifecycleWriteGroupRequest>,
+    Vec<Vec<DirectWriteRingExpectation>>,
+)> {
+    if records.is_empty() || records.len() > LIFECYCLE_DIRECT_ARENA_MAX_SLOTS as usize {
+        return Err(Error::Invalid);
+    }
+    let mut requests: Vec<LifecycleWriteGroupRequest> = Vec::new();
+    let mut expected: Vec<Vec<DirectWriteRingExpectation>> = Vec::new();
+    for record in records {
+        let body = record.body;
+        let item = body.lifecycle_item().map_err(|_| Error::Invalid)?;
+        let dirty_bytes = usize::try_from(body.dirty_span.length).map_err(|_| Error::Invalid)?;
+        let new_file_size = (body.new_file_size != 0)
+            .then(|| usize::try_from(body.new_file_size).map_err(|_| Error::Invalid))
+            .transpose()?;
+        let publication_identity = PayloadPublicationIdentity::DirectWriteRing {
+            lane_id,
+            lane_generation,
+            record_sequence: record.sequence,
+        };
+        let append = requests.last().is_some_and(|request| {
+            request.file_id == body.file.local_ino
+                && request.cred.uid == record.cred_uid
+                && request.cred.gid == record.cred_gid
+        });
+        if append {
+            let request = requests.last_mut().expect("checked last request");
+            request.dirty_bytes = request
+                .dirty_bytes
+                .checked_add(dirty_bytes)
+                .ok_or(Error::Invalid)?;
+            if let Some(size) = new_file_size {
+                request.new_file_size = Some(request.new_file_size.unwrap_or(0).max(size));
+            }
+            request.items.push(item.clone());
+            request
+                .publication_identities
+                .push((item.request.op_id, publication_identity));
+            expected
+                .last_mut()
+                .expect("request and expectation are paired")
+                .push((body, item));
+        } else {
+            requests.push(LifecycleWriteGroupRequest {
+                cred: Cred {
+                    uid: record.cred_uid,
+                    gid: record.cred_gid,
+                    groups: Vec::new(),
+                },
+                file_id: body.file.local_ino,
+                new_file_size,
+                dirty_bytes,
+                items: vec![item.clone()],
+                publication_identities: vec![(item.request.op_id, publication_identity)],
+            });
+            expected.push(vec![(body, item)]);
+        }
+    }
+    Ok((requests, expected))
 }
 
 /// Constant-space stage timing; Drop also emits the completed stages when a
@@ -2574,9 +2646,88 @@ struct ConnectionRegistration {
 struct ServerConnectionState {
     server: Weak<BadfsServerInner>,
     registration: Mutex<Option<ConnectionRegistration>>,
+    audit_snapshot_sequence: AtomicU64,
+    audit_snapshot: Mutex<Option<ConnectionLifecycleAuditSnapshot>>,
+}
+
+#[derive(Debug)]
+struct ConnectionLifecycleAuditSnapshot {
+    audit_snapshot_id: u64,
+    server_epoch: u64,
+    layout_epoch: u64,
+    namespace_epoch: u64,
+    metadata_lsn: u64,
+    extent_states: BTreeMap<u64, badfs_common::lifecycle::ExtentLifecycleState>,
 }
 
 impl ServerConnectionState {
+    fn install_audit_snapshot(&self, audit: &mut LifecycleAudit) -> Result<(), Error> {
+        let audit_snapshot_id = self
+            .audit_snapshot_sequence
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                current.checked_add(1)
+            })
+            .map_err(|_| Error::NoSpace)?;
+        if audit_snapshot_id == 0 {
+            return Err(Error::Io);
+        }
+        let snapshot = ConnectionLifecycleAuditSnapshot {
+            audit_snapshot_id,
+            server_epoch: audit.server_epoch,
+            layout_epoch: audit.layout_epoch,
+            namespace_epoch: audit.namespace_epoch,
+            metadata_lsn: audit.metadata_lsn,
+            extent_states: std::mem::take(&mut audit.extent_states),
+        };
+        audit.audit_snapshot_id = audit_snapshot_id;
+        *self.audit_snapshot.lock().map_err(|_| Error::Io)? = Some(snapshot);
+        Ok(())
+    }
+
+    fn audit_extent_states_page(
+        &self,
+        audit_snapshot_id: u64,
+        after_extent_id: Option<u64>,
+        limit: u32,
+    ) -> Result<LifecycleAuditExtentStatesPage, Error> {
+        if audit_snapshot_id == 0 || limit == 0 || limit > LIFECYCLE_AUDIT_PAGE_MAX_EXTENTS {
+            return Err(Error::Invalid);
+        }
+        let mut slot = self.audit_snapshot.lock().map_err(|_| Error::Io)?;
+        let snapshot = slot
+            .as_ref()
+            .filter(|snapshot| snapshot.audit_snapshot_id == audit_snapshot_id)
+            .ok_or(Error::Invalid)?;
+        let lower = after_extent_id.map_or(Bound::Unbounded, Bound::Excluded);
+        let mut entries = snapshot
+            .extent_states
+            .range((lower, Bound::Unbounded))
+            .take(limit as usize + 1)
+            .map(|(extent_id, state)| (*extent_id, *state))
+            .collect::<Vec<_>>();
+        let has_more = entries.len() > limit as usize;
+        entries.truncate(limit as usize);
+        let next_after_extent_id = if has_more {
+            Some(entries.last().ok_or(Error::Io)?.0)
+        } else {
+            None
+        };
+        let page = LifecycleAuditExtentStatesPage {
+            audit_snapshot_id,
+            server_epoch: snapshot.server_epoch,
+            layout_epoch: snapshot.layout_epoch,
+            namespace_epoch: snapshot.namespace_epoch,
+            metadata_lsn: snapshot.metadata_lsn,
+            total_extent_states: snapshot.extent_states.len(),
+            extent_states: entries.into_iter().collect(),
+            next_after_extent_id,
+        };
+        if !has_more {
+            slot.take();
+        }
+        Ok(page)
+    }
+
     fn register(&self, session: &FabricSession) {
         let mut registration = self
             .registration
@@ -3968,9 +4119,9 @@ impl BadfsServerInner {
             {
                 return Err(Error::Invalid);
             }
-            let (_, metadata) = self
+            let metadata = self
                 .metadata_storage
-                .read_by_inode(entry.file.local_ino)
+                .read_inode(entry.file.local_ino)
                 .ok_or(Error::NotFound)?;
             if metadata.nlink != entry.before_nlink {
                 return Err(Error::Invalid);
@@ -4098,9 +4249,9 @@ impl BadfsServerInner {
             }
         }
         for entry in &prepared.publication.inodes {
-            let (_, metadata) = self
+            let metadata = self
                 .metadata_storage
-                .read_by_inode(entry.file.local_ino)
+                .read_inode(entry.file.local_ino)
                 .ok_or(Error::NotFound)?;
             if metadata.nlink == entry.after_nlink {
                 continue;
@@ -4266,7 +4417,10 @@ impl BadfsServerInner {
             // V=D and publication exclusion are established by the caller.
             // Runtime metadata replay cursors may be ahead of the last frame;
             // seal attributes and cursor together before checkpoint trims WAL.
-            self.lifecycle_store.as_ref().ok_or(Error::Io)?.persist_metadata_tail()?;
+            self.lifecycle_store
+                .as_ref()
+                .ok_or(Error::Io)?
+                .persist_metadata_tail()?;
         }
         let dir = self.data_dir.as_ref().ok_or(Error::NotSupported)?;
         let snap_path = dir.join("metadata.snap");
@@ -4342,15 +4496,70 @@ impl BadfsServerInner {
             return Ok(());
         };
         let metadata_lsn = self.metadata_storage.last_applied_lsn();
-        if lifecycle.metadata_lsn() >= metadata_lsn {
+        if lifecycle.metadata_lsn_hint() >= metadata_lsn {
+            return Ok(());
+        }
+        let cursor_started = Instant::now();
+        let lifecycle_lsn = lifecycle.metadata_lsn();
+        let cursor_ns = cursor_started.elapsed().as_nanos();
+        if lifecycle_lsn >= metadata_lsn {
+            if cursor_ns >= 100_000_000 {
+                eprintln!(
+                    "BADFS_LIFECYCLE_TAIL_CHECK outcome=caught-up lifecycle_lsn={} metadata_lsn={} cursor_ns={}",
+                    lifecycle_lsn, metadata_lsn, cursor_ns,
+                );
+            }
+            return Ok(());
+        }
+        let recent_started = Instant::now();
+        if let Some(records) = self
+            .metadata_storage
+            .recent_wal_records_after(lifecycle_lsn, metadata_lsn)
+        {
+            for record in &records {
+                self.apply_lifecycle_record_locked(record)?;
+            }
+            let repaired_lsn = lifecycle.metadata_lsn();
+            eprintln!(
+                "BADFS_LIFECYCLE_TAIL_CHECK outcome=runtime-tail lifecycle_lsn={} metadata_lsn={} repaired_lsn={} cursor_ns={} records={} replay_ns={}",
+                lifecycle_lsn,
+                metadata_lsn,
+                repaired_lsn,
+                cursor_ns,
+                records.len(),
+                recent_started.elapsed().as_nanos(),
+            );
+            if repaired_lsn < metadata_lsn {
+                return Err(Error::Io);
+            }
             return Ok(());
         }
         let dir = self.data_dir.as_ref().ok_or(Error::Io)?;
-        let records = read_wal(dir.join("metadata.wal")).map_err(|_| Error::Io)?;
+        let wal_path = dir.join("metadata.wal");
+        let wal_bytes = std::fs::metadata(&wal_path)
+            .map(|metadata| metadata.len())
+            .unwrap_or(0);
+        let read_started = Instant::now();
+        let records = read_wal(&wal_path).map_err(|_| Error::Io)?;
+        let read_ns = read_started.elapsed().as_nanos();
+        let replay_started = Instant::now();
         for record in &records {
             self.apply_lifecycle_record_locked(record)?;
         }
-        if lifecycle.metadata_lsn() < metadata_lsn {
+        let replay_ns = replay_started.elapsed().as_nanos();
+        let repaired_lsn = lifecycle.metadata_lsn();
+        eprintln!(
+            "BADFS_LIFECYCLE_TAIL_CHECK outcome=replayed lifecycle_lsn={} metadata_lsn={} repaired_lsn={} cursor_ns={} wal_bytes={} wal_records={} read_ns={} replay_ns={}",
+            lifecycle_lsn,
+            metadata_lsn,
+            repaired_lsn,
+            cursor_ns,
+            wal_bytes,
+            records.len(),
+            read_ns,
+            replay_ns,
+        );
+        if repaired_lsn < metadata_lsn {
             return Err(Error::Io);
         }
         // This is an online WAL-tail catch-up, not recovery. Namespace
@@ -4410,7 +4619,7 @@ impl BadfsServerInner {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             self.repair_all_layout_tails_locked()?;
-            if let Some((_, metadata)) = self.metadata_storage.read_by_inode(file_id) {
+            if let Some(metadata) = self.metadata_storage.read_inode(file_id) {
                 if metadata.nlink != 0 {
                     return Err(Error::Io);
                 }
@@ -4463,7 +4672,7 @@ impl BadfsServerInner {
             if self.opens.has_open_file(file_id) || active_direct_pins.contains(&file_id) {
                 continue;
             }
-            if let Some((_, metadata)) = self.metadata_storage.read_by_inode(file_id) {
+            if let Some(metadata) = self.metadata_storage.read_inode(file_id) {
                 if metadata.nlink != 0 {
                     return Err(Error::Io);
                 }
@@ -4580,11 +4789,15 @@ impl BadfsServerInner {
                 };
                 if self.lifecycle_durability.is_v_before_d() {
                     lifecycle.truncate_file_at_metadata_lsn_deferred(
-                        metadata.ino, attributes, record.lsn,
+                        metadata.ino,
+                        attributes,
+                        record.lsn,
                     )?;
                 } else {
                     lifecycle.truncate_file_at_metadata_lsn(
-                        metadata.ino, attributes, record.lsn,
+                        metadata.ino,
+                        attributes,
+                        record.lsn,
                     )?;
                 }
                 watermark_committed = true;
@@ -4719,8 +4932,8 @@ impl BadfsServerInner {
             .collect::<Vec<Option<RPCResult<Vec<LifecycleDirectWriteOutcome>>>>>();
         let mut valid = Vec::new();
         for (index, request) in requests.iter().enumerate() {
-            match self.metadata_storage.read_by_inode(request.file_id) {
-                Some((_, metadata)) => {
+            match self.metadata_storage.read_inode(request.file_id) {
+                Some(metadata) => {
                     if !request.cred.check_access(
                         metadata.mode,
                         metadata.uid,
@@ -4767,7 +4980,7 @@ impl BadfsServerInner {
         let mut attribute_time_floors = BTreeMap::<u64, i64>::new();
         for index in &valid {
             let file_id = requests[*index].file_id;
-            if let Some((_, metadata)) = self.metadata_storage.read_by_inode(file_id) {
+            if let Some(metadata) = self.metadata_storage.read_inode(file_id) {
                 attribute_time_floors
                     .entry(file_id)
                     .and_modify(|floor| *floor = (*floor).max(metadata.mtime).max(metadata.ctime))
@@ -4810,11 +5023,7 @@ impl BadfsServerInner {
         let publication_mode = self.lifecycle_durability.publication_mode();
         let publication_identities = valid
             .iter()
-            .filter_map(|index| {
-                requests[*index]
-                    .publication_identity
-                    .map(|identity| (requests[*index].items[0].request.op_id, identity))
-            })
+            .flat_map(|index| requests[*index].publication_identities.iter().copied())
             .collect::<Vec<_>>();
         let grouped = if flat_items.len() <= LIFECYCLE_DIRECT_ARENA_MAX_SLOTS as usize {
             lifecycle.commit_direct_write_arena_batch_outcomes(
@@ -4863,20 +5072,12 @@ impl BadfsServerInner {
                             )]
                         })
                         .unwrap_or_default();
-                    outcomes[*index] = Some(
-                        lifecycle
-                            .commit_direct_write_arena_batch_outcomes(
-                                &requests[*index].items,
-                                &attributes,
-                                publication_mode,
-                                &requests[*index]
-                                    .publication_identity
-                                    .map(|identity| {
-                                        vec![(requests[*index].items[0].request.op_id, identity)]
-                                    })
-                                    .unwrap_or_default(),
-                            ),
-                    );
+                    outcomes[*index] = Some(lifecycle.commit_direct_write_arena_batch_outcomes(
+                        &requests[*index].items,
+                        &attributes,
+                        publication_mode,
+                        &requests[*index].publication_identities,
+                    ));
                 }
             }
         }
@@ -5766,11 +5967,7 @@ impl BadfsServer {
         {
             return Err(Error::Invalid);
         }
-        let metadata = self
-            .data
-            .metadata_storage
-            .read_by_inode(file.local_ino)
-            .map(|(_, metadata)| metadata);
+        let metadata = self.data.metadata_storage.read_inode(file.local_ino);
         if metadata.as_ref().is_some_and(|metadata| {
             complete_file_id(
                 metadata,
@@ -6495,6 +6692,8 @@ impl BadfsServer {
             connection: Some(Arc::new(ServerConnectionState {
                 server: Arc::downgrade(&self.data),
                 registration: Mutex::new(None),
+                audit_snapshot_sequence: AtomicU64::new(1),
+                audit_snapshot: Mutex::new(None),
             })),
             observer: self.observer.clone(),
         }
@@ -6680,43 +6879,85 @@ impl BadfsServer {
     ) -> RPCResult<Vec<LifecycleDirectWriteOutcome>> {
         let owner = self.lifecycle_connection_owner()?;
         self.require_lifecycle_direct(owner)?;
-        let invalid_header = if file_id == 0 { Some("file_id") }
-            else if new_file_size == Some(0) { Some("zero_size") }
-            else if items.is_empty() { Some("empty_items") }
-            else if items.len() > LIFECYCLE_DIRECT_ARENA_MAX_SLOTS as usize { Some("item_count") }
-            else { None };
+        let invalid_header = if file_id == 0 {
+            Some("file_id")
+        } else if new_file_size == Some(0) {
+            Some("zero_size")
+        } else if items.is_empty() {
+            Some("empty_items")
+        } else if items.len() > LIFECYCLE_DIRECT_ARENA_MAX_SLOTS as usize {
+            Some("item_count")
+        } else {
+            None
+        };
         if let Some(reason) = invalid_header {
-            eprintln!("badfs: direct-write rpc rejected reason={} owner={} file={} size={:?} items={}",
-                reason, owner, file_id, new_file_size, items.len());
+            eprintln!(
+                "badfs: direct-write rpc rejected reason={} owner={} file={} size={:?} items={}",
+                reason,
+                owner,
+                file_id,
+                new_file_size,
+                items.len()
+            );
             return Err(Error::Invalid);
         }
         if let Some((index, item)) = items.iter().enumerate().find(|(_, item)| {
-            item.request.owner != owner || item.request.file_id != file_id || item.arena_lease.owner != owner
+            item.request.owner != owner
+                || item.request.file_id != file_id
+                || item.arena_lease.owner != owner
         }) {
             eprintln!("badfs: direct-write rpc rejected reason=item_identity owner={} file={} index={} request_owner={} request_file={} arena_owner={} arena_file={}",
                 owner, file_id, index, item.request.owner, item.request.file_id,
                 item.arena_lease.owner, item.arena_lease.file_id);
             return Err(Error::Invalid);
         }
-        let dirty_bytes = items.iter().flat_map(|item| item.dirty_spans.iter())
-            .map(|span| span.length as usize).sum();
+        let dirty_bytes = items
+            .iter()
+            .flat_map(|item| item.dirty_spans.iter())
+            .map(|span| span.length as usize)
+            .sum();
         self.enqueue_lifecycle_write_group(LifecycleWriteGroupRequest {
-            cred, file_id, new_file_size, dirty_bytes, items, publication_identity: None,
-        }).await
+            cred,
+            file_id,
+            new_file_size,
+            dirty_bytes,
+            items,
+            publication_identities: Vec::new(),
+        })
+        .await
     }
 
     async fn enqueue_lifecycle_write_group(
         &self,
         request: LifecycleWriteGroupRequest,
     ) -> RPCResult<Vec<LifecycleDirectWriteOutcome>> {
-        let (reply, result) = tokio::sync::oneshot::channel();
+        let mut results = self.enqueue_lifecycle_write_groups(vec![request]).await;
+        results.pop().unwrap_or(Err(Error::Io))
+    }
+
+    /// Publish one already ordered authority prefix into the group queue in a
+    /// single admission. This preserves the ring's record order while letting
+    /// the storage worker commit records from the same lane in one lifecycle
+    /// cut instead of forcing one cut per record.
+    async fn enqueue_lifecycle_write_groups(
+        &self,
+        requests: Vec<LifecycleWriteGroupRequest>,
+    ) -> Vec<RPCResult<Vec<LifecycleDirectWriteOutcome>>> {
+        if requests.is_empty() {
+            return Vec::new();
+        }
+        let mut results = Vec::with_capacity(requests.len());
         let start_leader = {
             let mut group = self.data.lifecycle_write_group.lock().await;
-            group.pending.push_back(LifecycleWriteGroupEntry {
-                request,
-                reply,
-                enqueued_at: Instant::now(),
-            });
+            for request in requests {
+                let (reply, result) = tokio::sync::oneshot::channel();
+                group.pending.push_back(LifecycleWriteGroupEntry {
+                    request,
+                    reply,
+                    enqueued_at: Instant::now(),
+                });
+                results.push(result);
+            }
             if group.leader_active {
                 false
             } else {
@@ -6727,11 +6968,17 @@ impl BadfsServer {
         if start_leader {
             let server = self.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(LIFECYCLE_WRITE_GROUP_WAIT).await;
+                // Let already-runnable producers enqueue their ready cohort.
+                // A timer cannot establish any additional commit precondition.
+                tokio::task::yield_now().await;
                 server.drain_lifecycle_write_groups().await;
             });
         }
-        result.await.unwrap_or(Err(Error::Io))
+        let mut outcomes = Vec::with_capacity(results.len());
+        for result in results {
+            outcomes.push(result.await.unwrap_or(Err(Error::Io)));
+        }
+        outcomes
     }
 
     async fn drain_lifecycle_write_groups(self) {
@@ -6849,7 +7096,9 @@ impl BadfsServer {
         if start_leader {
             let server = self.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(LIFECYCLE_WRITE_GROUP_WAIT).await;
+                // Let already-runnable producers enqueue their ready cohort.
+                // A timer cannot establish any additional commit precondition.
+                tokio::task::yield_now().await;
                 server.drain_lifecycle_create_groups().await;
             });
         }
@@ -6934,7 +7183,9 @@ impl BadfsServer {
         if start_leader {
             let server = self.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(LIFECYCLE_WRITE_GROUP_WAIT).await;
+                // Let already-runnable producers enqueue their ready cohort.
+                // A timer cannot establish any additional commit precondition.
+                tokio::task::yield_now().await;
                 server.drain_lifecycle_remove_groups().await;
             });
         }
@@ -7314,6 +7565,7 @@ impl BadfsServer {
         {
             return Err(Error::Invalid);
         }
+        let op_id = item.request.op_id;
         let results = self
             .enqueue_lifecycle_write_group(LifecycleWriteGroupRequest {
                 cred: apply.cred.clone(),
@@ -7321,7 +7573,7 @@ impl BadfsServer {
                 new_file_size: Some(size),
                 dirty_bytes,
                 items: vec![item],
-                publication_identity: Some(publication_identity),
+                publication_identities: vec![(op_id, publication_identity)],
             })
             .await?;
         let [result] = results.as_slice() else {
@@ -7344,6 +7596,93 @@ impl BadfsServer {
             Some(body.file.local_ino),
         )
         .await
+    }
+
+    /// Materialize one ordinary PGAS write record through the existing
+    /// lifecycle group coordinator. The producer waits for the applied cursor,
+    /// so this method establishes filesystem visibility without closing the
+    /// OFD or replacing the direct-directory after-image.
+    pub(crate) async fn apply_direct_mutation_write_delta(
+        &self,
+        apply: DirectMutationApplyWriteDelta,
+    ) -> RPCResult<bool> {
+        let body = apply.visible.body;
+        let item = body.lifecycle_item().map_err(|_| Error::Invalid)?;
+        let publication_identity = PayloadPublicationIdentity::DirectMutation {
+            lane_id: apply.lane_id,
+            lane_generation: apply.lane_generation,
+            record_sequence: apply.visible.sequence,
+        };
+        let dirty_bytes = usize::try_from(body.dirty_span.length).map_err(|_| Error::Invalid)?;
+        let new_file_size = (body.new_file_size != 0)
+            .then(|| usize::try_from(body.new_file_size).map_err(|_| Error::Invalid))
+            .transpose()?;
+        let results = self
+            .enqueue_lifecycle_write_group(LifecycleWriteGroupRequest {
+                cred: apply.cred,
+                file_id: body.file.local_ino,
+                new_file_size,
+                dirty_bytes,
+                items: vec![item.clone()],
+                publication_identities: vec![(item.request.op_id, publication_identity)],
+            })
+            .await?;
+        let [result] = results.as_slice() else {
+            return Err(Error::Io);
+        };
+        if result.status != LifecycleOperationStatus::Success
+            || result.op_id != body.arena_lease.op_id
+            || result.owner != body.owner
+            || result.file_id != body.file.local_ino
+            || result.extent_id != body.arena_lease.extent_id
+            || result.extent_generation != body.arena_lease.extent_generation
+        {
+            return Err(Error::Io);
+        }
+        result.writer_receipt_for(&item.request, body.arena_lease)
+    }
+
+    /// Apply one ordered prefix from the reusable serving-lane write ring.
+    /// The CXL authority validates every exact LIVE OFD pin before entering
+    /// here; the lifecycle store independently validates arena capabilities
+    /// and current-range transitions. One queue admission lets the existing
+    /// lifecycle group engine commit the complete prefix in a single cut.
+    pub(crate) async fn apply_direct_write_ring_records(
+        &self,
+        lane_id: u32,
+        lane_generation: u64,
+        records: &[DirectWriteRingRecord],
+    ) -> RPCResult<Vec<bool>> {
+        let (requests, expected) =
+            prepare_direct_write_ring_groups(lane_id, lane_generation, records)?;
+        let outcomes = self.enqueue_lifecycle_write_groups(requests).await;
+        if outcomes.len() != expected.len() {
+            return Err(Error::Io);
+        }
+        let mut dispositions = Vec::with_capacity(records.len());
+        for (outcome, expected) in outcomes.into_iter().zip(expected) {
+            let results = outcome?;
+            if results.len() != expected.len() {
+                return Err(Error::Io);
+            }
+            for (result, (body, item)) in results.iter().zip(expected) {
+                if result.status != LifecycleOperationStatus::Success
+                    || result.op_id != body.arena_lease.op_id
+                    || result.owner != body.owner
+                    || result.file_id != body.file.local_ino
+                    || result.extent_id != body.arena_lease.extent_id
+                    || result.extent_generation != body.arena_lease.extent_generation
+                {
+                    return Err(Error::Io);
+                }
+                dispositions.push(result.writer_receipt_for(&item.request, body.arena_lease)?);
+            }
+        }
+        Ok(dispositions)
+    }
+
+    pub(crate) fn read_directory_base(&self, path: &str) -> RPCResult<Vec<u8>> {
+        self.data.read_dirents_checked(path)
     }
 
     pub(crate) async fn apply_direct_mutation_writer_release(
@@ -7440,6 +7779,23 @@ impl BadfsServer {
         self.data.lifecycle_durability.wait_durable(None).await
     }
 
+    /// Finish a graceful requester boundary with one namespace checkpoint.
+    /// D first covers the complete visible prefix; checkpoint publication then
+    /// atomically replaces metadata.snap before trimming that exact WAL prefix.
+    /// This is driven by the owner lifecycle event rather than a timer or a
+    /// retrying size check.
+    pub(crate) async fn checkpoint_clean_owner_boundary(&self) -> RPCResult<()> {
+        self.wait_clean_owner_durable_prefix().await?;
+        self.run_storage_blocking(move |data| {
+            if data.metadata_storage.wal().is_some() {
+                data.checkpoint_now()?;
+            }
+            data.op_counter.store(0, Ordering::Release);
+            Ok(())
+        })
+        .await
+    }
+
     #[cfg(test)]
     pub(crate) fn direct_mutation_group_counters_for_test(&self) -> (u64, u64, u64) {
         let fabric = self.data.fabric_counters.snapshot(0, 0);
@@ -7465,6 +7821,42 @@ impl BadfsServer {
             authority_id,
             session_generation,
             receipt,
+        )?;
+        if inserted {
+            self.data
+                .lifecycle_durability
+                .notify_payload_receipt_progress()?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_direct_mutation_write_proof(
+        &self,
+        authority_id: u32,
+        session_generation: u64,
+        writer_domain_id: u64,
+        file_id: u64,
+        publication_identity: PayloadPublicationIdentity,
+        op_id: u64,
+        provider_generation: u64,
+        completion_sequence: u64,
+        evidence_digest: [u8; 32],
+    ) -> RPCResult<()> {
+        // The direct-mutation coordinator has already rebound this body to
+        // the lease's tracked OFD owner and session generation. Unlike an SQE
+        // receipt, this proof does not inherit the dispatcher connection on
+        // the authority's shared background service.
+        let inserted = self.data.lifecycle()?.record_direct_mutation_write_proof(
+            authority_id,
+            session_generation,
+            writer_domain_id,
+            file_id,
+            publication_identity,
+            op_id,
+            provider_generation,
+            completion_sequence,
+            evidence_digest,
         )?;
         if inserted {
             self.data
@@ -7703,7 +8095,7 @@ impl BadfsServer {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let file_id = match file_id {
             Some(file_id) => {
-                let Some((_, metadata)) = self.data.metadata_storage.read_by_inode(file_id) else {
+                let Some(metadata) = self.data.metadata_storage.read_inode(file_id) else {
                     return Err(Error::NotFound);
                 };
                 if file_id == 0 || metadata.nlink == 0 {
@@ -7764,7 +8156,7 @@ impl BadfsServer {
         )? {
             return Err(Error::Invalid);
         }
-        let Some((_, metadata)) = self.data.metadata_storage.read_by_inode(file.local_ino) else {
+        let Some(metadata) = self.data.metadata_storage.read_inode(file.local_ino) else {
             return Err(Error::NotFound);
         };
         if metadata.ino != file.local_ino
@@ -7979,21 +8371,24 @@ impl BadfsServer {
 
     pub(crate) async fn lifecycle_audit_summary(&self) -> RPCResult<LifecycleAudit> {
         let mut audit = self.lifecycle_audit_snapshot().await?;
-        audit.extent_states.clear();
+        self.connection
+            .as_ref()
+            .ok_or(Error::Invalid)?
+            .install_audit_snapshot(&mut audit)?;
         Ok(audit)
     }
 
     pub(crate) async fn lifecycle_audit_extent_states_page(
         &self,
+        audit_snapshot_id: u64,
         after_extent_id: Option<u64>,
         limit: u32,
     ) -> RPCResult<LifecycleAuditExtentStatesPage> {
         self.lifecycle_connection_owner()?;
-        self.run_storage_blocking(move |data| {
-            data.lifecycle()?
-                .audit_extent_states_page(after_extent_id, limit)
-        })
-        .await
+        self.connection
+            .as_ref()
+            .ok_or(Error::Invalid)?
+            .audit_extent_states_page(audit_snapshot_id, after_extent_id, limit)
     }
 }
 
@@ -8076,10 +8471,7 @@ impl BadfsService for BadfsServer {
 
     async fn read_metadata_by_inode(self, _: Context, file_id: u64) -> Option<Metadata> {
         trace!("read_metadata_by_inode {}", file_id);
-        self.data
-            .metadata_storage
-            .read_by_inode(file_id)
-            .map(|(_, metadata)| metadata)
+        self.data.metadata_storage.read_inode(file_id)
     }
 
     async fn update_file_metadata_size(
@@ -8138,7 +8530,7 @@ impl BadfsService for BadfsServer {
             new_file_size
         );
         self.run_storage_blocking(move |data| {
-            let Some((_, metadata)) = data.metadata_storage.read_by_inode(file_id) else {
+            let Some(metadata) = data.metadata_storage.read_inode(file_id) else {
                 return Err(Error::NotFound);
             };
             if !cred.check_access(metadata.mode, metadata.uid, metadata.gid, libc::W_OK as u32) {
@@ -8356,9 +8748,9 @@ impl BadfsService for BadfsServer {
             if !data.opens.has_holder(file_id, owner, ofd_id) {
                 return Err(Error::Errno(libc::EBADF));
             }
-            let (_, metadata) = data
+            let metadata = data
                 .metadata_storage
-                .read_by_inode(file_id)
+                .read_inode(file_id)
                 .ok_or(Error::NotFound)?;
             if !cred.is_root() && cred.uid != metadata.uid {
                 return Err(Error::PermissionDenied);
@@ -8428,9 +8820,9 @@ impl BadfsService for BadfsServer {
             if !data.opens.has_holder(file_id, owner, ofd_id) {
                 return Err(Error::Errno(libc::EBADF));
             }
-            let (_, metadata) = data
+            let metadata = data
                 .metadata_storage
-                .read_by_inode(file_id)
+                .read_inode(file_id)
                 .ok_or(Error::NotFound)?;
             if !cred.is_root() {
                 if uid != u32::MAX && uid != metadata.uid {
@@ -8534,9 +8926,9 @@ impl BadfsService for BadfsServer {
             if !data.opens.has_holder(file_id, owner, ofd_id) {
                 return Err(Error::Errno(libc::EBADF));
             }
-            let (_, metadata) = data
+            let metadata = data
                 .metadata_storage
-                .read_by_inode(file_id)
+                .read_inode(file_id)
                 .ok_or(Error::NotFound)?;
             if !cred.check_access(metadata.mode, metadata.uid, metadata.gid, libc::W_OK as u32) {
                 return Err(Error::PermissionDenied);
@@ -9217,8 +9609,14 @@ impl BadfsService for BadfsServer {
     ) -> RPCResult<Vec<LifecycleOperationResult>> {
         // Preserve the legacy RPC ABI. CXL uses the versioned evidence-bearing
         // reply, while this compatibility call retains operation-only results.
-        self.commit_direct_write_outcomes(cred, file_id, new_file_size, items).await
-            .map(|outcomes| outcomes.into_iter().map(|outcome| outcome.operation).collect())
+        self.commit_direct_write_outcomes(cred, file_id, new_file_size, items)
+            .await
+            .map(|outcomes| {
+                outcomes
+                    .into_iter()
+                    .map(|outcome| outcome.operation)
+                    .collect()
+            })
     }
 
     async fn lifecycle_release_direct_write_arena(
@@ -9915,6 +10313,168 @@ mod tests {
     use tarpc::server::Channel;
     use tokio_serde::formats::Bincode;
 
+    fn direct_write_ring_record(
+        sequence: u64,
+        file_id: u64,
+        op_id: u64,
+        cred_uid: u32,
+        dirty_length: u32,
+        new_file_size: u64,
+    ) -> DirectWriteRingRecord {
+        DirectWriteRingRecord {
+            sequence,
+            session_generation: 3,
+            lane_generation: 5,
+            cred_uid,
+            cred_gid: 9,
+            body: DirectWriteDeltaBody {
+                file: FileId {
+                    home_authority: 0,
+                    home_generation: 1,
+                    local_ino: file_id,
+                },
+                owner: 7,
+                ofd_id: 11,
+                ofd_token: [1; 32],
+                arena_lease: LifecycleLease {
+                    op_id,
+                    owner: 7,
+                    file_id: u64::MAX,
+                    range: LogicalRange {
+                        start: op_id * 4096,
+                        length: 4096,
+                    },
+                    extent_id: op_id + 100,
+                    extent_generation: 1,
+                    lease_epoch: 1,
+                    prepared_layout_epoch: 1,
+                },
+                file_range: LogicalRange {
+                    start: op_id * 4096,
+                    length: 4096,
+                },
+                dirty_span: badfs_common::lifecycle::LifecycleDirtySpan {
+                    offset: 0,
+                    length: dirty_length,
+                },
+                new_file_size,
+                zero_initialized: true,
+                writer_persisted: false,
+                marker: TxnRef {
+                    authority: 0,
+                    format_generation: 1,
+                    segment_generation: 5,
+                    marker_offset: sequence * 128,
+                    txid: TxId {
+                        coordinator_authority: 0,
+                        coordinator_generation: 1,
+                        sequence: sequence + 1,
+                    },
+                    digest: [2; 32],
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn direct_write_ring_groups_contiguous_file_windows_without_losing_identities() {
+        let records = [
+            direct_write_ring_record(0, 41, 1, 1000, 4, 4100),
+            direct_write_ring_record(1, 41, 2, 1000, 8, 8200),
+            direct_write_ring_record(2, 42, 3, 1000, 16, 12_304),
+            direct_write_ring_record(3, 41, 4, 1000, 32, 16_416),
+            direct_write_ring_record(4, 41, 5, 1001, 64, 20_544),
+        ];
+
+        let (requests, expected) = prepare_direct_write_ring_groups(6, 5, &records).unwrap();
+
+        assert_eq!(requests.len(), 4);
+        assert_eq!(
+            expected.iter().map(Vec::len).collect::<Vec<_>>(),
+            [2, 1, 1, 1]
+        );
+        assert_eq!(requests[0].items.len(), 2);
+        assert_eq!(requests[0].dirty_bytes, 12);
+        assert_eq!(requests[0].new_file_size, Some(8200));
+        assert_eq!(
+            requests[0].publication_identities,
+            [
+                (
+                    1,
+                    PayloadPublicationIdentity::DirectWriteRing {
+                        lane_id: 6,
+                        lane_generation: 5,
+                        record_sequence: 0,
+                    },
+                ),
+                (
+                    2,
+                    PayloadPublicationIdentity::DirectWriteRing {
+                        lane_id: 6,
+                        lane_generation: 5,
+                        record_sequence: 1,
+                    },
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn paged_audit_uses_one_connection_snapshot_and_rejects_stale_tokens() {
+        use badfs_common::lifecycle::ExtentLifecycleState;
+
+        let connection = ServerConnectionState {
+            server: Weak::new(),
+            registration: Mutex::new(None),
+            audit_snapshot_sequence: AtomicU64::new(1),
+            audit_snapshot: Mutex::new(None),
+        };
+        let mut audit = LifecycleAudit::default();
+        audit.server_epoch = 3;
+        audit.layout_epoch = 5;
+        audit.namespace_epoch = 7;
+        audit.metadata_lsn = 11;
+        audit.extent_states = [
+            (1, ExtentLifecycleState::Free),
+            (2, ExtentLifecycleState::Retired),
+            (3, ExtentLifecycleState::Published),
+        ]
+        .into_iter()
+        .collect();
+        connection.install_audit_snapshot(&mut audit).unwrap();
+        let first_snapshot = audit.audit_snapshot_id;
+        assert_ne!(first_snapshot, 0);
+        assert!(audit.extent_states.is_empty());
+
+        let first = connection
+            .audit_extent_states_page(first_snapshot, None, 2)
+            .unwrap();
+        assert_eq!(first.audit_snapshot_id, first_snapshot);
+        assert_eq!(first.total_extent_states, 3);
+        assert_eq!(first.next_after_extent_id, Some(2));
+        let final_page = connection
+            .audit_extent_states_page(first_snapshot, Some(2), 2)
+            .unwrap();
+        assert_eq!(
+            final_page.extent_states.get(&3),
+            Some(&ExtentLifecycleState::Published)
+        );
+        assert_eq!(final_page.next_after_extent_id, None);
+        assert!(matches!(
+            connection.audit_extent_states_page(first_snapshot, None, 2),
+            Err(Error::Invalid)
+        ));
+
+        let mut replacement = LifecycleAudit::default();
+        replacement.extent_states = [(9, ExtentLifecycleState::Free)].into_iter().collect();
+        connection.install_audit_snapshot(&mut replacement).unwrap();
+        assert_ne!(replacement.audit_snapshot_id, first_snapshot);
+        assert!(matches!(
+            connection.audit_extent_states_page(first_snapshot, None, 2),
+            Err(Error::Invalid)
+        ));
+    }
+
     struct TestDirectOfdPinInspector {
         active: AtomicBool,
         fail: AtomicBool,
@@ -10204,8 +10764,8 @@ mod tests {
         std::fs::remove_dir_all(path).unwrap();
     }
 
-    #[test]
-    fn coherent_checkpoint_closes_dependency_cut_before_snapshot_and_trim() {
+    #[tokio::test]
+    async fn clean_owner_checkpoint_closes_dependency_cut_before_snapshot_and_trim() {
         let path = test_file();
         std::fs::create_dir_all(&path).unwrap();
         let mut config = lifecycle_config(&path);
@@ -10236,7 +10796,7 @@ mod tests {
             1
         );
 
-        server.data.checkpoint_now().unwrap();
+        server.checkpoint_clean_owner_boundary().await.unwrap();
         let after = server.data.visibility_durability.snapshot();
         assert_eq!(after.visible_sequence, 1);
         assert_eq!(after.durable_sequence, 1);
@@ -10273,21 +10833,53 @@ mod tests {
         config.lifecycle_durability_profile = LifecycleDurabilityProfile::CoherentSealNoWriteback;
         config.payload_persistence_owner = PayloadPersistenceOwner::AuthorityBiAcquire;
         let server = BadfsServer::new(&config);
-        server.clone().create_metadata(Context::current(), Cred::root(), "/result.csv".to_owned(),
-            Metadata::new_file(0o644, 0, 0, 1)).await.unwrap();
-        let ino = server.data.metadata_storage.read("/result.csv").unwrap().ino;
+        server
+            .clone()
+            .create_metadata(
+                Context::current(),
+                Cred::root(),
+                "/result.csv".to_owned(),
+                Metadata::new_file(0o644, 0, 0, 1),
+            )
+            .await
+            .unwrap();
+        let ino = server
+            .data
+            .metadata_storage
+            .read("/result.csv")
+            .unwrap()
+            .ino;
         let lifecycle = server.data.lifecycle().unwrap();
-        let old = LifecycleFileAttributes { size: 0, mtime: 13, ctime: 14 };
-        lifecycle.update_file_attributes_at_metadata_lsn(
-            ino, old, server.data.metadata_storage.last_applied_lsn(),
-        ).unwrap();
+        let old = LifecycleFileAttributes {
+            size: 0,
+            mtime: 13,
+            ctime: 14,
+        };
+        lifecycle
+            .update_file_attributes_at_metadata_lsn(
+                ino,
+                old,
+                server.data.metadata_storage.last_applied_lsn(),
+            )
+            .unwrap();
         // Close the earlier create cut first. A later metadata-only truncate
         // must not accidentally piggyback on that unrelated outstanding cut.
         server.data.checkpoint_now().unwrap();
         let before = lifecycle.audit().unwrap();
-        server.clone().truncate(Context::current(), Cred::root(), "/result.csv".to_owned(), 0)
-            .await.unwrap();
-        assert_eq!(lifecycle.audit().unwrap().state_log_barriers, before.state_log_barriers);
+        server
+            .clone()
+            .truncate(
+                Context::current(),
+                Cred::root(),
+                "/result.csv".to_owned(),
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            lifecycle.audit().unwrap().state_log_barriers,
+            before.state_log_barriers
+        );
         let expected = lifecycle.file_info(ino).unwrap().attributes.unwrap();
         assert_ne!(expected, old);
         let lsn = lifecycle.metadata_lsn();
@@ -10295,7 +10887,16 @@ mod tests {
         assert!(read_wal(path.join("metadata.wal")).unwrap().is_empty());
         drop(server);
         let recovered = BadfsServer::new(&config);
-        assert_eq!(recovered.data.lifecycle().unwrap().file_info(ino).unwrap().attributes, Some(expected));
+        assert_eq!(
+            recovered
+                .data
+                .lifecycle()
+                .unwrap()
+                .file_info(ino)
+                .unwrap()
+                .attributes,
+            Some(expected)
+        );
         assert_eq!(recovered.data.lifecycle().unwrap().metadata_lsn(), lsn);
         drop(recovered);
         std::fs::remove_dir_all(path).unwrap();
@@ -13290,6 +13891,41 @@ mod tests {
         assert_eq!(metadata.mtime, expected.mtime);
         assert_eq!(metadata.ctime, expected.ctime);
         drop(recovered);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn online_lifecycle_tail_uses_runtime_deferred_wal_records() {
+        let path = test_file();
+        std::fs::create_dir_all(&path).unwrap();
+        let config = lifecycle_config(&path);
+        let server = BadfsServer::new(&config);
+        let lifecycle = server.data.lifecycle().unwrap();
+        let durable_records_before = read_wal(path.join("metadata.wal")).unwrap().len();
+        let created = server
+            .data
+            .metadata_storage
+            .create_logged_batch_with_durability(
+                &[(
+                    "/runtime-tail".to_owned(),
+                    Metadata::new_file(0o644, 0, 0, 1),
+                )],
+                false,
+            )
+            .unwrap();
+        let file_id = created[0].0.ino;
+        let lsn = created[0].1.as_ref().unwrap().lsn;
+        assert!(lifecycle.metadata_lsn() < lsn);
+        assert_eq!(
+            read_wal(path.join("metadata.wal")).unwrap().len(),
+            durable_records_before
+        );
+
+        server.data.repair_lifecycle_tail_locked().unwrap();
+
+        assert_eq!(lifecycle.metadata_lsn(), lsn);
+        assert!(lifecycle.file_info(file_id).unwrap().exists);
+        drop(server);
         std::fs::remove_dir_all(path).unwrap();
     }
 

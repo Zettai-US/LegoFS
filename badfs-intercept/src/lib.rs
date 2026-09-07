@@ -161,6 +161,17 @@ fn is_mutating_syscall(syscall: c_long, a2: c_long) -> bool {
         || (syscall == libc::SYS_openat && a2 & c_long::from(libc::O_CREAT | libc::O_TRUNC) != 0)
 }
 
+fn is_expected_posix_result(syscall: c_long, error: Error) -> bool {
+    // md-workbench lets every rank remove its own data-set directories and
+    // then lets rank zero remove the shared prefix without an intervening MPI
+    // barrier.  A faster rank zero can therefore observe another rank's
+    // directory and receive ENOTEMPTY; the benchmark explicitly ignores that
+    // return and continues cleanup.  Preserve the POSIX result, but do not
+    // classify it as an internal LegoFS failure.
+    syscall == libc::SYS_rmdir as c_long
+        && matches!(error, Error::NotEmpty | Error::Errno(libc::ENOTEMPTY))
+}
+
 fn report_first_detailed_badfs_error(syscall: c_long, a2: c_long, error: Error) {
     let elapsed_ns = INTERCEPT_STARTED
         .get_or_init(Instant::now)
@@ -179,7 +190,9 @@ fn report_first_detailed_badfs_error(syscall: c_long, a2: c_long, error: Error) 
         stage.as_str(),
         Some(error),
     );
-    if !matches!(error, Error::NotFound | Error::Errno(libc::ENOENT)) {
+    if !matches!(error, Error::NotFound | Error::Errno(libc::ENOENT))
+        && !is_expected_posix_result(syscall, error)
+    {
         if let Some(message) = FIRST_BADFS_NON_NOT_FOUND_ERROR.record_detailed(
             "LEGOFS_FIRST_BADFS_NON_NOT_FOUND_ERROR",
             common.0,
@@ -492,8 +505,8 @@ fn write_posix_path_summary_record(
 #[cfg(test)]
 mod tests {
     use super::{
-        badfs_enable_intercept_for_current_thread, executable_scope_matches, is_exact_sync_command, observation_result,
-        write_posix_path_summary_record, FirstBadfsErrorLatch, PosixPathStats,
+        badfs_enable_intercept_for_current_thread, executable_scope_matches, is_exact_sync_command,
+        observation_result, write_posix_path_summary_record, FirstBadfsErrorLatch, PosixPathStats,
         SyscallDispositionSummary,
     };
     use badfs_common::{error::Error, observation::ObservationResult};
@@ -593,6 +606,26 @@ mod tests {
                 libc::SYS_mkdirat
             )
         );
+    }
+
+    #[test]
+    fn nonempty_rmdir_is_an_expected_posix_result() {
+        assert!(crate::is_expected_posix_result(
+            libc::SYS_rmdir as libc::c_long,
+            Error::NotEmpty
+        ));
+        assert!(crate::is_expected_posix_result(
+            libc::SYS_rmdir as libc::c_long,
+            Error::Errno(libc::ENOTEMPTY)
+        ));
+        assert!(!crate::is_expected_posix_result(
+            libc::SYS_unlink as libc::c_long,
+            Error::NotEmpty
+        ));
+        assert!(!crate::is_expected_posix_result(
+            libc::SYS_rmdir as libc::c_long,
+            Error::Io
+        ));
     }
 
     #[test]

@@ -7,11 +7,12 @@ use crate::fabric::FabricPathStats;
 #[cfg(test)]
 use crate::lifecycle::LifecyclePhysicalRef;
 use crate::lifecycle::{
-    HostPersistReceipt, LifecycleAudit, LifecycleAuditExtentStatesPage, LifecycleDirectGrant, LifecycleDirectPrepareResult,
-    LifecycleDirectWriteBatchItem, LifecycleDirectWriteOutcome, LifecycleFileInfo, LifecycleLease, LifecycleOperationIdGrant,
-    LifecycleOperationResult, LifecycleReadGrant, LifecycleReadLease, LifecycleReadRelease,
-    LifecycleReadResult, LifecycleReadSnapshotGrant, LifecycleReadSnapshotLease,
-    LifecycleReadSnapshotRelease, LifecycleReadValidation, LifecycleReserveRequest, LogicalRange,
+    HostPersistReceipt, LifecycleAudit, LifecycleAuditExtentStatesPage, LifecycleDirectGrant,
+    LifecycleDirectPrepareResult, LifecycleDirectWriteBatchItem, LifecycleDirectWriteOutcome,
+    LifecycleFileInfo, LifecycleLease, LifecycleOperationIdGrant, LifecycleOperationResult,
+    LifecycleReadGrant, LifecycleReadLease, LifecycleReadRelease, LifecycleReadResult,
+    LifecycleReadSnapshotGrant, LifecycleReadSnapshotLease, LifecycleReadSnapshotRelease,
+    LifecycleReadValidation, LifecycleReserveRequest, LogicalRange,
 };
 use crate::locks::{LockKind, LockScope};
 use crate::metadata::metadata::Metadata;
@@ -23,7 +24,17 @@ use crate::rpc::{
 use crate::serving_transport::internal::FileId;
 use crate::serving_transport::layout::{REQUEST_CELL_BYTES, RESPONSE_CELL_BYTES};
 
-pub const FS_OP_CODEC_VERSION: u16 = 25;
+pub const FS_OP_CODEC_VERSION: u16 = 28;
+/// Leave space for the enum/result envelope and snapshot identity.
+pub const DIRECTORY_PAGE_BYTES: usize = RESPONSE_CELL_BYTES - 128;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectoryPage {
+    pub snapshot_id: u64,
+    pub offset: u64,
+    pub total_bytes: u64,
+    pub bytes: Vec<u8>,
+}
 /// Conservative fixed-cell bound for direct-read control vectors. It covers
 /// both the full grant response (including an optional publication descriptor)
 /// and the lease-release request/response pair.
@@ -112,6 +123,7 @@ pub mod opcode {
     pub const MATERIALIZE_DIRECT_OFD_PIN: u16 = 66;
     pub const LIFECYCLE_AUDIT_SUMMARY: u16 = 67;
     pub const LIFECYCLE_AUDIT_EXTENT_STATES_PAGE: u16 = 68;
+    pub const READ_DIRENTS_PAGE: u16 = 69;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -144,6 +156,7 @@ pub enum FsOp {
     RemoveMetadata {
         cred: Cred,
         path: String,
+        exhausted_direct_mutation: Option<DirectMutationCapacitySignal>,
     },
     Rename {
         cred: Cred,
@@ -455,11 +468,20 @@ pub enum FsOp {
         slot_generation: u64,
     },
     /// CXL-safe audit header. The extent-state map is intentionally empty and
-    /// is reconstructed from bounded page requests below.
+    /// is reconstructed from bounded page requests against the snapshot token
+    /// returned by the summary.
     LifecycleAuditSummary,
     LifecycleAuditExtentStatesPage {
+        audit_snapshot_id: u64,
         after_extent_id: Option<u64>,
         limit: u32,
+    },
+    /// (0, 0) captures a new base snapshot; later chunks must carry its exact
+    /// identity and next byte offset. State belongs to this serving lane.
+    ReadDirentsPage {
+        father_path: String,
+        snapshot_id: u64,
+        offset: u64,
     },
 }
 
@@ -548,6 +570,7 @@ impl FsOp {
             Self::LifecycleAuditExtentStatesPage { .. } => {
                 opcode::LIFECYCLE_AUDIT_EXTENT_STATES_PAGE
             }
+            Self::ReadDirentsPage { .. } => opcode::READ_DIRENTS_PAGE,
         }
     }
 
@@ -608,7 +631,7 @@ pub const fn semantic_family_for_opcode(opcode: u16) -> Option<SemanticOperation
         | opcode::LIFECYCLE_PERSIST
         | opcode::LIFECYCLE_WAIT_DURABLE
         | opcode::LIFECYCLE_PAYLOAD_PERSIST_RECEIPT => Family::Fsync,
-        opcode::READ_DIRENTS => Family::Readdir,
+        opcode::READ_DIRENTS | opcode::READ_DIRENTS_PAGE => Family::Readdir,
         opcode::LIFECYCLE_READ
         | opcode::LIFECYCLE_ACQUIRE_READ
         | opcode::LIFECYCLE_ACQUIRE_READS
@@ -683,6 +706,7 @@ pub enum FsResponse {
     /// authorize skipping a writer-host persistence job.
     DirectWriteOutcomesResult(RPCResult<Vec<LifecycleDirectWriteOutcome>>),
     LifecycleAuditExtentStatesPageResult(RPCResult<LifecycleAuditExtentStatesPage>),
+    DirectoryPageResult(RPCResult<DirectoryPage>),
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -808,7 +832,7 @@ mod tests {
 
     #[test]
     fn every_serving_opcode_has_one_observation_semantic_family() {
-        for value in opcode::CREATE_METADATA..=opcode::MATERIALIZE_DIRECT_OFD_PIN {
+        for value in opcode::CREATE_METADATA..=opcode::READ_DIRENTS_PAGE {
             assert!(
                 semantic_family_for_opcode(value).is_some(),
                 "opcode {} lacks an observation semantic family",
@@ -1495,6 +1519,7 @@ mod tests {
             .collect();
         let encoded = encode_response(&FsResponse::LifecycleAuditExtentStatesPageResult(Ok(
             LifecycleAuditExtentStatesPage {
+                audit_snapshot_id: 1,
                 server_epoch: 1,
                 layout_epoch: 2,
                 namespace_epoch: 3,

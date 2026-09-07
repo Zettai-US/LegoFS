@@ -266,6 +266,26 @@ def cxl_posix_record(rank, submitted=4):
         "direct_metadata_fallback_commands": 0,
         "direct_metadata_fallback_reasons": {},
         "direct_metadata_commands_elided": 3,
+        "direct_write_delta_eligibility_checks": 2,
+        "direct_write_delta_eligible_windows": 1,
+        "direct_write_delta_eligible_records": 2,
+        "direct_write_delta_publications": 2,
+        "direct_write_ring_publications": 1,
+        "direct_write_ring_state": {
+            "visible": 2,
+            "proof": 1,
+            "applied": 2,
+            "durable": 2,
+            "reclaim": 2,
+            "failed_sequence": 0,
+        },
+        "direct_write_apply_waits": 1,
+        "direct_write_apply_wait_yields": 2,
+        "direct_write_apply_wait_ns": 3,
+        "direct_write_proof_required": 1,
+        "direct_write_proof_not_required": 1,
+        "direct_write_proofs_published": 1,
+        "direct_write_ring_proofs_published": 1,
         "unsupported_serving_calls_after_cxl_ready": 0,
         "filesystem_tcp_requests_after_cxl_ready": 0,
         "legacy_tarpc_calls_after_cxl_ready": 0,
@@ -285,6 +305,18 @@ def cxl_posix_record(rank, submitted=4):
         "cxl_serving_evidence": [evidence],
     }
 class LifecycleIo500RunnerTests(unittest.TestCase):
+    def test_client_error_pattern_rejects_remove_protocol_failures(self):
+        for marker in (
+            'LEGOFS_REMOVE_FAILURE stage=authority-remove-transport error=Cxl',
+            'BADFS_REMOVE_METADATA_FAILED stage=cxl-call error=Rejected(71)',
+            'BADFS_DIRECT_MUTATION_HANDOFF_FAILED stage=client-accept reason=missing',
+            'BADFS_DIRECT_MUTATION_RETRY_COMPLETE retries=1 last_retry=post-grant-capacity-exhausted',
+            'LEGOFS_FIRST_BADFS_NON_NOT_FOUND_ERROR syscall=162 errno=5',
+            'Process 1: FAILED in POSIX_Sync',
+        ):
+            with self.subTest(marker=marker):
+                self.assertIsNotNone(MODULE.CLIENT_ERROR_PATTERN.search(marker))
+
     @staticmethod
     def cxl_args(**overrides):
         values = {
@@ -432,6 +464,16 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
         with self.assertRaises(MODULE.RunnerError):
             MODULE.partition_pool_geometry(4 * MODULE.GIB, 524288, small_segment_count=2048)
 
+    def test_authority_idle_policy_rejects_wrong_mode_and_counter_reset(self):
+        policy = "BADFS_CXL_EXECUTION_POLICY mode=runnable-poll idle_wait_mode=cooperative_yield\n"
+        row = "BADFS_CXL_AUTHORITY_IDLE mode=cooperative_yield cumulative=true waits=50 wait_ns=100 elapsed_ns=500 sqe_polled=4 completed=3\n"
+        result = MODULE.validate_authority_idle_policy(policy + row, "cooperative_yield")
+        self.assertEqual(result["snapshots"][0]["waits"], 50)
+        for text, mode in [(policy + row, "timer_sleep"), (row, "cooperative_yield"),
+                           (policy + row + row.replace("waits=50", "waits=1"), "cooperative_yield")]:
+            with self.assertRaises(MODULE.RunnerError):
+                MODULE.validate_authority_idle_policy(text, mode)
+
     def test_cxl_server_environment_uses_whole_shared_region(self):
         args = self.cxl_args()
         environment = MODULE.server_environment(
@@ -442,6 +484,7 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
             trace=Path("/bundle/trace"),
         )
         self.assertEqual(environment["BADFS_SERVING_TRANSPORT"], "cxl")
+        self.assertEqual(environment["BADFS_SERVING_AUTHORITY_WAIT_MODE"], "timer_sleep")
         self.assertEqual(environment["BADFS_LIFECYCLE_DURABILITY_PROFILE"], "coherent_seal_no_writeback")
         self.assertEqual(environment["BADFS_PAYLOAD_PERSISTENCE_OWNER"], "writer_receipt")
         self.assertEqual(environment["BADFS_LIFECYCLE_CLOSE_BATCH"], "1")
@@ -514,6 +557,35 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
         self.assertEqual(
             [(entry["role"], entry["llc_id"]) for entry in result["roles"]],
             [("client0", 0), ("client1", 1), ("client2", 2), ("server0", 3)],
+        )
+
+    def test_server_cpu_set_must_stay_inside_the_reviewed_server_llc(self):
+        args = self.cxl_args(
+            mpi_ranks=3,
+            server_cpu=19,
+            server_cpus="18,19,20,21,22,23",
+            client_cpus="1,7,13",
+        )
+        llcs = {1: 0, 7: 1, 13: 2, 18: 3, 19: 3, 20: 3, 21: 3, 22: 3, 23: 3}
+        with mock.patch.object(MODULE, "cpu_llc_id", side_effect=llcs.__getitem__):
+            result = MODULE.requested_giga_cpu_llcs(args)
+        self.assertEqual(result["roles"][-1]["requested_cpus"], [18, 19, 20, 21, 22, 23])
+        with self.assertRaises(MODULE.RunnerError):
+            MODULE.validate_native_cxl_topology(args=self.cxl_args(server_cpus="1,13"))
+        with self.assertRaises(MODULE.RunnerError):
+            MODULE.requested_server_cpus(self.cxl_args(server_cpus="18,20"))
+
+    def test_server_cpu_set_prefix_keeps_all_threads_on_one_llc_set(self):
+        self.assertEqual(
+            MODULE.physical_cpu_set_prefix(
+                self.cxl_args(), self.runtime_paths(), (18, 19, 20, 21, 22, 23)
+            ),
+            [
+                "/usr/bin/numactl",
+                "--physcpubind=18,19,20,21,22,23",
+                "--membind=1",
+                "--",
+            ],
         )
 
     def test_physical_cpu_prefix_uses_exact_cpu_and_memory_node(self):
@@ -666,6 +738,10 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
         self.assertEqual(summary["cqe_consumed"], 8)
         self.assertEqual(summary["bootstrap_tcp_connections"], 2)
         self.assertEqual(summary["direct_metadata_commands_elided"], 6)
+        self.assertEqual(summary["direct_write_delta_publications"], 4)
+        self.assertEqual(summary["direct_write_ring_publications"], 2)
+        self.assertEqual(summary["direct_write_proofs_published"], 2)
+        self.assertEqual(summary["direct_write_ring_proofs_published"], 2)
         self.assertEqual(summary["direct_read_region_mmap_calls"], 2)
         self.assertEqual(summary["direct_read_dynamic_mmap_calls"], 0)
 
@@ -682,6 +758,18 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
             ].__setitem__("cq_consumed", 3)),
             ("metadata", lambda rows: rows[0]["cxl_serving_evidence"][0].__setitem__(
                 "direct_metadata_fallback_commands", 1
+            )),
+            ("write delta", lambda rows: rows[0]["cxl_serving_evidence"][0].__setitem__(
+                "direct_write_delta_publications", 1
+            )),
+            ("write ring", lambda rows: rows[0]["cxl_serving_evidence"][0].__setitem__(
+                "direct_write_ring_publications", 0
+            )),
+            ("write ring state", lambda rows: rows[0]["cxl_serving_evidence"][0][
+                "direct_write_ring_state"
+            ].__setitem__("durable", 1)),
+            ("write proof", lambda rows: rows[0]["cxl_serving_evidence"][0].__setitem__(
+                "direct_write_proofs_published", 3
             )),
             ("completion", lambda rows: rows[0]["cxl_serving_evidence"][0].__setitem__(
                 "cqe_consumed", 3
@@ -1396,6 +1484,21 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
         with self.assertRaisesRegex(MODULE.RunnerError, "find-hard"):
             MODULE.validate_find_coverage(result, "capacity-safe-extended-20s")
 
+    def test_diagnostic_find_rejects_access_errors_and_missing_ranks(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            header = "runtime: 0.03 rate: 0.0\nrank, errors, unknown, found, total, checked\n"
+            for task in MODULE.FIND_TASKS:
+                (directory / f"{task}.csv").write_text(header + "0, 0, 0, 0, 2, 2\n1, 0, 0, 0, 0, 0\n")
+            self.assertEqual(MODULE.validate_find_accesses(directory, 2)["find-easy"]["errors"], 0)
+            path = directory / "find-easy.csv"
+            path.write_text(header + "0, 1, 0, 0, 0, 2\n1, 0, 0, 0, 0, 0\n")
+            with self.assertRaisesRegex(MODULE.RunnerError, "find-easy.*access counts"):
+                MODULE.validate_find_accesses(directory, 2)
+            path.write_text(header + "0, 0, 0, 0, 0, 2\n")
+            with self.assertRaisesRegex(MODULE.RunnerError, "missing or duplicate MPI rank"):
+                MODULE.validate_find_accesses(directory, 2)
+
     def test_pool_header_requires_exact_geometry(self):
         header = bytearray(128)
         struct.pack_into("<II", header, 0, 0xBADF5C01, MODULE.POOL_LAYOUT_VERSION)
@@ -1594,6 +1697,27 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
             self.assertTrue(run_root.is_dir())
             result = MODULE.cleanup_owned_run(run_root, "correct")
             self.assertTrue(result["absent"])
+
+    def test_server_state_copy_accepts_snapshot_and_rejects_runaway_file(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            data_dir = root / "server"
+            destination = root / "bundle"
+            data_dir.mkdir()
+            pool = data_dir / "cxl-region"
+            pool.touch()
+            snapshot = data_dir / "lifecycle-state.bin"
+            snapshot.write_bytes(b"checkpoint")
+            MODULE.copy_server_state(data_dir, destination, pool)
+            self.assertEqual(
+                (destination / snapshot.name).read_bytes(), b"checkpoint"
+            )
+
+            runaway = data_dir / "runaway.bin"
+            with runaway.open("wb") as output:
+                output.truncate(MODULE.MAX_SERVER_STATE_ARTIFACT_BYTES + 1)
+            with self.assertRaisesRegex(MODULE.RunnerError, "unexpectedly large"):
+                MODULE.copy_server_state(data_dir, root / "rejected", pool)
 
     def test_product_artifacts_use_semantic_names(self):
         root = SCRIPT.parents[1]

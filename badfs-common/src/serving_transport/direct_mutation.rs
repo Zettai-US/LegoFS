@@ -15,29 +15,31 @@ use sha2::{Digest, Sha256};
 use crate::fabric::fabric_checksum;
 use crate::fabric_mapping::FabricRegionMapping;
 use crate::lifecycle::{
-    LIFECYCLE_DIRECT_ARENA_SLOT_BYTES, LifecycleDirectGrant, LifecycleDirectWriteBatchItem,
-    LifecycleDirtySpan, LifecycleLease, LifecycleReadSnapshotEntry, LifecycleReserveRequest,
-    LifecycleWritePrecondition, LogicalRange,
+    LifecycleDirectGrant, LifecycleDirectWriteBatchItem, LifecycleDirtySpan, LifecycleLease,
+    LifecycleReadSnapshotEntry, LifecycleReserveRequest, LifecycleWritePrecondition, LogicalRange,
+    LIFECYCLE_DIRECT_ARENA_SLOT_BYTES,
 };
 use crate::serving_transport::direct_metadata::{
-    DIRECT_FILE_LAYOUT_ENTRY_BYTES, DIRECT_METADATA_INODE_BYTES, DirectFileLayoutEntry,
-    DirectInodeRecord, DirectStatMetadata, dentry_key_digest,
+    dentry_key_digest, DirectFileLayoutEntry, DirectInodeRecord, DirectStatMetadata,
+    DIRECT_FILE_LAYOUT_ENTRY_BYTES, DIRECT_METADATA_INODE_BYTES,
 };
 use crate::serving_transport::gate::{CxlServingGate, ServingGateSnapshot, ServingGateState};
 use crate::serving_transport::internal::{
-    DentryKey, FileId, MAX_DENTRY_NAME_BYTES, MarkerSegmentDescriptor, TXN_MARKER_BYTES, TxId,
-    TxnRef,
+    DentryKey, FileId, MarkerSegmentDescriptor, TxId, TxnRef, MAX_DENTRY_NAME_BYTES,
+    TXN_MARKER_BYTES,
 };
-use crate::serving_transport::layout::{DIRECT_MUTATION_LANE_MIN_BYTES, ServingRegionLayout};
+use crate::serving_transport::layout::{ServingRegionLayout, DIRECT_MUTATION_LANE_MIN_BYTES};
 
 pub const DIRECT_MUTATION_LEASE_BYTES: usize = 256;
 pub const DIRECT_MUTATION_RECORD_BYTES: usize = 512;
 pub const DIRECT_MUTATION_RECORD_BODY_BYTES: usize = 408;
+pub const DIRECT_WRITE_PROOF_BYTES: usize = 128;
 /// Maximum authority-unapplied suffix, independent of physical lane capacity.
 /// The authority's apply batch must fit inside this window.
 pub const DIRECT_MUTATION_APPLY_CREDIT: u64 = 64;
 pub const DIRECT_CREATE_BODY_BYTES: usize = 408;
 pub const DIRECT_FILE_VERSION_BODY_BYTES: usize = 360;
+pub const DIRECT_WRITE_DELTA_BODY_BYTES: usize = 256;
 pub const DIRECT_WRITER_RELEASE_BODY_BYTES: usize = 128;
 pub const DIRECT_UNLINK_BODY_BYTES: usize = 400;
 pub const DIRECT_MUTATION_LANE_CONTROL_BYTES: u64 = 8192;
@@ -50,7 +52,9 @@ pub const DIRECT_MUTATION_MARKER_BYTES: u64 = 128;
 const LEASE_MAGIC: u32 = 0x314c_4d44; // "DML1"
 const LEASE_VERSION: u16 = 2;
 const RECORD_MAGIC: u64 = 0x3144_5243_4552_4d44; // "DMRECRD1"
-const RECORD_VERSION: u32 = 2;
+const RECORD_VERSION: u32 = 3;
+const WRITE_PROOF_MAGIC: u64 = 0x3150_4652_5057_4d44; // "DMWPRFP1"
+const WRITE_DISPOSITION_MAGIC: u64 = 0x3150_5349_4457_4d44; // "DMWDISP1"
 const LEASE_DIGEST_OFFSET: usize = 216;
 const LEASE_CHECKSUM_OFFSET: usize = 248;
 const RECORD_BODY_OFFSET: usize = 96;
@@ -86,13 +90,27 @@ pub enum DirectMutationError {
     Unauthorized,
     Capacity,
     /// No record was prepared. Drop all read/shard admission before retrying.
-    ApplyBackpressure { lane_id: u32, visible: u64, applied: u64 },
+    ApplyBackpressure {
+        lane_id: u32,
+        visible: u64,
+        applied: u64,
+    },
 }
 
-fn validate_apply_credit(lane_id: u32, visible: u64, applied: u64) -> Result<(), DirectMutationError> {
-    let lag = visible.checked_sub(applied).ok_or(DirectMutationError::InvalidTransition)?;
+fn validate_apply_credit(
+    lane_id: u32,
+    visible: u64,
+    applied: u64,
+) -> Result<(), DirectMutationError> {
+    let lag = visible
+        .checked_sub(applied)
+        .ok_or(DirectMutationError::InvalidTransition)?;
     if lag >= DIRECT_MUTATION_APPLY_CREDIT {
-        return Err(DirectMutationError::ApplyBackpressure { lane_id, visible, applied });
+        return Err(DirectMutationError::ApplyBackpressure {
+            lane_id,
+            visible,
+            applied,
+        });
     }
     Ok(())
 }
@@ -155,9 +173,11 @@ pub struct DirectMutationLaneGeometry {
     pub markers: DirectMutationRange,
     pub metadata: DirectMutationRange,
     pub layouts: DirectMutationRange,
+    pub proofs: DirectMutationRange,
     pub durable_cursor_offset: u64,
     pub retired_cursor_offset: u64,
     pub applied_cursor_offset: u64,
+    pub persisted_cursor_offset: u64,
 }
 
 impl DirectMutationLaneGeometry {
@@ -166,8 +186,9 @@ impl DirectMutationLaneGeometry {
     }
 }
 
-/// Deterministic subdivision of the v13 layout. Each client lane owns one
-/// whole protection-aligned arena; authority-owned cursors live elsewhere.
+/// Deterministic subdivision of the serving layout. Mutation arenas are a
+/// bounded PGAS pool independent of transport lanes; authority-owned cursors
+/// live elsewhere.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct DirectMutationGeometry {
     pub directory_catalog: DirectMutationRange,
@@ -179,7 +200,9 @@ pub struct DirectMutationGeometry {
 
 impl DirectMutationGeometry {
     pub fn new(layout: ServingRegionLayout) -> Result<Self, DirectMutationError> {
-        let lane_count = layout.client_lane_count();
+        let lane_stride = DIRECT_MUTATION_LANE_MIN_BYTES.max(layout.protection_granularity);
+        let lane_count = u32::try_from(layout.direct_mutation_arena_length / lane_stride)
+            .map_err(|_| DirectMutationError::InvalidRange)?;
         if lane_count == 0
             || layout.protection_granularity < 4096
             || layout.direct_directory_catalog_offset
@@ -197,16 +220,20 @@ impl DirectMutationGeometry {
                     .direct_mutation_arena_offset
                     .checked_add(layout.direct_mutation_arena_length)
                     .ok_or(DirectMutationError::InvalidRange)?
-            || layout.metadata_dentry_offset
+            || layout.direct_write_ring_offset
                 != layout
                     .direct_durable_cursor_offset
                     .checked_add(layout.direct_durable_cursor_length)
                     .ok_or(DirectMutationError::InvalidRange)?
-            || layout.direct_mutation_arena_length % u64::from(lane_count) != 0
+            || layout.metadata_dentry_offset
+                != layout
+                    .direct_write_ring_offset
+                    .checked_add(layout.direct_write_ring_length)
+                    .ok_or(DirectMutationError::InvalidRange)?
+            || layout.direct_mutation_arena_length % lane_stride != 0
         {
             return Err(DirectMutationError::InvalidRange);
         }
-        let lane_stride = layout.direct_mutation_arena_length / u64::from(lane_count);
         if lane_stride < DIRECT_MUTATION_LANE_MIN_BYTES
             || lane_stride % layout.protection_granularity != 0
             || lane_stride <= DIRECT_MUTATION_LANE_CONTROL_BYTES
@@ -258,14 +285,16 @@ impl DirectMutationGeometry {
             .checked_sub(DIRECT_MUTATION_LANE_CONTROL_BYTES)
             .ok_or(DirectMutationError::InvalidRange)?;
         // One mutation may consume one 512-byte record, one 128-byte marker,
-        // two 128-byte metadata after-images and one 256-byte layout record.
-        // Derive one common slot capacity so no subrange can wrap first.
-        const SLOT_FOOTPRINT: u64 = 512 + 128 + 256 + 256;
+        // two 128-byte metadata after-images, one 256-byte layout record and
+        // one later-published 128-byte writer proof. Derive one common slot
+        // capacity so no subrange can wrap first.
+        const SLOT_FOOTPRINT: u64 = 512 + 128 + 256 + 256 + 128;
         let capacity = usable / SLOT_FOOTPRINT;
         let records_length = capacity * 512;
         let markers_length = capacity * 128;
         let metadata_length = capacity * 256;
         let layouts_length = capacity * 256;
+        let proofs_length = capacity * DIRECT_WRITE_PROOF_BYTES as u64;
         if capacity == 0 {
             return Err(DirectMutationError::InvalidRange);
         }
@@ -277,6 +306,7 @@ impl DirectMutationGeometry {
             .map(|offset| offset & !255)
             .ok_or(DirectMutationError::InvalidRange)?;
         let layouts_offset = metadata_offset + metadata_length;
+        let proofs_offset = layouts_offset + layouts_length;
         let durable_cursor_offset = self
             .durable_cursors
             .offset
@@ -305,22 +335,28 @@ impl DirectMutationGeometry {
                 offset: layouts_offset,
                 length: layouts_length,
             },
+            proofs: DirectMutationRange {
+                offset: proofs_offset,
+                length: proofs_length,
+            },
             durable_cursor_offset,
             retired_cursor_offset: durable_cursor_offset + 8,
             applied_cursor_offset: durable_cursor_offset + 16,
+            persisted_cursor_offset: durable_cursor_offset + 24,
         };
         let capacities = [
             result.records.length / DIRECT_MUTATION_RECORD_BYTES as u64,
             result.markers.length / TXN_MARKER_BYTES,
             result.metadata.length / 256,
             result.layouts.length / 256,
+            result.proofs.length / DIRECT_WRITE_PROOF_BYTES as u64,
         ];
         if capacities.iter().any(|capacity| *capacity == 0)
             || capacities.iter().any(|capacity| *capacity != capacities[0])
-            || result.layouts.end()? > result.lane.end()?
+            || result.proofs.end()? > result.lane.end()?
             || !self
                 .durable_cursors
-                .contains(result.durable_cursor_offset, 24)
+                .contains(result.durable_cursor_offset, 32)
         {
             return Err(DirectMutationError::InvalidRange);
         }
@@ -943,6 +979,13 @@ impl DirectDirectoryCatalog {
             .map_err(|_| DirectMutationError::Malformed)?;
         self.mapping
             .store_u64(
+                lane.persisted_cursor_offset,
+                lease.start_sequence,
+                Ordering::Release,
+            )
+            .map_err(|_| DirectMutationError::Malformed)?;
+        self.mapping
+            .store_u64(
                 lane.visible_cursor_offset,
                 lease.start_sequence,
                 Ordering::Release,
@@ -1313,6 +1356,17 @@ pub struct PreparedDirectWriterRelease {
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct SealedDirectWriterRelease(PreparedDirectWriterRelease);
 
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct PreparedDirectWriteDelta {
+    record_offset: u64,
+    marker_offset: u64,
+    record: DirectMutationRecord,
+    marker: DirectMutationMarker,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct SealedDirectWriteDelta(PreparedDirectWriteDelta);
+
 pub struct DirectMutationWriter {
     mapping: Arc<FabricRegionMapping>,
     gate: CxlServingGate,
@@ -1321,6 +1375,7 @@ pub struct DirectMutationWriter {
     lease: DirectMutationLease,
     lane: DirectMutationLaneGeometry,
     next_sequence: Mutex<u64>,
+    next_persisted: Mutex<u64>,
     shard_admission: [Mutex<()>; DIRECT_DIRECTORY_SHARDS as usize],
 }
 
@@ -1394,16 +1449,277 @@ impl fmt::Debug for DirectMutationWriter {
 }
 
 impl DirectMutationWriter {
+    pub fn apply_progress(&self) -> Result<(u64, u64), DirectMutationError> {
+        let visible = self
+            .mapping
+            .load_u64(self.lane.visible_cursor_offset, Ordering::Acquire)
+            .map_err(|_| DirectMutationError::Malformed)?;
+        let applied = self
+            .mapping
+            .load_u64(self.lane.applied_cursor_offset, Ordering::Acquire)
+            .map_err(|_| DirectMutationError::Malformed)?;
+        if applied > visible || visible - applied > self.lane.capacity() {
+            return Err(DirectMutationError::InvalidTransition);
+        }
+        Ok((visible, applied))
+    }
+
     fn check_apply_credit(&self, visible: u64) -> Result<(), DirectMutationError> {
-        let applied = self.mapping
+        let applied = self
+            .mapping
             .load_u64(self.lane.applied_cursor_offset, Ordering::Acquire)
             .map_err(|_| DirectMutationError::Malformed)?;
         validate_apply_credit(self.lane.lane_id, visible, applied)
     }
 
+    fn advance_persisted_prefix(&self) -> Result<u64, DirectMutationError> {
+        self.validate_gate()?;
+        let mut next = self
+            .next_persisted
+            .lock()
+            .map_err(|_| DirectMutationError::InvalidTransition)?;
+        let mapped = self
+            .mapping
+            .load_u64(self.lane.persisted_cursor_offset, Ordering::Acquire)
+            .map_err(|_| DirectMutationError::Malformed)?;
+        let visible = self
+            .mapping
+            .load_u64(self.lane.visible_cursor_offset, Ordering::Acquire)
+            .map_err(|_| DirectMutationError::Malformed)?;
+        if mapped != *next || visible < *next || visible - *next > self.lane.capacity() {
+            return Err(DirectMutationError::InvalidTransition);
+        }
+        let started = *next;
+        while *next < visible {
+            let slot = *next % self.lane.capacity();
+            let record_offset =
+                self.lane.records.offset + slot * DIRECT_MUTATION_RECORD_BYTES as u64;
+            let record = DirectMutationRecord::decode_le(
+                &self
+                    .mapping
+                    .read(record_offset, DIRECT_MUTATION_RECORD_BYTES)
+                    .map_err(|_| DirectMutationError::Malformed)?,
+            )?;
+            if record.sequence != *next || record.writer_state != DirectMutationWriterState::Sealed
+            {
+                return Err(DirectMutationError::InvalidTransition);
+            }
+            if matches!(
+                record.body,
+                DirectMutationBody::WriteDelta(DirectWriteDeltaBody {
+                    writer_persisted: false,
+                    ..
+                })
+            ) {
+                let proof_offset = self.lane.proofs.offset + slot * DIRECT_WRITE_PROOF_BYTES as u64;
+                let bytes = self
+                    .mapping
+                    .read(proof_offset, DIRECT_WRITE_PROOF_BYTES)
+                    .map_err(|_| DirectMutationError::Malformed)?;
+                // A zero or wrapped cell is simply not the proof for this
+                // sequence. If the producer has named this sequence, every
+                // other malformed field is a protocol failure.
+                match read_u64(&bytes, 0) {
+                    WRITE_PROOF_MAGIC => {
+                        let proof = DirectWriteProofCell::decode_le(&bytes)?;
+                        if proof.record_sequence != *next {
+                            return Err(DirectMutationError::InvalidTransition);
+                        }
+                    }
+                    WRITE_DISPOSITION_MAGIC => {
+                        if DirectWriteDisposition::decode_le(&bytes, *next)?
+                            == DirectWriteDisposition::WriterProofRequired
+                        {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            *next = next.checked_add(1).ok_or(DirectMutationError::Capacity)?;
+        }
+        if *next != started {
+            self.mapping
+                .store_u64(self.lane.persisted_cursor_offset, *next, Ordering::Release)
+                .map_err(|_| DirectMutationError::Malformed)?;
+        }
+        Ok(*next)
+    }
+
+    /// Publish one provider-completion proof, then advance only the contiguous
+    /// prefix whose write deltas have exact proof cells. Later proofs may be
+    /// installed early, but cannot skip an earlier missing sequence.
+    pub fn publish_write_proof(
+        &self,
+        proof: DirectWriteProofCell,
+    ) -> Result<u64, DirectMutationError> {
+        proof.validate()?;
+        self.validate_gate()?;
+        let visible = self
+            .mapping
+            .load_u64(self.lane.visible_cursor_offset, Ordering::Acquire)
+            .map_err(|_| DirectMutationError::Malformed)?;
+        let retired = self
+            .mapping
+            .load_u64(self.lane.retired_cursor_offset, Ordering::Acquire)
+            .map_err(|_| DirectMutationError::Malformed)?;
+        if proof.record_sequence < retired
+            || proof.record_sequence >= visible
+            || visible - proof.record_sequence > self.lane.capacity()
+        {
+            return Err(DirectMutationError::InvalidTransition);
+        }
+        let slot = proof.record_sequence % self.lane.capacity();
+        let record_offset = self.lane.records.offset + slot * DIRECT_MUTATION_RECORD_BYTES as u64;
+        let record = DirectMutationRecord::decode_le(
+            &self
+                .mapping
+                .read(record_offset, DIRECT_MUTATION_RECORD_BYTES)
+                .map_err(|_| DirectMutationError::Malformed)?,
+        )?;
+        if record.sequence != proof.record_sequence
+            || !matches!(
+                record.body,
+                DirectMutationBody::WriteDelta(DirectWriteDeltaBody {
+                    writer_persisted: false,
+                    ..
+                })
+            )
+        {
+            return Err(DirectMutationError::InvalidTransition);
+        }
+        let proof_offset = self.lane.proofs.offset + slot * DIRECT_WRITE_PROOF_BYTES as u64;
+        self.mapping
+            .write(proof_offset, &proof.encode_le()?)
+            .map_err(|_| DirectMutationError::Malformed)?;
+        self.advance_persisted_prefix()
+    }
+
+    pub fn write_proof_supported(&self, record_sequence: u64) -> Result<bool, DirectMutationError> {
+        self.validate_gate()?;
+        let visible = self
+            .mapping
+            .load_u64(self.lane.visible_cursor_offset, Ordering::Acquire)
+            .map_err(|_| DirectMutationError::Malformed)?;
+        let retired = self
+            .mapping
+            .load_u64(self.lane.retired_cursor_offset, Ordering::Acquire)
+            .map_err(|_| DirectMutationError::Malformed)?;
+        if record_sequence < retired
+            || record_sequence >= visible
+            || visible - record_sequence > self.lane.capacity()
+        {
+            return Err(DirectMutationError::InvalidTransition);
+        }
+        let record_offset = self.lane.records.offset
+            + (record_sequence % self.lane.capacity()) * DIRECT_MUTATION_RECORD_BYTES as u64;
+        let record = DirectMutationRecord::decode_le(
+            &self
+                .mapping
+                .read(record_offset, DIRECT_MUTATION_RECORD_BYTES)
+                .map_err(|_| DirectMutationError::Malformed)?,
+        )?;
+        if record.sequence != record_sequence
+            || record.writer_state != DirectMutationWriterState::Sealed
+            || record.lease_generation != self.lease.lease_generation
+        {
+            return Err(DirectMutationError::InvalidTransition);
+        }
+        Ok(matches!(
+            record.body,
+            DirectMutationBody::WriteDelta(DirectWriteDeltaBody {
+                writer_persisted: false,
+                ..
+            })
+        ))
+    }
+
+    /// Observe the authority-owned persistence disposition for one applied
+    /// WriteDelta. `None` means A has not reached this sequence yet. The
+    /// authority publishes the cell before its release-store to A, so an
+    /// applied observation makes the disposition immutable and complete.
+    pub fn write_disposition_at(
+        &self,
+        record_sequence: u64,
+    ) -> Result<Option<DirectWriteDisposition>, DirectMutationError> {
+        self.validate_gate()?;
+        let applied = self
+            .mapping
+            .load_u64(self.lane.applied_cursor_offset, Ordering::Acquire)
+            .map_err(|_| DirectMutationError::Malformed)?;
+        let visible = self
+            .mapping
+            .load_u64(self.lane.visible_cursor_offset, Ordering::Acquire)
+            .map_err(|_| DirectMutationError::Malformed)?;
+        if applied > visible
+            || record_sequence >= visible
+            || visible - record_sequence > self.lane.capacity()
+        {
+            return Err(DirectMutationError::InvalidTransition);
+        }
+        if applied <= record_sequence {
+            return Ok(None);
+        }
+        let record_offset = self.lane.records.offset
+            + (record_sequence % self.lane.capacity()) * DIRECT_MUTATION_RECORD_BYTES as u64;
+        let record = DirectMutationRecord::decode_le(
+            &self
+                .mapping
+                .read(record_offset, DIRECT_MUTATION_RECORD_BYTES)
+                .map_err(|_| DirectMutationError::Malformed)?,
+        )?;
+        if record.sequence != record_sequence
+            || !matches!(
+                record.body,
+                DirectMutationBody::WriteDelta(DirectWriteDeltaBody {
+                    writer_persisted: false,
+                    ..
+                })
+            )
+        {
+            return Err(DirectMutationError::InvalidTransition);
+        }
+        let proof_offset = self.lane.proofs.offset
+            + (record_sequence % self.lane.capacity()) * DIRECT_WRITE_PROOF_BYTES as u64;
+        let bytes = self
+            .mapping
+            .read(proof_offset, DIRECT_WRITE_PROOF_BYTES)
+            .map_err(|_| DirectMutationError::Malformed)?;
+        Ok(Some(DirectWriteDisposition::decode_le(
+            &bytes,
+            record_sequence,
+        )?))
+    }
+
+    pub fn acknowledge_proof_not_required(
+        &self,
+        record_sequence: u64,
+    ) -> Result<u64, DirectMutationError> {
+        if self.write_disposition_at(record_sequence)?
+            != Some(DirectWriteDisposition::ProofNotRequired)
+        {
+            return Err(DirectMutationError::InvalidTransition);
+        }
+        self.advance_persisted_prefix()
+    }
+
     pub const fn lease(&self) -> DirectMutationLease {
         self.lease
     }
+
+    pub fn lease_is_catalog_member(&self) -> Result<bool, DirectMutationError> {
+        self.validate_gate()?;
+        Ok(self
+            .catalog
+            .lookup_all(self.lease.parent)?
+            .iter()
+            .any(|entry| {
+                entry.lane_id == self.lease.lane_id
+                    && entry.lease_generation == self.lease.lease_generation
+                    && entry.directory_incarnation == self.lease.directory_incarnation
+            }))
+    }
+
     pub fn open(
         mapping: Arc<FabricRegionMapping>,
         layout: ServingRegionLayout,
@@ -1445,10 +1761,14 @@ impl DirectMutationWriter {
         let applied = mapping
             .load_u64(lane.applied_cursor_offset, Ordering::Acquire)
             .map_err(|_| DirectMutationError::Malformed)?;
+        let persisted = mapping
+            .load_u64(lane.persisted_cursor_offset, Ordering::Acquire)
+            .map_err(|_| DirectMutationError::Malformed)?;
         if visible != lease.start_sequence
             || retired > durable
             || durable > applied
             || applied > visible
+            || persisted > visible
         {
             return Err(DirectMutationError::InvalidTransition);
         }
@@ -1460,6 +1780,7 @@ impl DirectMutationWriter {
             lease,
             lane,
             next_sequence: Mutex::new(visible),
+            next_persisted: Mutex::new(persisted),
             shard_admission: std::array::from_fn(|_| Mutex::new(())),
         })
     }
@@ -2997,6 +3318,208 @@ impl DirectMutationWriter {
         Ok(expected_visible)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_write_delta(
+        &self,
+        file: FileId,
+        owner: u64,
+        ofd_id: u64,
+        ofd_token: [u8; 32],
+        grant: LifecycleDirectGrant,
+        file_range: LogicalRange,
+        dirty_span: LifecycleDirtySpan,
+        new_file_size: u64,
+        zero_initialized: bool,
+        writer_persisted: bool,
+        txid: TxId,
+    ) -> Result<PreparedDirectWriteDelta, DirectMutationError> {
+        self.validate_gate()?;
+        file.validate()
+            .map_err(|_| DirectMutationError::InvalidBody)?;
+        txid.validate()
+            .map_err(|_| DirectMutationError::InvalidBody)?;
+        if file.home_authority != self.lease.authority_id {
+            return Err(DirectMutationError::InvalidBody);
+        }
+        let next = self
+            .next_sequence
+            .lock()
+            .map_err(|_| DirectMutationError::InvalidTransition)?;
+        let visible = self
+            .mapping
+            .load_u64(self.lane.visible_cursor_offset, Ordering::Acquire)
+            .map_err(|_| DirectMutationError::Malformed)?;
+        let retired = self
+            .mapping
+            .load_u64(self.lane.retired_cursor_offset, Ordering::Acquire)
+            .map_err(|_| DirectMutationError::Malformed)?;
+        let capacity = self.lane.capacity();
+        if *next != visible
+            || visible < retired
+            || visible
+                .checked_sub(retired)
+                .filter(|distance| *distance < capacity)
+                .is_none()
+        {
+            return Err(DirectMutationError::Capacity);
+        }
+        self.check_apply_credit(visible)?;
+        let sequence = *next;
+        let slot = sequence % capacity;
+        let record_offset = self.lane.records.offset + slot * DIRECT_MUTATION_RECORD_BYTES as u64;
+        let marker_offset = self.lane.markers.offset + slot * DIRECT_MUTATION_MARKER_BYTES;
+        let txn_digest = direct_write_delta_digest(
+            file,
+            owner,
+            ofd_id,
+            ofd_token,
+            grant.lease,
+            file_range,
+            dirty_span,
+            new_file_size,
+            zero_initialized,
+            writer_persisted,
+            txid,
+            self.lease.lease_generation,
+        );
+        let reference = TxnRef {
+            authority: self.lease.authority_id,
+            format_generation: self.lease.format_generation,
+            segment_generation: self.lease.lease_generation,
+            marker_offset: marker_offset - self.lane.markers.offset,
+            txid,
+            digest: txn_digest,
+        };
+        let body = DirectWriteDeltaBody {
+            file,
+            owner,
+            ofd_id,
+            ofd_token,
+            arena_lease: grant.lease,
+            file_range,
+            dirty_span,
+            new_file_size,
+            zero_initialized,
+            writer_persisted,
+            marker: reference,
+        };
+        body.validate()?;
+        let record = DirectMutationRecord {
+            sequence,
+            writer_state: DirectMutationWriterState::Writing,
+            txid,
+            lease_generation: self.lease.lease_generation,
+            body: DirectMutationBody::WriteDelta(body),
+        };
+        let encoded = record.encode_le()?;
+        self.mapping
+            .write(record_offset, &encoded)
+            .map_err(|_| DirectMutationError::Malformed)?;
+        let marker = DirectMutationMarker {
+            authority_id: self.lease.authority_id,
+            format_generation: self.lease.format_generation,
+            segment_generation: self.lease.lease_generation,
+            lease_generation: self.lease.lease_generation,
+            txid,
+            record_sequence: sequence,
+            record_offset,
+            txn_digest,
+            record_checksum: read_u64(&encoded, RECORD_CHECKSUM_OFFSET),
+        };
+        drop(next);
+        Ok(PreparedDirectWriteDelta {
+            record_offset,
+            marker_offset,
+            record,
+            marker,
+        })
+    }
+
+    pub fn seal_write_delta(
+        &self,
+        mut prepared: PreparedDirectWriteDelta,
+    ) -> Result<SealedDirectWriteDelta, DirectMutationError> {
+        self.validate_gate()?;
+        let current = self
+            .mapping
+            .read(prepared.record_offset, DIRECT_MUTATION_RECORD_BYTES)
+            .map_err(|_| DirectMutationError::Malformed)?;
+        if DirectMutationRecord::decode_le(&current)? != prepared.record
+            || prepared.record.writer_state != DirectMutationWriterState::Writing
+        {
+            return Err(DirectMutationError::InvalidTransition);
+        }
+        prepared.record.writer_state = DirectMutationWriterState::Sealed;
+        let encoded = prepared.record.encode_le()?;
+        prepared.marker.record_checksum = read_u64(&encoded, RECORD_CHECKSUM_OFFSET);
+        self.mapping
+            .write(prepared.record_offset, &encoded)
+            .map_err(|_| DirectMutationError::Malformed)?;
+        self.mapping
+            .write(prepared.marker_offset, &prepared.marker.encode_le()?)
+            .map_err(|_| DirectMutationError::Malformed)?;
+        Ok(SealedDirectWriteDelta(prepared))
+    }
+
+    /// Publish one ordinary write input. The caller must still wait for the
+    /// authority-owned applied cursor before reporting filesystem visibility.
+    pub fn publish_write_delta_visible(
+        &self,
+        sealed: SealedDirectWriteDelta,
+    ) -> Result<u64, DirectMutationError> {
+        self.validate_gate()?;
+        let sealed = sealed.0;
+        let body = match sealed.record.body {
+            DirectMutationBody::WriteDelta(body) => body,
+            _ => return Err(DirectMutationError::InvalidBody),
+        };
+        let record_bytes = self
+            .mapping
+            .read(sealed.record_offset, DIRECT_MUTATION_RECORD_BYTES)
+            .map_err(|_| DirectMutationError::Malformed)?;
+        let marker_bytes = self
+            .mapping
+            .read(sealed.marker_offset, DIRECT_MUTATION_MARKER_BYTES as usize)
+            .map_err(|_| DirectMutationError::Malformed)?;
+        if DirectMutationRecord::decode_le(&record_bytes)? != sealed.record
+            || DirectMutationMarker::decode_le(&marker_bytes)? != sealed.marker
+            || body.marker.txid != sealed.record.txid
+        {
+            return Err(DirectMutationError::InvalidTransition);
+        }
+        let expected_visible = sealed
+            .record
+            .sequence
+            .checked_add(1)
+            .ok_or(DirectMutationError::Capacity)?;
+        let mut next = self
+            .next_sequence
+            .lock()
+            .map_err(|_| DirectMutationError::InvalidTransition)?;
+        if *next != sealed.record.sequence
+            || self
+                .mapping
+                .load_u64(self.lane.visible_cursor_offset, Ordering::Acquire)
+                .map_err(|_| DirectMutationError::Malformed)?
+                != sealed.record.sequence
+        {
+            return Err(DirectMutationError::InvalidTransition);
+        }
+        self.mapping
+            .store_u64(
+                self.lane.visible_cursor_offset,
+                expected_visible,
+                Ordering::Release,
+            )
+            .map_err(|_| DirectMutationError::Malformed)?;
+        *next = expected_visible;
+        drop(next);
+        // Writer-before-visibility supplies its proof in the immutable body;
+        // otherwise the contiguous proof cursor stops at this sequence.
+        self.advance_persisted_prefix()?;
+        Ok(expected_visible)
+    }
+
     fn validate_gate(&self) -> Result<ServingGateSnapshot, DirectMutationError> {
         let gate = self
             .gate
@@ -3127,7 +3650,10 @@ impl DirectDirectoryReader {
     /// that lane as inactive. An open catalog permits a fresh admitted lookup,
     /// whose normal validation still protects against another transition.
     pub fn membership_ready(&self, parent: FileId) -> Result<bool, DirectMutationError> {
-        let gate = self.gate.current().map_err(|_| DirectMutationError::GateMismatch)?;
+        let gate = self
+            .gate
+            .current()
+            .map_err(|_| DirectMutationError::GateMismatch)?;
         if gate.state != ServingGateState::Serving
             || gate.authority_id != self.authority_id
             || gate.format_generation != self.format_generation
@@ -3153,8 +3679,12 @@ impl DirectDirectoryReader {
     ) -> Result<DirectDirectoryLookupOutcome, DirectMutationError> {
         let key = DentryKey::new(parent, name).map_err(|_| DirectMutationError::InvalidBody)?;
         let retry = |stage: &'static str| {
-            eprintln!("badfs_direct_directory_retry stage={} parent={} name={:?}",
-                stage, parent.local_ino, String::from_utf8_lossy(name));
+            eprintln!(
+                "badfs_direct_directory_retry stage={} parent={} name={:?}",
+                stage,
+                parent.local_ino,
+                String::from_utf8_lossy(name)
+            );
             DirectDirectoryLookupOutcome::Retry
         };
         let gate_before = self
@@ -3185,7 +3715,10 @@ impl DirectDirectoryReader {
                 }
                 result => result?,
             };
-            let gate_after = self.gate.current().map_err(|_| DirectMutationError::GateMismatch)?;
+            let gate_after = self
+                .gate
+                .current()
+                .map_err(|_| DirectMutationError::GateMismatch)?;
             return Ok(if catalogs_after.is_empty() && gate_after == gate_before {
                 DirectDirectoryLookupOutcome::NotFound
             } else {
@@ -3597,6 +4130,28 @@ impl DirectDirectoryReader {
         }
         Ok(applied > producer_record_sequence)
     }
+
+    /// Return the producer's authority-owned visibility and apply cursors.
+    /// A writer that has exhausted V-A credit may wait for A to advance;
+    /// elapsed time and the durability cursor do not grant more credit.
+    pub fn lane_apply_progress(
+        &self,
+        producer_lane_id: u32,
+    ) -> Result<(u64, u64), DirectMutationError> {
+        let lane = self.geometry.lane(producer_lane_id)?;
+        let visible = self
+            .mapping
+            .load_u64(lane.visible_cursor_offset, Ordering::Acquire)
+            .map_err(|_| DirectMutationError::Malformed)?;
+        let applied = self
+            .mapping
+            .load_u64(lane.applied_cursor_offset, Ordering::Acquire)
+            .map_err(|_| DirectMutationError::Malformed)?;
+        if applied > visible || visible.saturating_sub(applied) > lane.capacity() {
+            return Err(DirectMutationError::InvalidTransition);
+        }
+        Ok((visible, applied))
+    }
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -3633,6 +4188,12 @@ pub struct AuthorityVisibleWriterRelease {
     pub sequence: u64,
     pub dentry: DentryKey,
     pub body: DirectWriterReleaseBody,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct AuthorityVisibleWriteDelta {
+    pub sequence: u64,
+    pub body: DirectWriteDeltaBody,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -3675,7 +4236,10 @@ impl AuthorityMutationReader {
         let visible = mapping
             .load_u64(lane.visible_cursor_offset, Ordering::Acquire)
             .map_err(|_| DirectMutationError::Malformed)?;
-        if retired > durable || durable > applied || applied > visible {
+        let persisted = mapping
+            .load_u64(lane.persisted_cursor_offset, Ordering::Acquire)
+            .map_err(|_| DirectMutationError::Malformed)?;
+        if retired > durable || durable > applied || applied > visible || persisted > visible {
             return Err(DirectMutationError::InvalidTransition);
         }
         Ok(Self {
@@ -3713,6 +4277,111 @@ impl AuthorityMutationReader {
             return Err(DirectMutationError::InvalidTransition);
         }
         Ok(Some(record))
+    }
+
+    pub fn persisted_cursor(&self) -> Result<u64, DirectMutationError> {
+        let persisted = self
+            .mapping
+            .load_u64(self.lane.persisted_cursor_offset, Ordering::Acquire)
+            .map_err(|_| DirectMutationError::Malformed)?;
+        let visible = self
+            .mapping
+            .load_u64(self.lane.visible_cursor_offset, Ordering::Acquire)
+            .map_err(|_| DirectMutationError::Malformed)?;
+        if persisted > visible || visible - persisted > self.lane.capacity() {
+            return Err(DirectMutationError::InvalidTransition);
+        }
+        Ok(persisted)
+    }
+
+    /// Publish the authority's exact persistence owner before advancing A.
+    /// The producer may replace this cell with its proof only after observing
+    /// A and only for `WriterProofRequired`.
+    pub fn publish_write_disposition(
+        &self,
+        sequence: u64,
+        disposition: DirectWriteDisposition,
+    ) -> Result<(), DirectMutationError> {
+        let applied = self
+            .mapping
+            .load_u64(self.lane.applied_cursor_offset, Ordering::Acquire)
+            .map_err(|_| DirectMutationError::Malformed)?;
+        let visible = self
+            .mapping
+            .load_u64(self.lane.visible_cursor_offset, Ordering::Acquire)
+            .map_err(|_| DirectMutationError::Malformed)?;
+        if applied > sequence || sequence >= visible || visible - sequence > self.lane.capacity() {
+            return Err(DirectMutationError::InvalidTransition);
+        }
+        let record_offset = self.lane.records.offset
+            + (sequence % self.lane.capacity()) * DIRECT_MUTATION_RECORD_BYTES as u64;
+        let record = DirectMutationRecord::decode_le(
+            &self
+                .mapping
+                .read(record_offset, DIRECT_MUTATION_RECORD_BYTES)
+                .map_err(|_| DirectMutationError::Malformed)?,
+        )?;
+        if record.sequence != sequence
+            || !matches!(
+                record.body,
+                DirectMutationBody::WriteDelta(DirectWriteDeltaBody {
+                    writer_persisted: false,
+                    ..
+                })
+            )
+        {
+            return Err(DirectMutationError::InvalidTransition);
+        }
+        let proof_offset = self.lane.proofs.offset
+            + (sequence % self.lane.capacity()) * DIRECT_WRITE_PROOF_BYTES as u64;
+        self.mapping
+            .write(proof_offset, &disposition.encode_le(sequence))
+            .map_err(|_| DirectMutationError::Malformed)
+    }
+
+    /// Read one exact proof only after the producer's release-published
+    /// contiguous cursor covers it. A proof cell alone has no authority.
+    pub fn write_proof_at(
+        &self,
+        sequence: u64,
+    ) -> Result<Option<DirectWriteProofCell>, DirectMutationError> {
+        let persisted = self.persisted_cursor()?;
+        if sequence >= persisted {
+            return Ok(None);
+        }
+        if persisted - sequence > self.lane.capacity() {
+            return Err(DirectMutationError::InvalidTransition);
+        }
+        let slot = sequence % self.lane.capacity();
+        let record_offset = self.lane.records.offset + slot * DIRECT_MUTATION_RECORD_BYTES as u64;
+        let record = DirectMutationRecord::decode_le(
+            &self
+                .mapping
+                .read(record_offset, DIRECT_MUTATION_RECORD_BYTES)
+                .map_err(|_| DirectMutationError::Malformed)?,
+        )?;
+        if record.sequence != sequence
+            || !matches!(
+                record.body,
+                DirectMutationBody::WriteDelta(DirectWriteDeltaBody {
+                    writer_persisted: false,
+                    ..
+                })
+            )
+        {
+            return Err(DirectMutationError::InvalidTransition);
+        }
+        let proof_offset = self.lane.proofs.offset + slot * DIRECT_WRITE_PROOF_BYTES as u64;
+        let proof = DirectWriteProofCell::decode_le(
+            &self
+                .mapping
+                .read(proof_offset, DIRECT_WRITE_PROOF_BYTES)
+                .map_err(|_| DirectMutationError::Malformed)?,
+        )?;
+        if proof.record_sequence != sequence {
+            return Err(DirectMutationError::InvalidTransition);
+        }
+        Ok(Some(proof))
     }
 
     pub fn cursor_snapshot(&self) -> Result<DirectMutationCursorSnapshot, DirectMutationError> {
@@ -4256,6 +4925,96 @@ impl AuthorityMutationReader {
         }))
     }
 
+    pub fn visible_write_delta_at(
+        &self,
+        lease: DirectMutationLease,
+        sequence: u64,
+    ) -> Result<Option<AuthorityVisibleWriteDelta>, DirectMutationError> {
+        lease.validate()?;
+        if lease.lane_id != self.lane.lane_id || lease.records != self.lane.records {
+            return Err(DirectMutationError::InvalidIdentity);
+        }
+        let visible = self
+            .mapping
+            .load_u64(self.lane.visible_cursor_offset, Ordering::Acquire)
+            .map_err(|_| DirectMutationError::Malformed)?;
+        if sequence >= visible {
+            return Ok(None);
+        }
+        if visible - sequence > self.lane.capacity() {
+            return Err(DirectMutationError::InvalidTransition);
+        }
+        let slot = sequence % self.lane.capacity();
+        let record_offset = self.lane.records.offset + slot * DIRECT_MUTATION_RECORD_BYTES as u64;
+        let record_bytes = self
+            .mapping
+            .read(record_offset, DIRECT_MUTATION_RECORD_BYTES)
+            .map_err(|_| DirectMutationError::Malformed)?;
+        let record = DirectMutationRecord::decode_le(&record_bytes)?;
+        if record.sequence != sequence
+            || record.writer_state != DirectMutationWriterState::Sealed
+            || record.lease_generation != lease.lease_generation
+        {
+            return Err(DirectMutationError::InvalidTransition);
+        }
+        let body = match record.body {
+            DirectMutationBody::WriteDelta(body) => body,
+            _ => return Err(DirectMutationError::InvalidBody),
+        };
+        if body.file.home_authority != lease.authority_id
+            || body.marker.digest
+                != direct_write_delta_digest(
+                    body.file,
+                    body.owner,
+                    body.ofd_id,
+                    body.ofd_token,
+                    body.arena_lease,
+                    body.file_range,
+                    body.dirty_span,
+                    body.new_file_size,
+                    body.zero_initialized,
+                    body.writer_persisted,
+                    record.txid,
+                    lease.lease_generation,
+                )
+        {
+            return Err(DirectMutationError::InvalidBody);
+        }
+        let marker_offset = self
+            .lane
+            .markers
+            .offset
+            .checked_add(body.marker.marker_offset)
+            .ok_or(DirectMutationError::InvalidRange)?;
+        let expected_marker_offset = self.lane.markers.offset + slot * DIRECT_MUTATION_MARKER_BYTES;
+        if marker_offset != expected_marker_offset
+            || !lease
+                .markers
+                .contains(marker_offset, DIRECT_MUTATION_MARKER_BYTES)
+        {
+            return Err(DirectMutationError::InvalidRange);
+        }
+        let marker = DirectMutationMarker::decode_le(
+            &self
+                .mapping
+                .read(marker_offset, DIRECT_MUTATION_MARKER_BYTES as usize)
+                .map_err(|_| DirectMutationError::Malformed)?,
+        )?;
+        if marker.authority_id != lease.authority_id
+            || marker.format_generation != lease.format_generation
+            || marker.segment_generation != lease.lease_generation
+            || marker.lease_generation != lease.lease_generation
+            || marker.txid != record.txid
+            || marker.record_sequence != sequence
+            || marker.record_offset != record_offset
+            || marker.txn_digest != body.marker.digest
+            || marker.record_checksum != read_u64(&record_bytes, RECORD_CHECKSUM_OFFSET)
+        {
+            return Err(DirectMutationError::InvalidBody);
+        }
+        Ok(Some(AuthorityVisibleWriteDelta { sequence, body }))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn visible_writer_release_at(
         &self,
@@ -4625,6 +5384,7 @@ pub enum DirectMutationKind {
     FileVersion = 2,
     WriterRelease = 3,
     Unlink = 4,
+    WriteDelta = 5,
 }
 
 impl DirectMutationKind {
@@ -4634,6 +5394,7 @@ impl DirectMutationKind {
             2 => Ok(Self::FileVersion),
             3 => Ok(Self::WriterRelease),
             4 => Ok(Self::Unlink),
+            5 => Ok(Self::WriteDelta),
             _ => Err(DirectMutationError::Malformed),
         }
     }
@@ -5080,6 +5841,262 @@ impl DirectFileVersionBody {
     }
 }
 
+/// One ordinary write publication carried by a producer-owned PGAS lane.
+///
+/// Unlike `DirectFileVersionBody`, this is a range delta for an already-open
+/// file and does not replace the direct-metadata inode/layout after-image. The
+/// authority must validate the OFD and arena capability, apply the delta to
+/// lifecycle state, and advance the lane's applied cursor before the producer
+/// may report the write as visible. A later proof cell closes persistence; the
+/// visibility record itself remains immutable.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct DirectWriteDeltaBody {
+    pub file: FileId,
+    pub owner: u64,
+    pub ofd_id: u64,
+    pub ofd_token: [u8; 32],
+    pub arena_lease: LifecycleLease,
+    pub file_range: LogicalRange,
+    pub dirty_span: LifecycleDirtySpan,
+    pub new_file_size: u64,
+    pub zero_initialized: bool,
+    pub writer_persisted: bool,
+    pub marker: TxnRef,
+}
+
+impl DirectWriteDeltaBody {
+    pub fn validate(self) -> Result<(), DirectMutationError> {
+        self.file
+            .validate()
+            .map_err(|_| DirectMutationError::InvalidBody)?;
+        self.marker
+            .validate()
+            .map_err(|_| DirectMutationError::InvalidBody)?;
+        let dirty_file_end = self
+            .file_range
+            .start
+            .checked_add(u64::from(self.dirty_span.offset))
+            .and_then(|start| start.checked_add(u64::from(self.dirty_span.length)))
+            .ok_or(DirectMutationError::InvalidBody)?;
+        let dirty_end = self
+            .dirty_span
+            .offset
+            .checked_add(self.dirty_span.length)
+            .ok_or(DirectMutationError::InvalidBody)?;
+        if self.marker.authority != self.file.home_authority
+            || self.owner == 0
+            || self.ofd_id == 0
+            || self.ofd_token == [0; 32]
+            || self.arena_lease.op_id == 0
+            || self.arena_lease.owner != self.owner
+            || self.arena_lease.file_id != u64::MAX
+            || self.arena_lease.range.length == 0
+            || self.arena_lease.extent_id == 0
+            || self.arena_lease.extent_generation == 0
+            || self.arena_lease.lease_epoch == 0
+            || self.arena_lease.prepared_layout_epoch == 0
+            || self.file_range.length == 0
+            || self.file_range.length > self.arena_lease.range.length
+            || self.dirty_span.length == 0
+            || dirty_end > self.file_range.length
+            || (self.new_file_size != 0 && self.new_file_size < dirty_file_end)
+        {
+            return Err(DirectMutationError::InvalidBody);
+        }
+        Ok(())
+    }
+
+    pub fn lifecycle_item(self) -> Result<LifecycleDirectWriteBatchItem, DirectMutationError> {
+        self.validate()?;
+        Ok(LifecycleDirectWriteBatchItem {
+            arena_lease: self.arena_lease,
+            request: LifecycleReserveRequest {
+                op_id: self.arena_lease.op_id,
+                owner: self.owner,
+                file_id: self.file.local_ino,
+                range: self.file_range,
+                precondition: LifecycleWritePrecondition::CurrentRange,
+                failpoint: None,
+            },
+            dirty_spans: vec![self.dirty_span],
+            writer_persisted: self.writer_persisted,
+            zero_initialized: self.zero_initialized,
+        })
+    }
+
+    pub(crate) fn encode(self) -> Result<[u8; DIRECT_WRITE_DELTA_BODY_BYTES], DirectMutationError> {
+        self.validate()?;
+        let mut bytes = [0u8; DIRECT_WRITE_DELTA_BODY_BYTES];
+        encode_file_id(self.file, &mut bytes[0..16]);
+        put_u64(&mut bytes, 16, self.owner);
+        put_u64(&mut bytes, 24, self.ofd_id);
+        bytes[32..64].copy_from_slice(&self.ofd_token);
+        put_u64(&mut bytes, 64, self.arena_lease.op_id);
+        put_u64(&mut bytes, 72, self.arena_lease.owner);
+        put_u64(&mut bytes, 80, self.arena_lease.file_id);
+        put_u64(&mut bytes, 88, self.arena_lease.range.start);
+        put_u32(&mut bytes, 96, self.arena_lease.range.length);
+        put_u64(&mut bytes, 104, self.arena_lease.extent_id);
+        put_u64(&mut bytes, 112, self.arena_lease.extent_generation);
+        put_u64(&mut bytes, 120, self.arena_lease.lease_epoch);
+        put_u64(&mut bytes, 128, self.arena_lease.prepared_layout_epoch);
+        put_u64(&mut bytes, 136, self.file_range.start);
+        put_u32(&mut bytes, 144, self.file_range.length);
+        put_u32(&mut bytes, 148, self.dirty_span.offset);
+        put_u32(&mut bytes, 152, self.dirty_span.length);
+        put_u64(&mut bytes, 160, self.new_file_size);
+        bytes[168] = u8::from(self.zero_initialized);
+        bytes[169] = u8::from(self.writer_persisted);
+        encode_txn_ref(self.marker, &mut bytes[176..248]);
+        Ok(bytes)
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, DirectMutationError> {
+        if bytes.len() != DIRECT_WRITE_DELTA_BODY_BYTES
+            || bytes[100..104].iter().any(|byte| *byte != 0)
+            || bytes[156..160].iter().any(|byte| *byte != 0)
+            || bytes[170..176].iter().any(|byte| *byte != 0)
+            || bytes[248..].iter().any(|byte| *byte != 0)
+            || bytes[168] > 1
+            || bytes[169] > 1
+        {
+            return Err(DirectMutationError::Malformed);
+        }
+        let result = Self {
+            file: decode_file_id(&bytes[0..16]),
+            owner: read_u64(bytes, 16),
+            ofd_id: read_u64(bytes, 24),
+            ofd_token: bytes[32..64].try_into().unwrap(),
+            arena_lease: LifecycleLease {
+                op_id: read_u64(bytes, 64),
+                owner: read_u64(bytes, 72),
+                file_id: read_u64(bytes, 80),
+                range: LogicalRange {
+                    start: read_u64(bytes, 88),
+                    length: read_u32(bytes, 96),
+                },
+                extent_id: read_u64(bytes, 104),
+                extent_generation: read_u64(bytes, 112),
+                lease_epoch: read_u64(bytes, 120),
+                prepared_layout_epoch: read_u64(bytes, 128),
+            },
+            file_range: LogicalRange {
+                start: read_u64(bytes, 136),
+                length: read_u32(bytes, 144),
+            },
+            dirty_span: LifecycleDirtySpan {
+                offset: read_u32(bytes, 148),
+                length: read_u32(bytes, 152),
+            },
+            new_file_size: read_u64(bytes, 160),
+            zero_initialized: bytes[168] != 0,
+            writer_persisted: bytes[169] != 0,
+            marker: decode_txn_ref(&bytes[176..248])?,
+        };
+        result.validate()?;
+        Ok(result)
+    }
+}
+
+/// Writer-owned after-image for one locally completed payload operation.
+/// Publication is ordered by `persisted_cursor_offset`; the authority derives
+/// the full ticket from the immutable write record and compares its expected
+/// evidence digest with this compact cell.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct DirectWriteProofCell {
+    pub record_sequence: u64,
+    pub provider_generation: u64,
+    pub completion_sequence: u64,
+    pub evidence_digest: [u8; 32],
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum DirectWriteDisposition {
+    WriterProofRequired,
+    ProofNotRequired,
+}
+
+impl DirectWriteDisposition {
+    pub(crate) fn encode_le(self, record_sequence: u64) -> [u8; DIRECT_WRITE_PROOF_BYTES] {
+        let mut bytes = [0u8; DIRECT_WRITE_PROOF_BYTES];
+        put_u64(&mut bytes, 0, WRITE_DISPOSITION_MAGIC);
+        put_u64(&mut bytes, 8, record_sequence);
+        put_u64(
+            &mut bytes,
+            16,
+            match self {
+                Self::WriterProofRequired => 1,
+                Self::ProofNotRequired => 2,
+            },
+        );
+        let checksum = fabric_checksum(&bytes[..120]);
+        put_u64(&mut bytes, 120, checksum);
+        bytes
+    }
+
+    pub(crate) fn decode_le(
+        bytes: &[u8],
+        record_sequence: u64,
+    ) -> Result<Self, DirectMutationError> {
+        if bytes.len() != DIRECT_WRITE_PROOF_BYTES
+            || read_u64(bytes, 0) != WRITE_DISPOSITION_MAGIC
+            || read_u64(bytes, 8) != record_sequence
+            || bytes[24..120].iter().any(|byte| *byte != 0)
+            || read_u64(bytes, 120) != fabric_checksum(&bytes[..120])
+        {
+            return Err(DirectMutationError::Malformed);
+        }
+        match read_u64(bytes, 16) {
+            1 => Ok(Self::WriterProofRequired),
+            2 => Ok(Self::ProofNotRequired),
+            _ => Err(DirectMutationError::Malformed),
+        }
+    }
+}
+
+impl DirectWriteProofCell {
+    pub fn validate(self) -> Result<(), DirectMutationError> {
+        if self.provider_generation == 0
+            || self.completion_sequence == 0
+            || self.evidence_digest == [0; 32]
+        {
+            return Err(DirectMutationError::InvalidBody);
+        }
+        Ok(())
+    }
+
+    pub fn encode_le(self) -> Result<[u8; DIRECT_WRITE_PROOF_BYTES], DirectMutationError> {
+        self.validate()?;
+        let mut bytes = [0u8; DIRECT_WRITE_PROOF_BYTES];
+        put_u64(&mut bytes, 0, WRITE_PROOF_MAGIC);
+        put_u64(&mut bytes, 8, self.record_sequence);
+        put_u64(&mut bytes, 16, self.provider_generation);
+        put_u64(&mut bytes, 24, self.completion_sequence);
+        bytes[32..64].copy_from_slice(&self.evidence_digest);
+        let checksum = fabric_checksum(&bytes[..120]);
+        put_u64(&mut bytes, 120, checksum);
+        Ok(bytes)
+    }
+
+    pub fn decode_le(bytes: &[u8]) -> Result<Self, DirectMutationError> {
+        if bytes.len() != DIRECT_WRITE_PROOF_BYTES
+            || read_u64(bytes, 0) != WRITE_PROOF_MAGIC
+            || bytes[64..120].iter().any(|byte| *byte != 0)
+            || read_u64(bytes, 120) != fabric_checksum(&bytes[..120])
+        {
+            return Err(DirectMutationError::Malformed);
+        }
+        let result = Self {
+            record_sequence: read_u64(bytes, 8),
+            provider_generation: read_u64(bytes, 16),
+            completion_sequence: read_u64(bytes, 24),
+            evidence_digest: bytes[32..64].try_into().unwrap(),
+        };
+        result.validate()?;
+        Ok(result)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct DirectWriterReleaseBody {
     pub file: FileId,
@@ -5136,6 +6153,7 @@ pub enum DirectMutationBody {
     FileVersion(DirectFileVersionBody),
     WriterRelease(DirectWriterReleaseBody),
     Unlink(DirectUnlinkBody),
+    WriteDelta(DirectWriteDeltaBody),
 }
 
 impl DirectMutationBody {
@@ -5145,6 +6163,7 @@ impl DirectMutationBody {
             Self::FileVersion(_) => DirectMutationKind::FileVersion,
             Self::WriterRelease(_) => DirectMutationKind::WriterRelease,
             Self::Unlink(_) => DirectMutationKind::Unlink,
+            Self::WriteDelta(_) => DirectMutationKind::WriteDelta,
         }
     }
 
@@ -5154,6 +6173,7 @@ impl DirectMutationBody {
             Self::FileVersion(body) => body.encode()?.to_vec(),
             Self::WriterRelease(body) => body.encode()?.to_vec(),
             Self::Unlink(body) => body.encode()?.to_vec(),
+            Self::WriteDelta(body) => body.encode()?.to_vec(),
         })
     }
 
@@ -5167,6 +6187,9 @@ impl DirectMutationBody {
                 Ok(Self::WriterRelease(DirectWriterReleaseBody::decode(bytes)?))
             }
             DirectMutationKind::Unlink => Ok(Self::Unlink(DirectUnlinkBody::decode(bytes)?)),
+            DirectMutationKind::WriteDelta => {
+                Ok(Self::WriteDelta(DirectWriteDeltaBody::decode(bytes)?))
+            }
         }
     }
 
@@ -5176,6 +6199,7 @@ impl DirectMutationBody {
             Self::FileVersion(body) => body.marker,
             Self::WriterRelease(body) => body.marker,
             Self::Unlink(body) => body.marker,
+            Self::WriteDelta(body) => body.marker,
         }
     }
 }
@@ -5543,6 +6567,51 @@ fn direct_file_version_digest(
     digest.finalize().into()
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn direct_write_delta_digest(
+    file: FileId,
+    owner: u64,
+    ofd_id: u64,
+    ofd_token: [u8; 32],
+    arena_lease: LifecycleLease,
+    file_range: LogicalRange,
+    dirty_span: LifecycleDirtySpan,
+    new_file_size: u64,
+    zero_initialized: bool,
+    writer_persisted: bool,
+    txid: TxId,
+    lease_generation: u64,
+) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(b"LegoFS direct write delta v1\0");
+    digest.update(file.home_authority.to_le_bytes());
+    digest.update(file.home_generation.to_le_bytes());
+    digest.update(file.local_ino.to_le_bytes());
+    digest.update(owner.to_le_bytes());
+    digest.update(ofd_id.to_le_bytes());
+    digest.update(ofd_token);
+    digest.update(arena_lease.op_id.to_le_bytes());
+    digest.update(arena_lease.owner.to_le_bytes());
+    digest.update(arena_lease.file_id.to_le_bytes());
+    digest.update(arena_lease.range.start.to_le_bytes());
+    digest.update(arena_lease.range.length.to_le_bytes());
+    digest.update(arena_lease.extent_id.to_le_bytes());
+    digest.update(arena_lease.extent_generation.to_le_bytes());
+    digest.update(arena_lease.lease_epoch.to_le_bytes());
+    digest.update(arena_lease.prepared_layout_epoch.to_le_bytes());
+    digest.update(file_range.start.to_le_bytes());
+    digest.update(file_range.length.to_le_bytes());
+    digest.update(dirty_span.offset.to_le_bytes());
+    digest.update(dirty_span.length.to_le_bytes());
+    digest.update(new_file_size.to_le_bytes());
+    digest.update([u8::from(zero_initialized), u8::from(writer_persisted)]);
+    digest.update(txid.coordinator_authority.to_le_bytes());
+    digest.update(txid.coordinator_generation.to_le_bytes());
+    digest.update(txid.sequence.to_le_bytes());
+    digest.update(lease_generation.to_le_bytes());
+    digest.finalize().into()
+}
+
 fn direct_writer_release_digest(
     dentry: &DentryKey,
     file: FileId,
@@ -5868,9 +6937,10 @@ fn scan_directory_chain(
                     return Err(DirectMutationError::InvalidBody);
                 }
             }
-            DirectMutationBody::WriterRelease(_) => {
-                // WriterRelease records do not publish dentry cells and must
-                // never be reachable from a directory root chain.
+            DirectMutationBody::WriterRelease(_) | DirectMutationBody::WriteDelta(_) => {
+                // WriterRelease and WriteDelta records do not publish dentry
+                // cells and must never be reachable from a directory root
+                // chain.
                 return Err(DirectMutationError::InvalidTransition);
             }
         }
@@ -6599,13 +7669,21 @@ mod tests {
     fn apply_credit_bounds_every_append_without_waiting_for_d() {
         assert_eq!(DIRECT_MUTATION_APPLY_CREDIT, 64);
         assert!(validate_apply_credit(7, 63, 0).is_ok());
-        assert_eq!(validate_apply_credit(7, 64, 0), Err(DirectMutationError::ApplyBackpressure {
-            lane_id: 7, visible: 64, applied: 0,
-        }));
+        assert_eq!(
+            validate_apply_credit(7, 64, 0),
+            Err(DirectMutationError::ApplyBackpressure {
+                lane_id: 7,
+                visible: 64,
+                applied: 0,
+            })
+        );
         // No durable/retired cursor is involved in restoring apply credit.
         assert!(validate_apply_credit(7, 64, 1).is_ok());
         assert!(validate_apply_credit(7, 1064, 1001).is_ok());
-        assert_eq!(validate_apply_credit(7, 3, 4), Err(DirectMutationError::InvalidTransition));
+        assert_eq!(
+            validate_apply_credit(7, 3, 4),
+            Err(DirectMutationError::InvalidTransition)
+        );
     }
 
     #[test]
@@ -6637,7 +7715,8 @@ mod tests {
         )
         .unwrap();
         let geometry = DirectMutationGeometry::new(layout).unwrap();
-        assert_eq!(geometry.lane_count, layout.client_lane_count());
+        assert!(geometry.lane_count > layout.client_lane_count());
+        assert_eq!(geometry.lane_count, 59);
         assert_eq!(geometry.lane_stride, layout.protection_granularity);
 
         let mut lane_ranges = Vec::new();
@@ -6646,14 +7725,18 @@ mod tests {
             let lane = geometry.lane(lane_id).unwrap();
             assert_eq!(lane.lane.offset % layout.protection_granularity, 0);
             assert_eq!(lane.lane.length % layout.protection_granularity, 0);
-            assert_eq!(lane.capacity(), 1813);
+            assert_eq!(lane.capacity(), 1632);
             assert!(lane.lane.contains(lane.records.offset, lane.records.length));
             assert!(lane.lane.contains(lane.markers.offset, lane.markers.length));
-            assert!(
-                lane.lane
-                    .contains(lane.metadata.offset, lane.metadata.length)
-            );
+            assert!(lane
+                .lane
+                .contains(lane.metadata.offset, lane.metadata.length));
             assert!(lane.lane.contains(lane.layouts.offset, lane.layouts.length));
+            assert!(lane.lane.contains(lane.proofs.offset, lane.proofs.length));
+            assert_eq!(
+                lane.persisted_cursor_offset,
+                lane.durable_cursor_offset + 24
+            );
             lane_ranges.push(lane.lane);
             cursor_offsets.push(lane.durable_cursor_offset);
         }
@@ -6667,6 +7750,181 @@ mod tests {
             lane_ranges.last().unwrap().end().unwrap(),
             geometry.arena.end().unwrap()
         );
+
+        let regular_file_layout = ServingRegionLayout::new(
+            0,
+            64 * 1024 * 1024 * 1024,
+            64,
+            crate::serving_transport::layout::DEFAULT_LANE_DEPTH,
+            4096,
+        )
+        .unwrap();
+        let regular_file_geometry = DirectMutationGeometry::new(regular_file_layout).unwrap();
+        assert_eq!(regular_file_layout.client_lane_count(), 44);
+        assert_eq!(regular_file_geometry.lane_count, 44 * 8);
+        assert_eq!(regular_file_geometry.lane_stride, 256 * 1024);
+        assert!(
+            regular_file_layout.direct_directory_catalog_length
+                + regular_file_layout.direct_mutation_arena_length
+                + regular_file_layout.direct_durable_cursor_length
+                <= (regular_file_layout.metadata_segment_length
+                    - regular_file_layout.metadata_anchor_length)
+                    / 2
+        );
+    }
+
+    #[test]
+    fn write_proofs_advance_only_one_contiguous_producer_prefix() {
+        let path = std::env::temp_dir().join(format!(
+            "legofs-direct-write-proof-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let layout =
+            ServingRegionLayout::new(0, 128 * 1024 * 1024, 2, DEFAULT_LANE_DEPTH, 4096).unwrap();
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(layout.region_length).unwrap();
+        drop(file);
+        let mapping = Arc::new(
+            FabricRegionMapping::open(
+                &path,
+                layout.region_offset,
+                layout.region_length,
+                FabricMapAccess::ReadWrite,
+            )
+            .unwrap(),
+        );
+        ServingRegionOwner::initialize(Arc::clone(&mapping), layout, 3, layout.layout_digest())
+            .unwrap()
+            .initialize_lane(0, ServingLaneRole::CLIENT_FS, 11, 13)
+            .unwrap();
+        let gate = CxlServingGate::initialize_genesis(Arc::clone(&mapping), layout, 1, 3, 9, 1, 2)
+            .unwrap();
+        let serving = gate
+            .transition(gate.current().unwrap(), ServingGateState::Serving, 9)
+            .unwrap();
+        let geometry = DirectMutationGeometry::new(layout).unwrap();
+        let lane = geometry.lane(0).unwrap();
+        let lease = DirectMutationLease {
+            authority_id: 1,
+            format_generation: 3,
+            layout_digest: layout.layout_digest(),
+            gate_publication_generation: serving.publication_generation,
+            serving_incarnation: serving.serving_incarnation,
+            session_generation: 11,
+            lane_generation: 13,
+            lane_id: 0,
+            parent: FileId {
+                home_authority: 1,
+                home_generation: 4,
+                local_ino: 10,
+            },
+            directory_incarnation: 5,
+            lease_generation: 7,
+            shard_mask: u64::MAX,
+            region: lane.lane,
+            records: lane.records,
+            markers: lane.markers,
+            metadata: lane.metadata,
+            layouts: lane.layouts,
+            inode_start: 100,
+            inode_count: 64,
+            inode_home_generation: 4,
+            start_sequence: 0,
+        };
+        DirectDirectoryCatalog::open(Arc::clone(&mapping), layout)
+            .unwrap()
+            .publish_lease(lease, 1)
+            .unwrap();
+        let writer = DirectMutationWriter::open(Arc::clone(&mapping), layout, lease).unwrap();
+        let target = FileId {
+            home_authority: 1,
+            home_generation: 4,
+            local_ino: 101,
+        };
+        for sequence in 0..4u64 {
+            let marker = marker(20 + sequence);
+            let body = DirectWriteDeltaBody {
+                file: target,
+                owner: 7,
+                ofd_id: 9,
+                ofd_token: [0x33; 32],
+                arena_lease: LifecycleLease {
+                    op_id: 41 + sequence,
+                    owner: 7,
+                    file_id: u64::MAX,
+                    range: LogicalRange::new((41 + sequence) * 2 * 1024 * 1024, 4096).unwrap(),
+                    extent_id: 51 + sequence,
+                    extent_generation: 3,
+                    lease_epoch: 9,
+                    prepared_layout_epoch: 11,
+                },
+                file_range: LogicalRange::new(sequence * 4096, 4096).unwrap(),
+                dirty_span: LifecycleDirtySpan {
+                    offset: 0,
+                    length: 4096,
+                },
+                new_file_size: (sequence + 1) * 4096,
+                zero_initialized: true,
+                writer_persisted: false,
+                marker,
+            };
+            let record = DirectMutationRecord {
+                sequence,
+                writer_state: DirectMutationWriterState::Sealed,
+                txid: marker.txid,
+                lease_generation: lease.lease_generation,
+                body: DirectMutationBody::WriteDelta(body),
+            };
+            mapping
+                .write(
+                    lane.records.offset + sequence * DIRECT_MUTATION_RECORD_BYTES as u64,
+                    &record.encode_le().unwrap(),
+                )
+                .unwrap();
+        }
+        mapping
+            .store_u64(lane.visible_cursor_offset, 4, Ordering::Release)
+            .unwrap();
+        let authority = AuthorityMutationReader::open(Arc::clone(&mapping), layout, 0).unwrap();
+        let proof = |record_sequence, byte| DirectWriteProofCell {
+            record_sequence,
+            provider_generation: 19,
+            completion_sequence: record_sequence + 1,
+            evidence_digest: [byte; 32],
+        };
+        authority
+            .publish_write_disposition(0, DirectWriteDisposition::WriterProofRequired)
+            .unwrap();
+        assert_eq!(writer.write_disposition_at(0).unwrap(), None);
+        mapping
+            .store_u64(lane.applied_cursor_offset, 1, Ordering::Release)
+            .unwrap();
+        assert_eq!(
+            writer.write_disposition_at(0).unwrap(),
+            Some(DirectWriteDisposition::WriterProofRequired)
+        );
+        assert_eq!(authority.write_proof_at(2).unwrap(), None);
+        assert_eq!(writer.publish_write_proof(proof(2, 3)).unwrap(), 0);
+        assert_eq!(authority.persisted_cursor().unwrap(), 0);
+        assert_eq!(writer.publish_write_proof(proof(0, 1)).unwrap(), 1);
+        assert_eq!(authority.persisted_cursor().unwrap(), 1);
+        assert_eq!(writer.publish_write_proof(proof(1, 2)).unwrap(), 3);
+        assert_eq!(authority.write_proof_at(2).unwrap(), Some(proof(2, 3)));
+        authority
+            .publish_write_disposition(3, DirectWriteDisposition::ProofNotRequired)
+            .unwrap();
+        mapping
+            .store_u64(lane.applied_cursor_offset, 4, Ordering::Release)
+            .unwrap();
+        assert_eq!(writer.acknowledge_proof_not_required(3).unwrap(), 4);
+        assert_eq!(authority.persisted_cursor().unwrap(), 4);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -6758,14 +8016,32 @@ mod tests {
         // Exercise the real mapped authority cursor independently of D. The
         // credit probe is read-only even when denying the proposed append.
         let before = owner_mapping.read(lane_geometry.lane.offset, 8192).unwrap();
-        assert!(matches!(writer.check_apply_credit(64),
-            Err(DirectMutationError::ApplyBackpressure { visible: 64, applied: 0, .. })));
-        assert_eq!(owner_mapping.read(lane_geometry.lane.offset, 8192).unwrap(), before);
-        owner_mapping.store_u64(lane_geometry.applied_cursor_offset, 1, Ordering::Release).unwrap();
+        assert!(matches!(
+            writer.check_apply_credit(64),
+            Err(DirectMutationError::ApplyBackpressure {
+                visible: 64,
+                applied: 0,
+                ..
+            })
+        ));
+        assert_eq!(
+            owner_mapping.read(lane_geometry.lane.offset, 8192).unwrap(),
+            before
+        );
+        owner_mapping
+            .store_u64(lane_geometry.applied_cursor_offset, 1, Ordering::Release)
+            .unwrap();
         assert!(writer.check_apply_credit(64).is_ok());
-        assert_eq!(owner_mapping.load_u64(lane_geometry.durable_cursor_offset, Ordering::Acquire).unwrap(), 0);
+        assert_eq!(
+            owner_mapping
+                .load_u64(lane_geometry.durable_cursor_offset, Ordering::Acquire)
+                .unwrap(),
+            0
+        );
         // Restore the empty fixture; no real publication was injected above.
-        owner_mapping.store_u64(lane_geometry.applied_cursor_offset, 0, Ordering::Release).unwrap();
+        owner_mapping
+            .store_u64(lane_geometry.applied_cursor_offset, 0, Ordering::Release)
+            .unwrap();
         let reader_mapping = Arc::new(
             FabricRegionMapping::open(
                 &path,
@@ -7073,20 +8349,24 @@ mod tests {
         let second_dentry = contention_dentry.clone();
         let second = std::thread::spawn(move || {
             let mut reported = false;
-            let guard = second_writer.lock_create_observed(&second_dentry, |observations| {
-                if observations >= 1_000_000 && !reported {
-                    reported = true;
-                    budget_reached_tx.send(()).unwrap();
-                    continue_wait_rx.recv().unwrap();
-                }
-            }).unwrap();
+            let guard = second_writer
+                .lock_create_observed(&second_dentry, |observations| {
+                    if observations >= 1_000_000 && !reported {
+                        reported = true;
+                        budget_reached_tx.send(()).unwrap();
+                        continue_wait_rx.recv().unwrap();
+                    }
+                })
+                .unwrap();
             second_locked_tx.send(()).unwrap();
             drop(guard);
         });
         // Force the old hard limit without timing-dependent sleeps: a live
         // peer still legitimately owns the ticket. Observations are not an
         // invalid-state witness and must not turn last close into EIO.
-        budget_reached_rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
+        budget_reached_rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .unwrap();
         assert!(
             second_locked_rx
                 .recv_timeout(std::time::Duration::from_millis(10))
@@ -7174,12 +8454,10 @@ mod tests {
         ));
         let lane_one_authority =
             AuthorityMutationReader::open(Arc::clone(&owner_mapping), layout, 1).unwrap();
-        assert!(
-            lane_one_authority
-                .visible_create_at(lane_one_lease, 0)
-                .unwrap()
-                .is_some()
-        );
+        assert!(lane_one_authority
+            .visible_create_at(lane_one_lease, 0)
+            .unwrap()
+            .is_some());
         assert!(!lane_one_writer.publication_applied(0).unwrap());
         lane_one_authority.mark_applied(0).unwrap();
         assert!(lane_one_writer.publication_applied(0).unwrap());
@@ -7247,11 +8525,9 @@ mod tests {
             .unwrap();
         assert!(reader.lookup(&lane, parent, b"alpha").is_err());
         let corrupt_snapshot_admission = lane.enter_direct_metadata_read().unwrap();
-        assert!(
-            reader
-                .snapshot_admitted(&corrupt_snapshot_admission, parent)
-                .is_err()
-        );
+        assert!(reader
+            .snapshot_admitted(&corrupt_snapshot_admission, parent)
+            .is_err());
         drop(corrupt_snapshot_admission);
         owner_mapping
             .write(published_marker_offset, &original_marker)
@@ -7267,11 +8543,9 @@ mod tests {
             .unwrap();
         assert!(reader.lookup(&lane, parent, b"alpha").is_err());
         let odd_root_snapshot_admission = lane.enter_direct_metadata_read().unwrap();
-        assert!(
-            reader
-                .snapshot_admitted(&odd_root_snapshot_admission, parent)
-                .is_err()
-        );
+        assert!(reader
+            .snapshot_admitted(&odd_root_snapshot_admission, parent)
+            .is_err());
         drop(odd_root_snapshot_admission);
         owner_mapping
             .store_u64(
@@ -7447,24 +8721,26 @@ mod tests {
                 }
                 outcome => panic!("unexpected cross-lane create outcome: {:?}", outcome),
             };
-        assert!(
-            !reader
-                .publication_applied(lane_one_lease.lane_id, peer_record_sequence)
-                .unwrap()
+        assert!(!reader
+            .publication_applied(lane_one_lease.lane_id, peer_record_sequence)
+            .unwrap());
+        assert_eq!(
+            reader.lane_apply_progress(lane_one_lease.lane_id).unwrap(),
+            (peer_record_sequence + 1, peer_record_sequence)
         );
-        assert!(
-            lane_one_authority
-                .visible_create_at(lane_one_lease, peer_record_sequence)
-                .unwrap()
-                .is_some()
-        );
+        assert!(lane_one_authority
+            .visible_create_at(lane_one_lease, peer_record_sequence)
+            .unwrap()
+            .is_some());
         lane_one_authority
             .mark_applied(peer_record_sequence)
             .unwrap();
-        assert!(
-            reader
-                .publication_applied(lane_one_lease.lane_id, peer_record_sequence)
-                .unwrap()
+        assert!(reader
+            .publication_applied(lane_one_lease.lane_id, peer_record_sequence)
+            .unwrap());
+        assert_eq!(
+            reader.lane_apply_progress(lane_one_lease.lane_id).unwrap(),
+            (peer_record_sequence + 1, peer_record_sequence + 1)
         );
         lane_one_authority
             .mark_durable(peer_record_sequence)
@@ -7498,12 +8774,10 @@ mod tests {
                 ..
             } if producer_lane_id == lease.lane_id
         ));
-        assert!(
-            authority_reader
-                .visible_unlink_at(lease, 4)
-                .unwrap()
-                .is_some()
-        );
+        assert!(authority_reader
+            .visible_unlink_at(lease, 4)
+            .unwrap()
+            .is_some());
         authority_reader.mark_applied(4).unwrap();
         assert_eq!(authority_reader.mark_durable(4).unwrap(), 5);
 
@@ -7513,20 +8787,35 @@ mod tests {
         let shard = (dentry.name_digest & u64::from(DIRECT_DIRECTORY_SHARDS - 1)) as u32;
         let peer_ticket_offset = bakery_ticket_offset(lane_geometry, shard).unwrap();
         let own_ticket_offset = bakery_ticket_offset(lane_one_geometry, shard).unwrap();
-        let peer_ticket = owner_mapping.load_u64(peer_ticket_offset, Ordering::SeqCst).unwrap();
+        let peer_ticket = owner_mapping
+            .load_u64(peer_ticket_offset, Ordering::SeqCst)
+            .unwrap();
         assert_ne!(peer_ticket, 0);
-        let error = lane_one_writer.lock_create_observed(&dentry, |observations| {
-            if observations == BAKERY_WAIT_QUANTUM {
-                gate.transition(
-                    gate.current().unwrap(),
-                    ServingGateState::AdmissionClosed,
-                    9,
-                ).unwrap();
-            }
-        }).unwrap_err();
+        let error = lane_one_writer
+            .lock_create_observed(&dentry, |observations| {
+                if observations == BAKERY_WAIT_QUANTUM {
+                    gate.transition(
+                        gate.current().unwrap(),
+                        ServingGateState::AdmissionClosed,
+                        9,
+                    )
+                    .unwrap();
+                }
+            })
+            .unwrap_err();
         assert_eq!(error, DirectMutationError::GateMismatch);
-        assert_eq!(owner_mapping.load_u64(own_ticket_offset, Ordering::SeqCst).unwrap(), 0);
-        assert_eq!(owner_mapping.load_u64(peer_ticket_offset, Ordering::SeqCst).unwrap(), peer_ticket);
+        assert_eq!(
+            owner_mapping
+                .load_u64(own_ticket_offset, Ordering::SeqCst)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            owner_mapping
+                .load_u64(peer_ticket_offset, Ordering::SeqCst)
+                .unwrap(),
+            peer_ticket
+        );
         drop(held);
         assert_eq!(
             reader.lookup(&lane, parent, b"alpha").unwrap(),
@@ -7601,6 +8890,91 @@ mod tests {
             record.resolve_marker(descriptor).unwrap(),
             descriptor.region_offset + TXN_MARKER_BYTES
         );
+    }
+
+    #[test]
+    fn write_delta_body_round_trips_and_preserves_exact_capability() {
+        let body = DirectWriteDeltaBody {
+            file: FileId {
+                home_authority: 1,
+                home_generation: 4,
+                local_ino: 101,
+            },
+            owner: 7,
+            ofd_id: 9,
+            ofd_token: [0x33; 32],
+            arena_lease: LifecycleLease {
+                op_id: 41,
+                owner: 7,
+                file_id: u64::MAX,
+                range: LogicalRange::new(41 * 2 * 1024 * 1024, 64 * 1024).unwrap(),
+                extent_id: 51,
+                extent_generation: 3,
+                lease_epoch: 9,
+                prepared_layout_epoch: 11,
+            },
+            file_range: LogicalRange::new(47_008, 47_008).unwrap(),
+            dirty_span: LifecycleDirtySpan {
+                offset: 0,
+                length: 47_008,
+            },
+            new_file_size: 94_016,
+            zero_initialized: false,
+            writer_persisted: false,
+            marker: marker(4),
+        };
+        let encoded = body.encode().unwrap();
+        assert_eq!(encoded.len(), DIRECT_WRITE_DELTA_BODY_BYTES);
+        assert_eq!(DirectWriteDeltaBody::decode(&encoded).unwrap(), body);
+        let item = body.lifecycle_item().unwrap();
+        assert_eq!(item.arena_lease, body.arena_lease);
+        assert_eq!(item.request.file_id, body.file.local_ino);
+        assert_eq!(item.request.range, body.file_range);
+        assert_eq!(item.dirty_spans, vec![body.dirty_span]);
+        let record = DirectMutationRecord {
+            sequence: 4,
+            writer_state: DirectMutationWriterState::Sealed,
+            txid: body.marker.txid,
+            lease_generation: 8,
+            body: DirectMutationBody::WriteDelta(body),
+        };
+        let record_bytes = record.encode_le().unwrap();
+        assert_eq!(
+            DirectMutationRecord::decode_le(&record_bytes).unwrap(),
+            record
+        );
+
+        let mut invalid = body;
+        invalid.dirty_span.length = invalid.file_range.length + 1;
+        assert_eq!(invalid.validate(), Err(DirectMutationError::InvalidBody));
+        let mut damaged = encoded;
+        damaged[172] = 1;
+        assert_eq!(
+            DirectWriteDeltaBody::decode(&damaged),
+            Err(DirectMutationError::Malformed)
+        );
+    }
+
+    #[test]
+    fn write_proof_cell_round_trips_and_rejects_corruption() {
+        let proof = DirectWriteProofCell {
+            record_sequence: 17,
+            provider_generation: 19,
+            completion_sequence: 23,
+            evidence_digest: [0xa5; 32],
+        };
+        let encoded = proof.encode_le().unwrap();
+        assert_eq!(encoded.len(), DIRECT_WRITE_PROOF_BYTES);
+        assert_eq!(DirectWriteProofCell::decode_le(&encoded).unwrap(), proof);
+        for offset in [0usize, 8, 16, 24, 32, 63, 64, 120] {
+            let mut damaged = encoded;
+            damaged[offset] ^= 1;
+            assert!(
+                DirectWriteProofCell::decode_le(&damaged).is_err(),
+                "corruption at byte {} was accepted",
+                offset
+            );
+        }
     }
 
     #[test]

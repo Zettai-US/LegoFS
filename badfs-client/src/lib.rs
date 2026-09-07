@@ -33,8 +33,9 @@ use badfs_common::lifecycle::{
     LifecycleOperationStatus, LifecyclePhysicalRef, LifecycleReadGrant, LifecycleReadSnapshotEntry,
     LifecycleReadSnapshotGrant, LifecycleReadSnapshotLease, LifecycleReadSnapshotRelease,
     LifecycleReserveRequest, LifecycleWritePrecondition, LogicalRange, PayloadPersistTicket,
-    PayloadPersistenceOwner, LIFECYCLE_DIRECT_ARENA_MAX_SLOTS, LIFECYCLE_DIRECT_ARENA_SLOT_BYTES,
-    LIFECYCLE_NO_PAYLOAD_CHECKSUM, LIFECYCLE_READ_BATCH_MAX, LIFECYCLE_READ_RELEASE_MAX,
+    PayloadPersistenceOwner, PayloadPublicationIdentity, LIFECYCLE_DIRECT_ARENA_MAX_SLOTS,
+    LIFECYCLE_DIRECT_ARENA_SLOT_BYTES, LIFECYCLE_NO_PAYLOAD_CHECKSUM, LIFECYCLE_READ_BATCH_MAX,
+    LIFECYCLE_READ_RELEASE_MAX,
 };
 use badfs_common::locks::{LockKind, LockScope};
 use badfs_common::rpc::*;
@@ -44,6 +45,7 @@ use badfs_common::serving_transport::bootstrap::{
 use badfs_common::serving_transport::direct_metadata::{
     DirectFileOpenProof, DirectPinnedFileOpenOutcome,
 };
+use badfs_common::serving_transport::direct_mutation::DirectWriteDisposition;
 use badfs_common::serving_transport::layout::{ServingRegionLayout, DEFAULT_LANE_DEPTH};
 use badfs_common::serving_transport::recovery::{
     RecoveryCheckpoint, RecoveryCleanAuthorization, RecoveryCleanStop, RecoveryControlIdentity,
@@ -98,8 +100,7 @@ const LIFECYCLE_WRITE_ARENA_REFILL_MAX_BYTES: usize = 16 * BLOCK_SIZE;
 // job slots. A 64 MiB budget allowed many expensive clean cohorts to accumulate
 // at fsync. Keep at most one 4 MiB window here; the current not-yet-reserved
 // write window has its own 4 MiB limit. Credit is not durability evidence.
-const WRITER_HOST_PERSIST_BACKPRESSURE_BYTES: u64 =
-    LIFECYCLE_WRITE_WINDOW_MAX_BYTES as u64;
+const WRITER_HOST_PERSIST_BACKPRESSURE_BYTES: u64 = LIFECYCLE_WRITE_WINDOW_MAX_BYTES as u64;
 // Bound the retained CLEANED+VOLATILE suffix and its eventual receipt batch.
 const WRITER_HOST_PERSIST_COHORT_MAX: usize = WRITER_HOST_PERSIST_QUEUE_DEPTH;
 // Bound one non-preemptible-looking CBO loop under functional emulation. The
@@ -112,6 +113,17 @@ const WRITER_HOST_PERSIST_CLEAN_YIELD_INTERVAL: Duration = Duration::from_millis
 // not the old 64 KiB outer-loop quantum. It is not a wall-time guarantee for
 // an individual instruction or provider call.
 const WRITER_HOST_PERSIST_CLEAN_CHECKPOINT_BLOCKS: u8 = 16;
+// Successful persistence cohorts are a hot path on native CXL RAM.  Keep
+// logarithmic timing samples for diagnosis without making stderr forwarding
+// part of every fsync/close latency.  Failures are always reported below.
+static WRITER_HOST_PERSIST_TIMING_SAMPLES: AtomicU64 = AtomicU64::new(0);
+
+fn sample_writer_persist_timing() -> bool {
+    WRITER_HOST_PERSIST_TIMING_SAMPLES
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1)
+        .is_power_of_two()
+}
 
 fn writer_persist_diagnostic(args: std::fmt::Arguments<'_>) {
     // Format before touching stderr: write_fmt can otherwise send each field
@@ -788,6 +800,20 @@ struct WriterHostPersistence {
 }
 
 impl WriterHostPersistJob {
+    fn wait_direct_write_disposition(&self) -> std::io::Result<DirectWriteDisposition> {
+        loop {
+            match self.client.direct_write_disposition(&self.receipt) {
+                Ok(Some(disposition)) => return Ok(disposition),
+                Ok(None) => std::thread::yield_now(),
+                Err(error) => {
+                    return Err(std::io::Error::other(format!(
+                        "direct write disposition failed: {error:?}"
+                    )))
+                }
+            }
+        }
+    }
+
     fn can_persist_with(&self, other: &Self) -> bool {
         let left = self.receipt.ticket;
         let right = other.receipt.ticket;
@@ -1033,6 +1059,7 @@ impl WriterHostPersistJob {
     fn finish_batch(
         jobs: Vec<Self>,
         persisted: &std::io::Result<()>,
+        receipts_required: bool,
     ) -> WriterHostPersistCompletion {
         let client = jobs[0].client.clone();
         let pending = jobs
@@ -1053,7 +1080,12 @@ impl WriterHostPersistJob {
         let mut complete = persisted.is_ok();
         let mut receipts = Vec::with_capacity(jobs.len());
         for job in jobs {
-            if let Err(error) = job.trace_event("writer_host_persisted", persisted) {
+            let trace_event = if receipts_required {
+                "writer_host_persisted"
+            } else {
+                "authority_host_persisted"
+            };
+            if let Err(error) = job.trace_event(trace_event, persisted) {
                 eprintln!(
                     "LEGOFS_WRITER_PERSIST_FAILURE stage=persist_trace server={} file={} sequence={} op={} extent={} error={:?}",
                     job.key.0,
@@ -1121,7 +1153,9 @@ impl WriterHostPersistJob {
             if traced_release.is_err() || released.is_err() {
                 complete = false;
             }
-            receipts.push(job.receipt);
+            if receipts_required {
+                receipts.push(job.receipt);
+            }
         }
         WriterHostPersistCompletion {
             pending,
@@ -1205,24 +1239,10 @@ impl WriterHostPersistence {
                     }
                 };
                 let mut retained = BTreeMap::<usize, Vec<WriterHostPersistJob>>::new();
-                let mut retained_clean_failed = false;
                 loop {
                     let (flush, disconnected) = match receiver.recv() {
                         Ok(WriterHostPersistMessage::Cohort(jobs)) => {
                             let server_id = jobs[0].key.0;
-                            if matches!(
-                                persist_state.persist_mechanism,
-                                FabricLocalPersistMechanism::RiscvZicbomDax { .. }
-                            ) {
-                                let cleaned = if ordering_agent.is_some() {
-                                    WriterHostPersistJob::clean_batch(&jobs, &persist_state)
-                                } else {
-                                    Err(std::io::Error::other(
-                                        "split persistence ordering agent unavailable",
-                                    ))
-                                };
-                                retained_clean_failed |= cleaned.is_err();
-                            }
                             retained.entry(server_id).or_default().extend(jobs);
                             (false, false)
                         }
@@ -1234,33 +1254,75 @@ impl WriterHostPersistence {
                     }
 
                     let mut batches = std::mem::take(&mut retained);
-                    let clean_failed = std::mem::take(&mut retained_clean_failed);
                     if !batches.is_empty() {
                         let flush_started = Instant::now();
+                        let log_timing = sample_writer_persist_timing();
                         let first = &batches.values().next().unwrap()[0];
                         let flush_owner = first.owner;
                         let flush_jobs = batches.values().map(Vec::len).sum::<usize>();
                         let flush_bytes = batches.values().flatten().map(|job| job.receipt.ticket.range_bytes).sum::<u64>();
-                        writer_persist_diagnostic(format_args!("LEGOFS_WRITER_FLUSH_BEGIN owner={} jobs={} bytes={} clean_failed={}",
-                            flush_owner, flush_jobs, flush_bytes, clean_failed));
+                        if log_timing {
+                            writer_persist_diagnostic(format_args!("LEGOFS_WRITER_FLUSH_BEGIN owner={} jobs={} bytes={} clean_failed=false",
+                                flush_owner, flush_jobs, flush_bytes));
+                        }
+                        let mut skipped = BTreeMap::<usize, Vec<WriterHostPersistJob>>::new();
+                        let mut disposition_error = None;
+                        for (server_id, jobs) in batches.iter_mut() {
+                            let mut required = Vec::with_capacity(jobs.len());
+                            for job in std::mem::take(jobs) {
+                                match job.wait_direct_write_disposition() {
+                                    Ok(DirectWriteDisposition::WriterProofRequired) => {
+                                        required.push(job)
+                                    }
+                                    Ok(DirectWriteDisposition::ProofNotRequired) => {
+                                        skipped.entry(*server_id).or_default().push(job)
+                                    }
+                                    Err(error) => {
+                                        disposition_error = Some(error);
+                                        required.push(job);
+                                    }
+                                }
+                            }
+                            *jobs = required;
+                        }
                         let mut handoff_ns = 0;
                         let mut drain_wall_ns = 0;
                         let mut handoff_clients = Vec::new();
                         let mut handoffs = Vec::new();
-                        let mut persisted: std::io::Result<()> = if clean_failed {
-                            Err(std::io::Error::other(
-                                "one or more immutable early-clean cohorts failed",
-                            ))
-                        } else {
-                            Ok(())
-                        };
+                        let mut persisted: std::io::Result<()> = disposition_error
+                            .map_or(Ok(()), Err);
+
+                        if persisted.is_ok()
+                            && matches!(
+                                persist_state.persist_mechanism,
+                                FabricLocalPersistMechanism::RiscvZicbomDax { .. }
+                            )
+                        {
+                            if ordering_agent.is_none() {
+                                persisted = Err(std::io::Error::other(
+                                    "split persistence ordering agent unavailable",
+                                ));
+                            } else {
+                                for jobs in batches.values().filter(|jobs| !jobs.is_empty()) {
+                                    if let Err(error) =
+                                        WriterHostPersistJob::clean_batch(jobs, &persist_state)
+                                    {
+                                        persisted = Err(error);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
 
                         match persist_state.persist_mechanism {
                             FabricLocalPersistMechanism::Msync => {}
                             FabricLocalPersistMechanism::RiscvZicbomDax { .. } => {
                                 let handoff_started = Instant::now();
-                                handoff_clients
-                                    .extend(batches.values().map(|jobs| jobs[0].client.clone()));
+                                handoff_clients.extend(
+                                    batches
+                                        .values()
+                                        .filter_map(|jobs| jobs.first().map(|job| job.client.clone())),
+                                );
                                 for client in &handoff_clients {
                                     match client.begin_persistence_handoff() {
                                         Ok(handoff) => handoffs.push(handoff),
@@ -1307,6 +1369,9 @@ impl WriterHostPersistence {
                         let finish_started = Instant::now();
                         let mut completions = Vec::with_capacity(batches.len());
                         for jobs in batches.values_mut() {
+                            if jobs.is_empty() {
+                                continue;
+                            }
                             let batch_result = if persisted.is_err() {
                                 Err(std::io::Error::other("host persistence cohort failed"))
                             } else if persist_state.persist_mechanism
@@ -1317,11 +1382,21 @@ impl WriterHostPersistence {
                                 Ok(())
                             };
                             let jobs = std::mem::take(jobs);
-                            completions
-                                .push(WriterHostPersistJob::finish_batch(jobs, &batch_result));
+                            completions.push(WriterHostPersistJob::finish_batch(
+                                jobs,
+                                &batch_result,
+                                true,
+                            ));
                             if batch_result.is_err() {
                                 persisted = batch_result;
                             }
+                        }
+                        for jobs in skipped.into_values() {
+                            completions.push(WriterHostPersistJob::finish_batch(
+                                jobs,
+                                &Ok(()),
+                                false,
+                            ));
                         }
 
                         // Mapping cleanup is inside finish_batch and therefore
@@ -1341,9 +1416,11 @@ impl WriterHostPersistence {
                                 completion.receipts = Err(Error::Io);
                             }
                         }
-                        writer_persist_diagnostic(format_args!("LEGOFS_WRITER_FLUSH_TIMING owner={} jobs={} bytes={} handoff_ns={} drain_ns={} finish_ns={} release_ns={} total_ns={} success={}",
-                            flush_owner, flush_jobs, flush_bytes, handoff_ns, drain_wall_ns, finish_ns,
-                            release_started.elapsed().as_nanos(), flush_started.elapsed().as_nanos(), persisted.is_ok() && release_ok));
+                        if log_timing || persisted.is_err() || !release_ok {
+                            writer_persist_diagnostic(format_args!("LEGOFS_WRITER_FLUSH_TIMING owner={} jobs={} bytes={} handoff_ns={} drain_ns={} finish_ns={} release_ns={} total_ns={} success={}",
+                                flush_owner, flush_jobs, flush_bytes, handoff_ns, drain_wall_ns, finish_ns,
+                                release_started.elapsed().as_nanos(), flush_started.elapsed().as_nanos(), persisted.is_ok() && release_ok));
+                        }
 
                         for completion in completions {
                             let failed = completion.pending.clone();
@@ -1387,9 +1464,45 @@ impl WriterHostPersistence {
                         // until an authority publishes the matching durable
                         // dependency it is only an unreachable durable orphan.
                         let mut receipts_accepted = true;
-                        for receipt_batch in
-                            receipts.chunks(badfs_common::lifecycle::HOST_PERSIST_RECEIPT_BATCH_MAX)
+                        let mut command_receipts = Vec::new();
+                        for receipt in receipts {
+                            match receipt.ticket.publication_identity {
+                                PayloadPublicationIdentity::DirectMutation { .. }
+                                | PayloadPublicationIdentity::DirectWriteRing { .. } => {
+                                    match client.publish_direct_write_proof(receipt) {
+                                        Ok(true) => {
+                                            receipt_state
+                                                .receipt_items_submitted
+                                                .fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        Ok(false) => command_receipts.push(receipt),
+                                        Err(error) => {
+                                            eprintln!(
+                                                "LEGOFS_WRITER_PERSIST_FAILURE stage=direct-proof-publication authority={} file={} sequence={} op={} extent={} extent_generation={} error={}",
+                                                receipt.ticket.authority_id,
+                                                receipt.ticket.file_id,
+                                                receipt.completion_sequence,
+                                                receipt.ticket.op_id,
+                                                receipt.ticket.extent_id,
+                                                receipt.ticket.extent_generation,
+                                                error,
+                                            );
+                                            receipts_accepted = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                PayloadPublicationIdentity::LayoutEpoch(_) => {
+                                    command_receipts.push(receipt);
+                                }
+                            }
+                        }
+                        for receipt_batch in command_receipts
+                            .chunks(badfs_common::lifecycle::HOST_PERSIST_RECEIPT_BATCH_MAX)
                         {
+                            if !receipts_accepted {
+                                break;
+                            }
                             receipt_state
                                 .receipt_batches_submitted
                                 .fetch_add(1, Ordering::Relaxed);
@@ -4276,6 +4389,7 @@ impl BadfsClient {
                                 &distributor,
                                 &Cred::from_current_process(),
                                 &log,
+                                owner,
                                 config.posix_data_path,
                                 pending,
                             );
@@ -4354,6 +4468,7 @@ impl BadfsClient {
         distributor: &Box<dyn Distributor>,
         cred: &Cred,
         log: &Arc<TxnLog>,
+        owner: u64,
         posix_data_path: PosixDataPath,
         pending: Vec<(u64, TxnOp)>,
     ) {
@@ -4396,7 +4511,7 @@ impl BadfsClient {
                             .await;
                         }
                         clients[host]
-                            .remove_metadata(cx, cred.clone(), path.clone())
+                            .remove_metadata(cx, cred.clone(), owner, path.clone())
                             .await
                             .is_ok()
                     }
@@ -6278,7 +6393,7 @@ impl BadfsClient {
             return Ok(false);
         }
         let client = self.clients.get(server_id).ok_or(Error::Invalid)?;
-        if !client.has_direct_mutation_ofd(file_id, self.owner, ofd_id) {
+        if !client.direct_first_version_eligible(file_id, self.owner, ofd_id) {
             return Ok(false);
         }
 
@@ -6423,8 +6538,10 @@ impl BadfsClient {
         ) {
             Ok(Some(identity)) => identity,
             rejected => {
-                eprintln!("LEGOFS_SMALL_CLOSE_FAILURE stage=publish file={} ofd={} op={} outcome={:?}",
-                    file_id, ofd_id, grant.lease.op_id, rejected);
+                eprintln!(
+                    "LEGOFS_SMALL_CLOSE_FAILURE stage=publish file={} ofd={} op={} outcome={:?}",
+                    file_id, ofd_id, grant.lease.op_id, rejected
+                );
                 if let Some(material) = writer_material.take() {
                     let _ = material.mapping.release_writer_persisted(material.grant);
                 }
@@ -6478,9 +6595,12 @@ impl BadfsClient {
                     owner: self.owner,
                     map_alignment: self.cxl_map_alignment,
                 })
-                .await.inspect_err(|error| {
-                    eprintln!("LEGOFS_SMALL_CLOSE_FAILURE stage=enqueue file={} ofd={} op={} error={:?}",
-                        file_id, ofd_id, grant.lease.op_id, error);
+                .await
+                .inspect_err(|error| {
+                    eprintln!(
+                        "LEGOFS_SMALL_CLOSE_FAILURE stage=enqueue file={} ofd={} op={} error={:?}",
+                        file_id, ofd_id, grant.lease.op_id, error
+                    );
                 })?;
             if cohort_full {
                 self.drain_writer_host_persistence().await.inspect_err(|error| {
@@ -6507,7 +6627,7 @@ impl BadfsClient {
                     | PayloadPersistenceOwner::WriterReceipt
                     | PayloadPersistenceOwner::PlacementRouted
             );
-        let mut pending = {
+        let (mut pending, direct_write_ofd) = {
             let mut windows = self.lifecycle_write_windows.lock().await;
             let keys = windows
                 .keys()
@@ -6519,6 +6639,25 @@ impl BadfsClient {
             if keys.is_empty() {
                 return Ok((false, false));
             }
+
+            let direct_write_ofd = if self.clients.len() == 1 {
+                self.clients[server_id].direct_write_delta_ofd(
+                    file_id,
+                    self.owner,
+                    u64::try_from(keys.len()).map_err(|_| Error::Invalid)?,
+                )
+            } else {
+                None
+            };
+
+            // Before a generic submission can publish the first layout,
+            // retire the local first-version privilege. Keep the OFD and its
+            // terminal reservation until the normal close handoff succeeds.
+            // Failure does not restore a privilege whose publication may
+            // already have reached the authority.
+            self.clients[server_id]
+                .begin_authoritative_write(file_id, self.owner)
+                .map_err(|_| Error::Io)?;
 
             // D_BEFORE_V and NEEDS_WRITEBACK persist every candidate here.
             // NO_WRITEBACK publishes an exact dependency for both physical
@@ -6606,9 +6745,11 @@ impl BadfsClient {
                 )?;
             }
 
-            keys.into_iter()
+            let pending = keys
+                .into_iter()
                 .filter_map(|key| windows.remove(&key).map(|pending| (key, pending)))
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (pending, direct_write_ofd)
         };
         pending.sort_by_key(|(key, _)| key.2);
 
@@ -6701,6 +6842,134 @@ impl BadfsClient {
 
         let client = self.clients.get(server_id).ok_or(Error::Invalid)?;
         let fabric_session = self.fabric_sessions.get(server_id).ok_or(Error::Invalid)?;
+        let direct_write_eligible = direct_write_ofd.is_some()
+            && self.payload_persistence_owner == PayloadPersistenceOwner::WriterReceipt
+            && items.iter().all(|item| {
+                item.dirty_spans.len() == 1
+                    && !item.writer_persisted
+                    && item.request.precondition == LifecycleWritePrecondition::CurrentRange
+            })
+            && deferred_materials.iter().all(Option::is_some);
+        if direct_write_eligible {
+            let ofd_id = direct_write_ofd.ok_or(Error::Io)?;
+            let cred = self.cred();
+            client.record_direct_write_delta_selection(
+                u64::try_from(items.len()).map_err(|_| Error::Invalid)?,
+            );
+            let mut publications = Vec::with_capacity(items.len());
+            for (index, item) in items.iter().enumerate() {
+                let [dirty_span] = item.dirty_spans.as_slice() else {
+                    return Err(Error::Invalid);
+                };
+                let new_file_size = if index + 1 == items.len() {
+                    visible_size
+                        .map(u64::try_from)
+                        .transpose()
+                        .map_err(|_| Error::Invalid)?
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let identity = client
+                    .direct_publish_write_delta(
+                        &cred,
+                        file_id,
+                        self.owner,
+                        ofd_id,
+                        deferred_materials[index].as_ref().ok_or(Error::Io)?.grant,
+                        item.request.range,
+                        *dirty_span,
+                        new_file_size,
+                        item.zero_initialized,
+                        false,
+                    )
+                    .await
+                    .inspect_err(|error| {
+                        eprintln!(
+                            "LEGOFS_DIRECT_WRITE_RING_FAILURE stage=publish file={} ofd={} item={} op={} error={:?}",
+                            file_id,
+                            ofd_id,
+                            index,
+                            item.arena_lease.op_id,
+                            error,
+                        );
+                    })
+                    .map_err(|_| Error::Io)?
+                    .ok_or(Error::Io)?;
+                publications.push(identity);
+            }
+            client
+                .wait_direct_mutation_publication_applied(*publications.last().ok_or(Error::Io)?)
+                .await
+                .inspect_err(|error| {
+                    eprintln!(
+                        "LEGOFS_DIRECT_WRITE_RING_FAILURE stage=apply file={} ofd={} publications={} error={:?}",
+                        file_id,
+                        ofd_id,
+                        publications.len(),
+                        error,
+                    );
+                })
+                .map_err(|_| Error::Io)?;
+
+            let key = (server_id, file_id);
+            let mut reservations = Vec::with_capacity(items.len());
+            for (index, material) in deferred_materials.iter().enumerate() {
+                let material = material.as_ref().ok_or(Error::Io)?;
+                let (range_set_digest, range_bytes) = payload_persist_range_set_digest(
+                    material.grant.mapping_length,
+                    &material.ranges,
+                )?;
+                let ticket = PayloadPersistTicket {
+                    authority_id: u32::try_from(server_id).map_err(|_| Error::Invalid)?,
+                    region_id: material.grant.region_id,
+                    allocation_generation: material.grant.lease.lease_epoch,
+                    writer_domain_id: self.owner,
+                    writer_session_generation: client
+                        .cxl_session_generation()
+                        .ok_or(Error::Invalid)?,
+                    file_id,
+                    publication_identity: publications[index],
+                    op_id: material.grant.lease.op_id,
+                    extent_id: material.grant.lease.extent_id,
+                    extent_generation: material.grant.lease.extent_generation,
+                    mapping_offset: material.grant.mapping_offset,
+                    mapping_length: material.grant.mapping_length,
+                    data_offset: material.grant.data_offset,
+                    data_length: material.grant.data_length,
+                    range_count: u32::try_from(material.ranges.len())
+                        .map_err(|_| Error::Invalid)?,
+                    range_bytes,
+                    range_set_digest,
+                };
+                ticket.validate()?;
+                reservations.push((key, ticket, fabric_session.lease_epoch));
+            }
+            let receipts = self
+                .reserve_writer_host_receipt_batch(&reservations)
+                .await?;
+            let jobs = deferred_materials
+                .into_iter()
+                .zip(receipts)
+                .map(|(material, receipt)| {
+                    Ok(WriterHostPersistJob {
+                        key,
+                        client: client.clone(),
+                        receipt,
+                        material: material.ok_or(Error::Io)?,
+                        trace: self.cxl_direct_trace.clone(),
+                        owner: self.owner,
+                        map_alignment: self.cxl_map_alignment,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let worker = self.writer_host_persistence.as_ref().ok_or(Error::Io)?;
+            let cohort_full = worker.enqueue_batch(jobs).await?;
+            if cohort_full {
+                self.drain_writer_host_persistence().await?;
+            }
+            return Ok((true, false));
+        }
         let cred = self.cred();
         let mut chunk_ranges = Vec::new();
         let mut cursor = 0usize;
@@ -6825,13 +7094,26 @@ impl BadfsClient {
                     // The exact successful COW/replay reply carries real
                     // payload persistence evidence. Release the sealed mapping
                     // without inventing a receipt for a nonexistent dependency.
-                    let material = deferred_materials.get_mut(material_index)
-                        .ok_or(Error::Invalid)?.take().ok_or(Error::Io)?;
-                    self.trace_direct_map_event("authority_payload_persisted", result.op_id,
-                        material.grant, Some(material.facts), &Ok(()))?;
+                    let material = deferred_materials
+                        .get_mut(material_index)
+                        .ok_or(Error::Invalid)?
+                        .take()
+                        .ok_or(Error::Io)?;
+                    self.trace_direct_map_event(
+                        "authority_payload_persisted",
+                        result.op_id,
+                        material.grant,
+                        Some(material.facts),
+                        &Ok(()),
+                    )?;
                     let released = material.mapping.release_writer_persisted(material.grant);
-                    self.trace_direct_map_event("drop", result.op_id,
-                        material.grant, Some(material.facts), &released)?;
+                    self.trace_direct_map_event(
+                        "drop",
+                        result.op_id,
+                        material.grant,
+                        Some(material.facts),
+                        &released,
+                    )?;
                     released.map_err(|_| Error::Io)?;
                     continue;
                 }
@@ -8853,9 +9135,22 @@ impl BadfsClient {
         }
         self.drain_writer_host_persistence().await?;
         let host = self.distributor.locate_data(path);
-        if self.posix_data_path == PosixDataPath::Lifecycle && self.clients.len() > 1 {
-            let (_, metadata, _) = self.lifecycle_metadata(path).await?;
-            if metadata.size > BLOCK_SIZE && new_size as usize != metadata.size {
+        if self.posix_data_path == PosixDataPath::Lifecycle {
+            // Truncate needs inode/EOF identity, not an already assigned data
+            // layout: an earlier hole-only extension may leave range_length=0.
+            let metadata = self
+                .read_lifecycle_metadata_rpc(host, path.to_owned())
+                .await?
+                .ok_or(Error::NotFound)?
+                .metadata;
+            if metadata.is_dir() {
+                return Err(Error::IsDir);
+            }
+            let (home, file_id) = Self::metadata_identity(host, &metadata)?;
+            if self.clients.len() > 1
+                && metadata.size > BLOCK_SIZE
+                && new_size as usize != metadata.size
+            {
                 // Shrinking a striped file needs a home-published data epoch
                 // before peer generations can be reclaimed. Fail before any
                 // server mutation until that transaction is implemented;
@@ -8863,6 +9158,12 @@ impl BadfsClient {
                 // peer data after a later extension.
                 return Err(Error::Errno(libc::EOPNOTSUPP));
             }
+            // EOF publication ends first-version ownership even when the file
+            // has no data layout yet. Match by inode so aliases cannot retain
+            // a stale direct-publication privilege.
+            self.clients[home]
+                .begin_authoritative_write(file_id, self.owner)
+                .map_err(|_| Error::Io)?;
         }
         self.clients[host]
             .truncate(self.context(), self.cred(), path.into(), new_size as usize)
@@ -8906,6 +9207,9 @@ impl BadfsClient {
             if metadata.size > BLOCK_SIZE && new_size as usize != metadata.size {
                 return Err(Error::Errno(libc::EOPNOTSUPP));
             }
+            self.clients[identity.server_id]
+                .begin_authoritative_write(identity.file_id, self.owner)
+                .map_err(|_| Error::Io)?;
             self.clients[identity.server_id]
                 .truncate_by_inode(
                     self.context(),
@@ -9276,10 +9580,7 @@ impl BadfsClient {
         // than a lane-wide reader epoch. Local mappings disappear before the
         // last alias publishes LIVE -> RELEASED; close itself allocates no
         // request id and submits no SQE.
-        if is_file && direct_ofd_pin.is_some() && !authority_lock_state {
-            if dirty_size.is_some() {
-                close_error = Some(Error::Io);
-            }
+        if is_file && direct_ofd_pin.is_some() && dirty_size.is_none() && !authority_lock_state {
             match identity {
                 Some(identity) => {
                     if let Err(error) = self
@@ -9769,8 +10070,10 @@ impl BadfsClient {
                     | Err(crate::cxl_serving::ServingCallError::Unsupported) => {
                         direct_create_fell_back = true;
                     }
-                    Ok(DirectCreateOutcome::LeaseCapacityExhausted(signal)
-                        | DirectCreateOutcome::RecordCapacityExhausted(signal)) => {
+                    Ok(
+                        DirectCreateOutcome::LeaseCapacityExhausted(signal)
+                        | DirectCreateOutcome::RecordCapacityExhausted(signal),
+                    ) => {
                         direct_create_fell_back = true;
                         exhausted_direct_mutation = Some(signal);
                     }
@@ -10116,8 +10419,14 @@ impl BadfsClient {
                         .await;
                         let mut dirents = DirEntries::new();
                         let mut seen = HashSet::new();
-                        for result in results {
-                            let blob = result.map_err(|_| Error::Io)?;
+                        for (authority, result) in results.into_iter().enumerate() {
+                            let blob = result.map_err(|error| {
+                                eprintln!(
+                                    "BADFS_READ_DIRECTORY_FAILED path={:?} authority={} error={:?}",
+                                    path, authority, error
+                                );
+                                Error::Io
+                            })?;
                             let tmp: Vec<u8> = blob.into();
                             dirents.extend_from_encoded_unique(tmp, &mut seen);
                         }
@@ -10629,9 +10938,10 @@ impl BadfsClient {
         if !writable {
             return Err(Error::Errno(libc::EBADF));
         }
-        if count != 0 {
-            self.materialize_direct_ofd_pin_if_needed(fd).await?;
-        }
+        // A direct-opened writable OFD remains represented by its exact LIVE
+        // shared pin. The write-ring authority validates that capability for
+        // every publication, so materializing OpenSet state here would
+        // destroy the fast-path identity before the first write.
         let buf = unsafe {
             // this is safe because we do not change buf
             let buf = buf as *mut u8;
@@ -10646,8 +10956,12 @@ impl BadfsClient {
                 identity.range_length = if identity.visible_size == 0 {
                     Self::adaptive_lifecycle_range_length(count)
                 } else {
-                    self.resolve_lifecycle_range_length(identity.server_id, identity.file_id)
-                        .await?
+                    self.resolve_lifecycle_write_range_length(
+                        identity.server_id,
+                        identity.file_id,
+                        count,
+                    )
+                    .await?
                 };
             }
             lifecycle_range_length = identity.range_length;
@@ -10701,9 +11015,9 @@ impl BadfsClient {
         if !writable {
             return Err(Error::Errno(libc::EBADF));
         }
-        if count != 0 {
-            self.materialize_direct_ofd_pin_if_needed(fd).await?;
-        }
+        // Keep a direct-opened writable OFD pinned for the reusable write
+        // ring. Operations that truly need authority OpenSet state still call
+        // materialize_direct_ofd_pin_if_needed at their own boundary.
         let buf = unsafe { std::slice::from_raw_parts_mut(buf as *mut u8, count) };
         let lifecycle_fd_identity = self.posix_data_path == PosixDataPath::Lifecycle
             && self.lifecycle_fd_identity_enabled();
@@ -10714,8 +11028,12 @@ impl BadfsClient {
                 identity.range_length = if identity.visible_size == 0 {
                     Self::adaptive_lifecycle_range_length(count)
                 } else {
-                    self.resolve_lifecycle_range_length(identity.server_id, identity.file_id)
-                        .await?
+                    self.resolve_lifecycle_write_range_length(
+                        identity.server_id,
+                        identity.file_id,
+                        count,
+                    )
+                    .await?
                 };
             }
             lifecycle_range_length = identity.range_length;
@@ -11080,6 +11398,28 @@ impl BadfsClient {
         }
         Self::validate_lifecycle_range_length(info.range_length)?;
         Ok(info.range_length)
+    }
+
+    async fn resolve_lifecycle_write_range_length(
+        &self,
+        server_id: usize,
+        file_id: u64,
+        io_length: usize,
+    ) -> Result<u32> {
+        let info = self.lifecycle_file_info_rpc(server_id, file_id).await?;
+        if !info.exists {
+            return Err(Error::Io);
+        }
+        // Extending an empty file changes EOF without publishing a data
+        // layout. The first write still chooses its normal range geometry;
+        // EOF alone is not evidence that a range was already assigned.
+        let length = if info.range_length == 0 {
+            Self::adaptive_lifecycle_range_length(io_length)
+        } else {
+            info.range_length
+        };
+        Self::validate_lifecycle_range_length(length)?;
+        Ok(length)
     }
 
     fn canonical_lifecycle_range(
@@ -13020,6 +13360,7 @@ impl BadfsClient {
             .as_ref()
             .and_then(|log| log.begin(TxnOp::UnlinkAll { path: path.into() }).ok());
         let host = self.distributor.locate_data(path);
+        let mut exhausted_direct_mutation = None;
         // The first command-free unlink profile is single-authority only.
         // Multi-server data-shard cleanup stays on the existing CXL command
         // path until its participant record is part of the shared ABI.
@@ -13035,21 +13376,39 @@ impl BadfsClient {
                     return Ok(0);
                 }
                 Ok(DirectUnlinkOutcome::NotFound) => return Err(Error::NotFound),
+                Ok(DirectUnlinkOutcome::RecordCapacityExhausted(signal)) => {
+                    exhausted_direct_mutation = Some(signal);
+                }
                 Ok(
                     DirectUnlinkOutcome::Fallback
                     | DirectUnlinkOutcome::MembershipChanging
                     | DirectUnlinkOutcome::LeaseRevoked,
                 )
                 | Err(crate::cxl_serving::ServingCallError::Unsupported) => {}
-                Err(_) => return Err(Error::Io),
+                Err(error) => {
+                    eprintln!(
+                        "LEGOFS_REMOVE_FAILURE stage=direct-unlink path={:?} error={:?}",
+                        path, error
+                    );
+                    return Err(Error::Io);
+                }
             }
         }
         if self.posix_data_path == PosixDataPath::Lifecycle {
-            let metadata = self.clients[host]
+            let metadata = match self.clients[host]
                 .read_metadata(self.context(), path.to_owned())
                 .await
-                .map_err(|_| Error::Io)?
-                .ok_or(Error::NotFound)?;
+            {
+                Ok(Some(metadata)) => metadata,
+                Ok(None) => return Err(Error::NotFound),
+                Err(error) => {
+                    eprintln!(
+                        "LEGOFS_REMOVE_FAILURE stage=read-metadata path={:?} error={:?}",
+                        path, error
+                    );
+                    return Err(Error::Io);
+                }
+            };
             if metadata.is_dir() != remove_directory {
                 return Err(if remove_directory {
                     Error::NotDir
@@ -13073,17 +13432,44 @@ impl BadfsClient {
                     }
                 }
                 let results = futures::future::join_all(self.clients.iter().map(|client| {
-                    client.remove_metadata(self.context(), cred.clone(), path.to_owned())
+                    client.remove_metadata(
+                        self.context(),
+                        cred.clone(),
+                        self.owner,
+                        path.to_owned(),
+                    )
                 }))
                 .await;
                 for result in results {
                     result.map_err(|_| Error::Io)??;
                 }
             } else {
-                self.clients[host]
-                    .remove_metadata(self.context(), cred.clone(), path.into())
+                match self.clients[host]
+                    .remove_metadata_with_direct_capacity(
+                        self.context(),
+                        cred.clone(),
+                        self.owner,
+                        path.into(),
+                        exhausted_direct_mutation,
+                    )
                     .await
-                    .map_err(|_| Error::Io)??;
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        eprintln!(
+                            "LEGOFS_REMOVE_FAILURE stage=authority-remove path={:?} error={:?}",
+                            path, error
+                        );
+                        return Err(error);
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "LEGOFS_REMOVE_FAILURE stage=authority-remove-transport path={:?} error={:?}",
+                            path, error
+                        );
+                        return Err(Error::Io);
+                    }
+                }
                 let (home, _) = Self::metadata_identity(host, &metadata)?;
                 if self.clients.len() > 1 && home == host && metadata.nlink <= 1 {
                     let shard_file_id = lifecycle_remote_shard_file_id(host, metadata.ino)?;
@@ -13108,7 +13494,7 @@ impl BadfsClient {
             }
         } else {
             self.clients[host]
-                .remove_metadata(self.context(), cred.clone(), path.into())
+                .remove_metadata(self.context(), cred.clone(), self.owner, path.into())
                 .await
                 .map_err(|_| Error::Io)??;
             let results = futures::future::join_all(self.clients.iter().enumerate().filter_map(
@@ -13310,18 +13696,29 @@ mod test {
         use badfs_common::lifecycle::{LifecycleDirectWriteOutcome, LifecyclePayloadDisposition};
         let mut outcome = LifecycleDirectWriteOutcome {
             operation: LifecycleOperationResult {
-                op_id: 1, owner: 2, file_id: 3,
-                range: LogicalRange::new(0, 4096).unwrap(), extent_id: 4,
-                extent_generation: 1, lease_epoch: 1, layout_epoch: 2,
-                status: LifecycleOperationStatus::Success, checksum: 0, error: String::new(),
+                op_id: 1,
+                owner: 2,
+                file_id: 3,
+                range: LogicalRange::new(0, 4096).unwrap(),
+                extent_id: 4,
+                extent_generation: 1,
+                lease_epoch: 1,
+                layout_epoch: 2,
+                status: LifecycleOperationStatus::Success,
+                checksum: 0,
+                error: String::new(),
             },
             payload: LifecyclePayloadDisposition::Deferred,
         };
         assert!(outcome.writer_receipt_required().unwrap());
         let source = outcome.operation.lease().unwrap();
         let request = LifecycleReserveRequest {
-            op_id: 1, owner: 2, file_id: 3, range: outcome.range,
-            precondition: LifecycleWritePrecondition::CurrentRange, failpoint: None,
+            op_id: 1,
+            owner: 2,
+            file_id: 3,
+            range: outcome.range,
+            precondition: LifecycleWritePrecondition::CurrentRange,
+            failpoint: None,
         };
         assert!(outcome.writer_receipt_for(&request, source).unwrap());
         outcome.operation.extent_id += 1;
@@ -13358,7 +13755,10 @@ mod test {
 
     #[test]
     fn writer_host_persist_backpressure_is_byte_bounded_and_exactly_accounted() {
-        assert_eq!(WRITER_HOST_PERSIST_BACKPRESSURE_BYTES, 4 * BLOCK_SIZE as u64);
+        assert_eq!(
+            WRITER_HOST_PERSIST_BACKPRESSURE_BYTES,
+            4 * BLOCK_SIZE as u64
+        );
         let state = WriterHostPersistState::new(FabricLocalPersistMechanism::Msync);
         let key = (0, 17);
         let job_bytes = BLOCK_SIZE as u64;
@@ -13371,10 +13771,7 @@ mod test {
         }
         sequences.push(state.begin(key, job_bytes).unwrap());
         assert!(state.persistence_budget_exhausted().unwrap());
-        assert_eq!(
-            state.pending_jobs().unwrap(),
-            byte_limited_jobs
-        );
+        assert_eq!(state.pending_jobs().unwrap(), byte_limited_jobs);
         assert_eq!(
             state.max_pending_jobs.load(Ordering::Relaxed),
             byte_limited_jobs as u64,
@@ -13385,7 +13782,10 @@ mod test {
             WRITER_HOST_PERSIST_BACKPRESSURE_BYTES
         );
         assert_eq!(LIFECYCLE_WRITE_WINDOW_MAX_BYTES, 4 * BLOCK_SIZE);
-        assert_eq!(LIFECYCLE_WRITE_WINDOW_MAX_BYTES as u64, WRITER_HOST_PERSIST_BACKPRESSURE_BYTES);
+        assert_eq!(
+            LIFECYCLE_WRITE_WINDOW_MAX_BYTES as u64,
+            WRITER_HOST_PERSIST_BACKPRESSURE_BYTES
+        );
 
         for sequence in sequences {
             state.finish(key, job_bytes, sequence, true);
@@ -13404,11 +13804,7 @@ mod test {
     fn writer_host_persist_batch_reservation_is_atomic_and_contiguous() {
         let state = WriterHostPersistState::new(FabricLocalPersistMechanism::Msync);
         let first = state
-            .begin_batch(&[
-                ((0, 17), 4096),
-                ((0, 17), 4096),
-                ((0, 19), 4096),
-            ])
+            .begin_batch(&[((0, 17), 4096), ((0, 17), 4096), ((0, 19), 4096)])
             .unwrap();
         assert_eq!(first, vec![1, 2, 3]);
         assert_eq!(state.pending_jobs().unwrap(), 3);
@@ -13452,7 +13848,9 @@ mod test {
         let admission = Arc::new(ApplicationAdmission::default());
         let current = admission.enter().await.unwrap();
         let peer = admission.enter().await.unwrap();
-        let state = Arc::new(WriterHostPersistState::new(FabricLocalPersistMechanism::Msync));
+        let state = Arc::new(WriterHostPersistState::new(
+            FabricLocalPersistMechanism::Msync,
+        ));
         let key = (0, 37);
         let bytes = 3 * BLOCK_SIZE as u64;
         let sequence = state.begin(key, bytes).unwrap();
@@ -13460,10 +13858,16 @@ mod test {
         assert!(matches!(denied, Err(Error::NoSpace)));
         assert_eq!(state.pending_jobs().unwrap(), 1);
         assert_eq!(state.progress.lock().unwrap().pending_bytes, bytes);
-        assert_eq!(state.progress.lock().unwrap().last_issued_sequence, sequence);
+        assert_eq!(
+            state.progress.lock().unwrap().last_issued_sequence,
+            sequence
+        );
 
         let (sender, receiver) = std::sync::mpsc::sync_channel(4);
-        let worker = Arc::new(WriterHostPersistence { sender, state: Arc::clone(&state) });
+        let worker = Arc::new(WriterHostPersistence {
+            sender,
+            state: Arc::clone(&state),
+        });
         let task = {
             let admission = Arc::clone(&admission);
             let worker = Arc::clone(&worker);
@@ -13477,22 +13881,42 @@ mod test {
         while !admission.state.lock().unwrap().closed {
             tokio::task::yield_now().await;
         }
-        assert!(matches!(receiver.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
-            "Flush must not overtake a peer's reservation/enqueue interval");
+        assert!(
+            matches!(
+                receiver.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ),
+            "Flush must not overtake a peer's reservation/enqueue interval"
+        );
         // The peer has now finished enqueueing before dropping admission.
         drop(peer);
         let message = tokio::time::timeout(Duration::from_secs(1), async {
             loop {
-                if let Ok(message) = receiver.try_recv() { break message; }
+                if let Ok(message) = receiver.try_recv() {
+                    break message;
+                }
                 tokio::task::yield_now().await;
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         assert!(matches!(message, WriterHostPersistMessage::Flush));
-        assert!(matches!(state.begin(key, WRITER_HOST_PERSIST_BACKPRESSURE_BYTES), Err(Error::NoSpace)),
-            "a flush request is not completion credit");
+        assert!(
+            matches!(
+                state.begin(key, WRITER_HOST_PERSIST_BACKPRESSURE_BYTES),
+                Err(Error::NoSpace)
+            ),
+            "a flush request is not completion credit"
+        );
         state.finish(key, bytes, sequence, true);
-        tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap().unwrap();
-        let next = state.begin(key, WRITER_HOST_PERSIST_BACKPRESSURE_BYTES).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let next = state
+            .begin(key, WRITER_HOST_PERSIST_BACKPRESSURE_BYTES)
+            .unwrap();
         state.finish(key, WRITER_HOST_PERSIST_BACKPRESSURE_BYTES, next, true);
         drop(current);
     }
@@ -14976,7 +15400,7 @@ mod test {
             direct_reader,
             64,
         ));
-        let client = BadfsClient {
+        let mut client = BadfsClient {
             clients: vec![ServingClient::Cxl(Arc::clone(&cxl))],
             fabric_sessions: vec![session],
             fabric_staging_mappings: vec![None],
@@ -15074,7 +15498,7 @@ mod test {
         assert_eq!(
             after_readdir
                 .dispatches_by_opcode
-                .get(&badfs_common::fs_ops::opcode::READ_DIRENTS),
+                .get(&badfs_common::fs_ops::opcode::READ_DIRENTS_PAGE),
             Some(&1)
         );
         assert!(
@@ -15228,6 +15652,120 @@ mod test {
             .get(reopened)
             .unwrap()
             .access_ref(|open| open.has_direct_ofd_pin()));
+        let ring_before = cxl.evidence(0).unwrap();
+        let ring_commit_before = ring_before
+            .dispatches_by_opcode
+            .get(&badfs_common::fs_ops::opcode::LIFECYCLE_COMMIT_DIRECT_WRITE_ARENA_BATCH)
+            .copied()
+            .unwrap_or(0);
+        let ring_receipt_before = ring_before
+            .dispatches_by_opcode
+            .get(&badfs_common::fs_ops::opcode::LIFECYCLE_PAYLOAD_PERSIST_RECEIPT)
+            .copied()
+            .unwrap_or(0);
+        let pinned_replacement = vec![0x6d; 1024];
+        client
+            .write_by_fd(
+                reopened,
+                pinned_replacement.as_ptr(),
+                pinned_replacement.len(),
+            )
+            .await
+            .unwrap();
+        client.fsync(reopened).await.unwrap();
+        let ring_after = cxl.evidence(0).unwrap();
+        assert_eq!(
+            ring_after.direct_write_delta_publications,
+            ring_before.direct_write_delta_publications + 1,
+            "an ordinary existing-file write must publish through the OFD ring"
+        );
+        assert_eq!(
+            ring_after.direct_write_ring_publications,
+            ring_before.direct_write_ring_publications + 1
+        );
+        assert_eq!(
+            ring_after.direct_write_proofs_published, ring_before.direct_write_proofs_published,
+            "authority-persisted small segments must not fabricate a writer proof"
+        );
+        assert_eq!(
+            ring_after.direct_write_proof_not_required,
+            ring_before.direct_write_proof_not_required + 1,
+            "the authority disposition must close D for a packed small segment"
+        );
+        assert_eq!(
+            ring_after
+                .dispatches_by_opcode
+                .get(&badfs_common::fs_ops::opcode::LIFECYCLE_COMMIT_DIRECT_WRITE_ARENA_BATCH)
+                .copied()
+                .unwrap_or(0),
+            ring_commit_before,
+            "the OFD write ring must replace the commit SQE"
+        );
+        assert_eq!(
+            ring_after
+                .dispatches_by_opcode
+                .get(&badfs_common::fs_ops::opcode::LIFECYCLE_PAYLOAD_PERSIST_RECEIPT)
+                .copied()
+                .unwrap_or(0),
+            ring_receipt_before,
+            "the OFD proof ring must replace the receipt SQE"
+        );
+        assert!(client
+            .fd_table
+            .get(reopened)
+            .unwrap()
+            .access_ref(|open| open.has_direct_ofd_pin()));
+
+        let writer_ring_before = cxl.evidence(0).unwrap();
+        let large_replacement = vec![0x7e; 4096];
+        client
+            .pwrite_by_fd(
+                reopened,
+                large_replacement.as_ptr(),
+                large_replacement.len(),
+                8192,
+            )
+            .await
+            .unwrap();
+        client.fsync(reopened).await.unwrap();
+        let writer_ring_after = cxl.evidence(0).unwrap();
+        assert_eq!(
+            writer_ring_after.direct_write_delta_publications,
+            writer_ring_before.direct_write_delta_publications + 1
+        );
+        assert_eq!(
+            writer_ring_after.direct_write_ring_publications,
+            writer_ring_before.direct_write_ring_publications + 1
+        );
+        assert_eq!(
+            writer_ring_after.direct_write_proof_required,
+            writer_ring_before.direct_write_proof_required + 1
+        );
+        assert_eq!(
+            writer_ring_after.direct_write_proofs_published,
+            writer_ring_before.direct_write_proofs_published + 1,
+            "a writer-owned extent must close D with the exact shared proof cell"
+        );
+        assert_eq!(
+            writer_ring_after.direct_write_ring_proofs_published,
+            writer_ring_before.direct_write_ring_proofs_published + 1
+        );
+        assert_eq!(
+            writer_ring_after
+                .dispatches_by_opcode
+                .get(&badfs_common::fs_ops::opcode::LIFECYCLE_COMMIT_DIRECT_WRITE_ARENA_BATCH)
+                .copied()
+                .unwrap_or(0),
+            ring_commit_before
+        );
+        assert_eq!(
+            writer_ring_after
+                .dispatches_by_opcode
+                .get(&badfs_common::fs_ops::opcode::LIFECYCLE_PAYLOAD_PERSIST_RECEIPT)
+                .copied()
+                .unwrap_or(0),
+            ring_receipt_before
+        );
         client
             .materialize_direct_ofd_pin_if_needed(reopened)
             .await
@@ -15235,7 +15773,7 @@ mod test {
         let after_materialize = cxl.evidence(0).unwrap();
         assert_eq!(
             after_materialize.sqe_submitted,
-            after_direct_reopen.sqe_submitted + 1
+            writer_ring_after.sqe_submitted + 1
         );
         assert_eq!(
             after_materialize
@@ -15244,6 +15782,28 @@ mod test {
             Some(&1)
         );
         client.close(reopened).await.unwrap();
+
+        let close_via_ring = client.open_at("/alpha", libc::O_RDWR, 0).await.unwrap();
+        let close_via_ring_payload = vec![0x4c; 512];
+        client
+            .pwrite_by_fd(
+                close_via_ring,
+                close_via_ring_payload.as_ptr(),
+                close_via_ring_payload.len(),
+                16384,
+            )
+            .await
+            .unwrap();
+        client.fsync(close_via_ring).await.unwrap();
+        assert!(client
+            .fd_table
+            .get(close_via_ring)
+            .unwrap()
+            .access_ref(|open| open.has_direct_ofd_pin()));
+        client
+            .close(close_via_ring)
+            .await
+            .expect("a ring write must materialize its OFD before generic close");
 
         // A shared-file IO500 phase races O_CREAT without O_EXCL from many
         // ranks. Once one lane has published the dentry, a peer must switch
@@ -15290,7 +15850,257 @@ mod test {
         );
         client.close(shared_fd).await.unwrap();
 
+        // A previous fsync has already published this direct-created file's
+        // first layout. Its later partial overwrite must obtain authority
+        // disposition before deciding whether a writer receipt is required.
+        let direct_progress = direct_service.spawn_background();
+        let before_pgas_write = cxl.evidence(0).unwrap();
+        let msync_before_pgas = worker.state.msync_persist_jobs.load(Ordering::Relaxed);
+        let commit_commands_before = before_pgas_write
+            .dispatches_by_opcode
+            .get(&badfs_common::fs_ops::opcode::LIFECYCLE_COMMIT_DIRECT_WRITE_ARENA_BATCH)
+            .copied()
+            .unwrap_or(0);
+        let receipt_commands_before = before_pgas_write
+            .dispatches_by_opcode
+            .get(&badfs_common::fs_ops::opcode::LIFECYCLE_PAYLOAD_PERSIST_RECEIPT)
+            .copied()
+            .unwrap_or(0);
+        let overwritten = client
+            .open_at("/fsync-overwrite", libc::O_CREAT | libc::O_RDWR, 0o640)
+            .await
+            .unwrap();
+        let initial = vec![0x31; 4096];
+        client
+            .write_by_fd(overwritten, initial.as_ptr(), initial.len())
+            .await
+            .unwrap();
+        client.fsync(overwritten).await.unwrap();
+        let after_first_pgas_write = cxl.evidence(0).unwrap();
+        assert_eq!(
+            after_first_pgas_write
+                .dispatches_by_opcode
+                .get(&badfs_common::fs_ops::opcode::LIFECYCLE_COMMIT_DIRECT_WRITE_ARENA_BATCH)
+                .copied()
+                .unwrap_or(0),
+            commit_commands_before,
+            "ordinary write publication must not submit a commit SQE"
+        );
+        assert_eq!(
+            after_first_pgas_write
+                .dispatches_by_opcode
+                .get(&badfs_common::fs_ops::opcode::LIFECYCLE_PAYLOAD_PERSIST_RECEIPT)
+                .copied()
+                .unwrap_or(0),
+            receipt_commands_before,
+            "the compact proof cell must replace the receipt SQE"
+        );
+        assert_eq!(
+            after_first_pgas_write.direct_write_delta_publications,
+            before_pgas_write.direct_write_delta_publications + 1
+        );
+        assert_eq!(
+            after_first_pgas_write.direct_write_proof_required,
+            before_pgas_write.direct_write_proof_required + 1
+        );
+        assert_eq!(
+            after_first_pgas_write.direct_write_proof_not_required,
+            before_pgas_write.direct_write_proof_not_required
+        );
+        assert_eq!(
+            after_first_pgas_write.direct_write_proofs_published,
+            before_pgas_write.direct_write_proofs_published + 1
+        );
+        let replacement = vec![0x42; 1489];
+        client
+            .syscall(
+                libc::SYS_pwrite64 as c_long,
+                overwritten,
+                replacement.as_ptr() as c_long,
+                replacement.len() as c_long,
+                0,
+                0,
+                0,
+            )
+            .await
+            .unwrap();
+        client.close(overwritten).await.unwrap();
+        client.drain_writer_host_persistence().await.unwrap();
+        client.clients[0]
+            .lifecycle_wait_durable(BadfsClient::new_context(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        let after_pgas_overwrite = cxl.evidence(0).unwrap();
+        assert_eq!(
+            after_pgas_overwrite
+                .dispatches_by_opcode
+                .get(&badfs_common::fs_ops::opcode::LIFECYCLE_COMMIT_DIRECT_WRITE_ARENA_BATCH)
+                .copied()
+                .unwrap_or(0),
+            commit_commands_before
+        );
+        assert_eq!(
+            after_pgas_overwrite
+                .dispatches_by_opcode
+                .get(&badfs_common::fs_ops::opcode::LIFECYCLE_PAYLOAD_PERSIST_RECEIPT)
+                .copied()
+                .unwrap_or(0),
+            receipt_commands_before
+        );
+        assert_eq!(
+            after_pgas_overwrite.direct_write_delta_publications,
+            before_pgas_write.direct_write_delta_publications + 2
+        );
+        assert_eq!(
+            after_pgas_overwrite.direct_write_proof_required,
+            before_pgas_write.direct_write_proof_required + 1
+        );
+        assert_eq!(
+            after_pgas_overwrite.direct_write_proof_not_required,
+            before_pgas_write.direct_write_proof_not_required + 1
+        );
+        assert_eq!(
+            after_pgas_overwrite.direct_write_proofs_published,
+            before_pgas_write.direct_write_proofs_published + 1
+        );
+        assert_eq!(
+            worker.state.msync_persist_jobs.load(Ordering::Relaxed),
+            msync_before_pgas + 1,
+            "the COW overwrite must use authority persistence without a second client msync"
+        );
+        let after_overwrite = client.clients[0]
+            .lifecycle_audit(BadfsClient::new_context())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_overwrite.pending_payload_dependencies, 0);
+        assert_eq!(
+            after_overwrite.host_persist_receipts_accepted,
+            after_overwrite.writer_payload_dependencies_completed,
+            "a post-fsync partial close must not emit an orphan receipt"
+        );
+        let read_fd = client
+            .open_at("/fsync-overwrite", libc::O_RDONLY, 0)
+            .await
+            .unwrap();
+        let mut restored = vec![0; initial.len()];
+        client
+            .read_by_fd(read_fd, restored.as_mut_ptr(), restored.len())
+            .await
+            .unwrap();
+        assert_eq!(&restored[..replacement.len()], &replacement);
+        assert_eq!(
+            &restored[replacement.len()..],
+            &initial[replacement.len()..]
+        );
+        client.close(read_fd).await.unwrap();
+
+        // fsync clears the dirty-size marker. A later read installs a snapshot,
+        // so close enters the path-independent batch instead of the immediate
+        // write close. Both endpoints must retire the direct-create OFD when
+        // that batch is consumed; otherwise capacity rollover waits forever on
+        // an OpenSet entry that the authority already closed.
+        client.lifecycle_close_batching = true;
+        let batch_closed = client
+            .open_at("/pgas-batched-close", libc::O_CREAT | libc::O_RDWR, 0o640)
+            .await
+            .unwrap();
+        client
+            .write_by_fd(batch_closed, initial.as_ptr(), initial.len())
+            .await
+            .unwrap();
+        client.fsync(batch_closed).await.unwrap();
+        let mut batch_read = vec![0; initial.len()];
+        client
+            .syscall(
+                libc::SYS_pread64 as c_long,
+                batch_closed,
+                batch_read.as_mut_ptr() as c_long,
+                batch_read.len() as c_long,
+                0,
+                0,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(batch_read, initial);
+        let batch_identity = client
+            .fd_table
+            .get(batch_closed)
+            .unwrap()
+            .access_ref(|open| open.identity())
+            .unwrap();
+        assert!(client.clients[0].has_direct_mutation_ofd(
+            batch_identity.file_id,
+            client.owner,
+            batch_identity.ofd_id,
+        ));
+        client.close(batch_closed).await.unwrap();
+        assert!(client.clients[0].has_direct_mutation_ofd(
+            batch_identity.file_id,
+            client.owner,
+            batch_identity.ofd_id,
+        ));
+        client
+            .flush_all_deferred_lifecycle_read_closes()
+            .await
+            .unwrap();
+        client.lifecycle_close_batching = false;
+        assert!(!client.clients[0].has_direct_mutation_ofd(
+            batch_identity.file_id,
+            client.owner,
+            batch_identity.ofd_id,
+        ));
+
+        for (path, by_fd) in [
+            ("/truncate-initial", true),
+            ("/truncate-path-initial", false),
+        ] {
+            let extended = client
+                .open_at(path, libc::O_CREAT | libc::O_RDWR, 0o640)
+                .await
+                .unwrap();
+            if by_fd {
+                client.ftruncate(extended, 4096).await.unwrap();
+            } else {
+                client.truncate(path, 4096).await.unwrap();
+            }
+            client
+                .write_by_fd(extended, replacement.as_ptr(), replacement.len())
+                .await
+                .unwrap();
+            client.close(extended).await.unwrap();
+            client.drain_writer_host_persistence().await.unwrap();
+            client.clients[0]
+                .lifecycle_wait_durable(BadfsClient::new_context(), None)
+                .await
+                .unwrap()
+                .unwrap();
+            let after_truncate = client.clients[0]
+                .lifecycle_audit(BadfsClient::new_context())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                after_truncate.host_persist_receipts_accepted,
+                after_truncate.writer_payload_dependencies_completed,
+                "truncate must also end first-version privilege: {}",
+                path
+            );
+            let read_fd = client.open_at(path, libc::O_RDONLY, 0).await.unwrap();
+            let mut restored = vec![0x99; 4096];
+            client
+                .read_by_fd(read_fd, restored.as_mut_ptr(), restored.len())
+                .await
+                .unwrap();
+            assert_eq!(&restored[..replacement.len()], &replacement);
+            assert!(restored[replacement.len()..].iter().all(|byte| *byte == 0));
+            client.close(read_fd).await.unwrap();
+        }
+
         progress.abort();
+        direct_progress.abort();
         drop(client);
         drop(direct_service);
         drop(coordinator);

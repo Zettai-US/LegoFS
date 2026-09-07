@@ -1,8 +1,9 @@
 use std::convert::TryFrom;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use badfs_common::fs_ops::{
-    decode_op, encode_response, semantic_family_for_opcode, FsOp, FsResponse,
+    decode_op, encode_response, semantic_family_for_opcode, DirectoryPage, FsOp, FsResponse,
+    DIRECTORY_PAGE_BYTES,
 };
 use badfs_common::lifecycle::LifecycleOperationStatus;
 use badfs_common::observation::{
@@ -60,7 +61,7 @@ fn direct_mutation_barrier_scope(op: &FsOp) -> DirectMutationBarrierScope<'_> {
         // direct-mutation overlay under one read admission.  Draining every
         // producer lane here turns one readdir into O(all pending writes)
         // synchronous materialization and can block the CQ for minutes.
-        FsOp::ReadDirents { .. } => DirectMutationBarrierScope::None,
+        FsOp::ReadDirents { .. } | FsOp::ReadDirentsPage { .. } => DirectMutationBarrierScope::None,
         FsOp::ReadMetadataByInode { file_id }
         | FsOp::LifecycleFileInfo { file_id }
         | FsOp::LifecycleRangeGeneration { file_id, .. }
@@ -101,6 +102,55 @@ pub struct CxlFsDispatcher {
     observer: ObserverHandle,
     direct_mutation: Option<(Arc<DirectMutationService>, DirectMutationLaneIdentity)>,
     cxl_lane: Option<(u32, DirectMutationLaneIdentity)>,
+    directory_read: Arc<Mutex<DirectoryReadCursor>>,
+}
+
+/// One captured base directory per lane. A new read replaces an abandoned
+/// capture; the final chunk and lane retirement release its storage. Neither
+/// continuation nor retry reconstructs the directory from changing state.
+#[derive(Default)]
+struct DirectoryReadCursor {
+    next_id: u64,
+    active: Option<(u64, String, Vec<u8>, usize)>,
+}
+
+impl DirectoryReadCursor {
+    fn page(
+        &mut self,
+        path: String,
+        snapshot_id: u64,
+        offset: u64,
+        capture: impl FnOnce() -> Result<Vec<u8>, badfs_common::error::Error>,
+    ) -> Result<DirectoryPage, badfs_common::error::Error> {
+        use badfs_common::error::Error;
+        if snapshot_id == 0 {
+            if offset != 0 {
+                return Err(Error::Invalid);
+            }
+            let bytes = capture()?;
+            self.next_id = self.next_id.checked_add(1).ok_or(Error::NoSpace)?;
+            self.active = Some((self.next_id, path.clone(), bytes, 0));
+        }
+        let (id, captured_path, bytes, next) = self.active.as_mut().ok_or(Error::Invalid)?;
+        if (snapshot_id != 0 && snapshot_id != *id)
+            || *captured_path != path
+            || offset != *next as u64
+        {
+            return Err(Error::Invalid);
+        }
+        let end = next.saturating_add(DIRECTORY_PAGE_BYTES).min(bytes.len());
+        let page = DirectoryPage {
+            snapshot_id: *id,
+            offset,
+            total_bytes: bytes.len() as u64,
+            bytes: bytes[*next..end].to_vec(),
+        };
+        *next = end;
+        if end == bytes.len() {
+            self.active = None;
+        }
+        Ok(page)
+    }
 }
 
 impl CxlFsDispatcher {
@@ -111,6 +161,7 @@ impl CxlFsDispatcher {
             observer,
             direct_mutation: None,
             cxl_lane: None,
+            directory_read: Arc::default(),
         }
     }
 
@@ -125,6 +176,7 @@ impl CxlFsDispatcher {
             observer,
             direct_mutation: Some((direct_mutation, lane)),
             cxl_lane: Some((0, lane)),
+            directory_read: Arc::default(),
         }
     }
 
@@ -140,6 +192,7 @@ impl CxlFsDispatcher {
             observer,
             direct_mutation: direct_mutation.map(|service| (service, lane)),
             cxl_lane: Some((authority_id, lane)),
+            directory_read: Arc::default(),
         }
     }
 
@@ -179,9 +232,20 @@ impl CxlFsDispatcher {
             return Err(DispatchError::OpcodeMismatch);
         }
         let post_remove_lease = match (&self.direct_mutation, &op) {
-            (Some((service, lane)), FsOp::RemoveMetadata { cred, path }) => {
-                Some((Arc::clone(service), *lane, cred.clone(), path.clone()))
-            }
+            (
+                Some((service, lane)),
+                FsOp::RemoveMetadata {
+                    cred,
+                    path,
+                    exhausted_direct_mutation,
+                },
+            ) => Some((
+                Arc::clone(service),
+                *lane,
+                cred.clone(),
+                path.clone(),
+                *exhausted_direct_mutation,
+            )),
             _ => None,
         };
         let route_scope = self.observer.scope(
@@ -194,6 +258,8 @@ impl CxlFsDispatcher {
         );
         let mut read_barrier = None;
         let mut mutation_barrier = None;
+        let mut mutation_barrier_reopen = false;
+        let mut direct_remove_redirect = None;
         let barrier = match (&self.direct_mutation, direct_mutation_barrier_scope(&op)) {
             (Some((service, _)), DirectMutationBarrierScope::Read { paths, file_ids }) => {
                 match service.begin_read_barrier(&paths, &file_ids).await {
@@ -213,13 +279,68 @@ impl CxlFsDispatcher {
                         mutation_barrier = Some((Arc::clone(service), barrier));
                         Ok(())
                     }
-                    // A live direct-created OFD prevents clean overlay
-                    // revocation. Continuing into the legacy remove would
-                    // delete the base while leaving a published Present
-                    // overlay that direct lookup could resurrect. Fail
-                    // closed until the FileId-bound materialization path has
-                    // transferred that OFD into OpenSet.
-                    Ok(None) => Err(DispatchError::DirectMutation),
+                    // A live direct OFD prevents full overlay revocation. Use
+                    // a producer redirect when capacity is immediately
+                    // available. At pool capacity, close the membership only
+                    // across this authoritative remove, then reopen the same
+                    // lanes. This keeps the live OFD valid and does not make
+                    // correctness depend on allocating another producer.
+                    Ok(None) => match post_remove_lease.as_ref() {
+                        Some((service, lane, cred, path, exhausted)) => {
+                            // RemoveMetadata carries both unlink and rmdir.
+                            // A direct-only name has no authoritative record
+                            // yet, while an authoritative single-link regular
+                            // file is also eligible for a direct tombstone.
+                            // Directories, symlinks and hard links must stay on
+                            // the authority path because direct unlink cannot
+                            // establish their recursive/link-count semantics.
+                            let direct_unlink_eligible =
+                                match self.server.internal_read_namespace(path.clone()).await {
+                                    Ok(None) => true,
+                                    Ok(Some(metadata)) => {
+                                        !metadata.is_dir()
+                                            && !metadata.is_symlink()
+                                            && metadata.nlink == 1
+                                    }
+                                    Err(_) => return Err(DispatchError::DirectMutation),
+                                };
+                            let redirect = if direct_unlink_eligible {
+                                match service
+                                    .try_grant_directory_for_open(
+                                        *lane,
+                                        cred.clone(),
+                                        path.clone(),
+                                        *exhausted,
+                                    )
+                                    .await
+                                {
+                                    Ok(DirectMutationGrantOutcome::Granted(lease)) => {
+                                        lease.encode_le().ok().map(Vec::from)
+                                    }
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(lease) = redirect {
+                                direct_remove_redirect = Some(lease);
+                                Ok(())
+                            } else {
+                                match service
+                                    .begin_transient_mutation_barrier(&paths, &file_ids)
+                                    .await
+                                {
+                                    Ok(barrier) => {
+                                        mutation_barrier = Some((Arc::clone(service), barrier));
+                                        mutation_barrier_reopen = true;
+                                        Ok(())
+                                    }
+                                    Err(_) => Err(DispatchError::DirectMutation),
+                                }
+                            }
+                        }
+                        None => Err(DispatchError::DirectMutation),
+                    },
                     Err(_) => Err(DispatchError::DirectMutation),
                 }
             }
@@ -230,9 +351,17 @@ impl CxlFsDispatcher {
                 .map_err(|_| DispatchError::DirectMutation),
             _ => Ok(()),
         };
-        let mut dispatched = match barrier {
-            Ok(()) => self.dispatch_owned(op).await,
-            Err(error) => Err(error),
+        let mut dispatched = match (barrier, direct_remove_redirect) {
+            (Ok(()), Some(lease)) => Ok(FsResponse::UnitWithDirectMutationLease(
+                badfs_common::rpc::CxlMetadataResponse {
+                    result: Ok(()),
+                    direct_metadata_hint: None,
+                    direct_mutation_lease: Some(lease),
+                    direct_mutation_retry: true,
+                },
+            )),
+            (Ok(()), None) => self.dispatch_owned(op).await,
+            (Err(error), _) => Err(error),
         };
         if let Some((service, read_barrier)) = read_barrier {
             if service.finish_read_barrier(read_barrier).is_err() {
@@ -241,7 +370,19 @@ impl CxlFsDispatcher {
         }
         if let Some((service, mutation_barrier)) = mutation_barrier {
             let completed = matches!(&dispatched, Ok(FsResponse::Unit(Ok(()))));
-            let closed = if completed {
+            let closed = if mutation_barrier_reopen {
+                service.abort_clean_mutation_barrier(mutation_barrier)
+            } else if completed && post_remove_lease.is_some() {
+                // A remove must never hold one SPSC command completion while
+                // waiting for a reader epoch owned by another lane. Retire
+                // immediately when the captured readers are quiet; otherwise
+                // reopen the same arena and let nonblocking idle reclaim
+                // collect it later. No client retry or timeout is involved.
+                service
+                    .finish_or_reopen_remove_mutation_barrier(mutation_barrier)
+                    .await
+                    .map(|_| ())
+            } else if completed {
                 service
                     .finish_clean_mutation_barrier(mutation_barrier)
                     .await
@@ -252,32 +393,11 @@ impl CxlFsDispatcher {
                 dispatched = Err(DispatchError::DirectMutation);
             }
         }
-        // A successful fallback remove has already crossed the clean
-        // mutation barrier and retired every conflicting overlay. Reuse its
-        // existing CQ response to provision a replacement writer lease only
-        // if the parent still has another entry. That preserves the
-        // same-directory base-tombstone fast path without retaining an empty
-        // arena for every one-file directory. Lease allocation failure
-        // preserves the successful POSIX result and simply leaves the next
-        // operation on the fallback path.
-        if matches!(&dispatched, Ok(FsResponse::Unit(Ok(())))) {
-            if let Some((service, lane, cred, path)) = post_remove_lease {
-                if let Some(lease) = service
-                    .try_grant_directory_after_remove(lane, cred, path)
-                    .await
-                    .and_then(|lease| lease.encode_le().ok().map(Vec::from))
-                {
-                    dispatched = Ok(FsResponse::UnitWithDirectMutationLease(
-                        badfs_common::rpc::CxlMetadataResponse {
-                            result: Ok(()),
-                            direct_metadata_hint: None,
-                            direct_mutation_lease: Some(lease),
-                            direct_mutation_retry: false,
-                        },
-                    ));
-                }
-            }
-        }
+        // Successful authoritative remove is complete in this CQ. Do not
+        // speculate by granting an arena for an unknown future operation:
+        // an unused grant is deliberately non-revocable until the client has
+        // had a chance to publish, so speculative grants can fill the bounded
+        // pool and force unrelated creates into a retry loop.
         route_scope.finish(
             if dispatched.is_ok() {
                 ObservationResult::Success
@@ -658,9 +778,11 @@ impl CxlFsDispatcher {
                 }
                 Err(_) => Err(badfs_common::error::Error::Invalid),
             }),
-            FsOp::RemoveMetadata { cred, path } => {
-                FsResponse::Unit(server.routed_remove_metadata(context, cred, path).await)
-            }
+            FsOp::RemoveMetadata {
+                cred,
+                path,
+                exhausted_direct_mutation: _,
+            } => FsResponse::Unit(server.routed_remove_metadata(context, cred, path).await),
             FsOp::Rename {
                 cred,
                 from,
@@ -714,6 +836,22 @@ impl CxlFsDispatcher {
             FsOp::ReadDirents { father_path } => {
                 FsResponse::Blob(BadfsService::read_dirents(server, context, father_path).await)
             }
+            FsOp::ReadDirentsPage {
+                father_path,
+                snapshot_id,
+                offset,
+            } => {
+                let result = self
+                    .directory_read
+                    .lock()
+                    .map_err(|_| badfs_common::error::Error::Io)
+                    .and_then(|mut cursor| {
+                        cursor.page(father_path.clone(), snapshot_id, offset, || {
+                            server.read_directory_base(&father_path)
+                        })
+                    });
+                FsResponse::DirectoryPageResult(result)
+            }
             FsOp::LifecycleEnsureFile { file_id, name } => FsResponse::Unit(
                 BadfsService::lifecycle_ensure_file(server, context, file_id, name).await,
             ),
@@ -751,13 +889,9 @@ impl CxlFsDispatcher {
             } => FsResponse::DirectWriteOutcomesResult(
                 match new_file_size.map(usize::try_from).transpose() {
                     Ok(new_file_size) => {
-                        server.commit_direct_write_outcomes(
-                            cred,
-                            file_id,
-                            new_file_size,
-                            items,
-                        )
-                        .await
+                        server
+                            .commit_direct_write_outcomes(cred, file_id, new_file_size, items)
+                            .await
                     }
                     Err(_) => Err(badfs_common::error::Error::Invalid),
                 },
@@ -778,8 +912,8 @@ impl CxlFsDispatcher {
                 } else {
                     match new_file_size.map(usize::try_from).transpose() {
                         Ok(new_file_size) => {
-                            let committed =
-                                server.commit_direct_write_outcomes(
+                            let committed = server
+                                .commit_direct_write_outcomes(
                                     cred.clone(),
                                     file_id,
                                     new_file_size,
@@ -870,7 +1004,13 @@ impl CxlFsDispatcher {
                 };
                 FsResponse::Unit(match direct {
                     Ok(_) => BadfsService::lifecycle_wait_durable(server, context, file_id).await,
-                    Err(_) => Err(badfs_common::error::Error::Io),
+                    Err(error) => {
+                        eprintln!(
+                            "BADFS_SYSTEM_SYNC_FAILED stage=direct file={:?} error={:?}",
+                            file_id, error,
+                        );
+                        Err(badfs_common::error::Error::Io)
+                    }
                 })
             }
             FsOp::LifecyclePayloadPersistReceipts { receipts } => {
@@ -912,11 +1052,12 @@ impl CxlFsDispatcher {
                 FsResponse::LifecycleAuditResult(server.lifecycle_audit_summary().await)
             }
             FsOp::LifecycleAuditExtentStatesPage {
+                audit_snapshot_id,
                 after_extent_id,
                 limit,
             } => FsResponse::LifecycleAuditExtentStatesPageResult(
                 server
-                    .lifecycle_audit_extent_states_page(after_extent_id, limit)
+                    .lifecycle_audit_extent_states_page(audit_snapshot_id, after_extent_id, limit)
                     .await,
             ),
             FsOp::FabricStats => {
@@ -973,9 +1114,28 @@ impl CxlFsDispatcher {
                 FsResponse::LifecycleCloseResult(result)
             }
             FsOp::CloseLifecyclePaths { cred, owner, items } => {
-                FsResponse::LifecycleCloseBatchResult(
-                    server.close_lifecycle_paths(cred, owner, items).await,
-                )
+                let identities = items
+                    .iter()
+                    .map(|item| (item.file_id, item.ofd_id))
+                    .collect::<Vec<_>>();
+                let result = server.close_lifecycle_paths(cred, owner, items).await;
+                let result = match (result, &self.direct_mutation) {
+                    (Ok(closed), Some((service, lane))) => {
+                        let handoff = identities.into_iter().try_for_each(|(file_id, ofd_id)| {
+                            service
+                                .complete_generic_close_handoff_by_identity(
+                                    *lane, file_id, owner, ofd_id,
+                                )
+                                .map(|_| ())
+                        });
+                        match handoff {
+                            Ok(()) => Ok(closed),
+                            Err(_) => Err(badfs_common::error::Error::Io),
+                        }
+                    }
+                    (result, _) => result,
+                };
+                FsResponse::LifecycleCloseBatchResult(result)
             }
             FsOp::ReleaseOwner {
                 owner,
@@ -995,8 +1155,8 @@ impl CxlFsDispatcher {
                         .release_owner_by_op_ids(owner, never_mapped_arena_op_ids)
                         .await
                     {
-                        Ok(()) => server.wait_clean_owner_durable_prefix().await.map_err(|error| {
-                            eprintln!("BADFS_OWNER_RELEASE_FAILED stage=durable owner={} attestations={} elapsed_ns={} error={:?}", owner, attestations, started.elapsed().as_nanos(), error);
+                        Ok(()) => server.checkpoint_clean_owner_boundary().await.map_err(|error| {
+                            eprintln!("BADFS_OWNER_RELEASE_FAILED stage=durable-checkpoint owner={} attestations={} elapsed_ns={} error={:?}", owner, attestations, started.elapsed().as_nanos(), error);
                             error
                         }),
                         Err(error) => {
@@ -1222,6 +1382,46 @@ fn direct_hint(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn directory_continuations_reject_replaced_ids_and_noncontiguous_offsets() {
+        use badfs_common::{error::Error, fs_ops::DIRECTORY_PAGE_BYTES};
+        let mut cursor = super::DirectoryReadCursor::default();
+        let first = cursor
+            .page("/d".into(), 0, 0, || Ok(vec![1; DIRECTORY_PAGE_BYTES + 2]))
+            .unwrap();
+        let second = cursor
+            .page("/d".into(), 0, 0, || Ok(vec![2; DIRECTORY_PAGE_BYTES + 2]))
+            .unwrap();
+        assert_ne!(first.snapshot_id, second.snapshot_id);
+        for (path, id, offset) in [
+            ("/d", first.snapshot_id, DIRECTORY_PAGE_BYTES as u64),
+            ("/d", second.snapshot_id, DIRECTORY_PAGE_BYTES as u64 + 1),
+            ("/other", second.snapshot_id, DIRECTORY_PAGE_BYTES as u64),
+        ] {
+            assert!(matches!(
+                cursor.page(path.into(), id, offset, || panic!(
+                    "continuation must not recapture"
+                )),
+                Err(Error::Invalid)
+            ));
+        }
+        let tail = cursor
+            .page(
+                "/d".into(),
+                second.snapshot_id,
+                DIRECTORY_PAGE_BYTES as u64,
+                || panic!("continuation must not recapture"),
+            )
+            .unwrap();
+        assert_eq!(tail.bytes, vec![2, 2]);
+        assert!(cursor.active.is_none());
+        let empty = cursor
+            .page("/empty".into(), 0, 0, || Ok(Vec::new()))
+            .unwrap();
+        assert_eq!(empty.total_bytes, 0);
+        assert!(cursor.active.is_none());
+    }
+
     use std::fs::OpenOptions;
     use std::sync::Arc;
 
@@ -1267,6 +1467,7 @@ mod tests {
             direct_mutation_barrier_scope(&FsOp::RemoveMetadata {
                 cred: Cred::root(),
                 path: "/parent/file".to_owned(),
+                exhausted_direct_mutation: None,
             }),
             DirectMutationBarrierScope::CleanMutation { paths, file_ids }
                 if paths == ["/parent/file"] && file_ids.is_empty()
@@ -1460,6 +1661,13 @@ mod tests {
                 .expect("lease response missing"),
         )
         .unwrap();
+        service
+            .accept_grant_handoff_for_test(DirectMutationLaneIdentity {
+                lane_id: 0,
+                session_generation: 11,
+                lane_generation: 13,
+            })
+            .unwrap();
         assert_eq!(lease.parent.local_ino, 1);
         assert!(server
             .internal_read_namespace("/alpha".to_owned())
@@ -1543,6 +1751,13 @@ mod tests {
             .unwrap(),
             lease
         );
+        service
+            .accept_grant_handoff_for_test(DirectMutationLaneIdentity {
+                lane_id: 0,
+                session_generation: 11,
+                lane_generation: 13,
+            })
+            .unwrap();
         assert!(server
             .internal_read_namespace("/lease-replay".to_owned())
             .await
@@ -1567,6 +1782,101 @@ mod tests {
             .unwrap()
             .is_none());
         assert_eq!(service.coordinator().pending_durable(0), None);
+
+        // A peer remove must not reject the SQE merely because the producer
+        // still has a live direct OFD. It receives a joined directory lane
+        // and can publish the one-name tombstone without revoking the peer.
+        let redirect_connection = server.for_connection();
+        redirect_connection.enable_direct_metadata_for_connection_for_test();
+        let redirect_dispatcher = CxlFsDispatcher::new_for_lane(
+            redirect_connection,
+            DirectMutationService::new_command_free(
+                Arc::clone(service.coordinator()),
+                server.clone(),
+            ),
+            DirectMutationLaneIdentity {
+                lane_id: 1,
+                session_generation: 17,
+                lane_generation: 19,
+            },
+        );
+        let redirected_remove = FsOp::RemoveMetadata {
+            cred: Cred::root(),
+            path: "/alpha".to_owned(),
+            exhausted_direct_mutation: None,
+        };
+        let redirected_remove = decode_response(
+            &redirect_dispatcher
+                .dispatch(
+                    redirected_remove.opcode(),
+                    &encode_op(&redirected_remove).unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let FsResponse::UnitWithDirectMutationLease(redirected_remove) = redirected_remove else {
+            panic!("peer remove did not receive a direct publication lease")
+        };
+        assert!(matches!(redirected_remove.result, Ok(())));
+        assert!(redirected_remove.direct_mutation_retry);
+        let redirected_lease = DirectMutationLease::decode_le(
+            redirected_remove
+                .direct_mutation_lease
+                .as_deref()
+                .expect("peer remove lease missing"),
+        )
+        .unwrap();
+        service
+            .accept_grant_handoff_for_test(DirectMutationLaneIdentity {
+                lane_id: 1,
+                session_generation: 17,
+                lane_generation: 19,
+            })
+            .unwrap();
+
+        BadfsService::create_metadata(
+            server.clone(),
+            Context::current(),
+            Cred::root(),
+            "/redirect-directory".to_owned(),
+            Metadata::new_dir(0o755, 0, 0, 21),
+        )
+        .await
+        .unwrap();
+        let remove_directory = FsOp::RemoveMetadata {
+            cred: Cred::root(),
+            path: "/redirect-directory".to_owned(),
+            exhausted_direct_mutation: None,
+        };
+        let remove_directory = decode_response(
+            &redirect_dispatcher
+                .dispatch(
+                    remove_directory.opcode(),
+                    &encode_op(&remove_directory).unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(remove_directory, FsResponse::Unit(Ok(()))));
+        assert!(server
+            .internal_read_namespace("/redirect-directory".to_owned())
+            .await
+            .unwrap()
+            .is_none());
+        assert!(server
+            .internal_read_namespace("/alpha".to_owned())
+            .await
+            .unwrap()
+            .is_some());
+        assert!(
+            service
+                .retire_lane_for_reassignment(redirected_lease.lane_id)
+                .await
+                .unwrap(),
+            "an unused redirect lease must be explicitly retired before the later clean-remove case"
+        );
 
         // A connection without lease publication still has to order an
         // existing open through the parent barrier. It must materialize the
@@ -1714,6 +2024,7 @@ mod tests {
         let remove = FsOp::RemoveMetadata {
             cred: Cred::root(),
             path: "/alpha".to_owned(),
+            exhausted_direct_mutation: None,
         };
         let remove_response = decode_response(
             &dispatcher
@@ -1722,70 +2033,56 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        let FsResponse::UnitWithDirectMutationLease(remove_response) = remove_response else {
-            panic!("successful remove did not piggyback a replacement directory lease")
-        };
-        assert!(matches!(remove_response.result, Ok(())));
-        let replacement_lease = DirectMutationLease::decode_le(
-            remove_response
-                .direct_mutation_lease
-                .as_deref()
-                .expect("replacement lease missing"),
-        )
-        .unwrap();
-        assert_ne!(replacement_lease.lease_generation, lease.lease_generation);
+        assert!(matches!(remove_response, FsResponse::Unit(Ok(()))));
         assert!(server
             .internal_read_namespace("/alpha".to_owned())
             .await
             .unwrap()
             .is_none());
-        assert_eq!(
+        assert!(
             DirectDirectoryCatalog::open(Arc::clone(&mapping), layout)
                 .unwrap()
                 .lookup_all(lease.parent)
                 .unwrap()
                 .iter()
                 .map(|entry| entry.lane_id)
-                .collect::<Vec<_>>(),
-            vec![replacement_lease.lane_id]
+                .collect::<Vec<_>>()
+                .is_empty(),
+            "authoritative remove must not leave a speculative virgin lease"
         );
         assert!(matches!(
             writer.lock_create(&DentryKey::new(lease.parent, b"resurrect").unwrap()),
             Err(DirectMutationError::InvalidTransition)
         ));
-        assert_eq!(
-            service.coordinator().publication_lane_ids(),
-            vec![replacement_lease.lane_id],
+        assert!(
+            service.coordinator().publication_lane_ids().is_empty(),
             "the drainer must stop polling the detached old publication generation"
         );
         let teardown_progress = service
-                .close_requester_dependencies(
-                    DirectMutationLaneIdentity {
-                        lane_id: 0,
-                        session_generation: 11,
-                        lane_generation: 13,
-                    },
-                    7,
-                )
-                .await
-                .unwrap();
+            .close_requester_dependencies(
+                DirectMutationLaneIdentity {
+                    lane_id: 0,
+                    session_generation: 11,
+                    lane_generation: 13,
+                },
+                7,
+            )
+            .await
+            .unwrap();
         assert!(teardown_progress <= 1);
         assert_eq!(
             service.coordinator().counters().records_durable,
             durable_before_remove + 1,
             "remove's reaper or teardown must observe the one closed D record before reuse"
         );
-        assert_eq!(
-            service.coordinator().active_lane_ids(),
-            vec![replacement_lease.lane_id]
-        );
+        assert!(service.coordinator().active_lane_ids().is_empty());
 
-        // Removing the final sibling closes and retires the replacement
-        // membership, but must not allocate yet another empty arena: there
-        // is no same-parent follow-up operation left to accelerate.
+        // Removing the final sibling must not allocate another empty arena:
+        // there is no same-parent follow-up operation left to accelerate.
         let remove_last = FsOp::RemoveMetadata {
             cred: Cred::root(),
             path: "/sibling".to_owned(),
+            exhausted_direct_mutation: None,
         };
         let remove_last_response = decode_response(
             &dispatcher

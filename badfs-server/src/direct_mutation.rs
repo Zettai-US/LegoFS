@@ -13,12 +13,15 @@ use std::time::Instant;
 use badfs_common::cred::Cred;
 use badfs_common::fabric_mapping::FabricRegionMapping;
 use badfs_common::fs_ops::DirectMutationCapacitySignal;
+use badfs_common::lifecycle::PayloadPublicationIdentity;
 use badfs_common::serving_transport::direct_mutation::{
-    AuthorityMutationReader, AuthorityVisibleCreate, AuthorityVisibleFileVersion,
-    AuthorityVisibleUnlink, AuthorityVisibleWriterRelease, DirectDirectoryCatalog,
-    DirectDirectoryRetireClaim, DirectMutationBody, DirectMutationError, DirectMutationGeometry,
-    DirectMutationLease, DirectMutationRecord, direct_ofd_token,
+    direct_ofd_token, AuthorityMutationReader, AuthorityVisibleCreate, AuthorityVisibleFileVersion,
+    AuthorityVisibleUnlink, AuthorityVisibleWriteDelta, AuthorityVisibleWriterRelease,
+    DirectDirectoryCatalog, DirectDirectoryRetireClaim, DirectMutationBody, DirectMutationError,
+    DirectMutationGeometry, DirectMutationLease, DirectMutationRecord, DirectWriteDeltaBody,
+    DirectWriteDisposition, DirectWriteProofCell,
 };
+use badfs_common::serving_transport::direct_ofd::DirectOfdCreateDependency;
 use badfs_common::serving_transport::gate::{CxlServingGate, ServingGateState};
 use badfs_common::serving_transport::internal::{DentryKey, FileId};
 use badfs_common::serving_transport::layout::ServingRegionLayout;
@@ -32,8 +35,10 @@ use crate::BadfsServer;
 const DIRECT_MUTATION_RECORDS_PER_FILE: u64 = 2;
 const DIRECT_MUTATION_DRAIN_IDLE: std::time::Duration = std::time::Duration::from_millis(5);
 const DIRECT_MUTATION_APPLY_BATCH: usize = 32;
-const _: () = assert!(DIRECT_MUTATION_APPLY_BATCH as u64 <=
-    badfs_common::serving_transport::direct_mutation::DIRECT_MUTATION_APPLY_CREDIT);
+const _: () = assert!(
+    DIRECT_MUTATION_APPLY_BATCH as u64
+        <= badfs_common::serving_transport::direct_mutation::DIRECT_MUTATION_APPLY_CREDIT
+);
 // Explicit apply/durability boundaries may close a large captured prefix on
 // the single-worker QEMU functional model. Bound synchronous cursor updates
 // between scheduler handoffs so serving progress can admit an independent
@@ -48,10 +53,20 @@ const DIRECT_MUTATION_SCHEDULER_RECORD_BUDGET: usize = 16;
 static DIRECT_MUTATION_GRANT_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static DIRECT_MUTATION_LIVE_OFD_CONFLICTS: AtomicU64 = AtomicU64::new(0);
 static DIRECT_MUTATION_ROLLOVER_RETRIES: AtomicU64 = AtomicU64::new(0);
+static DIRECT_MUTATION_CATALOG_RETIRE_WAITS: AtomicU64 = AtomicU64::new(0);
+static DIRECT_MUTATION_APPLY_TIMING_SAMPLES: AtomicU64 = AtomicU64::new(0);
+static DIRECT_MUTATION_BATCH_TIMING_SAMPLES: AtomicU64 = AtomicU64::new(0);
 
 fn sampled_failure_occurrence(counter: &AtomicU64) -> Option<u64> {
     let occurrence = counter.fetch_add(1, Ordering::Relaxed).saturating_add(1);
     occurrence.is_power_of_two().then_some(occurrence)
+}
+
+fn sampled_timing_occurrence(counter: &AtomicU64) -> bool {
+    counter
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1)
+        .is_power_of_two()
 }
 
 #[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
@@ -147,9 +162,24 @@ struct ActiveDirectoryLease {
     parent_path: String,
     cred: Cred,
     next_apply: u64,
+    /// First producer record whose compact persistence proof has not yet been
+    /// consumed. Records that cannot own writer persistence are skipped from
+    /// their immutable type or the authority's applied disposition.
+    next_proof: u64,
+    /// WriteDelta records whose authority-side disposition persisted the
+    /// materialized payload and therefore created no writer dependency.
+    proof_not_required: HashSet<u64>,
     pending_durable: VecDeque<PendingDirectMutationDurability>,
     open_files: HashMap<FileId, AppliedDirectFile>,
     revoked: bool,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+struct ReadyDirectWriteProof {
+    lease: DirectMutationLease,
+    sequence: u64,
+    body: DirectWriteDeltaBody,
+    proof: DirectWriteProofCell,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -259,11 +289,20 @@ pub struct DirectMutationApplyUnlink {
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
+pub struct DirectMutationApplyWriteDelta {
+    pub lane_id: u32,
+    pub lane_generation: u64,
+    pub cred: Cred,
+    pub visible: AuthorityVisibleWriteDelta,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
 pub enum DirectMutationApplyRecord {
     Create(DirectMutationApplyCreate),
     FileVersion(DirectMutationApplyFileVersion),
     WriterRelease(DirectMutationApplyWriterRelease),
     Unlink(DirectMutationApplyUnlink),
+    WriteDelta(DirectMutationApplyWriteDelta),
 }
 
 impl DirectMutationApplyRecord {
@@ -273,6 +312,7 @@ impl DirectMutationApplyRecord {
             Self::FileVersion(apply) => apply.lane_id,
             Self::WriterRelease(apply) => apply.lane_id,
             Self::Unlink(apply) => apply.lane_id,
+            Self::WriteDelta(apply) => apply.lane_id,
         }
     }
 
@@ -282,6 +322,7 @@ impl DirectMutationApplyRecord {
             Self::FileVersion(apply) => apply.visible.sequence,
             Self::WriterRelease(apply) => apply.visible.sequence,
             Self::Unlink(apply) => apply.visible.sequence,
+            Self::WriteDelta(apply) => apply.visible.sequence,
         }
     }
 
@@ -291,6 +332,7 @@ impl DirectMutationApplyRecord {
             Self::FileVersion(apply) => apply.visible.body.file,
             Self::WriterRelease(apply) => apply.visible.body.file,
             Self::Unlink(apply) => apply.visible.body.file,
+            Self::WriteDelta(apply) => apply.visible.body.file,
         }
     }
 
@@ -300,6 +342,7 @@ impl DirectMutationApplyRecord {
             Self::FileVersion(apply) => apply.visible.body.owner,
             Self::WriterRelease(apply) => apply.owner,
             Self::Unlink(apply) => apply.visible.body.owner,
+            Self::WriteDelta(apply) => apply.visible.body.owner,
         }
     }
 
@@ -309,6 +352,7 @@ impl DirectMutationApplyRecord {
             Self::FileVersion(_) => "file-version",
             Self::WriterRelease(_) => "writer-release",
             Self::Unlink(_) => "unlink",
+            Self::WriteDelta(_) => "write-delta",
         }
     }
 }
@@ -342,6 +386,77 @@ pub struct DirectMutationCoordinator {
 }
 
 impl DirectMutationCoordinator {
+    fn increment_requester_handoff(&self, lane_id: u32) -> Result<(), DirectMutationError> {
+        let lane = self
+            .layout
+            .lane(lane_id)
+            .map_err(|_| DirectMutationError::InvalidRange)?;
+        loop {
+            let current = self
+                .mapping
+                .load_u64(lane.direct_mutation_handoff_offset, Ordering::Acquire)
+                .map_err(|_| DirectMutationError::InvalidRange)?;
+            let next = current
+                .checked_add(1)
+                .ok_or(DirectMutationError::Capacity)?;
+            match self
+                .mapping
+                .compare_exchange_u64(
+                    lane.direct_mutation_handoff_offset,
+                    current,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .map_err(|_| DirectMutationError::InvalidRange)?
+            {
+                Ok(_) => return Ok(()),
+                Err(_) => continue,
+            }
+        }
+    }
+
+    fn decrement_requester_handoff(&self, lane_id: u32) -> Result<(), DirectMutationError> {
+        let lane = self
+            .layout
+            .lane(lane_id)
+            .map_err(|_| DirectMutationError::InvalidRange)?;
+        loop {
+            let current = self
+                .mapping
+                .load_u64(lane.direct_mutation_handoff_offset, Ordering::Acquire)
+                .map_err(|_| DirectMutationError::InvalidRange)?;
+            let next = current
+                .checked_sub(1)
+                .ok_or(DirectMutationError::InvalidTransition)?;
+            match self
+                .mapping
+                .compare_exchange_u64(
+                    lane.direct_mutation_handoff_offset,
+                    current,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .map_err(|_| DirectMutationError::InvalidRange)?
+            {
+                Ok(_) => return Ok(()),
+                Err(_) => continue,
+            }
+        }
+    }
+
+    fn requester_handoff_pending(&self, lane_id: u32) -> Result<bool, DirectMutationError> {
+        let lane = self
+            .layout
+            .lane(lane_id)
+            .map_err(|_| DirectMutationError::InvalidRange)?;
+        self.mapping
+            .load_u64(lane.direct_mutation_handoff_offset, Ordering::Acquire)
+            .map(|count| count != 0)
+            .map_err(|_| DirectMutationError::InvalidRange)
+    }
+
     fn unapplied_record<'a>(
         active: &ActiveDirectoryLease,
         lane_id: u32,
@@ -446,6 +561,26 @@ impl DirectMutationCoordinator {
                     visible,
                 })
             }
+            DirectMutationBody::WriteDelta(body) => {
+                let tracked =
+                    open_file(&body.file).ok_or(DirectMutationError::InvalidTransition)?;
+                let visible = active
+                    .reader
+                    .visible_write_delta_at(active.lease, sequence)?
+                    .ok_or(DirectMutationError::InvalidTransition)?;
+                if visible.body.owner != tracked.owner
+                    || visible.body.ofd_id != tracked.ofd_id
+                    || visible.body.ofd_token != tracked.ofd_token
+                {
+                    return Err(DirectMutationError::InvalidTransition);
+                }
+                DirectMutationApplyRecord::WriteDelta(DirectMutationApplyWriteDelta {
+                    lane_id,
+                    lane_generation: active.lease.lane_generation,
+                    cred: active.cred.clone(),
+                    visible,
+                })
+            }
         };
         Ok(Some(apply))
     }
@@ -510,6 +645,18 @@ impl DirectMutationCoordinator {
             DirectMutationApplyRecord::Unlink(unlink) => {
                 if open_files.contains_key(&unlink.visible.body.file)
                     || unlink.visible.dentry.parent != lease.parent
+                {
+                    return Err(DirectMutationError::InvalidTransition);
+                }
+            }
+            DirectMutationApplyRecord::WriteDelta(write) => {
+                let body = write.visible.body;
+                let tracked = open_files
+                    .get(&body.file)
+                    .ok_or(DirectMutationError::InvalidTransition)?;
+                if tracked.owner != body.owner
+                    || tracked.ofd_id != body.ofd_id
+                    || tracked.ofd_token != body.ofd_token
                 {
                     return Err(DirectMutationError::InvalidTransition);
                 }
@@ -874,6 +1021,8 @@ impl DirectMutationCoordinator {
                 parent_path: claim.parent_path,
                 cred: claim.cred,
                 next_apply: lease.start_sequence,
+                next_proof: lease.start_sequence,
+                proof_not_required: HashSet::new(),
                 pending_durable: VecDeque::new(),
                 open_files: HashMap::new(),
                 revoked: false,
@@ -907,6 +1056,35 @@ impl DirectMutationCoordinator {
         })
     }
 
+    fn stable_lease_for_requester_parent(
+        &self,
+        requester: DirectMutationLaneIdentity,
+        parent: FileId,
+    ) -> Result<Option<DirectMutationLease>, DirectMutationError> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| DirectMutationError::InvalidTransition)?;
+        let lease = state.by_lane.values().find_map(|active| {
+            let stable = state
+                .by_parent
+                .get(&active.lease.parent)
+                .is_some_and(|membership| {
+                    !membership.retirement_in_progress
+                        && !membership.read_barrier_in_progress
+                        && !membership.mutation_barrier_in_progress
+                });
+            (!active.revoked
+                && stable
+                && active.requester_lane_id == requester.lane_id
+                && active.lease.session_generation == requester.session_generation
+                && active.lease.lane_generation == requester.lane_generation
+                && active.lease.parent == parent)
+                .then_some(active.lease)
+        });
+        Ok(lease)
+    }
+
     pub fn next_visible(
         &self,
         lane_id: u32,
@@ -931,6 +1109,59 @@ impl DirectMutationCoordinator {
             .lock()
             .map(|state| state.by_lane.keys().copied().collect())
             .unwrap_or_default()
+    }
+
+    /// Return empty published lanes in deterministic reassignment order.
+    /// Prefer the requester's own oldest arena so a bounded per-session
+    /// working set cannot consume the authority-wide pool indefinitely.
+    /// Final eligibility is revalidated under the lane apply and catalog
+    /// retirement claims; this snapshot never authorizes reuse by itself.
+    fn idle_reassignment_candidates(
+        &self,
+        requester: DirectMutationLaneIdentity,
+    ) -> Result<Vec<u32>, DirectMutationError> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| DirectMutationError::InvalidTransition)?;
+        let mut candidates = Vec::new();
+        for (lane_id, active) in &state.by_lane {
+            if active.revoked || !active.open_files.is_empty() {
+                continue;
+            }
+            if self.requester_handoff_pending(active.requester_lane_id)? {
+                continue;
+            }
+            let cursors = active.reader.cursor_snapshot()?;
+            // A published catalog lease may still be in its grant CQ: the
+            // client has not installed it or had an opportunity to advance
+            // V. V=A=D and an empty OFD map are therefore insufficient for
+            // reclaiming a virgin generation. Once at least one record has
+            // crossed V, the ordinary A/D and empty-runtime proofs below can
+            // establish that the generation really became idle.
+            if cursors.visible == active.lease.start_sequence {
+                continue;
+            }
+            if !active.pending_durable.is_empty()
+                || cursors.visible != cursors.applied
+                || cursors.applied != active.next_apply
+                || !cursors.is_dependency_closed()
+            {
+                continue;
+            }
+            candidates.push((
+                active.requester_lane_id != requester.lane_id
+                    || active.lease.session_generation != requester.session_generation
+                    || active.lease.lane_generation != requester.lane_generation,
+                active.lease.lease_generation,
+                *lane_id,
+            ));
+        }
+        candidates.sort_unstable();
+        Ok(candidates
+            .into_iter()
+            .map(|(_, _, lane_id)| lane_id)
+            .collect())
     }
 
     /// Lanes that can still accept a client publication. Revoked lanes stay
@@ -1156,21 +1387,25 @@ impl DirectMutationCoordinator {
             .state
             .lock()
             .map_err(|_| DirectMutationError::InvalidTransition)?;
-        let blockers = claim
-            .catalog
-            .member_lane_ids()
-            .iter()
-            .filter_map(|lane_id| {
-                let active = state.by_lane.get(lane_id)?;
-                (active.revoked || !active.open_files.is_empty()).then_some((
+        let mut blockers = Vec::new();
+        for lane_id in claim.catalog.member_lane_ids() {
+            let Some(active) = state.by_lane.get(lane_id) else {
+                continue;
+            };
+            let virgin = active.reader.cursor_snapshot()?.visible == active.lease.start_sequence;
+            let handoff_pending = self.requester_handoff_pending(active.requester_lane_id)?;
+            if active.revoked || !active.open_files.is_empty() || virgin || handoff_pending {
+                blockers.push((
                     *lane_id,
                     active.revoked,
+                    virgin,
+                    handoff_pending,
                     active.open_files.len(),
                     active.next_apply,
                     active.pending_durable.len(),
-                ))
-            })
-            .collect::<Vec<_>>();
+                ));
+            }
+        }
         if blockers.is_empty()
             && claim
                 .catalog
@@ -1325,6 +1560,31 @@ impl DirectMutationCoordinator {
         Ok(active.reader.cursor_snapshot()?.visible)
     }
 
+    fn exact_record_applied(
+        &self,
+        dependency: DirectOfdCreateDependency,
+    ) -> Result<bool, DirectMutationError> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| DirectMutationError::InvalidTransition)?;
+        let active = state
+            .by_lane
+            .get(&dependency.lane_id)
+            .ok_or(DirectMutationError::InvalidIdentity)?;
+        if active.lease.lease_generation != dependency.lease_generation
+            || dependency.record_sequence < active.lease.start_sequence
+        {
+            return Err(DirectMutationError::InvalidIdentity);
+        }
+        let cursors = active.reader.cursor_snapshot()?;
+        if cursors.visible <= dependency.record_sequence {
+            return Err(DirectMutationError::InvalidTransition);
+        }
+        Ok(cursors.applied > dependency.record_sequence
+            && active.next_apply > dependency.record_sequence)
+    }
+
     fn unapplied_batch(
         &self,
         lane_id: u32,
@@ -1461,6 +1721,156 @@ impl DirectMutationCoordinator {
         })
     }
 
+    /// Return the next compact writer proof only after both producer P and
+    /// authority A cover its record. The cursor skips records that cannot own
+    /// a writer-host dependency, preserving one monotonic per-lane scan.
+    fn next_ready_write_proof(
+        &self,
+        lane_id: u32,
+    ) -> Result<Option<ReadyDirectWriteProof>, DirectMutationError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| DirectMutationError::InvalidTransition)?;
+        let active = state
+            .by_lane
+            .get_mut(&lane_id)
+            .ok_or(DirectMutationError::InvalidIdentity)?;
+        let persisted = active.reader.persisted_cursor()?;
+        while active.next_proof < active.next_apply {
+            let sequence = active.next_proof;
+            let record = active
+                .reader
+                .visible_record_at(active.lease, sequence)?
+                .ok_or(DirectMutationError::InvalidTransition)?;
+            match record.body {
+                DirectMutationBody::WriteDelta(body) if !body.writer_persisted => {
+                    if active.proof_not_required.remove(&sequence) {
+                        active.next_proof = active
+                            .next_proof
+                            .checked_add(1)
+                            .ok_or(DirectMutationError::Capacity)?;
+                        continue;
+                    }
+                    // P is evidence only for a write whose authority outcome
+                    // selected writer-host persistence. Namespace records,
+                    // writer-before-V writes and authority/COW writes do not
+                    // acquire meaning from this producer-owned cursor.
+                    if persisted <= sequence {
+                        return Ok(None);
+                    }
+                    let proof = active
+                        .reader
+                        .write_proof_at(sequence)?
+                        .ok_or(DirectMutationError::InvalidTransition)?;
+                    return Ok(Some(ReadyDirectWriteProof {
+                        lease: active.lease,
+                        sequence,
+                        body,
+                        proof,
+                    }));
+                }
+                _ => {
+                    active.next_proof = active
+                        .next_proof
+                        .checked_add(1)
+                        .ok_or(DirectMutationError::Capacity)?;
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn mark_write_proof_not_required(
+        &self,
+        lane_id: u32,
+        sequence: u64,
+    ) -> Result<(), DirectMutationError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| DirectMutationError::InvalidTransition)?;
+        let active = state
+            .by_lane
+            .get_mut(&lane_id)
+            .ok_or(DirectMutationError::InvalidIdentity)?;
+        if sequence < active.next_apply
+            || sequence
+                >= active
+                    .next_apply
+                    .saturating_add(DIRECT_MUTATION_APPLY_BATCH as u64)
+            || !matches!(
+                active
+                    .reader
+                    .visible_record_at(active.lease, sequence)?
+                    .ok_or(DirectMutationError::InvalidTransition)?
+                    .body,
+                DirectMutationBody::WriteDelta(DirectWriteDeltaBody {
+                    writer_persisted: false,
+                    ..
+                })
+            )
+            || !active.proof_not_required.insert(sequence)
+        {
+            return Err(DirectMutationError::InvalidTransition);
+        }
+        Ok(())
+    }
+
+    fn publish_write_disposition(
+        &self,
+        lane_id: u32,
+        sequence: u64,
+        writer_proof_required: bool,
+    ) -> Result<(), DirectMutationError> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| DirectMutationError::InvalidTransition)?;
+        let active = state
+            .by_lane
+            .get(&lane_id)
+            .ok_or(DirectMutationError::InvalidIdentity)?;
+        if sequence < active.next_apply
+            || sequence
+                >= active
+                    .next_apply
+                    .saturating_add(DIRECT_MUTATION_APPLY_BATCH as u64)
+        {
+            return Err(DirectMutationError::InvalidTransition);
+        }
+        active.reader.publish_write_disposition(
+            sequence,
+            if writer_proof_required {
+                DirectWriteDisposition::WriterProofRequired
+            } else {
+                DirectWriteDisposition::ProofNotRequired
+            },
+        )
+    }
+
+    fn mark_write_proof_consumed(
+        &self,
+        lane_id: u32,
+        sequence: u64,
+    ) -> Result<(), DirectMutationError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| DirectMutationError::InvalidTransition)?;
+        let active = state
+            .by_lane
+            .get_mut(&lane_id)
+            .ok_or(DirectMutationError::InvalidIdentity)?;
+        if active.next_proof != sequence {
+            return Err(DirectMutationError::InvalidTransition);
+        }
+        active.next_proof = sequence
+            .checked_add(1)
+            .ok_or(DirectMutationError::Capacity)?;
+        Ok(())
+    }
+
     fn pending_durable_target(&self, lane_id: u32) -> Option<u64> {
         self.state.lock().ok().and_then(|state| {
             state
@@ -1537,6 +1947,31 @@ impl DirectMutationCoordinator {
         owner: u64,
         ofd_id: u64,
     ) -> Result<bool, DirectMutationError> {
+        self.complete_generic_close_handoff_inner(requester, Some(path), file_id, owner, ofd_id)
+    }
+
+    /// Complete the same handoff for a path-independent batched close. The
+    /// authority has already closed the exact FileId/OFD pair, so the stable
+    /// identity is sufficient and avoids reconstructing a path that was
+    /// deliberately omitted from the batch wire format.
+    pub fn complete_generic_close_handoff_by_identity(
+        &self,
+        requester: DirectMutationLaneIdentity,
+        file_id: u64,
+        owner: u64,
+        ofd_id: u64,
+    ) -> Result<bool, DirectMutationError> {
+        self.complete_generic_close_handoff_inner(requester, None, file_id, owner, ofd_id)
+    }
+
+    fn complete_generic_close_handoff_inner(
+        &self,
+        requester: DirectMutationLaneIdentity,
+        path: Option<&str>,
+        file_id: u64,
+        owner: u64,
+        ofd_id: u64,
+    ) -> Result<bool, DirectMutationError> {
         let mut state = self
             .state
             .lock()
@@ -1570,7 +2005,7 @@ impl DirectMutationCoordinator {
             return Ok(false);
         };
         let expected_token = direct_ofd_token(active.lease, file, owner, ofd_id)?;
-        if tracked.path != path
+        if path.is_some_and(|path| tracked.path != path)
             || tracked.owner != owner
             || tracked.ofd_id != ofd_id
             || tracked.ofd_token != expected_token
@@ -1594,7 +2029,19 @@ impl DirectMutationCoordinator {
                 .by_lane
                 .get(&lane_id)
                 .ok_or(DirectMutationError::InvalidIdentity)?;
+            if active.revoked {
+                // Logical handoff is already complete. The generation stays
+                // addressable only so its immutable P/D suffix can close.
+                return Ok(None);
+            }
             if !active.open_files.is_empty() {
+                return Ok(None);
+            }
+            if self.requester_handoff_pending(active.requester_lane_id)? {
+                eprintln!(
+                    "BADFS_DIRECT_MUTATION_ROLLOVER_PENDING stage=grant-handoff lane={} requester_lane={}",
+                    lane_id, active.requester_lane_id,
+                );
                 return Ok(None);
             }
             let lease = active.lease;
@@ -1618,12 +2065,40 @@ impl DirectMutationCoordinator {
                 reader_lanes: self.reader_registry.capture()?,
             })),
             Err(error) => {
-                if let Ok(mut state) = self.state.lock() {
-                    if let Some(membership) = state.by_parent.get_mut(&lease.parent) {
-                        membership.retirement_in_progress = false;
-                    }
+                let mut state = self
+                    .state
+                    .lock()
+                    .map_err(|_| DirectMutationError::InvalidTransition)?;
+                let membership = state
+                    .by_parent
+                    .get_mut(&lease.parent)
+                    .ok_or(DirectMutationError::InvalidTransition)?;
+                if membership.directory_incarnation != lease.directory_incarnation
+                    || !membership.retirement_in_progress
+                {
+                    return Err(DirectMutationError::InvalidTransition);
                 }
-                Err(error)
+                membership.retirement_in_progress = false;
+                if matches!(
+                    error,
+                    DirectMutationError::MembershipChanging
+                        | DirectMutationError::InvalidTransition
+                ) {
+                    // No catalog claim was acquired: another membership owns
+                    // the colliding probe chain, won the primary CAS, or the
+                    // bounded scan crossed a concurrent catalog publication.
+                    // Drop this local reservation and observe state again. A
+                    // caller must not turn this live state into EPROTO.
+                    if let Some(occurrence) =
+                        sampled_failure_occurrence(&DIRECT_MUTATION_CATALOG_RETIRE_WAITS)
+                    {
+                        eprintln!("BADFS_DIRECT_MUTATION_RETIRE_PENDING lane={} lease_generation={} reason=catalog-state-changing error={:?} occurrence={}",
+                            lane_id, lease.lease_generation, error, occurrence);
+                    }
+                    Ok(None)
+                } else {
+                    Err(error)
+                }
             }
         }
     }
@@ -1718,6 +2193,8 @@ impl DirectMutationCoordinator {
             .get(&lane_id)
             .ok_or(DirectMutationError::InvalidIdentity)?;
         Ok(active.pending_durable.is_empty()
+            && active.next_proof == active.next_apply
+            && active.proof_not_required.is_empty()
             && active.reader.cursor_snapshot()?.is_dependency_closed())
     }
 
@@ -1803,8 +2280,8 @@ impl DirectMutationCoordinator {
     pub fn finish_lane_handoff(
         &self,
         lane_id: u32,
-        claim: DirectMutationLaneRetireClaim,
-    ) -> Result<(), DirectMutationError> {
+        claim: &DirectMutationLaneRetireClaim,
+    ) -> Result<bool, DirectMutationError> {
         let mut state = self
             .state
             .lock()
@@ -1819,8 +2296,14 @@ impl DirectMutationCoordinator {
             || cursors.visible != cursors.applied
             || cursors.applied != active.next_apply
         {
-            return Err(DirectMutationError::InvalidTransition);
+            return Ok(false);
         }
+        // A writer proof can be ordered behind the capacity command on the
+        // requester's same SPSC transport lane. Waiting for P here would make
+        // that command depend on work which cannot be submitted until its CQ
+        // is returned. Catalog detachment needs only the immutable V=A cut and
+        // reader grace: the old physical range stays quarantined in `by_lane`
+        // until the background reaper consumes P and observes the real D cut.
         let parent = active.lease.parent;
         let membership = state
             .by_parent
@@ -1829,7 +2312,7 @@ impl DirectMutationCoordinator {
         if !membership.retirement_in_progress || !membership.active_lanes.contains(&lane_id) {
             return Err(DirectMutationError::InvalidTransition);
         }
-        self.catalog.finish_retire_lease(claim.catalog)?;
+        self.catalog.finish_retire_lease(claim.catalog.clone())?;
         state
             .by_lane
             .get_mut(&lane_id)
@@ -1846,7 +2329,7 @@ impl DirectMutationCoordinator {
         if membership.active_lanes.is_empty() && membership.pending_lanes.is_empty() {
             state.by_parent.remove(&parent);
         }
-        Ok(())
+        Ok(true)
     }
 
     fn finish_revoked_lane(&self, lane_id: u32) -> Result<bool, DirectMutationError> {
@@ -1876,8 +2359,14 @@ impl DirectMutationCoordinator {
     }
 
     fn lane_is_revoked(&self, lane_id: u32) -> Result<bool, DirectMutationError> {
-        let state = self.state.lock().map_err(|_| DirectMutationError::InvalidTransition)?;
-        Ok(state.by_lane.get(&lane_id).is_some_and(|active| active.revoked))
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| DirectMutationError::InvalidTransition)?;
+        Ok(state
+            .by_lane
+            .get(&lane_id)
+            .is_some_and(|active| active.revoked))
     }
 
     /// Advance D only after the caller has closed every metadata/lifecycle/
@@ -1940,9 +2429,16 @@ pub struct DirectMutationService {
     // production path requires coherent shared-memory load/store ordering,
     // not a cross-initiator CAS or a private provider callback.
     multi_participant_admission_enabled: bool,
+    // Serialize only arena allocation/reclamation. Publication and apply stay
+    // per-lane, while a reclaimed physical lane cannot be stolen between the
+    // capacity proof and the replacement grant.
+    grant_allocation: tokio::sync::Mutex<()>,
     lane_apply: Mutex<HashMap<u32, Arc<tokio::sync::Mutex<()>>>>,
     apply_cohort: tokio::sync::Mutex<()>,
     apply_wakeup: tokio::sync::Notify,
+    background_lane_cursor: AtomicU64,
+    rollover_progress_epoch: AtomicU64,
+    rollover_progress: tokio::sync::Notify,
     apply_failed: AtomicBool,
     lane_durable: Mutex<HashMap<u32, Arc<tokio::sync::Mutex<()>>>>,
 }
@@ -1961,9 +2457,13 @@ impl DirectMutationService {
             lease_publication_enabled: false,
             background_apply_enabled: false,
             multi_participant_admission_enabled: false,
+            grant_allocation: tokio::sync::Mutex::new(()),
             lane_apply: Mutex::new(HashMap::new()),
             apply_cohort: tokio::sync::Mutex::new(()),
             apply_wakeup: tokio::sync::Notify::new(),
+            background_lane_cursor: AtomicU64::new(0),
+            rollover_progress_epoch: AtomicU64::new(0),
+            rollover_progress: tokio::sync::Notify::new(),
             apply_failed: AtomicBool::new(false),
             lane_durable: Mutex::new(HashMap::new()),
         })
@@ -1983,9 +2483,13 @@ impl DirectMutationService {
             lease_publication_enabled: true,
             background_apply_enabled: true,
             multi_participant_admission_enabled: true,
+            grant_allocation: tokio::sync::Mutex::new(()),
             lane_apply: Mutex::new(HashMap::new()),
             apply_cohort: tokio::sync::Mutex::new(()),
             apply_wakeup: tokio::sync::Notify::new(),
+            background_lane_cursor: AtomicU64::new(0),
+            rollover_progress_epoch: AtomicU64::new(0),
+            rollover_progress: tokio::sync::Notify::new(),
             apply_failed: AtomicBool::new(false),
             lane_durable: Mutex::new(HashMap::new()),
         })
@@ -2002,9 +2506,13 @@ impl DirectMutationService {
             lease_publication_enabled: true,
             background_apply_enabled: false,
             multi_participant_admission_enabled: true,
+            grant_allocation: tokio::sync::Mutex::new(()),
             lane_apply: Mutex::new(HashMap::new()),
             apply_cohort: tokio::sync::Mutex::new(()),
             apply_wakeup: tokio::sync::Notify::new(),
+            background_lane_cursor: AtomicU64::new(0),
+            rollover_progress_epoch: AtomicU64::new(0),
+            rollover_progress: tokio::sync::Notify::new(),
             apply_failed: AtomicBool::new(false),
             lane_durable: Mutex::new(HashMap::new()),
         })
@@ -2012,6 +2520,15 @@ impl DirectMutationService {
 
     pub fn coordinator(&self) -> &Arc<DirectMutationCoordinator> {
         &self.coordinator
+    }
+
+    #[cfg(test)]
+    pub(crate) fn accept_grant_handoff_for_test(
+        &self,
+        requester: DirectMutationLaneIdentity,
+    ) -> Result<(), DirectMutationError> {
+        self.coordinator
+            .decrement_requester_handoff(requester.lane_id)
     }
 
     pub fn complete_generic_close_handoff(
@@ -2024,6 +2541,17 @@ impl DirectMutationService {
     ) -> Result<bool, DirectMutationError> {
         self.coordinator
             .complete_generic_close_handoff(requester, path, file_id, owner, ofd_id)
+    }
+
+    pub fn complete_generic_close_handoff_by_identity(
+        &self,
+        requester: DirectMutationLaneIdentity,
+        file_id: u64,
+        owner: u64,
+        ofd_id: u64,
+    ) -> Result<bool, DirectMutationError> {
+        self.coordinator
+            .complete_generic_close_handoff_by_identity(requester, file_id, owner, ofd_id)
     }
 
     pub async fn try_grant_directory(
@@ -2053,26 +2581,6 @@ impl DirectMutationService {
             .await
     }
 
-    /// Provision an unlink follow-up lane only when the successful fallback
-    /// left another entry in the same parent.  A one-file directory has no
-    /// locality to exploit; publishing an empty lease for it only grows the
-    /// authority's background scan set until the next explicit sync.
-    pub async fn try_grant_directory_after_remove(
-        &self,
-        lane: DirectMutationLaneIdentity,
-        cred: Cred,
-        path: String,
-    ) -> Option<DirectMutationLease> {
-        match self
-            .try_grant_directory_inner(lane, cred, path, true, None)
-            .await
-        {
-            Ok(DirectMutationGrantOutcome::Granted(lease)) => Some(lease),
-            Ok(DirectMutationGrantOutcome::Retry | DirectMutationGrantOutcome::Unavailable)
-            | Err(_) => None,
-        }
-    }
-
     async fn try_grant_directory_inner(
         &self,
         lane: DirectMutationLaneIdentity,
@@ -2100,84 +2608,141 @@ impl DirectMutationService {
             return Ok(DirectMutationGrantOutcome::Unavailable);
         };
         let (parent, parent_path) = inspected;
-        // The transport lane identifies the requesting SPSC session; direct
-        // mutation arenas are a separate lazy, authority-bounded pool. Keep
-        // prior parents sealed instead of forcing D merely to reuse the
-        // requester's transport-lane number.
-        if let Some(existing) = self.coordinator.lease_for_requester_parent(lane, parent) {
-            if let Some(exhausted) = exhausted {
-                if existing.lease_generation > exhausted.lease_generation {
-                    // A previous rollover completed but its CQ was lost or the
-                    // client resubmitted before installing the replacement.
-                    return Ok(DirectMutationGrantOutcome::Granted(existing));
-                }
-                if existing.lane_id != exhausted.lane_id
-                    || existing.lease_generation != exhausted.lease_generation
+        'grant_attempt: loop {
+            // The transport lane identifies the requesting SPSC session; direct
+            // mutation arenas are a separate lazy, authority-bounded pool. Keep
+            // prior parents sealed instead of forcing D merely to reuse the
+            // requester's transport-lane number. A temporary membership barrier
+            // parks this same request until the installed capability is visible
+            // again; it never returns a CQ that asks the client to resubmit.
+            let claim = loop {
+                if let Some(existing) = self
+                    .coordinator
+                    .stable_lease_for_requester_parent(lane, parent)?
                 {
-                    return Err(DirectMutationError::InvalidIdentity);
-                }
-                if !self.progress_capacity_rollover(existing).await? {
-                    return Ok(DirectMutationGrantOutcome::Retry);
-                }
-                // The exact old generation is now catalog-detached. Its
-                // physical range is either dependency-closed and reusable or
-                // remains sealed pending D while a free range takes over.
-                // Fall through to grant a fresh generation.
-            } else {
-                // A catalog join can invalidate the client's first admission
-                // after this exact lease was installed but before its create was
-                // published. Reissue the same runtime capability so the caller
-                // can retry after membership stabilizes. Falling through to the
-                // authoritative path would wait for a dentry only this blocked
-                // caller is able to publish.
-                return Ok(DirectMutationGrantOutcome::Granted(existing));
-            }
-        }
-        let claim = match self.coordinator.begin_directory_grant(
-            lane,
-            parent,
-            parent_path,
-            cred,
-            self.multi_participant_admission_enabled,
-        ) {
-            Ok(Some(claim)) => claim,
-            Ok(None) => {
-                if let Some(occurrence) =
-                    sampled_failure_occurrence(&DIRECT_MUTATION_GRANT_FALLBACKS)
+                    if let Some(exhausted) = exhausted {
+                        if existing.lane_id != exhausted.lane_id
+                            || existing.lease_generation != exhausted.lease_generation
+                        {
+                            // The server's requester-and-parent lookup is the current
+                            // capability. A capacity signal may name an older local
+                            // writer after rollover/reassignment; reissue current
+                            // state instead of rejecting or asking the client to poll.
+                            self.coordinator.increment_requester_handoff(lane.lane_id)?;
+                            return Ok(DirectMutationGrantOutcome::Granted(existing));
+                        }
+                        match self.complete_capacity_rollover(existing).await {
+                            Ok(()) => {}
+                            Err(DirectMutationError::InvalidIdentity)
+                            | Err(DirectMutationError::InvalidTransition)
+                                if !self.apply_failed.load(Ordering::Acquire) =>
+                            {
+                                // Another grant transaction may have retired this
+                                // exact generation after the stable lookup, or a
+                                // bounded catalog scan may have crossed another
+                                // directory publication. Its replacement, or the
+                                // now-free requester slot, is the current state;
+                                // re-observe it in this SQE.
+                                continue;
+                            }
+                            Err(error) => return Err(error),
+                        }
+                        // The exact old generation is now catalog-detached. Its
+                        // physical range is either dependency-closed and reusable or
+                        // remains sealed pending D while a free range takes over.
+                    } else {
+                        self.coordinator.increment_requester_handoff(lane.lane_id)?;
+                        return Ok(DirectMutationGrantOutcome::Granted(existing));
+                    }
+                } else if self
+                    .coordinator
+                    .lease_for_requester_parent(lane, parent)
+                    .is_some()
                 {
-                    eprintln!(
-                        "BADFS_DIRECT_MUTATION_FALLBACK stage=directory-grant-conflict authority={} requester_lane={} parent={} occurrence={}",
-                        self.coordinator.authority_id(),
-                        lane.lane_id,
-                        parent.local_ino,
-                        occurrence,
+                    self.wait_for_directory_grant_transition(lane, parent)
+                        .await?;
+                    continue;
+                }
+
+                // A new-directory grant and any capacity-driven reclamation form
+                // one allocator transaction. Reclamation is a single state scan:
+                // it does not infer safety from elapsed time.
+                let allocation = self.grant_allocation.lock().await;
+                let mut claim_result = self.coordinator.begin_directory_grant(
+                    lane,
+                    parent,
+                    parent_path.clone(),
+                    cred.clone(),
+                    self.multi_participant_admission_enabled,
+                );
+                if matches!(claim_result, Err(DirectMutationError::Capacity)) {
+                    if let Some(candidate) = self.reclaim_idle_lane_for_grant(lane).await? {
+                        eprintln!(
+                        "BADFS_DIRECT_MUTATION_IDLE_RECLAIM requester_lane={} mutation_lane={} parent={}",
+                        lane.lane_id, candidate, parent.local_ino,
                     );
+                        claim_result = self.coordinator.begin_directory_grant(
+                            lane,
+                            parent,
+                            parent_path.clone(),
+                            cred.clone(),
+                            self.multi_participant_admission_enabled,
+                        );
+                    }
                 }
-                return Ok(DirectMutationGrantOutcome::Unavailable);
-            }
-            Err(error) => {
-                if let Some(occurrence) =
-                    sampled_failure_occurrence(&DIRECT_MUTATION_GRANT_FALLBACKS)
-                {
-                    eprintln!(
-                        "BADFS_DIRECT_MUTATION_FALLBACK stage=directory-grant-error authority={} requester_lane={} parent={} occurrence={} error={:?}",
-                        self.coordinator.authority_id(),
-                        lane.lane_id,
-                        parent.local_ino,
-                        occurrence,
-                        error,
-                    );
+                match claim_result {
+                    Ok(Some(claim)) => {
+                        drop(allocation);
+                        break claim;
+                    }
+                    Ok(None)
+                        if self
+                            .coordinator
+                            .lease_for_requester_parent(lane, parent)
+                            .is_some() =>
+                    {
+                        drop(allocation);
+                        self.wait_for_directory_grant_transition(lane, parent)
+                            .await?;
+                    }
+                    Ok(None) => {
+                        if let Some(occurrence) =
+                            sampled_failure_occurrence(&DIRECT_MUTATION_GRANT_FALLBACKS)
+                        {
+                            eprintln!(
+                            "BADFS_DIRECT_MUTATION_FALLBACK stage=directory-grant-conflict authority={} requester_lane={} parent={} occurrence={}",
+                            self.coordinator.authority_id(),
+                            lane.lane_id,
+                            parent.local_ino,
+                            occurrence,
+                        );
+                        }
+                        return Ok(DirectMutationGrantOutcome::Unavailable);
+                    }
+                    Err(error) => {
+                        if let Some(occurrence) =
+                            sampled_failure_occurrence(&DIRECT_MUTATION_GRANT_FALLBACKS)
+                        {
+                            eprintln!(
+                            "BADFS_DIRECT_MUTATION_FALLBACK stage=directory-grant-error authority={} requester_lane={} parent={} occurrence={} error={:?}",
+                            self.coordinator.authority_id(),
+                            lane.lane_id,
+                            parent.local_ino,
+                            occurrence,
+                            error,
+                        );
+                        }
+                        return Ok(DirectMutationGrantOutcome::Unavailable);
+                    }
                 }
-                return Ok(DirectMutationGrantOutcome::Unavailable);
-            }
-        };
-        let inode_count = match self.coordinator.inode_grant_count(claim.lane.lane_id) {
-            Ok(count) => count,
-            Err(error) => {
-                if let Some(occurrence) =
-                    sampled_failure_occurrence(&DIRECT_MUTATION_GRANT_FALLBACKS)
-                {
-                    eprintln!(
+            };
+            let inode_count = match self.coordinator.inode_grant_count(claim.lane.lane_id) {
+                Ok(count) => count,
+                Err(error) => {
+                    if let Some(occurrence) =
+                        sampled_failure_occurrence(&DIRECT_MUTATION_GRANT_FALLBACKS)
+                    {
+                        eprintln!(
                         "BADFS_DIRECT_MUTATION_FALLBACK stage=inode-grant-geometry authority={} requester_lane={} mutation_lane={} parent={} occurrence={} error={:?}",
                         self.coordinator.authority_id(),
                         lane.lane_id,
@@ -2186,22 +2751,22 @@ impl DirectMutationService {
                         occurrence,
                         error,
                     );
+                    }
+                    let _ = self.coordinator.cancel_directory_grant(&claim);
+                    return Ok(DirectMutationGrantOutcome::Unavailable);
                 }
-                let _ = self.coordinator.cancel_directory_grant(&claim);
-                return Ok(DirectMutationGrantOutcome::Unavailable);
-            }
-        };
-        let inode_start = match self
-            .server
-            .reserve_direct_mutation_inode_block(inode_count)
-            .await
-        {
-            Ok(Some(inode_start)) => inode_start,
-            Ok(None) => {
-                if let Some(occurrence) =
-                    sampled_failure_occurrence(&DIRECT_MUTATION_GRANT_FALLBACKS)
-                {
-                    eprintln!(
+            };
+            let inode_start = match self
+                .server
+                .reserve_direct_mutation_inode_block(inode_count)
+                .await
+            {
+                Ok(Some(inode_start)) => inode_start,
+                Ok(None) => {
+                    if let Some(occurrence) =
+                        sampled_failure_occurrence(&DIRECT_MUTATION_GRANT_FALLBACKS)
+                    {
+                        eprintln!(
                         "BADFS_DIRECT_MUTATION_FALLBACK stage=inode-reserve-empty authority={} requester_lane={} mutation_lane={} parent={} occurrence={} inode_count={}",
                         self.coordinator.authority_id(),
                         lane.lane_id,
@@ -2210,15 +2775,15 @@ impl DirectMutationService {
                         occurrence,
                         inode_count,
                     );
+                    }
+                    let _ = self.coordinator.cancel_directory_grant(&claim);
+                    return Ok(DirectMutationGrantOutcome::Unavailable);
                 }
-                let _ = self.coordinator.cancel_directory_grant(&claim);
-                return Ok(DirectMutationGrantOutcome::Unavailable);
-            }
-            Err(error) => {
-                if let Some(occurrence) =
-                    sampled_failure_occurrence(&DIRECT_MUTATION_GRANT_FALLBACKS)
-                {
-                    eprintln!(
+                Err(error) => {
+                    if let Some(occurrence) =
+                        sampled_failure_occurrence(&DIRECT_MUTATION_GRANT_FALLBACKS)
+                    {
+                        eprintln!(
                         "BADFS_DIRECT_MUTATION_FALLBACK stage=inode-reserve-error authority={} requester_lane={} mutation_lane={} parent={} occurrence={} inode_count={} error={:?}",
                         self.coordinator.authority_id(),
                         lane.lane_id,
@@ -2228,18 +2793,37 @@ impl DirectMutationService {
                         inode_count,
                         error,
                     );
+                    }
+                    let _ = self.coordinator.cancel_directory_grant(&claim);
+                    return Ok(DirectMutationGrantOutcome::Unavailable);
                 }
-                let _ = self.coordinator.cancel_directory_grant(&claim);
-                return Ok(DirectMutationGrantOutcome::Unavailable);
+            };
+            // pending_lanes already excludes conflicting barriers. Pin the
+            // CQ-to-publication handoff before promoting the claim to active.
+            self.coordinator.increment_requester_handoff(lane.lane_id)?;
+            let grant = self
+                .coordinator
+                .finish_directory_grant(claim, inode_start, inode_count);
+            if grant.is_err() {
+                self.coordinator.decrement_requester_handoff(lane.lane_id)?;
             }
-        };
-        match self.coordinator.finish_directory_grant(claim, inode_start, inode_count) {
-            Ok(lease) => Ok(DirectMutationGrantOutcome::Granted(lease)),
-            Err(DirectMutationError::MembershipChanging) => Ok(DirectMutationGrantOutcome::Retry),
-            Err(error) => {
-                eprintln!("BADFS_DIRECT_MUTATION_GRANT_FAILED stage=publication parent={} error={:?}",
-                    parent.local_ino, error);
-                Err(error)
+            match grant {
+                Ok(lease) => return Ok(DirectMutationGrantOutcome::Granted(lease)),
+                Err(DirectMutationError::MembershipChanging) => {
+                    // The bounded catalog probe crossed another directory's odd
+                    // publication. The claim was canceled before publishing any
+                    // lane state. Keep this SQE resident and allocate again after
+                    // a state-progress observation instead of returning Retry.
+                    self.wait_for_protocol_progress().await?;
+                    continue 'grant_attempt;
+                }
+                Err(error) => {
+                    eprintln!(
+                        "BADFS_DIRECT_MUTATION_GRANT_FAILED stage=publication parent={} error={:?}",
+                        parent.local_ino, error
+                    );
+                    return Err(error);
+                }
             }
         }
     }
@@ -2251,16 +2835,180 @@ impl DirectMutationService {
         if self.coordinator.lease_for_lane(exhausted.lane_id) != Some(exhausted) {
             return Err(DirectMutationError::InvalidIdentity);
         }
+        // Concurrent requests can capture the same exhausted generation. If
+        // one has already detached it from the catalog, that exact logical
+        // handoff is complete even though the range remains in `by_lane`
+        // awaiting P/D. Treat the state idempotently; a second retirement
+        // would look for a parent membership which correctly no longer exists.
+        if self.coordinator.lane_is_revoked(exhausted.lane_id)? {
+            return Ok(true);
+        }
         self.retire_lane_for_reassignment(exhausted.lane_id).await
     }
 
-    async fn retire_lane_for_reassignment(
+    fn signal_rollover_progress(&self) {
+        self.rollover_progress_epoch.fetch_add(1, Ordering::Release);
+        self.rollover_progress.notify_waiters();
+    }
+
+    async fn wait_for_protocol_progress(&self) -> Result<(), DirectMutationError> {
+        if self.apply_failed.load(Ordering::Acquire) {
+            return Err(DirectMutationError::InvalidTransition);
+        }
+        let observed_epoch = self.rollover_progress_epoch.load(Ordering::Acquire);
+        let notified = self.rollover_progress.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        self.apply_wakeup.notify_one();
+        if self.rollover_progress_epoch.load(Ordering::Acquire) != observed_epoch {
+            return Ok(());
+        }
+        notified.await;
+        Ok(())
+    }
+
+    /// Park the original SQE while an already-installed requester capability
+    /// is hidden behind a directory membership barrier. Every transition that
+    /// can stabilize the authority-owned membership advances the progress
+    /// epoch, so this waiter never infers progress from elapsed time.
+    async fn wait_for_directory_grant_transition(
+        &self,
+        requester: DirectMutationLaneIdentity,
+        parent: FileId,
+    ) -> Result<(), DirectMutationError> {
+        if self.apply_failed.load(Ordering::Acquire) {
+            return Err(DirectMutationError::InvalidTransition);
+        }
+        let observed_epoch = self.rollover_progress_epoch.load(Ordering::Acquire);
+        let notified = self.rollover_progress.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        if self
+            .coordinator
+            .stable_lease_for_requester_parent(requester, parent)?
+            .is_some()
+            || self
+                .coordinator
+                .lease_for_requester_parent(requester, parent)
+                .is_none()
+            || self.rollover_progress_epoch.load(Ordering::Acquire) != observed_epoch
+        {
+            return Ok(());
+        }
+        self.apply_wakeup.notify_one();
+        notified.await;
+        Ok(())
+    }
+
+    /// Keep the original capacity command parked while the authority worker
+    /// advances A/D and catalog grace. One state observation follows each
+    /// real authority progress notification; neither client resubmission nor
+    /// elapsed time drives the transition.
+    async fn complete_capacity_rollover(
+        &self,
+        exhausted: DirectMutationLease,
+    ) -> Result<(), DirectMutationError> {
+        let started = Instant::now();
+        let mut observations = 0u64;
+        loop {
+            if self.apply_failed.load(Ordering::Acquire) {
+                return Err(DirectMutationError::InvalidTransition);
+            }
+            let observed_epoch = self.rollover_progress_epoch.load(Ordering::Acquire);
+            let notified = self.rollover_progress.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if self.progress_capacity_rollover(exhausted).await? {
+                if observations != 0 {
+                    eprintln!(
+                        "BADFS_DIRECT_MUTATION_ROLLOVER_WAIT_COMPLETE lane={} observations={} elapsed_ns={}",
+                        exhausted.lane_id,
+                        observations,
+                        started.elapsed().as_nanos(),
+                    );
+                }
+                return Ok(());
+            }
+            observations = observations.saturating_add(1);
+            self.apply_wakeup.notify_one();
+            if self.rollover_progress_epoch.load(Ordering::Acquire) != observed_epoch {
+                continue;
+            }
+            notified.await;
+        }
+    }
+
+    /// Reclaim one already dependency-closed arena for a first grant. An A>D
+    /// arena can depend on a receipt queued behind this same SPSC request, so
+    /// this path must never park waiting for D or create a progress cycle.
+    /// Returning None selects the existing authoritative operation path; it
+    /// does not ask the client to resubmit this command.
+    async fn reclaim_idle_lane_for_grant(
+        &self,
+        requester: DirectMutationLaneIdentity,
+    ) -> Result<Option<u32>, DirectMutationError> {
+        if self.apply_failed.load(Ordering::Acquire) {
+            return Err(DirectMutationError::InvalidTransition);
+        }
+        for candidate in self.coordinator.idle_reassignment_candidates(requester)? {
+            match self.retire_lane_for_reassignment(candidate).await {
+                Ok(true) if self.coordinator.lease_for_lane(candidate).is_none() => {
+                    return Ok(Some(candidate));
+                }
+                Ok(_)
+                | Err(DirectMutationError::InvalidIdentity)
+                | Err(DirectMutationError::MembershipChanging) => continue,
+                Err(DirectMutationError::InvalidTransition)
+                    if !self.apply_failed.load(Ordering::Acquire) =>
+                {
+                    // Reclamation is an opportunistic capacity optimization,
+                    // not an operation validity proof. A catalog barrier or
+                    // another state transition may invalidate the candidate
+                    // after the snapshot. Fall back to the authoritative
+                    // operation instead of converting normal pool pressure
+                    // into EPROTO.
+                    if let Some(occurrence) =
+                        sampled_failure_occurrence(&DIRECT_MUTATION_ROLLOVER_RETRIES)
+                    {
+                        eprintln!(
+                            "BADFS_DIRECT_MUTATION_IDLE_RECLAIM_SKIPPED requester_lane={} mutation_lane={} occurrence={} reason=state-changed",
+                            requester.lane_id, candidate, occurrence,
+                        );
+                    }
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) async fn retire_lane_for_reassignment(
         &self,
         lane_id: u32,
     ) -> Result<bool, DirectMutationError> {
         let total_started = Instant::now();
+        let fail = |stage: &str, error: DirectMutationError| {
+            eprintln!(
+                "BADFS_DIRECT_MUTATION_RETIRE_FAILED lane={} stage={} error={:?}",
+                lane_id, stage, error,
+            );
+            error
+        };
         if self.apply_failed.load(Ordering::Acquire) {
-            return Err(DirectMutationError::InvalidTransition);
+            return Err(fail(
+                "apply-worker-health",
+                DirectMutationError::InvalidTransition,
+            ));
+        }
+        if self
+            .coordinator
+            .lane_is_revoked(lane_id)
+            .map_err(|error| fail("logical-handoff", error))?
+        {
+            return Ok(true);
         }
         let lock = self.lane_apply_lock(lane_id);
         let Ok(_lane) = lock.try_lock() else {
@@ -2272,7 +3020,11 @@ impl DirectMutationService {
         // commands (including persistence handoffs) can make progress.
         let apply_started = Instant::now();
         self.apply_wakeup.notify_one();
-        if !self.coordinator.lane_visible_prefix_applied(lane_id)? {
+        if !self
+            .coordinator
+            .lane_visible_prefix_applied(lane_id)
+            .map_err(|error| fail("visible-prefix", error))?
+        {
             if let Some(occurrence) = sampled_failure_occurrence(&DIRECT_MUTATION_ROLLOVER_RETRIES)
             {
                 eprintln!(
@@ -2288,7 +3040,11 @@ impl DirectMutationService {
         let apply_ns = u64::try_from(apply_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         // A live provisional OFD makes reassignment ineligible; it is never
         // converted into timeout proof.
-        if !self.coordinator.lane_runtime_empty(lane_id)? {
+        if !self
+            .coordinator
+            .lane_runtime_empty(lane_id)
+            .map_err(|error| fail("runtime-empty", error))?
+        {
             if let Some(occurrence) = sampled_failure_occurrence(&DIRECT_MUTATION_ROLLOVER_RETRIES)
             {
                 eprintln!(
@@ -2313,44 +3069,80 @@ impl DirectMutationService {
         // cursor loop. A fresh range is safe while the old cursor catches up.
         let durable = 0usize;
         let durable_ns = u64::try_from(durable_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        let dependency_closed = self.coordinator.lane_dependency_closed(lane_id)?;
+        let dependency_closed = self
+            .coordinator
+            .lane_dependency_closed(lane_id)
+            .map_err(|error| fail("dependency-closed", error))?;
         if !dependency_closed {
             let target = self
                 .coordinator
                 .pending_durable_target(lane_id)
-                .ok_or(DirectMutationError::InvalidTransition)?;
+                .ok_or_else(|| fail("durable-target", DirectMutationError::InvalidTransition))?;
             self.server
                 .request_direct_mutation_target_durable(target)
-                .map_err(|_| DirectMutationError::InvalidTransition)?;
+                .map_err(|_| fail("durable-request", DirectMutationError::InvalidTransition))?;
         }
 
         let grace_started = Instant::now();
-        let Some(claim) = self.coordinator.begin_lane_retirement(lane_id)? else {
+        let Some(claim) = self
+            .coordinator
+            .begin_lane_retirement(lane_id)
+            .map_err(|error| fail("begin-retirement", error))?
+        else {
             return Ok(false);
         };
 
         // Closing the catalog makes new readers/writers fail closed. Readers
         // admitted before the close and shard-ticket holders must each be
         // observed quiescent; elapsed time is deliberately irrelevant.
-        if !self.coordinator.retirement_quiescent(&claim)? {
-            self.coordinator.abort_lane_retirement(lane_id, claim)?;
+        if !self
+            .coordinator
+            .retirement_quiescent(&claim)
+            .map_err(|error| fail("reader-grace", error))?
+        {
+            self.coordinator
+                .abort_lane_retirement(lane_id, claim)
+                .map_err(|error| fail("abort-reader-grace", error))?;
             return Ok(false);
         }
 
         // A writer may have crossed the close edge after the first drain but
         // before membership became odd. Its publication is valid, so reopen
         // the old membership and let normal progress/last-close consume it.
-        if !self.coordinator.lane_runtime_empty(lane_id)?
-            || !self.coordinator.lane_visible_prefix_applied(lane_id)?
+        if !self
+            .coordinator
+            .lane_runtime_empty(lane_id)
+            .map_err(|error| fail("revalidate-runtime-empty", error))?
+            || !self
+                .coordinator
+                .lane_visible_prefix_applied(lane_id)
+                .map_err(|error| fail("revalidate-visible-prefix", error))?
         {
-            self.coordinator.abort_lane_retirement(lane_id, claim)?;
+            self.coordinator
+                .abort_lane_retirement(lane_id, claim)
+                .map_err(|error| fail("abort-revalidate", error))?;
             return Ok(false);
         }
-        let mode = if self.coordinator.lane_dependency_closed(lane_id)? {
-            self.coordinator.finish_lane_retirement(lane_id, claim)?;
+        let mode = if self
+            .coordinator
+            .lane_dependency_closed(lane_id)
+            .map_err(|error| fail("revalidate-dependency", error))?
+        {
+            self.coordinator
+                .finish_lane_retirement(lane_id, claim)
+                .map_err(|error| fail("finish-retirement", error))?;
             "physical-reuse"
         } else {
-            self.coordinator.finish_lane_handoff(lane_id, claim)?;
+            if !self
+                .coordinator
+                .finish_lane_handoff(lane_id, &claim)
+                .map_err(|error| fail("finish-handoff", error))?
+            {
+                self.coordinator
+                    .abort_lane_retirement(lane_id, claim)
+                    .map_err(|error| fail("abort-proof-pending", error))?;
+                return Ok(false);
+            }
             "fresh-lane"
         };
         eprintln!(
@@ -2438,10 +3230,10 @@ impl DirectMutationService {
         let create_ns = started.elapsed().as_nanos();
         let terminal_started = Instant::now();
         // Every terminal record is ordered after all creates in this captured
-        // prefix, but independent files enter the existing group coordinator
-        // concurrently. That preserves per-file publication order without
-        // turning one SPSC lane into a whole-directory serialization lock.
-        let terminals = records
+        // prefix. Each wave contains at most one mutation per FileId, so the
+        // lifecycle coordinator can group independent files without merging
+        // two ordered deltas for the same logical range into one dependency.
+        let mut pending_terminals = records
             .iter()
             .filter(|record| {
                 !matches!(
@@ -2449,36 +3241,77 @@ impl DirectMutationService {
                     DirectMutationApplyRecord::Create(_) | DirectMutationApplyRecord::Unlink(_)
                 )
             })
-            .map(|record| async move {
+            .collect::<Vec<_>>();
+        while !pending_terminals.is_empty() {
+            let mut files = HashSet::new();
+            let mut wave = Vec::new();
+            let mut remaining = Vec::new();
+            for record in pending_terminals {
+                if files.insert(record.file()) {
+                    wave.push(record);
+                } else {
+                    remaining.push(record);
+                }
+            }
+            let futures = wave.into_iter().map(|record| async move {
+                let is_write_delta = matches!(record, DirectMutationApplyRecord::WriteDelta(_));
                 let result = match record {
-                    DirectMutationApplyRecord::FileVersion(version) => {
+                    DirectMutationApplyRecord::FileVersion(version) => self
+                        .server
+                        .apply_direct_mutation_file_version(version.clone())
+                        .await
+                        .map(|_| false),
+                    DirectMutationApplyRecord::WriterRelease(release) => self
+                        .server
+                        .apply_direct_mutation_writer_release(release.clone())
+                        .await
+                        .map(|_| false),
+                    DirectMutationApplyRecord::WriteDelta(write) => {
                         self.server
-                            .apply_direct_mutation_file_version(version.clone())
-                            .await
-                    }
-                    DirectMutationApplyRecord::WriterRelease(release) => {
-                        self.server
-                            .apply_direct_mutation_writer_release(release.clone())
+                            .apply_direct_mutation_write_delta(write.clone())
                             .await
                     }
                     DirectMutationApplyRecord::Create(_) | DirectMutationApplyRecord::Unlink(_) => {
                         unreachable!()
                     }
                 };
-                (record.kind(), record.lane_id(), record.sequence(), result)
-            })
-            .collect::<Vec<_>>();
-        for (kind, lane_id, sequence, result) in futures::future::join_all(terminals).await {
-            if let Err(error) = result {
-                log::error!(
-                    "BADFS_DIRECT_MUTATION_APPLY_FAILED kind={} lane={} sequence={} error={:?}",
-                    kind,
-                    lane_id,
-                    sequence,
-                    error
-                );
-                return Err(DirectMutationError::InvalidTransition);
+                (
+                    record.kind(),
+                    record.lane_id(),
+                    record.sequence(),
+                    is_write_delta,
+                    result,
+                )
+            });
+            for (kind, lane_id, sequence, is_write_delta, result) in
+                futures::future::join_all(futures).await
+            {
+                match result {
+                    Ok(writer_proof_required) if is_write_delta => {
+                        self.coordinator.publish_write_disposition(
+                            lane_id,
+                            sequence,
+                            writer_proof_required,
+                        )?;
+                        if !writer_proof_required {
+                            self.coordinator
+                                .mark_write_proof_not_required(lane_id, sequence)?;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        log::error!(
+                            "BADFS_DIRECT_MUTATION_APPLY_FAILED kind={} lane={} sequence={} error={:?}",
+                            kind,
+                            lane_id,
+                            sequence,
+                            error
+                        );
+                        return Err(DirectMutationError::InvalidTransition);
+                    }
+                }
             }
+            pending_terminals = remaining;
         }
 
         let terminal_ns = terminal_started.elapsed().as_nanos();
@@ -2512,18 +3345,24 @@ impl DirectMutationService {
                 return Err(DirectMutationError::InvalidTransition);
             }
         }
-        eprintln!(
-            "BADFS_DIRECT_MUTATION_APPLY_TIMING records={} creates={} terminals={} unlinks={} max_in_flight={} create_ns={} terminal_ns={} unlink_ns={} total_ns={}",
-            records.len(),
-            create_count,
-            terminal_count,
-            unlink_count,
-            create_count.max(terminal_count).max(unlink_count),
-            create_ns,
-            terminal_ns,
-            unlink_started.elapsed().as_nanos(),
-            started.elapsed().as_nanos()
-        );
+        let unlink_ns = unlink_started.elapsed().as_nanos();
+        let total_ns = started.elapsed().as_nanos();
+        if total_ns >= 100_000_000
+            || sampled_timing_occurrence(&DIRECT_MUTATION_APPLY_TIMING_SAMPLES)
+        {
+            eprintln!(
+                "BADFS_DIRECT_MUTATION_APPLY_TIMING records={} creates={} terminals={} unlinks={} max_in_flight={} create_ns={} terminal_ns={} unlink_ns={} total_ns={}",
+                records.len(),
+                create_count,
+                terminal_count,
+                unlink_count,
+                create_count.max(terminal_count).max(unlink_count),
+                create_ns,
+                terminal_ns,
+                unlink_ns,
+                total_ns
+            );
+        }
         Ok(())
     }
 
@@ -2572,20 +3411,70 @@ impl DirectMutationService {
                 error
             })?;
         }
-        eprintln!(
-            "BADFS_DIRECT_MUTATION_BATCH_TIMING lane={} first={} records={} scan_ns={} queue_ns={} mark_ns={}",
-            records[0].lane_id(),
-            records[0].sequence(),
-            records.len(),
-            scan_ns,
-            queue_ns,
-            marked.elapsed().as_nanos()
-        );
+        let mark_ns = marked.elapsed().as_nanos();
+        if queue_ns >= 100_000_000
+            || sampled_timing_occurrence(&DIRECT_MUTATION_BATCH_TIMING_SAMPLES)
+        {
+            eprintln!(
+                "BADFS_DIRECT_MUTATION_BATCH_TIMING lane={} first={} records={} scan_ns={} queue_ns={} mark_ns={}",
+                records[0].lane_id(),
+                records[0].sequence(),
+                records.len(),
+                scan_ns,
+                queue_ns,
+                mark_ns
+            );
+        }
         Ok(records.len())
     }
 
     async fn drain_captured_lanes(&self, lane_ids: &[u32]) -> Result<usize, DirectMutationError> {
         self.drain_lane_cuts(lane_ids, false).await
+    }
+
+    fn consume_write_proofs(
+        &self,
+        lane_id: u32,
+        budget: usize,
+    ) -> Result<usize, DirectMutationError> {
+        let mut consumed = 0usize;
+        while consumed < budget {
+            let Some(ready) = self.coordinator.next_ready_write_proof(lane_id)? else {
+                break;
+            };
+            let identity = PayloadPublicationIdentity::DirectMutation {
+                lane_id,
+                lane_generation: ready.lease.lane_generation,
+                record_sequence: ready.sequence,
+            };
+            self.server
+                .record_direct_mutation_write_proof(
+                    ready.lease.authority_id,
+                    ready.lease.session_generation,
+                    ready.body.owner,
+                    ready.body.file.local_ino,
+                    identity,
+                    ready.body.arena_lease.op_id,
+                    ready.proof.provider_generation,
+                    ready.proof.completion_sequence,
+                    ready.proof.evidence_digest,
+                )
+                .map_err(|error| {
+                    eprintln!(
+                        "BADFS_DIRECT_WRITE_PROOF_FAILED lane={} sequence={} file={} op={} error={:?}",
+                        lane_id,
+                        ready.sequence,
+                        ready.body.file.local_ino,
+                        ready.body.arena_lease.op_id,
+                        error,
+                    );
+                    DirectMutationError::InvalidTransition
+                })?;
+            self.coordinator
+                .mark_write_proof_consumed(lane_id, ready.sequence)?;
+            consumed = consumed.saturating_add(1);
+        }
+        Ok(consumed)
     }
 
     async fn drain_lane_cuts(
@@ -2604,7 +3493,8 @@ impl DirectMutationService {
                 leases.push(lease);
             }
         }
-        self.drain_locked_lease_cuts(&leases, require_terminal).await
+        self.drain_locked_lease_cuts(&leases, require_terminal)
+            .await
     }
 
     /// Caller pins every physical lane with lane_apply through the whole cut.
@@ -2621,23 +3511,41 @@ impl DirectMutationService {
             cuts.push((*lease, self.coordinator.visible_cut(lease.lane_id)?));
         }
         let mut applied = 0usize;
+        let mut snapshot_observations = 0u64;
         loop {
             let scanned = Instant::now();
             let mut records = Vec::new();
+            let mut snapshot_changing = false;
             for (lease, cut) in &cuts {
                 if records.len() == DIRECT_MUTATION_APPLY_BATCH {
                     break;
                 }
-                let batch = self.coordinator.unapplied_batch(
+                let batch = match self.coordinator.unapplied_batch(
                     lease.lane_id,
                     require_terminal,
                     DIRECT_MUTATION_APPLY_BATCH - records.len(),
-                )?;
+                ) {
+                    Ok(batch) => batch,
+                    Err(DirectMutationError::SnapshotChanging) => {
+                        snapshot_changing = true;
+                        break;
+                    }
+                    Err(error) => return Err(error),
+                };
                 records.extend(
                     batch
                         .into_iter()
                         .take_while(|record| record.sequence() < *cut),
                 );
+            }
+            if snapshot_changing {
+                // The client still owns the changing shard word. Discard the
+                // whole tentative cohort and observe the same captured cut
+                // again after a scheduler handoff; never fail sync or ask the
+                // client to resubmit because a stable image is imminent.
+                snapshot_observations = snapshot_observations.saturating_add(1);
+                tokio::task::yield_now().await;
+                continue;
             }
             if records.is_empty() {
                 break;
@@ -2647,18 +3555,34 @@ impl DirectMutationService {
                 .await?;
             tokio::task::yield_now().await;
         }
+        if snapshot_observations != 0 {
+            eprintln!(
+                "BADFS_DIRECT_MUTATION_CAPTURE_WAIT_COMPLETE lanes={} observations={}",
+                cuts.len(),
+                snapshot_observations,
+            );
+        }
         Ok(applied)
     }
 
-    /// Each active lane gets at most one bounded cohort per sweep. Skip lanes
-    /// owned by explicit barriers instead of queueing behind their whole cut.
+    /// Capture ready ordered prefixes from multiple lanes under one global
+    /// bound. Every available lane receives a first-pass quota before spare
+    /// capacity returns to the rotated head, so a busy lane cannot exclude a
+    /// continuously ready peer from the authority cohort.
     async fn progress_background_round(&self) -> Result<usize, DirectMutationError> {
         let mut lanes = self.coordinator.publication_lane_ids();
         lanes.sort_unstable();
-        let mut progressed = 0usize;
+        if lanes.is_empty() {
+            return Ok(0);
+        }
+        let rotation =
+            self.background_lane_cursor.fetch_add(1, Ordering::Relaxed) as usize % lanes.len();
+        lanes.rotate_left(rotation);
+        let first_quota = (DIRECT_MUTATION_APPLY_BATCH / lanes.len()).max(1);
+        let mut captured = Vec::new();
         for lane_id in lanes {
             let lock = self.lane_apply_lock(lane_id);
-            let Ok(_lane) = lock.try_lock() else {
+            let Ok(guard) = lock.try_lock_owned() else {
                 continue;
             };
             if self.coordinator.lease_for_lane(lane_id).is_none() {
@@ -2692,16 +3616,63 @@ impl DirectMutationService {
                     return Err(error);
                 }
             };
-            progressed += self
-                .apply_and_mark(&records, scanned.elapsed().as_nanos())
-                .await?;
-            progressed += self
-                .drain_lane_durable_budget(lane_id, None, DIRECT_MUTATION_APPLY_BATCH)
-                .await.map_err(|error| {
-                    eprintln!("BADFS_DIRECT_MUTATION_WORKER_FAILED stage=durable lane={} elapsed_ns={} error={}", lane_id, scanned.elapsed().as_nanos(), error);
+            captured.push((
+                lane_id,
+                guard,
+                records,
+                scanned.elapsed().as_nanos(),
+                0usize,
+            ));
+        }
+
+        let mut remaining = DIRECT_MUTATION_APPLY_BATCH;
+        for (_, _, records, _, take) in &mut captured {
+            *take = records.len().min(first_quota).min(remaining);
+            remaining -= *take;
+        }
+        for (_, _, records, _, take) in &mut captured {
+            if remaining == 0 {
+                break;
+            }
+            let extra = records.len().saturating_sub(*take).min(remaining);
+            *take += extra;
+            remaining -= extra;
+        }
+        let records = captured
+            .iter()
+            .flat_map(|(_, _, records, _, take)| records.iter().take(*take).cloned())
+            .collect::<Vec<_>>();
+        let scan_ns = captured
+            .iter()
+            .map(|(_, _, _, scan_ns, _)| *scan_ns)
+            .max()
+            .unwrap_or(0);
+        let mut progressed = self.apply_and_mark(&records, scan_ns).await?;
+
+        let mut proof_budget = DIRECT_MUTATION_APPLY_BATCH;
+        for (lane_id, _, _, _, _) in &captured {
+            if proof_budget == 0 {
+                break;
+            }
+            let consumed = self.consume_write_proofs(*lane_id, proof_budget)?;
+            progressed = progressed.saturating_add(consumed);
+            proof_budget -= consumed;
+        }
+
+        let mut durable_budget = DIRECT_MUTATION_APPLY_BATCH;
+        for (lane_id, _, _, scan_ns, _) in &captured {
+            if durable_budget == 0 {
+                break;
+            }
+            let durable = self
+                .drain_lane_durable_budget(*lane_id, None, durable_budget)
+                .await
+                .map_err(|error| {
+                    eprintln!("BADFS_DIRECT_MUTATION_WORKER_FAILED stage=durable lane={} elapsed_ns={} error={}", lane_id, scan_ns, error);
                     error
                 })?;
-            tokio::task::yield_now().await;
+            progressed = progressed.saturating_add(durable);
+            durable_budget -= durable;
         }
         Ok(progressed)
     }
@@ -2770,7 +3741,7 @@ impl DirectMutationService {
             .map(|(parent, _)| parent);
         match parent {
             Some(parent) => {
-                self.begin_clean_mutation_barrier_for_parents(vec![parent])
+                self.begin_mutation_barrier_for_parents(vec![parent], true)
                     .await
             }
             None => Ok(Some(DirectMutationMutationBarrier { claims: Vec::new() })),
@@ -2836,6 +3807,7 @@ impl DirectMutationService {
         for claim in barrier.claims.into_iter().rev() {
             self.coordinator.finish_read_conflict(claim)?;
         }
+        self.signal_rollover_progress();
         Ok(())
     }
 
@@ -2849,12 +3821,29 @@ impl DirectMutationService {
         file_ids: &[u64],
     ) -> Result<Option<DirectMutationMutationBarrier>, DirectMutationError> {
         let parents = self.coordinator.conflicting_parents(paths, file_ids);
-        self.begin_clean_mutation_barrier_for_parents(parents).await
+        self.begin_mutation_barrier_for_parents(parents, true).await
     }
 
-    async fn begin_clean_mutation_barrier_for_parents(
+    /// Serialize one authoritative namespace mutation against direct writers
+    /// while retaining the existing directory membership. This is the
+    /// capacity-safe remove path: a live OFD remains valid and no extra
+    /// producer lane is required. The caller must reopen the returned barrier
+    /// with `abort_clean_mutation_barrier` after the authority operation.
+    pub async fn begin_transient_mutation_barrier(
+        &self,
+        paths: &[&str],
+        file_ids: &[u64],
+    ) -> Result<DirectMutationMutationBarrier, DirectMutationError> {
+        let parents = self.coordinator.conflicting_parents(paths, file_ids);
+        self.begin_mutation_barrier_for_parents(parents, false)
+            .await?
+            .ok_or(DirectMutationError::InvalidTransition)
+    }
+
+    async fn begin_mutation_barrier_for_parents(
         &self,
         mut parents: Vec<FileId>,
+        require_revocable: bool,
     ) -> Result<Option<DirectMutationMutationBarrier>, DirectMutationError> {
         parents.sort_unstable_by_key(|parent| {
             (
@@ -2889,18 +3878,20 @@ impl DirectMutationService {
             }
             claims.push(claim);
         }
-        let mut can_revoke = true;
-        for claim in &claims {
-            if !self.coordinator.mutation_conflict_can_revoke(claim)? {
-                can_revoke = false;
-                break;
+        if require_revocable {
+            let mut can_revoke = true;
+            for claim in &claims {
+                if !self.coordinator.mutation_conflict_can_revoke(claim)? {
+                    can_revoke = false;
+                    break;
+                }
             }
-        }
-        if !can_revoke {
-            for claim in claims.into_iter().rev() {
-                self.coordinator.abort_mutation_conflict(claim)?;
+            if !can_revoke {
+                for claim in claims.into_iter().rev() {
+                    self.coordinator.abort_mutation_conflict(claim)?;
+                }
+                return Ok(None);
             }
-            return Ok(None);
         }
         Ok(Some(DirectMutationMutationBarrier { claims }))
     }
@@ -2912,6 +3903,7 @@ impl DirectMutationService {
         for claim in barrier.claims.into_iter().rev() {
             self.coordinator.abort_mutation_conflict(claim)?;
         }
+        self.signal_rollover_progress();
         Ok(())
     }
 
@@ -2927,7 +3919,9 @@ impl DirectMutationService {
                 if grace_waits.is_power_of_two() {
                     let elapsed_ns = grace_started.elapsed().as_nanos();
                     if elapsed_ns >= 1_000_000_000 {
-                        let reader = self.coordinator.first_captured_active_reader(&claim.reader_lanes)?;
+                        let reader = self
+                            .coordinator
+                            .first_captured_active_reader(&claim.reader_lanes)?;
                         eprintln!(
                             "BADFS_DIRECT_MUTATION_STALL stage=mutation_conflict_grace parent={} members={} reader_lane={:?} retries={} elapsed_ns={}",
                             claim.parent.local_ino, claim.catalog.member_lane_ids().len(),
@@ -2960,7 +3954,41 @@ impl DirectMutationService {
                 self.reap_revoked_lane(lane_id).await?;
             }
         }
+        self.signal_rollover_progress();
         Ok(())
+    }
+
+    /// Complete a successful remove without parking its transport command on
+    /// a reader in another lane. If every reader captured before catalog
+    /// close is already quiescent, retire the old membership immediately.
+    /// Otherwise reopen the unchanged membership; remove does not free or
+    /// reuse its direct arena, so an overlapping reader may safely finish and
+    /// a later idle-reclaim pass can retire the lane.
+    pub async fn finish_or_reopen_remove_mutation_barrier(
+        &self,
+        barrier: DirectMutationMutationBarrier,
+    ) -> Result<bool, DirectMutationError> {
+        for claim in &barrier.claims {
+            // begin_mutation_barrier_for_parents already drained the old
+            // catalog tickets, and the odd generation prevents new ones.
+            // Only a captured reader epoch can still require grace here.
+            if !self
+                .coordinator
+                .captured_readers_quiescent(&claim.reader_lanes)?
+            {
+                self.abort_clean_mutation_barrier(barrier)?;
+                return Ok(false);
+            }
+        }
+        for claim in barrier.claims {
+            let lane_ids = claim.catalog.member_lane_ids().to_vec();
+            self.coordinator.finish_mutation_conflict(claim)?;
+            for lane_id in lane_ids {
+                self.reap_revoked_lane(lane_id).await?;
+            }
+        }
+        self.signal_rollover_progress();
+        Ok(true)
     }
 
     async fn drain_lane_durable(&self, lane_id: u32) -> Result<usize, DirectMutationError> {
@@ -3023,6 +4051,10 @@ impl DirectMutationService {
         target_file_id: Option<u64>,
     ) -> Result<usize, DirectMutationError> {
         let mut progressed = self.drain_ready_batches().await?;
+        for lane_id in self.coordinator.active_lane_ids() {
+            progressed = progressed
+                .saturating_add(self.consume_write_proofs(lane_id, DIRECT_MUTATION_APPLY_BATCH)?);
+        }
         match target_file_id {
             Some(file_id) => {
                 if let Some((lane_id, sequence)) =
@@ -3095,23 +4127,51 @@ impl DirectMutationService {
         // command is active. Fail closed if that assumption is violated.
         let mut current = self.coordinator.active_lane_ids_for_requester(requester);
         current.sort_unstable();
-        if current.iter().any(|lane| lanes.binary_search(lane).is_err()) {
+        if current
+            .iter()
+            .any(|lane| lanes.binary_search(lane).is_err())
+        {
             return Err(DirectMutationError::InvalidTransition);
         }
         lanes = current;
-        let leases = lanes.iter().map(|lane| {
-            self.coordinator.lease_for_lane(*lane).ok_or(DirectMutationError::InvalidIdentity)
-        }).collect::<Result<Vec<_>, _>>()?;
-        let mut progressed = self.drain_locked_lease_cuts(&leases, true).await.map_err(|error| {
-            eprintln!("BADFS_OWNER_DIRECT_FAILED stage=apply owner={} lanes={:?} error={:?}", owner, lanes, error);
-            error
-        })?;
+        let leases = lanes
+            .iter()
+            .map(|lane| {
+                self.coordinator
+                    .lease_for_lane(*lane)
+                    .ok_or(DirectMutationError::InvalidIdentity)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut progressed =
+            self.drain_locked_lease_cuts(&leases, true)
+                .await
+                .map_err(|error| {
+                    eprintln!(
+                        "BADFS_OWNER_DIRECT_FAILED stage=apply owner={} lanes={:?} error={:?}",
+                        owner, lanes, error
+                    );
+                    error
+                })?;
         for lane_id in &lanes {
-            if !self.coordinator.lane_owner_closed(*lane_id, owner).map_err(|error| {
-                eprintln!("BADFS_OWNER_DIRECT_FAILED stage=inspect owner={} lane={} error={:?}", owner, lane_id, error);
-                error
-            })? {
-                eprintln!("BADFS_OWNER_DIRECT_FAILED stage=open-owner owner={} lane={}", owner, lane_id);
+            progressed = progressed
+                .saturating_add(self.consume_write_proofs(*lane_id, DIRECT_MUTATION_APPLY_BATCH)?);
+        }
+        for lane_id in &lanes {
+            if !self
+                .coordinator
+                .lane_owner_closed(*lane_id, owner)
+                .map_err(|error| {
+                    eprintln!(
+                        "BADFS_OWNER_DIRECT_FAILED stage=inspect owner={} lane={} error={:?}",
+                        owner, lane_id, error
+                    );
+                    error
+                })?
+            {
+                eprintln!(
+                    "BADFS_OWNER_DIRECT_FAILED stage=open-owner owner={} lane={}",
+                    owner, lane_id
+                );
                 return Err(DirectMutationError::InvalidTransition);
             }
         }
@@ -3130,10 +4190,16 @@ impl DirectMutationService {
             progressed = progressed.saturating_add(self.drain_lane_durable(*lane_id).await?);
         }
         for lane_id in lanes {
-            let _ = self.coordinator.finish_revoked_lane(lane_id).map_err(|error| {
-                eprintln!("BADFS_OWNER_DIRECT_FAILED stage=finish owner={} lane={} error={:?}", owner, lane_id, error);
-                error
-            })?;
+            let _ = self
+                .coordinator
+                .finish_revoked_lane(lane_id)
+                .map_err(|error| {
+                    eprintln!(
+                        "BADFS_OWNER_DIRECT_FAILED stage=finish owner={} lane={} error={:?}",
+                        owner, lane_id, error
+                    );
+                    error
+                })?;
         }
         Ok(progressed)
     }
@@ -3150,7 +4216,9 @@ impl DirectMutationService {
     }
 
     async fn progress_lane(&self, lane_id: u32) -> Result<usize, DirectMutationError> {
-        let applied = self.drain_lane_applied(lane_id).await?;
+        let mut applied = self.drain_lane_applied(lane_id).await?;
+        applied = applied
+            .saturating_add(self.consume_write_proofs(lane_id, DIRECT_MUTATION_APPLY_BATCH)?);
         let durable = self.drain_lane_durable(lane_id).await?;
         Ok(applied.saturating_add(durable))
     }
@@ -3188,9 +4256,15 @@ impl DirectMutationService {
         if !self.coordinator.lane_is_revoked(lane_id)? {
             return Ok(0);
         }
-        let mut progressed = self
-            .drain_lane_durable_budget(lane_id, None, DIRECT_MUTATION_APPLY_BATCH)
-            .await?;
+        // A capacity CQ may be what lets the producer publish the final proof
+        // for this now-detached generation. Revoked lanes cannot advance V,
+        // but they must keep consuming the already-applied proof prefix before
+        // D can close and make their physical range reusable.
+        let mut progressed = self.consume_write_proofs(lane_id, DIRECT_MUTATION_APPLY_BATCH)?;
+        progressed = progressed.saturating_add(
+            self.drain_lane_durable_budget(lane_id, None, DIRECT_MUTATION_APPLY_BATCH)
+                .await?,
+        );
         if self.coordinator.lane_runtime_empty(lane_id)?
             && self.coordinator.lane_dependency_closed(lane_id)?
             && self.coordinator.finish_revoked_lane(lane_id)?
@@ -3221,6 +4295,36 @@ impl DirectMutationService {
         Ok(progressed)
     }
 
+    /// Establish authority-side inode/OpenSet state before a write-ring
+    /// prefix is applied. Unlike background grouping, the independent ring is
+    /// itself the terminal consumer of these creates, so a create-only lane
+    /// prefix is ready work. The lane lock and captured V cut make this one
+    /// exact state transition; callers never poll, time out, or resubmit it.
+    pub(crate) async fn progress_write_ring_dependency(
+        &self,
+        dependency: DirectOfdCreateDependency,
+    ) -> Result<usize, DirectMutationError> {
+        let _lane = self.lane_apply_lock(dependency.lane_id).lock_owned().await;
+        let lease = self
+            .coordinator
+            .lease_for_lane(dependency.lane_id)
+            .ok_or(DirectMutationError::InvalidIdentity)?;
+        if lease.lease_generation != dependency.lease_generation {
+            return Err(DirectMutationError::InvalidIdentity);
+        }
+        // Validate that V already contains the exact create before advancing
+        // A. The ring publication is release-ordered after create V and pin
+        // LIVE, so absence is a protocol error rather than a wait condition.
+        if self.coordinator.visible_cut(dependency.lane_id)? <= dependency.record_sequence {
+            return Err(DirectMutationError::InvalidTransition);
+        }
+        let progressed = self.drain_locked_lease_cuts(&[lease], false).await?;
+        if !self.coordinator.exact_record_applied(dependency)? {
+            return Err(DirectMutationError::InvalidTransition);
+        }
+        Ok(progressed)
+    }
+
     pub fn spawn_background(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let service = Arc::clone(self);
         tokio::spawn(async move {
@@ -3233,7 +4337,12 @@ impl DirectMutationService {
                 // lifetimes as one bounded authority cohort. D publication
                 // only observes completed cuts; it never forces persistence.
                 match service.progress_background_round().await {
-                    Ok(count) => progressed = count != 0,
+                    Ok(count) => {
+                        progressed = count != 0;
+                        if progressed {
+                            service.signal_rollover_progress();
+                        }
+                    }
                     Err(error) => {
                         service.apply_failed.store(true, Ordering::Release);
                         log::error!(
@@ -3244,7 +4353,12 @@ impl DirectMutationService {
                     }
                 }
                 match service.reap_revoked_lanes().await {
-                    Ok(count) => progressed |= count != 0,
+                    Ok(count) => {
+                        if count != 0 {
+                            service.signal_rollover_progress();
+                            progressed = true;
+                        }
+                    }
                     Err(error) => log::error!(
                         "BADFS_DIRECT_MUTATION_DRAIN_FAILED stage=revoked-reap error={}",
                         error
@@ -3271,7 +4385,7 @@ mod tests {
     use badfs_common::fabric::FabricRegionId;
     use badfs_common::fabric_mapping::FabricMapAccess;
     use badfs_common::lifecycle::{
-        LIFECYCLE_DIRECT_ARENA_SLOT_BYTES, LifecycleDirtySpan, LogicalRange,
+        LifecycleDirtySpan, LogicalRange, LIFECYCLE_DIRECT_ARENA_SLOT_BYTES,
     };
     use badfs_common::metadata::metadata::Metadata;
     use badfs_common::rpc::BadfsService;
@@ -3349,6 +4463,171 @@ mod tests {
             .unwrap();
     }
 
+    fn publish_open_file(
+        writer: &DirectMutationWriter,
+        lease: DirectMutationLease,
+        file: FileId,
+        name: &[u8],
+        owner: u64,
+        ofd_id: u64,
+    ) -> u64 {
+        let dentry = DentryKey::new(lease.parent, name).unwrap();
+        let guard = writer.lock_create(&dentry).unwrap();
+        let prepared = writer
+            .prepare_create(
+                &guard,
+                &dentry,
+                file,
+                DirectStatMetadata {
+                    mode: libc::S_IFREG | 0o640,
+                    uid: 0,
+                    gid: 0,
+                    nlink: 1,
+                    size: 0,
+                    blocks: 0,
+                    atime: 30,
+                    mtime: 30,
+                    ctime: 30,
+                },
+                TxId {
+                    coordinator_authority: 0,
+                    coordinator_generation: 10,
+                    sequence: 1,
+                },
+                owner,
+                ofd_id,
+            )
+            .unwrap();
+        let sealed = writer.seal_create(prepared).unwrap();
+        writer.publish_create_visible(&guard, sealed).unwrap() - 1
+    }
+
+    #[tokio::test]
+    async fn write_ring_dependency_uses_physical_mutation_lane_identity() {
+        let root = std::env::temp_dir().join(format!(
+            "legofs-write-ring-dependency-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let region_path = root.join("region");
+        let layout =
+            ServingRegionLayout::new(0, 128 * 1024 * 1024, 4, DEFAULT_LANE_DEPTH, 4096).unwrap();
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&region_path)
+            .unwrap();
+        file.set_len(layout.region_length).unwrap();
+        drop(file);
+        let mapping = Arc::new(
+            FabricRegionMapping::open(
+                &region_path,
+                0,
+                layout.region_length,
+                FabricMapAccess::ReadWrite,
+            )
+            .unwrap(),
+        );
+        let gate = CxlServingGate::initialize_genesis(Arc::clone(&mapping), layout, 0, 10, 1, 1, 1)
+            .unwrap();
+        gate.transition(gate.current().unwrap(), ServingGateState::Serving, 1)
+            .unwrap();
+
+        let mut config = ServerConfig::memory_for_test();
+        config.data_dir = Some(root.join("metadata"));
+        config.wal_enabled = true;
+        config.lifecycle_blob = true;
+        config.lifecycle_direct_final = true;
+        config.lifecycle_device = Some(root.join("lifecycle.pool").display().to_string());
+        config.lifecycle_max_extents = 128;
+        config.cxl_map_alignment = 4096;
+        config.lifecycle_pool_size =
+            CxlPoolGeometry::new_aligned(1, config.lifecycle_max_extents, config.cxl_map_alignment)
+                .unwrap()
+                .required_bytes as u64;
+        let server = BadfsServer::new(&config);
+        BadfsService::create_metadata(
+            server.clone(),
+            Context::current(),
+            Cred::root(),
+            "/second-parent".to_owned(),
+            Metadata::new_dir(0o755, 0, 0, 1),
+        )
+        .await
+        .unwrap();
+        let coordinator =
+            DirectMutationCoordinator::open(Arc::clone(&mapping), layout, 0, 10).unwrap();
+        let service = DirectMutationService::new_command_free(Arc::clone(&coordinator), server);
+        let requester = DirectMutationLaneIdentity {
+            lane_id: 0,
+            session_generation: 11,
+            lane_generation: 13,
+        };
+        let first = service
+            .try_grant_directory(requester, Cred::root(), "/first".to_owned())
+            .await
+            .unwrap();
+        service.accept_grant_handoff_for_test(requester).unwrap();
+        assert_eq!(first.lane_id, 0);
+        let second = service
+            .try_grant_directory(requester, Cred::root(), "/second-parent/file".to_owned())
+            .await
+            .unwrap();
+        service.accept_grant_handoff_for_test(requester).unwrap();
+        assert_ne!(second.lane_id, requester.lane_id);
+        let writer = DirectMutationWriter::open(Arc::clone(&mapping), layout, second).unwrap();
+        let created = FileId {
+            home_authority: 0,
+            home_generation: 10,
+            local_ino: second.inode_start,
+        };
+        let sequence = publish_open_file(&writer, second, created, b"file", 7, 9);
+        let dependency = DirectOfdCreateDependency {
+            lane_id: second.lane_id,
+            lease_generation: second.lease_generation,
+            record_sequence: sequence,
+        };
+
+        assert_eq!(
+            service
+                .progress_write_ring_dependency(dependency)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(coordinator.exact_record_applied(dependency).unwrap());
+        assert_eq!(
+            service
+                .server
+                .internal_read_namespace("/second-parent/file".to_owned())
+                .await
+                .unwrap()
+                .unwrap()
+                .ino,
+            created.local_ino
+        );
+        assert_eq!(
+            service
+                .progress_write_ring_dependency(DirectOfdCreateDependency {
+                    lane_id: requester.lane_id,
+                    ..dependency
+                })
+                .await,
+            Err(DirectMutationError::InvalidIdentity)
+        );
+
+        drop(writer);
+        drop(service);
+        drop(coordinator);
+        drop(mapping);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn rejected_catalog_publication_cancels_only_its_pending_grant() {
         let root = std::env::temp_dir().join(format!(
@@ -3388,9 +4667,15 @@ mod tests {
         let coordinator =
             DirectMutationCoordinator::open(Arc::clone(&mapping), layout, 0, 10).unwrap();
         let requester = |lane_id| DirectMutationLaneIdentity {
-            lane_id, session_generation: 11, lane_generation: 13,
+            lane_id,
+            session_generation: 11,
+            lane_generation: 13,
         };
-        let parent = |local_ino| FileId { home_authority: 0, home_generation: 10, local_ino };
+        let parent = |local_ino| FileId {
+            home_authority: 0,
+            home_generation: 10,
+            local_ino,
+        };
         let capacity = coordinator.geometry.directory_catalog.length
             / badfs_common::serving_transport::direct_mutation::DIRECT_DIRECTORY_CATALOG_ENTRY_BYTES;
         let bucket = |file: FileId| {
@@ -3401,38 +4686,96 @@ mod tests {
             badfs_common::fabric::fabric_checksum(&bytes) % capacity
         };
         let first = parent(1);
-        let second = (2..100_000).map(parent).find(|p| bucket(*p) == bucket(first)).unwrap();
-        let grant = coordinator.begin_directory_grant(requester(0), first,
-            "/first".to_owned(), Cred::root(), true).unwrap().unwrap();
+        let second = (2..100_000)
+            .map(parent)
+            .find(|p| bucket(*p) == bucket(first))
+            .unwrap();
+        let grant = coordinator
+            .begin_directory_grant(requester(0), first, "/first".to_owned(), Cred::root(), true)
+            .unwrap()
+            .unwrap();
         let first_lease = coordinator.finish_directory_grant(grant, 100, 16).unwrap();
-        let pending = coordinator.begin_directory_grant(requester(1), second,
-            "/second".to_owned(), Cred::root(), true).unwrap().unwrap();
+        let pending = coordinator
+            .begin_directory_grant(
+                requester(1),
+                second,
+                "/second".to_owned(),
+                Cred::root(),
+                true,
+            )
+            .unwrap()
+            .unwrap();
         let pending_lane = pending.lane.lane_id;
         // The peer wins publication while the first reservation is in flight.
-        let peer = coordinator.begin_directory_grant(requester(2), second,
-            "/second".to_owned(), Cred::root(), true).unwrap().unwrap();
+        let peer = coordinator
+            .begin_directory_grant(
+                requester(2),
+                second,
+                "/second".to_owned(),
+                Cred::root(),
+                true,
+            )
+            .unwrap()
+            .unwrap();
         let peer = coordinator.finish_directory_grant(peer, 200, 16).unwrap();
         let closing = coordinator.catalog.begin_retire_lease(first_lease).unwrap();
         let lane = coordinator.geometry.lane(pending_lane).unwrap();
         let roots_before = mapping.read(lane.lane.offset + 4096, 4096).unwrap();
-        assert_eq!(coordinator.finish_directory_grant(pending, 300, 16),
-            Err(DirectMutationError::MembershipChanging));
-        assert_eq!(mapping.read(lane.lane.offset + 4096, 4096).unwrap(), roots_before,
-            "collision rejection must precede lane initialization/publication");
+        assert_eq!(
+            coordinator.finish_directory_grant(pending, 300, 16),
+            Err(DirectMutationError::MembershipChanging)
+        );
+        assert_eq!(
+            mapping.read(lane.lane.offset + 4096, 4096).unwrap(),
+            roots_before,
+            "collision rejection must precede lane initialization/publication"
+        );
         {
             let state = coordinator.state.lock().unwrap();
             assert!(!state.pending_by_lane.contains_key(&pending_lane));
             let membership = state.by_parent.get(&second).unwrap();
             assert!(membership.pending_lanes.is_empty());
-            assert_eq!(membership.active_lanes.iter().copied().collect::<Vec<_>>(), vec![peer.lane_id]);
+            assert_eq!(
+                membership.active_lanes.iter().copied().collect::<Vec<_>>(),
+                vec![peer.lane_id]
+            );
         }
+        // The same colliding close may reject a capacity rollover before it
+        // acquires a catalog claim. This is a live owner, not a corrupt lease.
+        assert!(coordinator
+            .begin_lane_retirement(peer.lane_id)
+            .unwrap()
+            .is_none());
+        assert!(!coordinator.state.lock().unwrap().by_parent[&second].retirement_in_progress);
+        assert_eq!(coordinator.lease_for_lane(peer.lane_id), Some(peer));
         coordinator.catalog.abort_retire_lease(closing).unwrap();
-        let barrier = coordinator.begin_mutation_conflict(second).unwrap().unwrap();
+        let retirement = coordinator
+            .begin_lane_retirement(peer.lane_id)
+            .unwrap()
+            .unwrap();
+        assert!(coordinator.retirement_quiescent(&retirement).unwrap());
+        coordinator
+            .abort_lane_retirement(peer.lane_id, retirement)
+            .unwrap();
+        let barrier = coordinator
+            .begin_mutation_conflict(second)
+            .unwrap()
+            .unwrap();
         coordinator.abort_mutation_conflict(barrier).unwrap();
-        let replacement = coordinator.begin_directory_grant(requester(1), second,
-            "/second".to_owned(), Cred::root(), true).unwrap().unwrap();
+        let replacement = coordinator
+            .begin_directory_grant(
+                requester(1),
+                second,
+                "/second".to_owned(),
+                Cred::root(),
+                true,
+            )
+            .unwrap()
+            .unwrap();
         assert_eq!(replacement.lane.lane_id, pending_lane);
-        let replacement = coordinator.finish_directory_grant(replacement, 400, 16).unwrap();
+        let replacement = coordinator
+            .finish_directory_grant(replacement, 400, 16)
+            .unwrap();
         assert_eq!(coordinator.lease_for_lane(pending_lane), Some(replacement));
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -3512,17 +4855,63 @@ mod tests {
                 .mark_applied(record, 100 + index as u64)
                 .unwrap();
         }
+        assert_eq!(
+            coordinator.next_ready_write_proof(lease.lane_id).unwrap(),
+            None
+        );
         assert!(coordinator.lane_runtime_empty(lease.lane_id).unwrap());
         assert!(!coordinator.lane_dependency_closed(lease.lane_id).unwrap());
+        assert!(
+            coordinator
+                .idle_reassignment_candidates(requester)
+                .unwrap()
+                .is_empty(),
+            "a first grant must not park its SPSC command behind this lane's future receipt"
+        );
 
-        let retire = coordinator
+        // Reproduce the production dependency where A has reached V but the
+        // producer's final proof is ordered behind the capacity request on
+        // the same SPSC lane. Logical handoff must detach the immutable old
+        // generation immediately. Its physical storage remains quarantined
+        // until P and D catch up.
+        {
+            let mut state = coordinator.state.lock().unwrap();
+            let active = state.by_lane.get_mut(&lease.lane_id).unwrap();
+            active.next_proof -= 1;
+        }
+        let proof_pending = coordinator
             .begin_lane_retirement(lease.lane_id)
             .unwrap()
             .unwrap();
-        assert!(coordinator.retirement_quiescent(&retire).unwrap());
-        coordinator
-            .finish_lane_handoff(lease.lane_id, retire)
-            .unwrap();
+        assert!(coordinator.retirement_quiescent(&proof_pending).unwrap());
+        assert!(coordinator
+            .finish_lane_handoff(lease.lane_id, &proof_pending)
+            .unwrap());
+        assert!(coordinator.catalog.lookup_all(parent).unwrap().is_empty());
+        assert_eq!(coordinator.revoked_lane_ids(), vec![lease.lane_id]);
+        assert!(coordinator
+            .begin_lane_retirement(lease.lane_id)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            coordinator.finish_revoked_lane(lease.lane_id),
+            Err(DirectMutationError::InvalidTransition),
+            "proof-pending A>D must keep the old physical lane quarantined"
+        );
+
+        // The reaper uses this same scan after handoff. This synthetic lag
+        // points at a non-write record, so it closes immediately; a real
+        // writer-proof record remains here until the producer publishes P.
+        assert_eq!(
+            coordinator.next_ready_write_proof(lease.lane_id).unwrap(),
+            None
+        );
+        let (next_proof, next_apply) = {
+            let state = coordinator.state.lock().unwrap();
+            let active = &state.by_lane[&lease.lane_id];
+            (active.next_proof, active.next_apply)
+        };
+        assert_eq!(next_proof, next_apply);
         assert_eq!(coordinator.lease_for_lane(lease.lane_id), Some(lease));
         assert_eq!(coordinator.revoked_lane_ids(), vec![lease.lane_id]);
         assert_eq!(
@@ -3631,6 +5020,7 @@ mod tests {
             .try_grant_directory(requester, Cred::root(), "/file".to_owned())
             .await
             .unwrap();
+        service.accept_grant_handoff_for_test(requester).unwrap();
         let writer =
             DirectMutationWriter::open(Arc::clone(&coordinator.mapping), layout, lease).unwrap();
         for index in 0..20u64 {
@@ -3664,6 +5054,12 @@ mod tests {
             .store_u64(root_offset, stable + 1, Ordering::Release)
             .unwrap();
         let busy = service.progress_background_round().await;
+        let mut explicit = Box::pin(service.drain_ready_batches());
+        assert!(
+            futures::poll!(explicit.as_mut()).is_pending(),
+            "an explicit sync cut must park on the same changing shard instead of returning EIO"
+        );
+        drop(explicit);
         coordinator
             .mapping
             .store_u64(root_offset, stable, Ordering::Release)
@@ -3730,11 +5126,20 @@ mod tests {
         assert!(coordinator.lane_runtime_empty(lease.lane_id).unwrap());
         assert_eq!(service.drain_lane_applied(lease.lane_id).await.unwrap(), 0);
 
-        service.server.wait_clean_owner_durable_prefix().await.unwrap();
+        service
+            .server
+            .wait_clean_owner_durable_prefix()
+            .await
+            .unwrap();
         service.drain_lane_durable(lease.lane_id).await.unwrap();
-        let retirement = coordinator.begin_lane_retirement(lease.lane_id).unwrap().unwrap();
+        let retirement = coordinator
+            .begin_lane_retirement(lease.lane_id)
+            .unwrap()
+            .unwrap();
         assert!(coordinator.retirement_quiescent(&retirement).unwrap());
-        coordinator.finish_lane_handoff(lease.lane_id, retirement).unwrap();
+        assert!(coordinator
+            .finish_lane_handoff(lease.lane_id, &retirement)
+            .unwrap());
         // Teardown captures the requester lanes, then waits for apply
         // admission. A background reaper may finish the revoked generation
         // while that wait is pending. It must not turn a proven closed lane
@@ -3745,14 +5150,20 @@ mod tests {
             let close = service.close_requester_dependencies(requester, 7);
             tokio::pin!(close);
             assert!(futures::poll!(close.as_mut()).is_pending());
-            assert_eq!(service.reap_revoked_lanes().await.unwrap(), 0,
-                "a reaper must not bypass an existing lane pin");
+            assert_eq!(
+                service.reap_revoked_lanes().await.unwrap(),
+                0,
+                "a reaper must not bypass an existing lane pin"
+            );
             // The current guard can represent a reaper that acquired the
             // pin before teardown. It retires this closed generation and
             // releases the guard; teardown must recapture after its wait.
             assert!(coordinator.finish_revoked_lane(lease.lane_id).unwrap());
             drop(held);
-            assert!(close.await.is_ok(), "retirement racing clean teardown must be safe");
+            assert!(
+                close.await.is_ok(),
+                "retirement racing clean teardown must be safe"
+            );
         }
         drop(writer);
         drop(service);
@@ -3761,7 +5172,286 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn one_existing_command_grants_one_durable_directory_lease() {
+    async fn background_round_groups_ready_prefixes_across_lanes() {
+        let root = std::env::temp_dir().join(format!(
+            "legofs-cross-lane-background-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let region_path = root.join("region");
+        let layout =
+            ServingRegionLayout::new(0, 128 * 1024 * 1024, 4, DEFAULT_LANE_DEPTH, 4096).unwrap();
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&region_path)
+            .unwrap();
+        file.set_len(layout.region_length).unwrap();
+        drop(file);
+        let mapping = Arc::new(
+            FabricRegionMapping::open(
+                &region_path,
+                0,
+                layout.region_length,
+                FabricMapAccess::ReadWrite,
+            )
+            .unwrap(),
+        );
+        let gate = CxlServingGate::initialize_genesis(Arc::clone(&mapping), layout, 0, 10, 1, 1, 1)
+            .unwrap();
+        let closed = gate.current().unwrap();
+        gate.transition(closed, ServingGateState::Serving, 1)
+            .unwrap();
+
+        let mut config = ServerConfig::memory_for_test();
+        config.data_dir = Some(root.join("metadata"));
+        config.wal_enabled = true;
+        config.lifecycle_blob = true;
+        config.lifecycle_direct_final = true;
+        config.lifecycle_device = Some(root.join("lifecycle.pool").display().to_string());
+        config.lifecycle_max_extents = 128;
+        config.cxl_map_alignment = 4096;
+        config.lifecycle_pool_size =
+            CxlPoolGeometry::new_aligned(1, config.lifecycle_max_extents, config.cxl_map_alignment)
+                .unwrap()
+                .required_bytes as u64;
+        let server = BadfsServer::new(&config);
+        let coordinator =
+            DirectMutationCoordinator::open(Arc::clone(&mapping), layout, 0, 10).unwrap();
+        let service = DirectMutationService::new_command_free(Arc::clone(&coordinator), server);
+        let requester0 = DirectMutationLaneIdentity {
+            lane_id: 0,
+            session_generation: 11,
+            lane_generation: 13,
+        };
+        let requester1 = DirectMutationLaneIdentity {
+            lane_id: 1,
+            session_generation: 17,
+            lane_generation: 19,
+        };
+        let lease0 = service
+            .try_grant_directory(requester0, Cred::root(), "/lane-zero".to_owned())
+            .await
+            .unwrap();
+        let lease1 = service
+            .try_grant_directory(requester1, Cred::root(), "/lane-one".to_owned())
+            .await
+            .unwrap();
+        service.accept_grant_handoff_for_test(requester0).unwrap();
+        service.accept_grant_handoff_for_test(requester1).unwrap();
+        let writer0 = DirectMutationWriter::open(Arc::clone(&mapping), layout, lease0).unwrap();
+        let writer1 = DirectMutationWriter::open(Arc::clone(&mapping), layout, lease1).unwrap();
+        publish_empty_file_lifetime(
+            &writer0,
+            lease0,
+            FileId {
+                home_authority: 0,
+                home_generation: 10,
+                local_ino: lease0.inode_start,
+            },
+            b"lane-zero",
+            1,
+            2,
+            7,
+            9,
+        );
+        publish_empty_file_lifetime(
+            &writer1,
+            lease1,
+            FileId {
+                home_authority: 0,
+                home_generation: 10,
+                local_ino: lease1.inode_start,
+            },
+            b"lane-one",
+            1,
+            2,
+            8,
+            10,
+        );
+
+        let before = service.server.direct_mutation_group_counters_for_test();
+        assert!(service.progress_background_round().await.unwrap() >= 4);
+        assert!(writer0.publication_applied(1).unwrap());
+        assert!(writer1.publication_applied(1).unwrap());
+        let after = service.server.direct_mutation_group_counters_for_test();
+        assert_eq!(after.0, before.0 + 1);
+        assert_eq!(after.1, before.1 + 2);
+        assert_eq!(after.2, before.2 + 1);
+
+        drop(writer0);
+        drop(writer1);
+        drop(service);
+        drop(coordinator);
+        drop(mapping);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn first_grant_reclaims_one_state_proven_idle_lane_at_pool_capacity() {
+        let root = std::env::temp_dir().join(format!(
+            "legofs-direct-mutation-idle-reclaim-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let region_path = root.join("region");
+        let layout =
+            ServingRegionLayout::new(0, 128 * 1024 * 1024, 4, DEFAULT_LANE_DEPTH, 4096).unwrap();
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&region_path)
+            .unwrap();
+        file.set_len(layout.region_length).unwrap();
+        drop(file);
+        let mapping = Arc::new(
+            FabricRegionMapping::open(
+                &region_path,
+                0,
+                layout.region_length,
+                FabricMapAccess::ReadWrite,
+            )
+            .unwrap(),
+        );
+        let gate = CxlServingGate::initialize_genesis(Arc::clone(&mapping), layout, 0, 10, 1, 1, 1)
+            .unwrap();
+        let closed = gate.current().unwrap();
+        gate.transition(closed, ServingGateState::Serving, 1)
+            .unwrap();
+        let mut config = ServerConfig::memory_for_test();
+        config.data_dir = Some(root.join("metadata"));
+        config.wal_enabled = true;
+        config.lifecycle_blob = true;
+        config.lifecycle_direct_final = true;
+        config.lifecycle_device = Some(root.join("lifecycle.pool").display().to_string());
+        config.lifecycle_max_extents = 128;
+        config.cxl_map_alignment = 4096;
+        config.lifecycle_pool_size =
+            CxlPoolGeometry::new_aligned(1, config.lifecycle_max_extents, config.cxl_map_alignment)
+                .unwrap()
+                .required_bytes as u64;
+        let server = BadfsServer::new(&config);
+        let mutation_lane_count = DirectMutationGeometry::new(layout).unwrap().lane_count;
+        for index in 0..=mutation_lane_count {
+            BadfsService::create_metadata(
+                server.clone(),
+                Context::current(),
+                Cred::root(),
+                format!("/directory-{index}"),
+                Metadata::new_dir(0o755, 0, 0, i64::from(index) + 2),
+            )
+            .await
+            .unwrap();
+        }
+        let coordinator =
+            DirectMutationCoordinator::open(Arc::clone(&mapping), layout, 0, 10).unwrap();
+        let service = DirectMutationService::new_command_free(Arc::clone(&coordinator), server);
+        let requester = DirectMutationLaneIdentity {
+            lane_id: 0,
+            session_generation: 11,
+            lane_generation: 13,
+        };
+        let mut leases = Vec::new();
+        for index in 0..mutation_lane_count {
+            leases.push(
+                service
+                    .try_grant_directory(
+                        requester,
+                        Cred::root(),
+                        format!("/directory-{index}/file"),
+                    )
+                    .await
+                    .unwrap(),
+            );
+        }
+        for _ in 0..leases.len() {
+            service.accept_grant_handoff_for_test(requester).unwrap();
+        }
+        assert_eq!(
+            coordinator.active_lane_ids().len(),
+            mutation_lane_count as usize
+        );
+        assert!(
+            service
+                .begin_clean_mutation_barrier(&["/directory-0/file"], &[])
+                .await
+                .unwrap()
+                .is_none(),
+            "a grant still in its CQ must block full membership revocation"
+        );
+        assert!(
+            coordinator
+                .idle_reassignment_candidates(requester)
+                .unwrap()
+                .is_empty(),
+            "a grant still in its CQ must not be mistaken for an idle generation"
+        );
+        let mut writers = Vec::new();
+        for (index, lease) in leases.iter().copied().enumerate() {
+            let writer = DirectMutationWriter::open(Arc::clone(&mapping), layout, lease).unwrap();
+            publish_empty_file_lifetime(
+                &writer,
+                lease,
+                FileId {
+                    home_authority: 0,
+                    home_generation: 10,
+                    local_ino: lease.inode_start,
+                },
+                b"file",
+                1,
+                2,
+                100 + index as u64,
+                200 + index as u64,
+            );
+            writers.push(writer);
+        }
+        assert_eq!(
+            service.drain_visible_prefixes().await.unwrap(),
+            usize::try_from(mutation_lane_count).unwrap() * 2
+        );
+        service.close_durable_dependencies(None).await.unwrap();
+        assert_eq!(
+            coordinator
+                .idle_reassignment_candidates(requester)
+                .unwrap()
+                .len(),
+            mutation_lane_count as usize,
+            "only dependency-closed generations with publication history are reclaimable"
+        );
+        let reclaimed = service
+            .try_grant_directory(
+                requester,
+                Cred::root(),
+                format!("/directory-{mutation_lane_count}/file"),
+            )
+            .await
+            .expect("the capacity request must reclaim an explicitly idle lane");
+        service.accept_grant_handoff_for_test(requester).unwrap();
+        assert_eq!(reclaimed.lane_id, leases[0].lane_id);
+        assert_ne!(reclaimed.lease_generation, leases[0].lease_generation);
+        assert_eq!(
+            coordinator.active_lane_ids().len(),
+            mutation_lane_count as usize
+        );
+        drop(writers);
+        drop(service);
+        drop(coordinator);
+        drop(mapping);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn capacity_rollover_parks_one_request_until_fresh_generation() {
         let root = std::env::temp_dir().join(format!(
             "legofs-direct-mutation-service-{}-{}",
             std::process::id(),
@@ -3814,20 +5504,18 @@ mod tests {
         let allocator_before_disabled = server.direct_mutation_allocator_next_inode_for_test();
         let disabled =
             DirectMutationService::new_disabled(Arc::clone(&coordinator), server.clone());
-        assert!(
-            disabled
-                .try_grant_directory(
-                    DirectMutationLaneIdentity {
-                        lane_id: 0,
-                        session_generation: 11,
-                        lane_generation: 13,
-                    },
-                    Cred::root(),
-                    "/disabled".to_owned(),
-                )
-                .await
-                .is_none()
-        );
+        assert!(disabled
+            .try_grant_directory(
+                DirectMutationLaneIdentity {
+                    lane_id: 0,
+                    session_generation: 11,
+                    lane_generation: 13,
+                },
+                Cred::root(),
+                "/disabled".to_owned(),
+            )
+            .await
+            .is_none());
         assert_eq!(
             server.direct_mutation_allocator_next_inode_for_test(),
             allocator_before_disabled,
@@ -3855,18 +5543,16 @@ mod tests {
             .begin_directory_grant(lane, root_parent, "/".to_owned(), Cred::root(), false)
             .unwrap()
             .expect("the first production participant must reserve the directory");
-        assert!(
-            coordinator
-                .begin_directory_grant(
-                    competing_lane,
-                    root_parent,
-                    "/".to_owned(),
-                    Cred::root(),
-                    false,
-                )
-                .unwrap()
-                .is_none()
-        );
+        assert!(coordinator
+            .begin_directory_grant(
+                competing_lane,
+                root_parent,
+                "/".to_owned(),
+                Cred::root(),
+                false,
+            )
+            .unwrap()
+            .is_none());
         coordinator.cancel_directory_grant(&pending_claim).unwrap();
 
         // The production command-free profile admits multiple SPSC producer
@@ -3876,6 +5562,7 @@ mod tests {
             .try_grant_directory(lane, Cred::root(), "/first".to_owned())
             .await
             .expect("eligible local root must receive a lease");
+        service.accept_grant_handoff_for_test(lane).unwrap();
         assert_eq!(lease.parent.local_ino, 1);
         let expected_inode_grant = u32::try_from(
             DirectMutationGeometry::new(layout)
@@ -3887,8 +5574,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(lease.inode_count, expected_inode_grant);
-        assert_eq!(u64::from(lease.inode_count) * 2, 220);
+        assert!(lease.inode_count > 64);
         assert_eq!(coordinator.counters().lease_grants, 1);
+        let pending_join = coordinator
+            .begin_directory_grant(
+                competing_lane,
+                root_parent,
+                "/".to_owned(),
+                Cred::root(),
+                true,
+            )
+            .unwrap()
+            .expect("a peer join must reserve a second mutation arena");
+        assert_eq!(
+            coordinator
+                .stable_lease_for_requester_parent(lane, root_parent)
+                .unwrap(),
+            Some(lease),
+            "a pending peer join must not force the established requester to resubmit its command"
+        );
+        coordinator.cancel_directory_grant(&pending_join).unwrap();
         let allocator_after_grant = service
             .server
             .direct_mutation_allocator_next_inode_for_test();
@@ -3896,6 +5601,7 @@ mod tests {
             .try_grant_directory(lane, Cred::root(), "/second".to_owned())
             .await
             .expect("the same requester-parent lease must be replayable");
+        service.accept_grant_handoff_for_test(lane).unwrap();
         assert_eq!(replayed_lease, lease);
         assert_eq!(
             service
@@ -3914,6 +5620,9 @@ mod tests {
             )
             .await
             .expect("a second SPSC lane must join the shared parent");
+        service
+            .accept_grant_handoff_for_test(conflicting_lane)
+            .unwrap();
         assert_eq!(
             service
                 .server
@@ -4047,7 +5756,13 @@ mod tests {
             "background batching must not materialize still-open create-only prefixes"
         );
         let counters_before = service.server.direct_mutation_group_counters_for_test();
+        let ready_at = tokio::time::Instant::now();
         let barrier = service.begin_read_barrier(&["/alpha"], &[]).await.unwrap();
+        assert_eq!(
+            tokio::time::Instant::now(),
+            ready_at,
+            "a captured ready cohort needs no timer to invent future arrivals"
+        );
         assert_eq!(barrier.claims.len(), 1);
         let mut barrier_lanes = barrier.claims[0].catalog.member_lane_ids().to_vec();
         barrier_lanes.sort_unstable();
@@ -4115,17 +5830,9 @@ mod tests {
             .unwrap();
         assert_eq!(second_materialized.ino, second_file.local_ino);
         assert_eq!(coordinator.pending_durable(1), None);
-        assert!(
-            !service
-                .complete_generic_close_handoff(
-                    conflicting_lane,
-                    "/beta",
-                    second_file.local_ino,
-                    8,
-                    11
-                )
-                .unwrap()
-        );
+        assert!(!service
+            .complete_generic_close_handoff(conflicting_lane, "/beta", second_file.local_ino, 8, 11)
+            .unwrap());
         assert_eq!(
             service.complete_generic_close_handoff(
                 conflicting_lane,
@@ -4136,28 +5843,22 @@ mod tests {
             ),
             Err(DirectMutationError::InvalidTransition)
         );
-        assert!(
-            service
-                .complete_generic_close_handoff(
-                    conflicting_lane,
-                    "/beta",
-                    second_file.local_ino,
-                    8,
-                    10
-                )
-                .unwrap()
-        );
-        assert!(
-            !service
-                .complete_generic_close_handoff(
-                    conflicting_lane,
-                    "/beta",
-                    second_file.local_ino,
-                    8,
-                    10
-                )
-                .unwrap()
-        );
+        assert!(service
+            .complete_generic_close_handoff_by_identity(
+                conflicting_lane,
+                second_file.local_ino,
+                8,
+                10,
+            )
+            .unwrap());
+        assert!(!service
+            .complete_generic_close_handoff_by_identity(
+                conflicting_lane,
+                second_file.local_ino,
+                8,
+                10,
+            )
+            .unwrap());
 
         BadfsService::create_metadata(
             service.server.clone(),
@@ -4172,6 +5873,7 @@ mod tests {
             .try_grant_directory(lane, Cred::root(), "/pooled-parent/file".to_owned())
             .await
             .expect("one transport lane must lazily acquire another mutation arena");
+        service.accept_grant_handoff_for_test(lane).unwrap();
         assert_eq!(pooled.lane_id, 2);
         assert_eq!(coordinator.lease_for_lane(lease.lane_id), Some(lease));
         assert_eq!(
@@ -4183,11 +5885,87 @@ mod tests {
             coordinator.conflicting_parents(&["/pooled-parent/file"], &[]),
             vec![pooled.parent]
         );
+        assert!(service
+            .retire_lane_for_reassignment(pooled.lane_id)
+            .await
+            .unwrap());
+
         assert!(
             service
-                .retire_lane_for_reassignment(pooled.lane_id)
+                .begin_clean_mutation_barrier(&["/alpha"], &[])
                 .await
                 .unwrap()
+                .is_none(),
+            "full revocation must still refuse a directory with a live direct OFD"
+        );
+        let captured_reader = DirectMutationLaneIdentity {
+            lane_id: 2,
+            session_generation: 29,
+            lane_generation: 31,
+        };
+        coordinator
+            .reader_registry
+            .register(captured_reader)
+            .unwrap();
+        let captured_reader_layout = layout.lane(captured_reader.lane_id).unwrap();
+        coordinator
+            .mapping
+            .store_u64(
+                captured_reader_layout.direct_reader_active_offset,
+                1,
+                Ordering::Release,
+            )
+            .unwrap();
+        let transient = service
+            .begin_transient_mutation_barrier(&["/alpha"], &[])
+            .await
+            .expect("an authoritative remove must serialize without allocating a new lane");
+        assert_eq!(transient.claims.len(), 1);
+        assert_eq!(
+            coordinator.catalog.lookup_all(lease.parent),
+            Err(DirectMutationError::MembershipChanging),
+            "the transient barrier must close membership across authority dispatch"
+        );
+        let reopened = {
+            let parked_grant =
+                service.try_grant_directory_for_open(lane, Cred::root(), "/alpha".to_owned(), None);
+            tokio::pin!(parked_grant);
+            assert!(
+                futures::poll!(parked_grant.as_mut()).is_pending(),
+                "an existing requester must keep its original SQE parked behind the barrier"
+            );
+            assert!(
+                !service
+                    .finish_or_reopen_remove_mutation_barrier(transient)
+                    .await
+                    .unwrap(),
+                "remove completion must reopen instead of waiting on another lane's reader epoch"
+            );
+            let DirectMutationGrantOutcome::Granted(reopened) = parked_grant.await.unwrap() else {
+                panic!(
+                    "the parked request must receive its existing capability without resubmission"
+                )
+            };
+            reopened
+        };
+        assert_eq!(reopened, lease);
+        service.accept_grant_handoff_for_test(lane).unwrap();
+        coordinator
+            .mapping
+            .store_u64(
+                captured_reader_layout.direct_reader_active_offset,
+                0,
+                Ordering::Release,
+            )
+            .unwrap();
+        assert_eq!(
+            coordinator.catalog.lookup_all(lease.parent).unwrap().len(),
+            2,
+            "the transient remove boundary must reopen the unchanged producer set"
+        );
+        assert!(
+            writer.lock_create(&dentry).is_ok(),
+            "reopening the transient barrier must preserve the live direct OFD"
         );
 
         let grant = service
@@ -4351,14 +6129,12 @@ mod tests {
             coordinator.catalog.lookup_all(lease.parent),
             Err(DirectMutationError::MembershipChanging)
         );
-        assert!(
-            service
-                .server
-                .internal_read_namespace("/empty".to_owned())
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(service
+            .server
+            .internal_read_namespace("/empty".to_owned())
+            .await
+            .unwrap()
+            .is_none());
         service.finish_read_barrier(unlink_barrier).unwrap();
         assert_eq!(
             service
@@ -4385,11 +6161,7 @@ mod tests {
         // the producer lanes captured in the retire claim.
         coordinator
             .reader_registry
-            .register(DirectMutationLaneIdentity {
-                lane_id: 2,
-                session_generation: 29,
-                lane_generation: 31,
-            })
+            .register(captured_reader)
             .unwrap();
         let non_member = layout.lane(2).unwrap();
         coordinator
@@ -4443,24 +6215,61 @@ mod tests {
             .abort_lane_retirement(lane.lane_id, retire)
             .unwrap();
 
-        let rollover = service
-            .try_grant_directory_for_open(
-                lane,
-                Cred::root(),
-                "/capacity-next".to_owned(),
-                Some(DirectMutationCapacitySignal {
-                    lane_id: lease.lane_id,
-                    lease_generation: lease.lease_generation,
-                }),
-            )
+        BadfsService::create_metadata(
+            service.server.clone(),
+            Context::current(),
+            Cred::root(),
+            "/rollover-parent".to_owned(),
+            Metadata::new_dir(0o755, 0, 0, 45),
+        )
+        .await
+        .unwrap();
+        let rollover_lease = service
+            .try_grant_directory(lane, Cred::root(), "/rollover-parent/first".to_owned())
             .await
-            .unwrap();
+            .expect("the isolated rollover parent must receive a clean lane");
+        service.accept_grant_handoff_for_test(lane).unwrap();
+        let rollover_lock = service.lane_apply_lock(rollover_lease.lane_id);
+        assert!(
+            !coordinator.requester_handoff_pending(lane.lane_id).unwrap(),
+            "the capacity request must start after accepting every earlier grant"
+        );
+        let held_rollover_lock = rollover_lock.lock().await;
+        let rollover = service.try_grant_directory_for_open(
+            lane,
+            Cred::root(),
+            "/rollover-parent/capacity-next".to_owned(),
+            Some(DirectMutationCapacitySignal {
+                lane_id: rollover_lease.lane_id,
+                lease_generation: rollover_lease.lease_generation,
+            }),
+        );
+        let rollover = {
+            tokio::pin!(rollover);
+            assert!(
+                futures::poll!(rollover.as_mut()).is_pending(),
+                "the original request must park instead of returning Retry while progress owns the lane"
+            );
+            drop(held_rollover_lock);
+            let mut completed = None;
+            for _ in 0..100_000 {
+                service.signal_rollover_progress();
+                if let std::task::Poll::Ready(result) = futures::poll!(rollover.as_mut()) {
+                    completed = Some(result.unwrap());
+                    break;
+                }
+                tokio::task::yield_now().await;
+                tokio::time::advance(std::time::Duration::from_millis(1)).await;
+            }
+            completed.expect("the parked request must wake on real progress")
+        };
         let DirectMutationGrantOutcome::Granted(rolled) = rollover else {
             panic!("a dependency-closed capacity signal must grant a fresh lease")
         };
-        assert_eq!(rolled.parent, lease.parent);
-        assert_eq!(rolled.start_sequence, 7);
-        assert!(rolled.lease_generation > lease.lease_generation);
+        service.accept_grant_handoff_for_test(lane).unwrap();
+        assert_eq!(rolled.parent, rollover_lease.parent);
+        assert_eq!(rolled.start_sequence, rollover_lease.start_sequence);
+        assert!(rolled.lease_generation > rollover_lease.lease_generation);
         assert_eq!(
             service
                 .drain_ready_lane_ids(vec![lease.lane_id])
@@ -4469,17 +6278,23 @@ mod tests {
             0,
             "the fresh lease must start with no hidden publication work"
         );
+        assert!(service
+            .retire_lane_for_reassignment(rolled.lane_id)
+            .await
+            .unwrap());
         assert!(
             service
-                .retire_lane_for_reassignment(rolled.lane_id)
+                .retire_lane_for_reassignment(lease.lane_id)
                 .await
-                .unwrap()
+                .unwrap(),
+            "the original root lane remains independently eligible for retirement"
         );
 
         let replacement = service
             .try_grant_directory(lane, Cred::root(), "/new-parent/file".to_owned())
             .await
             .expect("a clean lane must rotate to the requested local parent");
+        service.accept_grant_handoff_for_test(lane).unwrap();
         assert_eq!(
             coordinator
                 .catalog

@@ -478,7 +478,12 @@ async fn start_cxl_server(server_address: &str, mut cfg: ServerConfig) {
         advanced_control_ns,
         startup_started.elapsed().as_nanos(),
     );
-    let _progress = authority.spawn_progress();
+    let idle_wait_mode = cxl_serving::AuthorityIdleWaitMode::parse(
+        &std::env::var("BADFS_SERVING_AUTHORITY_WAIT_MODE")
+            .unwrap_or_else(|_| "timer_sleep".into()),
+    )
+    .expect("invalid BADFS_SERVING_AUTHORITY_WAIT_MODE");
+    let _progress = authority.spawn_progress_with_wait_mode(idle_wait_mode);
     tokio::spawn(stats_loop(rpc_handler.clone()));
 
     let expected_region = match cfg.fabric_region_id {

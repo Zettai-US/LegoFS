@@ -20,6 +20,118 @@ fn metadata_json(metadata: &Metadata) -> serde_json::Value {
 }
 
 #[tokio::test]
+async fn large_directory_transfer_preserves_one_snapshot_across_fixed_cells() {
+    let server = BadfsServer::new(&ServerConfig::memory_for_test());
+    BadfsService::create_metadata(
+        server.clone(),
+        Context::current(),
+        Cred::root(),
+        "/large".into(),
+        Metadata::new_dir(0o755, 0, 0, 1),
+    )
+    .await
+    .unwrap();
+    for index in 0..2500 {
+        BadfsService::create_metadata(
+            server.clone(),
+            Context::current(),
+            Cred::root(),
+            format!("/large/file-with-a-long-name-{index:05}"),
+            Metadata::new_file(0o644, 0, 0, 1),
+        )
+        .await
+        .unwrap();
+    }
+    let expected =
+        BadfsService::read_dirents(server.clone(), Context::current(), "/large".into()).await;
+    assert!(expected.data.len() > badfs_common::serving_transport::layout::RESPONSE_CELL_BYTES);
+    let dispatcher = CxlFsDispatcher::new(server.clone());
+    let old = FsOp::ReadDirents {
+        father_path: "/large".into(),
+    };
+    assert_eq!(
+        dispatcher
+            .dispatch(old.opcode(), &encode_op(&old).unwrap())
+            .await,
+        Err(DispatchError::ResponseTooLarge)
+    );
+    let mut actual = Vec::new();
+    let mut snapshot_id = 0;
+    let mut pages = 0;
+    loop {
+        let result = dispatch(
+            &dispatcher,
+            FsOp::ReadDirentsPage {
+                father_path: "/large".into(),
+                snapshot_id,
+                offset: actual.len() as u64,
+            },
+        )
+        .await;
+        let FsResponse::DirectoryPageResult(Ok(page)) = result else {
+            panic!("directory page")
+        };
+        assert_eq!(page.offset, actual.len() as u64);
+        assert_eq!(page.total_bytes, expected.data.len() as u64);
+        if snapshot_id != 0 {
+            assert_eq!(snapshot_id, page.snapshot_id);
+        }
+        snapshot_id = page.snapshot_id;
+        actual.extend_from_slice(&page.bytes);
+        pages += 1;
+        if pages == 1 {
+            BadfsService::remove_metadata(
+                server.clone(),
+                Context::current(),
+                Cred::root(),
+                "/large/file-with-a-long-name-02499".into(),
+            )
+            .await
+            .unwrap();
+            BadfsService::create_metadata(
+                server.clone(),
+                Context::current(),
+                Cred::root(),
+                "/large/added-after-capture".into(),
+                Metadata::new_file(0o644, 0, 0, 1),
+            )
+            .await
+            .unwrap();
+            let foreign = CxlFsDispatcher::new(server.clone());
+            assert!(matches!(
+                dispatch(
+                    &foreign,
+                    FsOp::ReadDirentsPage {
+                        father_path: "/large".into(),
+                        snapshot_id,
+                        offset: actual.len() as u64,
+                    }
+                )
+                .await,
+                FsResponse::DirectoryPageResult(Err(Error::Invalid))
+            ));
+        }
+        if actual.len() as u64 == page.total_bytes {
+            break;
+        }
+    }
+    assert!(pages > 1);
+    assert_eq!(actual, expected.data);
+    assert!(matches!(
+        dispatch(
+            &dispatcher,
+            FsOp::ReadDirentsPage {
+                father_path: "/large".into(),
+                snapshot_id,
+                offset: actual.len() as u64,
+            }
+        )
+        .await,
+        FsResponse::DirectoryPageResult(Err(Error::Invalid))
+    ));
+}
+
+#[tokio::test]
 async fn namespace_results_match_direct_handler_without_a_socket() {
     let direct = BadfsServer::new(&ServerConfig::memory_for_test());
     let candidate_server = BadfsServer::new(&ServerConfig::memory_for_test());
@@ -144,6 +256,7 @@ async fn namespace_results_match_direct_handler_without_a_socket() {
         FsOp::RemoveMetadata {
             cred,
             path: "/d/g".to_owned(),
+            exhausted_direct_mutation: None,
         },
     )
     .await
@@ -326,6 +439,7 @@ async fn fused_open_pins_one_local_inode_and_preserves_unlink_lifetime() {
             FsOp::RemoveMetadata {
                 cred: cred.clone(),
                 path: "/pinned".into(),
+                exhausted_direct_mutation: None,
             },
         )
         .await,
@@ -431,6 +545,7 @@ async fn compound_create_open_pins_the_new_inode_before_publication_returns() {
             FsOp::RemoveMetadata {
                 cred: cred.clone(),
                 path: "/created-and-pinned".into(),
+                exhausted_direct_mutation: None,
             },
         )
         .await,

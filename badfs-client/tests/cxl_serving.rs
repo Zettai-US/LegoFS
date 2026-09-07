@@ -6,8 +6,8 @@ use badfs_common::cred::Cred;
 use badfs_common::fabric_mapping::{FabricMapAccess, FabricRegionMapping};
 use badfs_common::fs_ops::{decode_op, encode_response, opcode, FsOp, FsResponse};
 use badfs_common::lifecycle::{
-    LifecyclePhysicalRef, LifecyclePublicationGrant, LifecycleReadSnapshotEntry, LogicalRange,
-    ExtentLifecycleState, LifecycleAudit, LifecycleAuditExtentStatesPage,
+    ExtentLifecycleState, LifecycleAudit, LifecycleAuditExtentStatesPage, LifecyclePhysicalRef,
+    LifecyclePublicationGrant, LifecycleReadSnapshotEntry, LogicalRange,
     LIFECYCLE_AUDIT_PAGE_MAX_EXTENTS,
 };
 use badfs_common::metadata::metadata::Metadata;
@@ -16,7 +16,8 @@ use badfs_common::serving_transport::abi::CompletionDisposition;
 use badfs_common::serving_transport::bootstrap::ServingLaneRole;
 use badfs_common::serving_transport::direct_metadata::{
     CxlDirectMetadataReader, CxlDirectMetadataStore, DirectDentryTarget, DirectFileLayoutSnapshot,
-    DirectMetadataFallbackReason, DirectMetadataMutation, DirectPathComponent, DirectPinnedFileOpenOutcome,
+    DirectMetadataFallbackReason, DirectMetadataMutation, DirectPathComponent,
+    DirectPinnedFileOpenOutcome,
 };
 use badfs_common::serving_transport::gate::{CxlServingGate, ServingGateState};
 use badfs_common::serving_transport::internal::{DentryKey, FileId};
@@ -27,6 +28,129 @@ use badfs_server::dispatcher::CxlFsDispatcher;
 use badfs_server::{BadfsServer, ServerConfig};
 
 const DIRECT_FORMAT_GENERATION: u32 = 10;
+
+#[tokio::test]
+async fn concurrent_large_directory_walks_use_distinct_bounded_snapshots() {
+    let path = std::env::temp_dir().join(format!(
+        "legofs-cxl-directory-pages-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let layout =
+        ServingRegionLayout::new(0, 128 * 1024 * 1024, 2, DEFAULT_LANE_DEPTH, 4096).unwrap();
+    let file = OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    file.set_len(layout.region_length).unwrap();
+    drop(file);
+    let owner_mapping = Arc::new(
+        FabricRegionMapping::open(&path, 0, layout.region_length, FabricMapAccess::ReadWrite)
+            .unwrap(),
+    );
+    let owner = ServingRegionOwner::initialize(
+        Arc::clone(&owner_mapping),
+        layout,
+        1,
+        layout.layout_digest(),
+    )
+    .unwrap();
+    owner
+        .initialize_lane(0, ServingLaneRole::CLIENT_FS, 7, 9)
+        .unwrap();
+    let client_lane = ClientLane::open(
+        Arc::new(
+            FabricRegionMapping::open(&path, 0, layout.region_length, FabricMapAccess::ReadWrite)
+                .unwrap(),
+        ),
+        layout,
+        0,
+        ServingLaneRole::CLIENT_FS,
+        1,
+        layout.layout_digest(),
+        7,
+        9,
+    )
+    .unwrap();
+    let authority_lane = AuthorityLane::open(
+        owner_mapping,
+        layout,
+        0,
+        ServingLaneRole::CLIENT_FS,
+        1,
+        layout.layout_digest(),
+        7,
+        9,
+    )
+    .unwrap();
+    let server = BadfsServer::new(&ServerConfig::memory_for_test());
+    BadfsService::create_metadata(
+        server.clone(),
+        tarpc::context::Context::current(),
+        Cred::root(),
+        "/large".into(),
+        Metadata::new_dir(0o755, 0, 0, 1),
+    )
+    .await
+    .unwrap();
+    for index in 0..2500 {
+        BadfsService::create_metadata(
+            server.clone(),
+            tarpc::context::Context::current(),
+            Cred::root(),
+            format!("/large/file-with-a-long-name-{index:05}"),
+            Metadata::new_file(0o644, 0, 0, 1),
+        )
+        .await
+        .unwrap();
+    }
+    let expected = BadfsService::read_dirents(
+        server.clone(),
+        tarpc::context::Context::current(),
+        "/large".into(),
+    )
+    .await;
+    let pages = expected
+        .data
+        .len()
+        .div_ceil(badfs_common::fs_ops::DIRECTORY_PAGE_BYTES);
+    assert!(pages > 1);
+    let dispatcher = CxlFsDispatcher::new(server);
+    let progress = tokio::spawn(async move {
+        for _ in 0..2 * pages {
+            let pending = loop {
+                if let Some(pending) = authority_lane.poll_request().unwrap() {
+                    break pending;
+                }
+                tokio::task::yield_now().await;
+            };
+            assert_eq!(pending.sqe.opcode, opcode::READ_DIRENTS_PAGE);
+            let response = dispatcher
+                .dispatch(pending.sqe.opcode, &pending.body)
+                .await
+                .unwrap();
+            authority_lane
+                .complete(&pending, CompletionDisposition::Completed, 0, 0, &response)
+                .unwrap();
+        }
+    });
+    let client = CxlServingClient::from_lane(client_lane);
+    let (first, second) = tokio::join!(
+        client.read_dirents("/large".into()),
+        client.read_dirents("/large".into())
+    );
+    assert_eq!(first.unwrap().data, expected.data);
+    assert_eq!(second.unwrap().data, expected.data);
+    progress.await.unwrap();
+    assert_eq!(client.counters().sqe_submitted, (2 * pages) as u64);
+    assert_eq!(client.counters().cqe_consumed, (2 * pages) as u64);
+    std::fs::remove_file(path).unwrap();
+}
 
 #[tokio::test]
 async fn client_call_crosses_shared_lane_and_legacy_only_call_fails_closed_without_tcp() {
@@ -233,6 +357,7 @@ async fn lifecycle_audit_summary_is_atomic_and_full_audit_reassembles_bounded_pa
             let response = match (step, operation) {
                 (0 | 1, FsOp::LifecycleAuditSummary) => {
                     let mut audit = LifecycleAudit::default();
+                    audit.audit_snapshot_id = 18 + step;
                     audit.server_epoch = 7;
                     audit.layout_epoch = 11;
                     audit.namespace_epoch = 13;
@@ -242,11 +367,13 @@ async fn lifecycle_audit_summary_is_atomic_and_full_audit_reassembles_bounded_pa
                 (
                     2,
                     FsOp::LifecycleAuditExtentStatesPage {
+                        audit_snapshot_id: 19,
                         after_extent_id: None,
                         limit: LIFECYCLE_AUDIT_PAGE_MAX_EXTENTS,
                     },
                 ) => FsResponse::LifecycleAuditExtentStatesPageResult(Ok(
                     LifecycleAuditExtentStatesPage {
+                        audit_snapshot_id: 19,
                         server_epoch: 7,
                         layout_epoch: 11,
                         namespace_epoch: 13,
@@ -261,12 +388,14 @@ async fn lifecycle_audit_summary_is_atomic_and_full_audit_reassembles_bounded_pa
                 (
                     3,
                     FsOp::LifecycleAuditExtentStatesPage {
+                        audit_snapshot_id: 19,
                         after_extent_id: Some(after),
                         limit: LIFECYCLE_AUDIT_PAGE_MAX_EXTENTS,
                     },
                 ) if after == u64::from(LIFECYCLE_AUDIT_PAGE_MAX_EXTENTS) => {
                     FsResponse::LifecycleAuditExtentStatesPageResult(Ok(
                         LifecycleAuditExtentStatesPage {
+                            audit_snapshot_id: 19,
                             server_epoch: 7,
                             layout_epoch: 11,
                             namespace_epoch: 13,

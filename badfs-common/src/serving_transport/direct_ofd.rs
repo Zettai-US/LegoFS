@@ -18,7 +18,7 @@ pub const DIRECT_OFD_PIN_RECORD_BYTES: usize = 128;
 pub const DIRECT_OFD_PIN_SLOTS: u32 = 28;
 
 const DIRECT_OFD_PIN_MAGIC: u32 = 0x314e_4950; // "PIN1"
-const DIRECT_OFD_PIN_VERSION: u16 = 1;
+const DIRECT_OFD_PIN_VERSION: u16 = 2;
 const TABLE_SEQUENCE_OFFSET: u64 = 48;
 const RECORD_SEQUENCE_OFFSET: u64 = 0;
 const RECORD_STATE_OFFSET: u64 = 16;
@@ -132,6 +132,13 @@ pub struct DirectOfdPinRecord {
     pub server_epoch: u64,
     pub layout_epoch: u64,
     pub captured_grace_sequence: u64,
+    /// Zero for an inode already present in authoritative metadata.  A
+    /// direct-created inode stores its physical mutation lane plus one here;
+    /// `metadata_segment_generation` then identifies the exact lease and
+    /// `layout_generation - 1` identifies the create record.  These three
+    /// values form the dependency that authority must advance before it can
+    /// materialize the OFD used by an independent write ring.
+    pub direct_create_lane_id_plus_one: u64,
 }
 
 impl DirectOfdPinRecord {
@@ -153,6 +160,7 @@ impl DirectOfdPinRecord {
         bytes[88..96].copy_from_slice(&self.server_epoch.to_le_bytes());
         bytes[96..104].copy_from_slice(&self.layout_epoch.to_le_bytes());
         bytes[104..112].copy_from_slice(&self.captured_grace_sequence.to_le_bytes());
+        bytes[120..128].copy_from_slice(&self.direct_create_lane_id_plus_one.to_le_bytes());
         let checksum = record_checksum(&bytes);
         bytes[112..120].copy_from_slice(&checksum.to_le_bytes());
         Ok(bytes)
@@ -160,7 +168,6 @@ impl DirectOfdPinRecord {
 
     pub fn decode_le(bytes: &[u8]) -> io::Result<Self> {
         if bytes.len() != DIRECT_OFD_PIN_RECORD_BYTES
-            || bytes[120..128].iter().any(|byte| *byte != 0)
             || u64::from_le_bytes(bytes[112..120].try_into().unwrap()) != record_checksum(bytes)
         {
             return Err(invalid("corrupt direct OFD pin record"));
@@ -185,6 +192,7 @@ impl DirectOfdPinRecord {
             server_epoch: u64::from_le_bytes(bytes[88..96].try_into().unwrap()),
             layout_epoch: u64::from_le_bytes(bytes[96..104].try_into().unwrap()),
             captured_grace_sequence: u64::from_le_bytes(bytes[104..112].try_into().unwrap()),
+            direct_create_lane_id_plus_one: u64::from_le_bytes(bytes[120..128].try_into().unwrap()),
         };
         result.validate()?;
         Ok(result)
@@ -211,6 +219,30 @@ impl DirectOfdPinRecord {
         }
         Ok(())
     }
+
+    pub fn direct_create_dependency(self) -> io::Result<Option<DirectOfdCreateDependency>> {
+        if self.direct_create_lane_id_plus_one == 0 {
+            return Ok(None);
+        }
+        let lane_id = u32::try_from(self.direct_create_lane_id_plus_one - 1)
+            .map_err(|_| invalid("invalid direct-create mutation lane"))?;
+        let record_sequence = self
+            .layout_generation
+            .checked_sub(1)
+            .ok_or_else(|| invalid("invalid direct-create record sequence"))?;
+        Ok(Some(DirectOfdCreateDependency {
+            lane_id,
+            lease_generation: self.metadata_segment_generation,
+            record_sequence,
+        }))
+    }
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
+pub struct DirectOfdCreateDependency {
+    pub lane_id: u32,
+    pub lease_generation: u64,
+    pub record_sequence: u64,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -275,6 +307,7 @@ pub fn publish_provisional(
     server_epoch: u64,
     layout_epoch: u64,
     captured_grace_sequence: u64,
+    direct_create_lane_id_plus_one: u64,
 ) -> io::Result<Option<DirectOfdPinToken>> {
     file.validate()
         .map_err(|_| invalid("invalid direct OFD pin FileId"))?;
@@ -332,6 +365,7 @@ pub fn publish_provisional(
             server_epoch,
             layout_epoch,
             captured_grace_sequence,
+            direct_create_lane_id_plus_one,
         };
         let encoded = record.encode_le()?;
         mapping.store_u64(
@@ -609,9 +643,10 @@ fn validate_geometry(lane: LaneLayout) -> io::Result<()> {
 }
 
 fn record_checksum(bytes: &[u8]) -> u64 {
-    let mut checked = [0u8; 96];
+    let mut checked = [0u8; 104];
     checked[0..8].copy_from_slice(&bytes[8..16]);
     checked[8..96].copy_from_slice(&bytes[24..112]);
+    checked[96..104].copy_from_slice(&bytes[120..128]);
     fabric_checksum(&checked)
 }
 

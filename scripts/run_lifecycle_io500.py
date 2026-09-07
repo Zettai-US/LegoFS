@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter, defaultdict
 import configparser
+import csv
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
@@ -47,6 +48,12 @@ DEFAULT_RUNNER_WATCHDOG_SECONDS = 12 * 60 * 60
 MAX_MPI_RANKS = 256
 DEFAULT_REGION_SIZE_GIB = 64
 DEFAULT_SERVING_MAX_CLIENTS = 64
+# A clean lifecycle snapshot for the configured 524,288-extent pool is about
+# 55 MiB before workload-specific retained state.  Multi-rank capacity runs
+# legitimately cross the old 64-MiB artifact-copy guard even after their WAL
+# is checkpointed.  Keep a finite bound large enough for the full configured
+# state while still rejecting a runaway or unrelated file.
+MAX_SERVER_STATE_ARTIFACT_BYTES = 256 * MIB
 CXL_ROLE_SEPARATED_CONTROL_LANES = 20
 CXL_DIAGNOSTIC_LANES = 3
 CONFIG_SOURCE = Path(__file__).with_name("lifecycle-io500-all-bounded.ini")
@@ -123,7 +130,11 @@ FATAL_SERVER_PATTERN = re.compile(
 CLIENT_ERROR_PATTERN = re.compile(
     r"checksum.*(?:error|mismatch)|incorrect data|\benospc\b|no space left|"
     r"segmentation fault|assertion.*failed|\bpanic(?:ked)?\b|"
-    r"intercept disabled|client init failed|forwarded to kernel",
+    r"intercept disabled|client init failed|forwarded to kernel|"
+    r"LEGOFS_REMOVE_FAILURE|BADFS_REMOVE_METADATA_FAILED|"
+    r"BADFS_DIRECT_MUTATION_HANDOFF_FAILED|"
+    r"BADFS_DIRECT_MUTATION_RETRY(?:_COMPLETE)?|"
+    r"LEGOFS_FIRST_BADFS_NON_NOT_FOUND_ERROR|FAILED in POSIX_",
     re.IGNORECASE,
 )
 RAS_PATTERN = re.compile(
@@ -516,6 +527,17 @@ def parse_physical_cpu_map(value: str | None) -> tuple[int, ...]:
     return cpus
 
 
+def requested_server_cpus(args: argparse.Namespace) -> tuple[int, ...]:
+    representative = getattr(args, "server_cpu", None)
+    if representative is None or representative < 0:
+        raise RunnerError("native CXL serving requires a nonnegative --server-cpu")
+    value = getattr(args, "server_cpus", None)
+    cpus = parse_physical_cpu_map(value) if value else (representative,)
+    if representative not in cpus:
+        raise RunnerError("--server-cpus must include --server-cpu")
+    return cpus
+
+
 def serving_client_lane_count(max_clients: int) -> int:
     if max_clients > CXL_ROLE_SEPARATED_CONTROL_LANES:
         return max_clients - CXL_ROLE_SEPARATED_CONTROL_LANES
@@ -532,10 +554,8 @@ def validate_native_cxl_topology(args: argparse.Namespace) -> tuple[int, ...]:
     cpus = parse_physical_cpu_map(getattr(args, "client_cpus", None))
     if len(cpus) != args.mpi_ranks:
         raise RunnerError("--client-cpus count must equal --mpi-ranks")
-    server_cpu = getattr(args, "server_cpu", None)
-    if server_cpu is None or server_cpu < 0:
-        raise RunnerError("native CXL serving requires a nonnegative --server-cpu")
-    if server_cpu in cpus:
+    server_cpus = requested_server_cpus(args)
+    if set(server_cpus).intersection(cpus):
         raise RunnerError("server and client physical CPUs must not overlap")
     region_size_gib = getattr(args, "region_size_gib", 0)
     if not 1 <= region_size_gib <= 1024:
@@ -581,6 +601,7 @@ def cpu_llc_id(cpu: int) -> int:
 
 def requested_giga_cpu_llcs(args: argparse.Namespace) -> dict[str, Any]:
     clients = validate_native_cxl_topology(args)
+    server_cpus = requested_server_cpus(args)
     reviewed = {
         1: ((1,), 7),
         2: ((1, 7), 13),
@@ -603,6 +624,7 @@ def requested_giga_cpu_llcs(args: argparse.Namespace) -> dict[str, Any]:
         {
             "role": "server0",
             "requested_cpu": args.server_cpu,
+            "requested_cpus": list(server_cpus),
             "llc_id": cpu_llc_id(args.server_cpu),
         }
     )
@@ -614,10 +636,18 @@ def requested_giga_cpu_llcs(args: argparse.Namespace) -> dict[str, Any]:
             )
     if len({record["llc_id"] for record in records}) != len(records):
         raise RunnerError("giga native roles do not occupy distinct LLC IDs")
+    server_llc = records[-1]["llc_id"]
+    if any(cpu_llc_id(cpu) != server_llc for cpu in server_cpus):
+        raise RunnerError("all requested server CPUs must share the reviewed server LLC")
     return {"accepted": True, "roles": records}
 
 
-def process_cpu_placement(pid: int, role: str, requested_cpu: int) -> dict[str, Any]:
+def process_cpu_placement(
+    pid: int,
+    role: str,
+    requested_cpu: int,
+    requested_cpus: tuple[int, ...] | None = None,
+) -> dict[str, Any]:
     process_root = Path(f"/proc/{pid}")
     try:
         status = (process_root / "status").read_text(
@@ -631,14 +661,18 @@ def process_cpu_placement(pid: int, role: str, requested_cpu: int) -> dict[str, 
         raise RunnerError(f"cannot inspect {role} process affinity: {error}") from error
     allowed = status_list(status, "Cpus_allowed_list")
     task_allowed = [status_list(task, "Cpus_allowed_list") for task in task_statuses]
-    if allowed != {requested_cpu} or not task_allowed or any(
-        item != {requested_cpu} for item in task_allowed
+    expected = set(requested_cpus or (requested_cpu,))
+    if requested_cpu not in expected:
+        raise RunnerError(f"{role} representative CPU is absent from its CPU set")
+    if allowed != expected or not task_allowed or any(
+        item != expected for item in task_allowed
     ):
-        raise RunnerError(f"{role} process or task affinity escaped CPU {requested_cpu}")
+        raise RunnerError(f"{role} process or task affinity escaped CPUs {sorted(expected)}")
     return {
         "role": role,
         "pid": pid,
         "requested_cpu": requested_cpu,
+        "requested_cpus": sorted(expected),
         "allowed_cpus": sorted(allowed),
         "task_count": len(task_allowed),
         "task_allowed_cpus": [sorted(item or set()) for item in task_allowed],
@@ -659,13 +693,17 @@ def validate_cpu_llc_placement(
         raise RunnerError("client placement rank identities are missing or duplicated")
     ordered = [by_rank[rank] for rank in range(args.mpi_ranks)]
     roles = [server, *ordered]
+    server_cpus = requested_server_cpus(args)
     expected_cpus = [args.server_cpu, *expected_client_cpus]
+    expected_cpu_sets = [sorted(server_cpus), *([cpu] for cpu in expected_client_cpus)]
     expected_roles = ["server0", *(f"client{rank}" for rank in range(args.mpi_ranks))]
-    for record, role, cpu in zip(roles, expected_roles, expected_cpus):
+    for record, role, cpu, cpu_set in zip(
+        roles, expected_roles, expected_cpus, expected_cpu_sets
+    ):
         if (
             record.get("role") != role
             or record.get("requested_cpu") != cpu
-            or record.get("allowed_cpus") != [cpu]
+            or record.get("allowed_cpus") != cpu_set
             or record.get("llc_id") != EXPECTED_GIGA_LLC_IDS.get(cpu)
         ):
             raise RunnerError(f"{role} CPU/LLC placement evidence is inconsistent")
@@ -1189,6 +1227,21 @@ def physical_cpu_prefix(
     ]
 
 
+def physical_cpu_set_prefix(
+    args: argparse.Namespace, paths: RuntimePaths, physical_cpus: tuple[int, ...]
+) -> list[str]:
+    if len(physical_cpus) == 1:
+        return physical_cpu_prefix(args, paths, physical_cpus[0])
+    if getattr(args, "serving_transport", "legacy") != "cxl" or paths.numactl is None:
+        raise RunnerError("native CXL server CPU placement is incomplete")
+    return [
+        str(paths.numactl),
+        f"--physcpubind={','.join(str(cpu) for cpu in physical_cpus)}",
+        f"--membind={args.memory_node}",
+        "--",
+    ]
+
+
 def provision_shared_region(path: Path, size: int) -> dict[str, Any]:
     if size <= 0 or size % EXTENT_PAGE_BYTES:
         raise RunnerError("shared CXL region size must be a positive 4 KiB multiple")
@@ -1278,6 +1331,7 @@ def server_environment(
                 "BADFS_SNAPSHOT_INTERVAL_SECS": "0",
                 "BADFS_SERVING_CURSOR_MODE": args.serving_cursor_mode,
                 "BADFS_SERVING_CQ_WAIT_MODE": args.serving_cq_wait_mode,
+                "BADFS_SERVING_AUTHORITY_WAIT_MODE": getattr(args, "serving_authority_wait_mode", "timer_sleep"),
                 "BADFS_SERVING_MAX_CLIENTS": str(args.serving_max_clients),
                 "BADFS_LIFECYCLE_REGION_SIZE": str(region_bytes),
                 "BADFS_CXL_MAP_ALIGNMENT": str(EXTENT_PAGE_BYTES),
@@ -2524,6 +2578,69 @@ def validate_cxl_serving_records(
                         for key in METADATA_RETRY_COUNTERS + METADATA_ADMISSION_COUNTERS}
         if retry_counts["direct_metadata_unstable_read_exhaustions"] != 0:
             raise RunnerError("direct metadata exhausted its stable-read bound")
+        write_delta = {
+            key: _nonnegative_integer(lane, key, "direct PGAS write")
+            for key in (
+                "direct_write_delta_eligibility_checks",
+                "direct_write_delta_eligible_windows",
+                "direct_write_delta_eligible_records",
+                "direct_write_delta_publications",
+                "direct_write_ring_publications",
+                "direct_write_apply_waits",
+                "direct_write_apply_wait_yields",
+                "direct_write_apply_wait_ns",
+                "direct_write_proof_required",
+                "direct_write_proof_not_required",
+                "direct_write_proofs_published",
+                "direct_write_ring_proofs_published",
+            )
+        }
+        ring_state = lane.get("direct_write_ring_state")
+        if (
+            not isinstance(ring_state, dict)
+            or any(
+                not isinstance(ring_state.get(key), int)
+                or isinstance(ring_state.get(key), bool)
+                or ring_state[key] < 0
+                for key in (
+                    "visible",
+                    "proof",
+                    "applied",
+                    "durable",
+                    "reclaim",
+                    "failed_sequence",
+                )
+            )
+            or ring_state["failed_sequence"] != 0
+            or ring_state["proof"] > ring_state["visible"]
+            or ring_state["visible"] != ring_state["applied"]
+            or ring_state["applied"] != ring_state["durable"]
+            or ring_state["durable"] != ring_state["reclaim"]
+        ):
+            raise RunnerError("direct PGAS write ring did not reach a clean V/A/D/reclaim cut")
+        if (
+            write_delta["direct_write_delta_eligibility_checks"]
+            < write_delta["direct_write_delta_eligible_windows"]
+            or write_delta["direct_write_delta_eligible_windows"] <= 0
+            or write_delta["direct_write_delta_eligible_records"] <= 0
+            or write_delta["direct_write_delta_eligible_records"]
+            != write_delta["direct_write_delta_publications"]
+            or write_delta["direct_write_ring_publications"] <= 0
+            or write_delta["direct_write_ring_publications"]
+            > write_delta["direct_write_delta_publications"]
+            or write_delta["direct_write_proof_required"]
+            + write_delta["direct_write_proof_not_required"]
+            != write_delta["direct_write_delta_publications"]
+            or write_delta["direct_write_proofs_published"]
+            != write_delta["direct_write_proof_required"]
+            or write_delta["direct_write_ring_proofs_published"]
+            > write_delta["direct_write_proofs_published"]
+            or write_delta["direct_write_ring_proofs_published"]
+            > write_delta["direct_write_ring_publications"]
+        ):
+            raise RunnerError(
+                "direct PGAS write publication/proof accounting is inconsistent"
+            )
         for key in FORBIDDEN_CXL_COUNTERS:
             if _nonnegative_integer(lane, key, "CXL lane") != 0:
                 raise RunnerError(f"nonzero forbidden post-ready CXL counter: {key}")
@@ -2557,6 +2674,7 @@ def validate_cxl_serving_records(
             "direct_metadata_hits": hits,
             "direct_metadata_not_found_hits": not_found,
             "direct_metadata_commands_elided": elided,
+            **write_delta,
             "direct_read_region_mmap_calls": region_mmap_calls,
             "direct_read_dynamic_mmap_calls": dynamic_mmap_calls,
             "forbidden_post_ready": {key: lane[key] for key in FORBIDDEN_CXL_COUNTERS},
@@ -2881,6 +2999,53 @@ def validate_find_coverage(result: dict[str, Any], profile: str) -> None:
         raise RunnerError(f"{profile} profile did not produce valid find matches: {missing}")
 
 
+def validate_authority_idle_policy(text: str, expected: str) -> dict[str, Any]:
+    policies = re.findall(r"BADFS_CXL_EXECUTION_POLICY [^\n]*idle_wait_mode=(\w+)", text)
+    if policies != [expected]:
+        raise RunnerError(f"authority idle policy mismatch: {policies}, expected {expected}")
+    snapshots = []
+    for match in re.finditer(
+        r"BADFS_CXL_AUTHORITY_IDLE mode=(\w+) cumulative=true waits=(\d+) "
+        r"wait_ns=(\d+) elapsed_ns=(\d+) sqe_polled=(\d+) completed=(\d+)", text
+    ):
+        if match[1] != expected:
+            raise RunnerError("authority idle snapshot has wrong policy")
+        row = dict(zip(("waits", "wait_ns", "elapsed_ns", "sqe_polled", "completed"),
+                       map(int, match.groups()[1:])))
+        if row["wait_ns"] > row["elapsed_ns"] or (snapshots and any(
+            row[key] < snapshots[-1][key] for key in row
+        )):
+            raise RunnerError("authority idle counters are inconsistent")
+        snapshots.append(row)
+    return {"mode": expected, "snapshots": snapshots,
+            "scope": "cumulative process time; final partial interval omitted; not exclusive CPU time"}
+
+
+def validate_find_accesses(directory: Path, mpi_ranks: int) -> dict[str, Any]:
+    """A diagnostic stonewall never excuses pfind's per-rank access errors."""
+    evidence = {}
+    for task in FIND_TASKS:
+        path = directory / f"{task}.csv"
+        try:
+            with path.open(encoding="utf-8", newline="") as stream:
+                if not stream.readline().startswith("runtime:"):
+                    raise ValueError("missing runtime header")
+                rows = list(csv.DictReader(stream, skipinitialspace=True))
+            ranks = []
+            for row in rows:
+                counts = {key: int(row[key]) for key in
+                          ("rank", "errors", "unknown", "found", "total", "checked")}
+                if min(counts.values()) < 0 or counts["errors"] != 0:
+                    raise ValueError(f"access counts {counts}")
+                ranks.append(counts)
+            if sorted(row["rank"] for row in ranks) != list(range(mpi_ranks)):
+                raise ValueError("missing or duplicate MPI rank")
+        except (OSError, ValueError, KeyError, TypeError, csv.Error) as error:
+            raise RunnerError(f"{task} failed pfind access validation: {error}") from error
+        evidence[task] = {"ranks": ranks, "errors": 0}
+    return evidence
+
+
 def verifier_axes(result: dict[str, Any], verifier: dict[str, Any]) -> dict[str, bool]:
     combined = verifier["stdout"] + "\n" + verifier["stderr"]
     invalid_ok = "[OK] But this is an invalid run!" in combined
@@ -3127,7 +3292,7 @@ def copy_server_state(data_dir: Path, destination: Path, pool: Path) -> None:
             continue
         if source.is_symlink():
             raise RunnerError(f"unexpected symlink in server state: {source}")
-        if source.stat().st_size > 64 * MIB:
+        if source.stat().st_size > MAX_SERVER_STATE_ARTIFACT_BYTES:
             raise RunnerError(f"unexpectedly large server state file: {source}")
         target = destination / source.relative_to(data_dir)
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -3265,8 +3430,15 @@ def run_workload(args: argparse.Namespace, paths: RuntimePaths, preflight_record
     result: dict[str, Any] | None = None
     failure: Exception | None = None
     try:
+        native_cxl = getattr(args, "serving_transport", "legacy") == "cxl"
+        server_cpus = requested_server_cpus(args) if native_cxl else ()
+        server_prefix = (
+            physical_cpu_set_prefix(args, paths, server_cpus)
+            if native_cxl
+            else numa_prefix(args, paths)
+        )
         server_command = [
-            *physical_cpu_prefix(args, paths, getattr(args, "server_cpu", -1)),
+            *server_prefix,
             str(paths.server),
         ]
         for server, (server_log, server_env) in enumerate(zip(server_logs, server_envs)):
@@ -3297,7 +3469,10 @@ def run_workload(args: argparse.Namespace, paths: RuntimePaths, preflight_record
                 wait_for_server(server_processes[-1], args.server_port + server)
         if getattr(args, "serving_transport", "legacy") == "cxl":
             server_cpu_record = process_cpu_placement(
-                server_processes[0].pid, "server0", args.server_cpu
+                server_processes[0].pid,
+                "server0",
+                args.server_cpu,
+                server_cpus,
             )
             write_json(paths.bundle / "server-cpu-llc.json", server_cpu_record)
         write_json(
@@ -3529,6 +3704,7 @@ def run_workload(args: argparse.Namespace, paths: RuntimePaths, preflight_record
         if not result_config.is_file():
             raise RunnerError("IO500 did not preserve its effective config.ini")
         io500_result = parse_io500_result(result_path, args.mpi_ranks)
+        io500_result["find_accesses"] = validate_find_accesses(results, args.mpi_ranks)
         validate_find_coverage(
             io500_result, str(preflight_record["config"]["profile"])
         )
@@ -3555,13 +3731,20 @@ def run_workload(args: argparse.Namespace, paths: RuntimePaths, preflight_record
         )
         if CLIENT_ERROR_PATTERN.search(io500_text):
             raise RunnerError("IO500 log contains a client error signature")
+        authority_idle = []
         for server, server_log in enumerate(server_logs):
             server_text = server_log.read_text(encoding="utf-8", errors="replace")
+            if cxl_serving:
+                authority_idle.append(validate_authority_idle_policy(
+                    server_text, getattr(args, "serving_authority_wait_mode", "timer_sleep")
+                ))
             if FATAL_SERVER_PATTERN.search(server_text):
                 raise RunnerError(
                     f"server {server} log contains a fatal or wrong-path signature"
                 )
 
+        if cxl_serving:
+            cxl_serving["authority_idle"] = authority_idle
         server_stops = [stop_owned_process(process) for process in server_processes]
         server_processes.clear()
         occupied = [
@@ -3799,12 +3982,22 @@ def add_common_arguments(parser: argparse.ArgumentParser) -> None:
         default="timer_sleep",
     )
     parser.add_argument(
+        "--serving-authority-wait-mode",
+        choices=("timer_sleep", "cooperative_yield"),
+        default="timer_sleep",
+        help="authority empty-SQ scheduling; independent of client CQ waiting",
+    )
+    parser.add_argument(
         "--serving-max-clients", type=int, default=DEFAULT_SERVING_MAX_CLIENTS
     )
     parser.add_argument(
         "--region-size-gib", type=int, default=DEFAULT_REGION_SIZE_GIB
     )
     parser.add_argument("--server-cpu", type=int)
+    parser.add_argument(
+        "--server-cpus",
+        help="optional comma-separated server CPU set within --server-cpu's LLC",
+    )
     parser.add_argument("--client-cpus")
     parser.add_argument(
         "--rank-launcher",

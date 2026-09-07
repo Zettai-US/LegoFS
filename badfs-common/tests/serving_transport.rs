@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::convert::TryInto;
 use std::fs::OpenOptions;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -25,10 +25,11 @@ use badfs_common::serving_transport::direct_metadata::{
     dentry_key_digest, inode_record_offset, CxlDirectMetadataReader, CxlDirectMetadataStore,
     DirectDentryCell, DirectDentryRef, DirectDentryState, DirectDentryTarget,
     DirectFileLayoutEntry, DirectFileLayoutResolver, DirectFileLayoutRoot,
-    DirectFileLayoutSnapshot, DirectFileOpenOutcome, DirectInodeRecord, DirectMetadataHint,
-    DirectMetadataFallbackReason, DirectMetadataMutation, DirectMetadataReadOutcome, DirectMetadataRootSnapshot,
-    DirectMetadataRootState, DirectPathComponent, DirectStatMetadata,
-    DIRECT_FILE_LAYOUT_ENTRY_BYTES, DIRECT_METADATA_DENTRY_BYTES, DIRECT_METADATA_INODE_BYTES,
+    DirectFileLayoutSnapshot, DirectFileOpenOutcome, DirectInodeRecord,
+    DirectMetadataFallbackReason, DirectMetadataHint, DirectMetadataMutation,
+    DirectMetadataReadOutcome, DirectMetadataRootSnapshot, DirectMetadataRootState,
+    DirectPathComponent, DirectStatMetadata, DIRECT_FILE_LAYOUT_ENTRY_BYTES,
+    DIRECT_FILE_LAYOUT_ROOT_BYTES, DIRECT_METADATA_DENTRY_BYTES, DIRECT_METADATA_INODE_BYTES,
 };
 use badfs_common::serving_transport::direct_mutation::DirectMutationGeometry;
 use badfs_common::serving_transport::direct_ofd::{
@@ -571,6 +572,10 @@ fn layout_separates_writers_and_reserves_data_pool_after_serving_prefix() {
     );
     assert_eq!(
         layout.metadata_dentry_offset,
+        layout.direct_write_ring_offset + layout.direct_write_ring_length
+    );
+    assert_eq!(
+        layout.direct_write_ring_offset,
         layout.direct_durable_cursor_offset + layout.direct_durable_cursor_length
     );
     assert_eq!(
@@ -596,12 +601,12 @@ fn layout_separates_writers_and_reserves_data_pool_after_serving_prefix() {
     assert_eq!(layout.txn_journal_offset % (2 * 1024 * 1024), 0);
 
     let mutation = DirectMutationGeometry::new(layout).unwrap();
-    assert_eq!(mutation.lane_count, layout.client_lane_count());
+    assert!(mutation.lane_count > layout.client_lane_count());
     assert_eq!(mutation.lane_stride, layout.protection_granularity);
     for lane_id in 0..mutation.lane_count {
         let lane = mutation.lane(lane_id).unwrap();
         assert_eq!(lane.lane.offset % layout.protection_granularity, 0);
-        assert_eq!(lane.capacity(), 1813);
+        assert_eq!(lane.capacity(), 1632);
     }
 
     let mut incompatible = layout;
@@ -861,7 +866,7 @@ fn direct_file_layout_records_are_fixed_width_immutable_and_range_bound() {
         home_generation: 12,
         local_ino: 7,
     };
-    let entries_offset = layout.metadata_layout_offset + 256;
+    let entries_offset = layout.metadata_layout_offset + DIRECT_FILE_LAYOUT_ROOT_BYTES;
     let root = DirectFileLayoutRoot {
         segment_generation: 3,
         layout_generation: 9,
@@ -878,7 +883,7 @@ fn direct_file_layout_records_are_fixed_width_immutable_and_range_bound() {
         root
     );
     let mut corrupt_root = encoded_root;
-    corrupt_root[240] = 1;
+    corrupt_root[DIRECT_FILE_LAYOUT_ROOT_BYTES as usize - 1] = 1;
     assert!(DirectFileLayoutRoot::decode_le(&corrupt_root).is_err());
 
     let entry = DirectFileLayoutEntry {
@@ -965,7 +970,31 @@ struct GatedLayoutResolver {
     snapshot: DirectFileLayoutSnapshot,
 }
 
+#[derive(Debug, Default)]
+struct MissingLayoutResolver {
+    attempts: AtomicU64,
+}
+
+impl DirectFileLayoutResolver for MissingLayoutResolver {
+    fn durable_metadata_lsn(&self) -> u64 {
+        u64::MAX
+    }
+
+    fn resolve_layout(
+        &self,
+        _file: FileId,
+        _metadata: &Metadata,
+    ) -> std::io::Result<Option<DirectFileLayoutSnapshot>> {
+        self.attempts.fetch_add(1, Ordering::Relaxed);
+        Ok(None)
+    }
+}
+
 impl DirectFileLayoutResolver for GatedLayoutResolver {
+    fn durable_metadata_lsn(&self) -> u64 {
+        u64::from(self.ready.load(Ordering::Acquire))
+    }
+
     fn resolve_layout(
         &self,
         file: FileId,
@@ -979,6 +1008,10 @@ impl DirectFileLayoutResolver for GatedLayoutResolver {
 }
 
 impl DirectFileLayoutResolver for FixedLayoutResolver {
+    fn durable_metadata_lsn(&self) -> u64 {
+        u64::MAX
+    }
+
     fn resolve_layout(
         &self,
         file: FileId,
@@ -1095,7 +1128,11 @@ fn direct_metadata_root_descriptor_is_immutable_and_unrelated_reads_need_no_retr
     let fixture = Fixture::new("direct-metadata-root-atomic-cut");
     let (_gate, store, reader, hint) = initialize_direct_metadata(&fixture);
     let descriptor_offset = fixture.layout.metadata_anchor_offset + 64;
-    let descriptor = fixture.client.mapping().read(descriptor_offset, 128).unwrap();
+    let descriptor = fixture
+        .client
+        .mapping()
+        .read(descriptor_offset, 128)
+        .unwrap();
     let root = store.root_snapshot().unwrap();
     let other = local_file_id(4);
     let offset = inode_record_offset(fixture.layout, other.local_ino).unwrap();
@@ -1104,26 +1141,69 @@ fn direct_metadata_root_descriptor_is_immutable_and_unrelated_reads_need_no_retr
     // Pause a publisher logically after preparing an unrelated future inode.
     // Its old even root remains available for any duration, without OS progress.
     let future = DirectInodeRecord {
-        file_id: other, version: root.publication_sequence + 2,
+        file_id: other,
+        version: root.publication_sequence + 2,
         metadata: DirectStatMetadata::from_metadata(&metadata).unwrap(),
-        file_version_ref: offset + 64, layout_root: 0,
+        file_version_ref: offset + 64,
+        layout_root: 0,
     };
-    fixture.client.mapping().write(offset, &future.encode_le().unwrap()).unwrap();
-    assert!(matches!(reader.read(&fixture.client, "/dir/file", &hint).unwrap(), DirectMetadataReadOutcome::Hit(_)));
+    fixture
+        .client
+        .mapping()
+        .write(offset, &future.encode_le().unwrap())
+        .unwrap();
+    assert!(matches!(
+        reader.read(&fixture.client, "/dir/file", &hint).unwrap(),
+        DirectMetadataReadOutcome::Hit(_)
+    ));
     assert_eq!(reader.audit().unstable_read_retries, 0);
-    store.publish_batch(&[DirectMetadataMutation::Inode { file: other, metadata, layout_root: 0 }]).unwrap();
-    assert_eq!(fixture.client.mapping().read(descriptor_offset, 128).unwrap(), descriptor);
-    assert_eq!(fixture.client.mapping().load_u64(fixture.layout.metadata_anchor_offset, std::sync::atomic::Ordering::Acquire).unwrap(), root.publication_sequence + 2);
-    assert!(matches!(reader.read_cold(&fixture.client, "/dir/file").unwrap(), DirectMetadataReadOutcome::Hit(_)));
+    store
+        .publish_batch(&[DirectMetadataMutation::Inode {
+            file: other,
+            metadata,
+            layout_root: 0,
+        }])
+        .unwrap();
+    assert_eq!(
+        fixture
+            .client
+            .mapping()
+            .read(descriptor_offset, 128)
+            .unwrap(),
+        descriptor
+    );
+    assert_eq!(
+        fixture
+            .client
+            .mapping()
+            .load_u64(
+                fixture.layout.metadata_anchor_offset,
+                std::sync::atomic::Ordering::Acquire
+            )
+            .unwrap(),
+        root.publication_sequence + 2
+    );
+    assert!(matches!(
+        reader.read_cold(&fixture.client, "/dir/file").unwrap(),
+        DirectMetadataReadOutcome::Hit(_)
+    ));
     assert_eq!(reader.audit().unstable_read_retries, 0);
     assert_eq!(store.audit().unwrap().root_odd_ns, 0);
     store.disable().unwrap();
-    assert_eq!(reader.read_cold(&fixture.client, "/dir/file").unwrap(),
-        DirectMetadataReadOutcome::Fallback(DirectMetadataFallbackReason::RootUnavailableOrIncompatible));
+    assert_eq!(
+        reader.read_cold(&fixture.client, "/dir/file").unwrap(),
+        DirectMetadataReadOutcome::Fallback(
+            DirectMetadataFallbackReason::RootUnavailableOrIncompatible
+        )
+    );
     assert_eq!(reader.audit().unstable_read_retries, 0);
-    assert!(store.publish_batch(&[DirectMetadataMutation::Inode {
-        file: other, metadata: Metadata::new_file(0o600, 1000, 1000, 21), layout_root: 0,
-    }]).is_err());
+    assert!(store
+        .publish_batch(&[DirectMetadataMutation::Inode {
+            file: other,
+            metadata: Metadata::new_file(0o600, 1000, 1000, 21),
+            layout_root: 0,
+        }])
+        .is_err());
 }
 
 #[test]
@@ -1309,8 +1389,34 @@ fn direct_metadata_reader_fails_closed_for_stale_corrupt_or_unstable_state() {
 #[test]
 fn direct_metadata_read_admission_is_lane_owned_and_blocks_retirement() {
     let fixture = Fixture::new("direct-metadata-reader-admission");
+    let lane = fixture.layout.lane(0).unwrap();
+    fixture
+        .client
+        .mapping()
+        .store_u64(
+            lane.direct_mutation_handoff_offset,
+            1,
+            std::sync::atomic::Ordering::Release,
+        )
+        .unwrap();
+    assert!(!fixture
+        .owner
+        .retire_lane(0, ServingLaneRole::CLIENT_FS, 7, 9)
+        .unwrap());
     {
         let admission = fixture.client.enter_direct_metadata_read().unwrap();
+        assert!(admission.accept_direct_mutation_handoff().unwrap());
+        assert_eq!(
+            fixture
+                .client
+                .mapping()
+                .load_u64(
+                    lane.direct_mutation_handoff_offset,
+                    std::sync::atomic::Ordering::Acquire,
+                )
+                .unwrap(),
+            0
+        );
         assert_eq!(
             fixture.client.direct_metadata_reader_state().unwrap(),
             (u64::MAX, 0)
@@ -1437,6 +1543,7 @@ fn direct_ofd_pin_header_and_record_are_fixed_width_little_endian() {
         server_epoch: 0xe1e2_e3e4_e5e6_e7e8,
         layout_epoch: 0xf1f2_f3f4_f5f6_f7f8,
         captured_grace_sequence: 0x0103_0507_090b_0d0f,
+        direct_create_lane_id_plus_one: 0,
     };
     let encoded_record = record.encode_le().unwrap();
     assert_eq!(encoded_record.len(), DIRECT_OFD_PIN_RECORD_BYTES);
@@ -1475,6 +1582,25 @@ fn direct_ofd_pin_header_and_record_are_fixed_width_little_endian() {
         DirectOfdPinRecord::decode_le(&encoded_record).unwrap(),
         record
     );
+    let direct_created = DirectOfdPinRecord {
+        metadata_segment_generation: 37,
+        layout_generation: 42,
+        direct_create_lane_id_plus_one: 4,
+        ..record
+    };
+    assert_eq!(
+        DirectOfdPinRecord::decode_le(&direct_created.encode_le().unwrap())
+            .unwrap()
+            .direct_create_dependency()
+            .unwrap(),
+        Some(
+            badfs_common::serving_transport::direct_ofd::DirectOfdCreateDependency {
+                lane_id: 3,
+                lease_generation: 37,
+                record_sequence: 41,
+            }
+        )
+    );
 
     let mut corrupt_header = encoded_header;
     corrupt_header[40] ^= 1;
@@ -1488,9 +1614,10 @@ fn direct_ofd_pin_header_and_record_are_fixed_width_little_endian() {
     // state decoding, rather than merely exercising checksum rejection.
     let mut unknown_state = encoded_record;
     unknown_state[16..24].copy_from_slice(&99u64.to_le_bytes());
-    let mut checked = [0u8; 96];
+    let mut checked = [0u8; 104];
     checked[0..8].copy_from_slice(&unknown_state[8..16]);
     checked[8..96].copy_from_slice(&unknown_state[24..112]);
+    checked[96..104].copy_from_slice(&unknown_state[120..128]);
     unknown_state[112..120].copy_from_slice(&fabric_checksum(&checked).to_le_bytes());
     assert!(DirectOfdPinRecord::decode_le(&unknown_state).is_err());
 }
@@ -1694,6 +1821,69 @@ fn direct_ro_open_loads_immutable_layout_and_retains_epoch_without_command() {
 }
 
 #[test]
+fn empty_files_at_one_epoch_share_one_immutable_layout_root() {
+    let fixture = Fixture::new("direct-empty-layout-sharing");
+    let (_gate, store, reader, _) = initialize_direct_metadata(&fixture);
+    let first = local_file_id(40);
+    let second = local_file_id(41);
+    let first_metadata = local_metadata(40, libc::S_IFREG as u32 | 0o640, 0);
+    let second_metadata = local_metadata(41, libc::S_IFREG as u32 | 0o640, 0);
+    let empty = |file_id| DirectFileLayoutSnapshot {
+        file_id,
+        server_epoch: 9,
+        layout_epoch: 12,
+        range_length: 0,
+        entries: Vec::new(),
+    };
+    store
+        .publish_batch(&[
+            DirectMetadataMutation::InodeWithLayout {
+                file: first,
+                metadata: first_metadata.clone(),
+                layout: Some(empty(first)),
+            },
+            DirectMetadataMutation::Dentry {
+                key: DentryKey::new(local_file_id(1), b"empty-a").unwrap(),
+                target: DirectDentryTarget::Present(first),
+            },
+            DirectMetadataMutation::InodeWithLayout {
+                file: second,
+                metadata: second_metadata.clone(),
+                layout: Some(empty(second)),
+            },
+            DirectMetadataMutation::Dentry {
+                key: DentryKey::new(local_file_id(1), b"empty-b").unwrap(),
+                target: DirectDentryTarget::Present(second),
+            },
+        ])
+        .unwrap();
+
+    let audit = store.audit().unwrap();
+    assert_eq!(audit.layout_roots, 1);
+    assert_eq!(audit.layout_entries, 0);
+    assert_eq!(audit.layout_bytes_used, DIRECT_FILE_LAYOUT_ROOT_BYTES);
+    for (path, file_id, metadata) in [
+        ("/empty-a", first, first_metadata),
+        ("/empty-b", second, second_metadata),
+    ] {
+        let view = match reader.read_open_cold(&fixture.client, path).unwrap() {
+            DirectFileOpenOutcome::Hit(view) => view,
+            other => panic!("unexpected direct open result: {:?}", other),
+        };
+        assert_eq!(view.file_id, file_id);
+        assert_eq!(view.metadata, metadata);
+        assert_eq!(view.server_epoch, 9);
+        assert_eq!(view.layout_epoch, 12);
+        assert_eq!(view.range_length, 0);
+        assert!(view.entries.is_empty());
+        fixture
+            .client
+            .release_direct_read_epoch(view.epoch)
+            .unwrap();
+    }
+}
+
+#[test]
 fn layout_enrichment_waits_for_explicit_demand_and_publishes_one_batch() {
     let fixture = Fixture::new("direct-layout-demand-enrichment");
     let (_gate, store, reader, _) = initialize_direct_metadata(&fixture);
@@ -1739,6 +1929,7 @@ fn layout_enrichment_waits_for_explicit_demand_and_publishes_one_batch() {
         .unwrap();
     store
         .publish_after_images(&MetadataPublicationBatch {
+            metadata_lsn: 0,
             dentries: vec![MetadataDentryAfterImage {
                 path: "/async".to_owned(),
                 parent: local_metadata(1, libc::S_IFDIR as u32 | 0o755, 0),
@@ -1750,6 +1941,7 @@ fn layout_enrichment_waits_for_explicit_demand_and_publishes_one_batch() {
         .unwrap();
     store
         .publish_after_images(&MetadataPublicationBatch {
+            metadata_lsn: 0,
             dentries: Vec::new(),
             inodes: vec![metadata.clone()],
         })
@@ -1785,7 +1977,7 @@ fn layout_enrichment_waits_for_explicit_demand_and_publishes_one_batch() {
 }
 
 #[test]
-fn layout_worker_retains_visible_job_until_durable_progress_event() {
+fn layout_worker_parks_visible_job_until_durable_progress_event() {
     let fixture = Fixture::new("direct-layout-durable-event");
     let (_gate, store, reader, _) = initialize_direct_metadata(&fixture);
     let store = Arc::new(store);
@@ -1828,6 +2020,7 @@ fn layout_worker_retains_visible_job_until_durable_progress_event() {
     let worker = store.spawn_layout_publisher().unwrap();
     store
         .publish_after_images(&MetadataPublicationBatch {
+            metadata_lsn: 1,
             dentries: vec![MetadataDentryAfterImage {
                 path: "/durable-event".to_owned(),
                 parent: local_metadata(1, libc::S_IFDIR as u32 | 0o755, 0),
@@ -1838,15 +2031,10 @@ fn layout_worker_retains_visible_job_until_durable_progress_event() {
         })
         .unwrap();
 
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while store.audit().unwrap().layout_jobs_without_layout == 0 {
-        assert!(
-            Instant::now() < deadline,
-            "layout worker did not consume V event"
-        );
-        std::thread::yield_now();
-    }
-    assert_eq!(store.audit().unwrap().layout_publish_completions, 0);
+    let visible = store.audit().unwrap();
+    assert_eq!(visible.layout_jobs_resolved, 0);
+    assert_eq!(visible.layout_jobs_without_layout, 0);
+    assert_eq!(visible.layout_publish_completions, 0);
     assert!(matches!(
         reader
             .read_open_cold(&fixture.client, "/durable-event")
@@ -1876,7 +2064,50 @@ fn layout_worker_retains_visible_job_until_durable_progress_event() {
         .client
         .release_direct_read_epoch(view.epoch)
         .unwrap();
-    assert!(store.audit().unwrap().layout_worker_runs >= 2);
+    assert_eq!(store.audit().unwrap().layout_worker_runs, 1);
+
+    drop(store);
+    worker.join().unwrap();
+}
+
+#[test]
+fn durable_missing_layout_is_consumed_once_instead_of_retried_on_later_progress() {
+    let fixture = Fixture::new("direct-layout-durable-missing");
+    let (_gate, store, _reader, _) = initialize_direct_metadata(&fixture);
+    let store = Arc::new(store);
+    let resolver = Arc::new(MissingLayoutResolver::default());
+    store.install_layout_resolver(resolver.clone()).unwrap();
+    let worker = store.spawn_layout_publisher().unwrap();
+    let metadata = local_metadata(44, libc::S_IFREG as u32 | 0o640, 3901);
+    store
+        .publish_after_images(&MetadataPublicationBatch {
+            metadata_lsn: 1,
+            dentries: Vec::new(),
+            inodes: vec![metadata],
+        })
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while store.audit().unwrap().layout_jobs_resolved == 0 {
+        assert!(Instant::now() < deadline, "layout worker did not run");
+        std::thread::yield_now();
+    }
+    let first = store.audit().unwrap();
+    assert_eq!(first.layout_jobs_resolved, 1);
+    assert_eq!(first.layout_jobs_without_layout, 1);
+    assert_eq!(resolver.attempts.load(Ordering::Relaxed), 1);
+
+    store.notify_layout_progress().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while store.audit().unwrap().layout_worker_runs == first.layout_worker_runs {
+        assert!(
+            Instant::now() < deadline,
+            "layout worker did not consume later D event"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(store.audit().unwrap().layout_jobs_resolved, 1);
+    assert_eq!(resolver.attempts.load(Ordering::Relaxed), 1);
 
     drop(store);
     worker.join().unwrap();

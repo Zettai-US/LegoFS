@@ -936,6 +936,7 @@ async fn authority_progress_transfers_unlinked_cxl_pin_into_open_set_by_file_id(
             FsOp::RemoveMetadata {
                 cred: Cred::root(),
                 path: "/pinned".to_owned(),
+                exhausted_direct_mutation: None,
             },
             3,
             1,

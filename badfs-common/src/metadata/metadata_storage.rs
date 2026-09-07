@@ -39,6 +39,9 @@ fn record_local_inode(inodes: &mut BTreeSet<u64>, metadata: &Metadata) {
 
 #[derive(Debug, Clone, Default, Eq, PartialEq)]
 pub struct MetadataPublicationBatch {
+    /// Metadata WAL prefix represented by these after-images. A direct layout
+    /// may be resolved only after the lifecycle durable prefix reaches it.
+    pub metadata_lsn: u64,
     pub dentries: Vec<MetadataDentryAfterImage>,
     pub inodes: Vec<Metadata>,
 }
@@ -223,6 +226,7 @@ mod tests {
         storage.create_logged("/remote", remote.clone()).unwrap();
 
         assert_eq!(storage.read_by_inode(local.ino).unwrap().0, "/local");
+        assert_eq!(storage.read_inode(local.ino).unwrap(), local);
         storage
             .update_size_by_inode_logged(local.ino, 4096)
             .unwrap();
@@ -497,6 +501,32 @@ mod tests {
         assert_eq!((single.mtime, single.ctime), (future, future));
         let batch = storage.read("/batch").unwrap();
         assert_eq!((batch.mtime, batch.ctime), (future + 1, future + 1));
+    }
+
+    #[test]
+    fn projected_inode_attributes_update_all_local_links_but_not_remote_aliases() {
+        let storage = DashMapMetadataStorage::<RWLockMetadataWrapper>::new();
+        storage
+            .create_logged("/local", Metadata::new_file(0o644, 0, 0, 1))
+            .unwrap();
+        storage.link_logged("/local", "/linked").unwrap();
+        let local = storage.read("/local").unwrap();
+
+        let mut remote = Metadata::new_file(0o600, 1, 1, 2);
+        remote.ino = local.ino;
+        assert!(remote.bind_remote_home(7, 3));
+        storage.create_logged("/remote", remote).unwrap();
+
+        storage
+            .project_file_attributes_by_inode(&[(local.ino, 3901, 11, 12)])
+            .unwrap();
+
+        for path in ["/local", "/linked"] {
+            let projected = storage.read(path).unwrap();
+            assert_eq!(projected.size, 3901);
+            assert_eq!((projected.mtime, projected.ctime), (11, 12));
+        }
+        assert_eq!(storage.read("/remote").unwrap().size, 0);
     }
 
     #[test]
@@ -1256,6 +1286,7 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
             .map(|entry| entry.value().access_ref(|metadata| metadata.clone()))
             .collect();
         batch.inodes.sort_by_key(|metadata| metadata.ino);
+        batch.metadata_lsn = self.last_applied_lsn();
         Ok(batch)
     }
 
@@ -1412,6 +1443,7 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
                 batch.inodes.push(metadata);
             }
         }
+        batch.metadata_lsn = self.last_applied_lsn();
         Ok(batch)
     }
 
@@ -1502,6 +1534,18 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
             .collect::<Vec<_>>();
         matches.sort();
         Some((matches.into_iter().next().unwrap_or_default(), metadata))
+    }
+
+    /// Read authority-local inode state without resolving a namespace alias.
+    ///
+    /// Callers which only need the inode attributes must not pay the O(N)
+    /// path-table scan in `read_by_inode`.  Local hard links share this exact
+    /// wrapper, while remote aliases are deliberately absent from the local
+    /// inode index even when their numeric inode collides.
+    pub fn read_inode(&self, ino: u64) -> Option<Metadata> {
+        self.inode_storage
+            .get(&ino)
+            .map(|entry| entry.value().access_ref(|metadata| metadata.clone()))
     }
 
     /// Recovery-only enumeration. Live unlink uses the O(1) FileId index;
@@ -2023,26 +2067,29 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
         if desired.len() != attributes.len() || desired.keys().any(|ino| *ino == 0) {
             return Err(crate::error::Error::Invalid);
         }
-        let mut wrappers = BTreeMap::<u64, Vec<RWLockMetadataWrapper>>::new();
-        for entry in self.metadata_storage.iter() {
-            let (ino, local) = entry
-                .value()
-                .access_ref(|metadata| (metadata.ino, metadata.home_authority.is_none()));
-            if local && desired.contains_key(&ino) {
-                wrappers.entry(ino).or_default().push(entry.value().clone());
-            }
-        }
-        if desired.keys().any(|ino| !wrappers.contains_key(ino)) {
-            return Err(crate::error::Error::NotFound);
-        }
+        let wrappers = desired
+            .keys()
+            .map(|ino| {
+                let wrapper = self
+                    .inode_storage
+                    .get(ino)
+                    .map(|entry| entry.value().clone())
+                    .ok_or(crate::error::Error::NotFound)?;
+                if wrapper.access_ref(|metadata| {
+                    metadata.ino != *ino || metadata.home_authority.is_some()
+                }) {
+                    return Err(crate::error::Error::Invalid);
+                }
+                Ok((*ino, wrapper))
+            })
+            .collect::<Result<BTreeMap<_, _>, _>>()?;
         for (ino, (size, mtime, ctime)) in desired {
-            for wrapper in wrappers.remove(&ino).unwrap_or_default() {
-                wrapper.access_mut(|metadata| {
-                    metadata.size = size;
-                    metadata.mtime = metadata.mtime.max(mtime);
-                    metadata.ctime = metadata.ctime.max(ctime);
-                });
-            }
+            let wrapper = wrappers.get(&ino).ok_or(crate::error::Error::Io)?;
+            wrapper.access_mut(|metadata| {
+                metadata.size = size;
+                metadata.mtime = metadata.mtime.max(mtime);
+                metadata.ctime = metadata.ctime.max(ctime);
+            });
         }
         let operations = attributes
             .iter()
@@ -2508,6 +2555,19 @@ impl DashMapMetadataStorage<RWLockMetadataWrapper> {
 
     pub fn last_applied_lsn(&self) -> u64 {
         self.last_applied_lsn.load(Ordering::SeqCst)
+    }
+
+    /// Return an in-process continuous WAL tail through an already-applied
+    /// metadata watermark. This includes deferred records that intentionally
+    /// have not reached the durable WAL file yet.
+    pub fn recent_wal_records_after(
+        &self,
+        after_lsn: u64,
+        through_lsn: u64,
+    ) -> Option<Vec<WalRecord>> {
+        self.wal
+            .as_ref()?
+            .recent_records_after(after_lsn, through_lsn)
     }
 
     pub fn replay_record(&self, record: &WalRecord) {

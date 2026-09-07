@@ -19,6 +19,7 @@ use crate::serving_transport::direct_ofd::{
     table_sequence as direct_ofd_pin_table_sequence, transition as transition_direct_ofd_pin,
     DirectOfdPinSnapshot, DirectOfdPinState, DirectOfdPinToken,
 };
+use crate::serving_transport::direct_write::initialize_lane as initialize_direct_write_lane;
 use crate::serving_transport::gate::{ServingGateSnapshot, ServingGateState};
 use crate::serving_transport::internal::FileId;
 use crate::serving_transport::layout::{LaneLayout, ServingRegionLayout};
@@ -298,6 +299,7 @@ impl ServingRegionOwner {
             lane.cq_consumer_offset,
             lane.client_ready_offset,
             lane.direct_reader_active_offset,
+            lane.direct_mutation_handoff_offset,
             lane.direct_reader_grace_offset,
             lane.persist_request_generation_offset,
             lane.persist_release_generation_offset,
@@ -321,6 +323,15 @@ impl ServingRegionOwner {
             session_generation,
             lane_generation,
         )?;
+        initialize_direct_write_lane(
+            &self.mapping,
+            self.layout,
+            lane_id,
+            self.format_generation,
+            session_generation,
+            lane_generation,
+        )
+        .map_err(|_| ServingTransportError::Protocol)?;
         self.mapping.store_u64(
             lane.descriptor_offset + LANE_SESSION_GENERATION,
             session_generation,
@@ -389,6 +400,13 @@ impl ServingRegionOwner {
         {
             return Ok(false);
         }
+        if self
+            .mapping
+            .load_u64(lane.direct_mutation_handoff_offset, Ordering::Acquire)?
+            != 0
+        {
+            return Ok(false);
+        }
         if !direct_ofd_pin_table_idle(
             &self.mapping,
             lane,
@@ -416,6 +434,13 @@ impl ServingRegionOwner {
             .mapping
             .load_u64(lane.direct_reader_active_offset, Ordering::Acquire)?
             != DIRECT_READER_INACTIVE
+        {
+            return Err(ServingTransportError::Protocol);
+        }
+        if self
+            .mapping
+            .load_u64(lane.direct_mutation_handoff_offset, Ordering::Acquire)?
+            != 0
         {
             return Err(ServingTransportError::Protocol);
         }
@@ -477,6 +502,32 @@ pub struct DirectMetadataReadAdmission<'a> {
 }
 
 impl DirectMetadataReadAdmission<'_> {
+    /// Transfer one server-published mutation-lease handoff into this active
+    /// read epoch. The server increments before publishing the CQ; clearing
+    /// after reader admission means a revoker must observe either protection.
+    /// Repeated calls are harmless for local apply-backpressure retries.
+    pub fn accept_direct_mutation_handoff(&self) -> Result<bool, ServingTransportError> {
+        loop {
+            let current = self.lane.mapping.load_u64(
+                self.lane.layout.direct_mutation_handoff_offset,
+                Ordering::Acquire,
+            )?;
+            if current == 0 {
+                return Ok(false);
+            }
+            match self.lane.mapping.compare_exchange_u64(
+                self.lane.layout.direct_mutation_handoff_offset,
+                current,
+                current - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )? {
+                Ok(_) => return Ok(true),
+                Err(_) => continue,
+            }
+        }
+    }
+
     pub fn capture(&self, grace_sequence: u64) -> Result<(), ServingTransportError> {
         self.lane.capture_direct_reader_grace(grace_sequence)
     }
@@ -903,6 +954,43 @@ impl ClientLane {
             server_epoch,
             layout_epoch,
             captured_grace_sequence,
+            0,
+        )?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_provisional_direct_created_ofd_pin(
+        &self,
+        owner: u64,
+        ofd_id: u64,
+        file: FileId,
+        mutation_lane_id: u32,
+        mutation_lease_generation: u64,
+        create_record_sequence: u64,
+        server_epoch: u64,
+        layout_epoch: u64,
+        captured_grace_sequence: u64,
+    ) -> Result<Option<DirectOfdPinToken>, ServingTransportError> {
+        let _writer = self
+            .direct_ofd_pin_writer
+            .lock()
+            .map_err(|_| ServingTransportError::Protocol)?;
+        Ok(publish_provisional_direct_ofd_pin(
+            &self.mapping,
+            self.layout,
+            self.format_generation,
+            self.layout_digest,
+            owner,
+            ofd_id,
+            file,
+            mutation_lease_generation,
+            create_record_sequence
+                .checked_add(1)
+                .ok_or(ServingTransportError::Protocol)?,
+            server_epoch,
+            layout_epoch,
+            captured_grace_sequence,
+            u64::from(mutation_lane_id) + 1,
         )?)
     }
 
@@ -2118,6 +2206,7 @@ fn lane_is_pristine(
         lane.cq_consumer_offset,
         lane.client_ready_offset,
         lane.direct_reader_active_offset,
+        lane.direct_mutation_handoff_offset,
         lane.direct_reader_grace_offset,
         lane.persist_request_generation_offset,
         lane.persist_release_generation_offset,

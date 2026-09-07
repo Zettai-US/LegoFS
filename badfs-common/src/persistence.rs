@@ -9,7 +9,7 @@
 //! partially-written final record is detected by length or CRC mismatch and
 //! discarded.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::convert::TryFrom;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -281,7 +281,10 @@ struct WalState {
     pending_frames: Vec<u8>,
     pending_records: u64,
     pending_last_lsn: u64,
+    recent_records: VecDeque<WalRecord>,
 }
+
+const WAL_RECENT_RECORD_LIMIT: usize = 4096;
 
 #[derive(Debug)]
 pub struct WalWriter {
@@ -367,6 +370,14 @@ impl WalWriter {
             .max()
             .unwrap_or(0)
             .max(minimum_lsn);
+        let recent_records = records
+            .into_iter()
+            .rev()
+            .take(WAL_RECENT_RECORD_LIMIT)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
         Ok(Self {
             state: Mutex::new(WalState {
                 file,
@@ -375,6 +386,7 @@ impl WalWriter {
                 pending_frames: Vec::new(),
                 pending_records: 0,
                 pending_last_lsn: max_lsn,
+                recent_records,
             }),
             path,
             faults,
@@ -462,8 +474,48 @@ impl WalWriter {
             self.deferred_bytes
                 .fetch_add(frames.len() as u64, Ordering::Relaxed);
         }
+        for record in &records {
+            state.recent_records.push_back(record.clone());
+        }
+        while state.recent_records.len() > WAL_RECENT_RECORD_LIMIT {
+            state.recent_records.pop_front();
+        }
         state.next_lsn = next_lsn;
         Ok(records)
+    }
+
+    /// Return a continuous runtime WAL suffix without rereading the file.
+    /// The cache includes deferred records because they are already visible
+    /// to this process even though a later durability cut writes their frames.
+    /// `through_lsn` comes from the metadata store's applied watermark, so a
+    /// record that has only been reserved by an in-progress mutation is never
+    /// exposed to lifecycle catch-up.
+    pub fn recent_records_after(&self, after_lsn: u64, through_lsn: u64) -> Option<Vec<WalRecord>> {
+        if through_lsn <= after_lsn {
+            return Some(Vec::new());
+        }
+        let state = self.state.lock().ok()?;
+        let first_needed = after_lsn.checked_add(1)?;
+        if state.recent_records.front()?.lsn > first_needed
+            || state.recent_records.back()?.lsn < through_lsn
+        {
+            return None;
+        }
+        let records = state
+            .recent_records
+            .iter()
+            .filter(|record| record.lsn >= first_needed && record.lsn <= through_lsn)
+            .cloned()
+            .collect::<Vec<_>>();
+        if records.first().map(|record| record.lsn) != Some(first_needed)
+            || records.last().map(|record| record.lsn) != Some(through_lsn)
+            || records
+                .windows(2)
+                .any(|pair| pair[1].lsn != pair[0].lsn.saturating_add(1))
+        {
+            return None;
+        }
+        Some(records)
     }
 
     fn persist_frames_locked(
@@ -579,6 +631,9 @@ impl WalWriter {
             .append(true)
             .open(&self.path)?;
         state.file.seek(SeekFrom::End(0))?;
+        state
+            .recent_records
+            .retain(|record| record.lsn > covered_lsn);
         Ok(())
     }
 
@@ -972,6 +1027,65 @@ mod tests {
         assert_eq!(after.persist_records, 2);
         assert_eq!(after.pending_records, 0);
         assert_eq!(after.durable_lsn, records[1].lsn);
+    }
+
+    #[test]
+    fn recent_wal_tail_covers_visible_deferred_and_durable_records() {
+        let dir = tempdir();
+        let path = dir.join("recent-tail-wal");
+        let wal = WalWriter::open(&path).unwrap();
+        let durable = wal
+            .append(&MetaOp::Create {
+                path: "/a".into(),
+                metadata: Metadata::new_file(0o644, 0, 0, 1),
+            })
+            .unwrap();
+        let deferred = wal
+            .append_batch_deferred(&[
+                MetaOp::UpdateSize {
+                    path: "/a".into(),
+                    new_size: 1,
+                },
+                MetaOp::UpdateSize {
+                    path: "/a".into(),
+                    new_size: 2,
+                },
+            ])
+            .unwrap();
+
+        let complete = wal
+            .recent_records_after(durable.lsn, deferred[1].lsn)
+            .unwrap();
+        assert_eq!(
+            complete.iter().map(|record| record.lsn).collect::<Vec<_>>(),
+            deferred.iter().map(|record| record.lsn).collect::<Vec<_>>()
+        );
+        let first = wal
+            .recent_records_after(durable.lsn, deferred[0].lsn)
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].lsn, deferred[0].lsn);
+        assert!(read_wal(&path)
+            .unwrap()
+            .iter()
+            .all(|record| { record.lsn <= durable.lsn }));
+
+        wal.persist_deferred().unwrap();
+        drop(wal);
+        let reopened = WalWriter::open(&path).unwrap();
+        assert_eq!(
+            reopened
+                .recent_records_after(durable.lsn, deferred[1].lsn)
+                .unwrap()
+                .iter()
+                .map(|record| record.lsn)
+                .collect::<Vec<_>>(),
+            deferred.iter().map(|record| record.lsn).collect::<Vec<_>>()
+        );
+        reopened.trim_prefix(deferred[0].lsn).unwrap();
+        assert!(reopened
+            .recent_records_after(durable.lsn, deferred[1].lsn)
+            .is_none());
     }
 
     #[test]
