@@ -772,6 +772,7 @@ fn direct_metadata_records_are_fixed_width_little_endian_and_range_bound() {
         local_ino: 2,
     };
     let snapshot = DirectMetadataRootSnapshot {
+        namespace_fingerprint: None,
         authority_id: 0,
         format_generation: 10,
         layout_digest: layout.layout_digest(),
@@ -784,6 +785,24 @@ fn direct_metadata_records_are_fixed_width_little_endian_and_range_bound() {
         state: DirectMetadataRootState::Ready,
     };
     let encoded = snapshot.encode_le().unwrap();
+    assert_eq!(encoded.len(), 128, "legacy root ABI must stay unchanged");
+    let namespace = DirectMetadataRootSnapshot {
+        namespace_fingerprint: Some([7; 32]),
+        ..snapshot
+    };
+    let encoded_namespace = namespace.encode_le().unwrap();
+    assert_eq!(encoded_namespace.len(), 192);
+    assert_eq!(
+        DirectMetadataRootSnapshot::decode_le(&encoded_namespace).unwrap(),
+        namespace
+    );
+    assert!(DirectMetadataRootSnapshot::decode_le(&encoded_namespace[..128]).is_err());
+    for offset in 0..encoded_namespace.len() {
+        let mut corrupt = encoded_namespace.clone();
+        corrupt[offset] ^= 1;
+        assert!(DirectMetadataRootSnapshot::decode_le(&corrupt).is_err());
+    }
+
     assert_eq!(&encoded[16..20], &0u32.to_le_bytes());
     assert_eq!(
         DirectMetadataRootSnapshot::decode_le(&encoded).unwrap(),
@@ -2692,4 +2711,370 @@ fn bootstrap_codec_is_bounded_and_binds_identity_region_and_layout() {
     );
     let encoded = encode_bootstrap_response(&response).unwrap();
     assert_eq!(decode_bootstrap_response(&encoded).unwrap(), response);
+}
+
+fn namespace_publisher(
+    fixture: &Fixture,
+    authority: u32,
+    manifest: &badfs_common::namespace::NamespaceManifest,
+) -> (
+    CxlServingGate,
+    CxlDirectMetadataStore,
+    CxlDirectMetadataReader,
+) {
+    let mapping = fixture.client.mapping_arc();
+    let gate =
+        CxlServingGate::initialize_genesis(mapping.clone(), fixture.layout, authority, 3, 1, 1, 1)
+            .unwrap();
+    gate.transition(gate.current().unwrap(), ServingGateState::Serving, 1)
+        .unwrap();
+    let store = CxlDirectMetadataStore::initialize_namespace(
+        mapping.clone(),
+        fixture.layout,
+        authority,
+        1,
+        manifest.clone(),
+    )
+    .unwrap();
+    let reader = CxlDirectMetadataReader::open(mapping, fixture.layout, authority, 3).unwrap();
+    (gate, store, reader)
+}
+
+#[test]
+fn namespace_direct_component_and_inode_use_distinct_authorities() {
+    use badfs_common::namespace::NamespaceManifest;
+    use badfs_common::serving_transport::direct_metadata::DirectNamespaceRead;
+    let manifest = NamespaceManifest::new([7; 16], 3, &[0, 1]).unwrap();
+    let names = Fixture::new("namespace-names");
+    let home = Fixture::new("namespace-home");
+    let (_ng, store, reader) = namespace_publisher(&names, 0, &manifest);
+    let (_hg, inode_store, inode_reader) = namespace_publisher(&home, 1, &manifest);
+    let parent = FileId {
+        home_authority: 1,
+        home_generation: 3,
+        local_ino: 10,
+    };
+    let child = FileId {
+        home_authority: 1,
+        home_generation: 3,
+        local_ino: 11,
+    };
+    let name = (0..100)
+        .map(|n| format!("child-{n}"))
+        .find(|n| manifest.route(parent, n.as_bytes()).unwrap().authority == 0)
+        .unwrap();
+    let key = DentryKey::new(parent, name.as_bytes()).unwrap();
+    store
+        .publish_batch(&[DirectMetadataMutation::Dentry {
+            key: key.clone(),
+            target: DirectDentryTarget::Present(child),
+        }])
+        .unwrap();
+    let mut metadata = local_metadata(11, libc::S_IFREG as u32 | 0o640, 127);
+    metadata.home_authority = Some(1);
+    metadata.home_generation = 3;
+    inode_store
+        .publish_batch(&[DirectMetadataMutation::Inode {
+            file: child,
+            metadata,
+            layout_root: 0,
+        }])
+        .unwrap();
+    assert_eq!(
+        reader
+            .lookup_component(&names.client, &manifest, parent, name.as_bytes())
+            .unwrap(),
+        DirectNamespaceRead::Hit(child)
+    );
+    let record = match inode_reader
+        .read_namespace_inode(&home.client, &manifest, child)
+        .unwrap()
+    {
+        DirectNamespaceRead::Hit(record) => record,
+        other => panic!("unexpected inode outcome: {:?}", other),
+    };
+    assert_eq!(record.file_id, child);
+    assert_eq!(reader.audit().inode_record_loads, 0);
+    assert_eq!(inode_reader.audit().dentry_cell_loads, 0);
+    assert!(reader
+        .read_namespace_inode(&names.client, &manifest, child)
+        .is_err());
+    assert!(reader
+        .lookup_component(&home.client, &manifest, parent, name.as_bytes())
+        .is_err());
+    let foreign = NamespaceManifest::new([8; 16], 3, &[0, 1]).unwrap();
+    assert_eq!(
+        reader
+            .lookup_component(&names.client, &foreign, parent, name.as_bytes())
+            .unwrap(),
+        DirectNamespaceRead::Unavailable
+    );
+    assert!(matches!(
+        reader.read_cold(&names.client, "/anything").unwrap(),
+        DirectMetadataReadOutcome::Fallback(_)
+    ));
+    store
+        .publish_batch(&[DirectMetadataMutation::Dentry {
+            key,
+            target: DirectDentryTarget::Tombstone,
+        }])
+        .unwrap();
+    assert_eq!(
+        reader
+            .lookup_component(&names.client, &manifest, parent, name.as_bytes())
+            .unwrap(),
+        DirectNamespaceRead::NotFound
+    );
+    assert_eq!(names.client.direct_metadata_reader_state().unwrap(), (0, 0));
+}
+
+#[test]
+fn namespace_direct_publication_rejects_wrong_owner_and_future_cut() {
+    use badfs_common::namespace::NamespaceManifest;
+    use badfs_common::serving_transport::direct_metadata::DirectNamespaceRead;
+    let manifest = NamespaceManifest::new([7; 16], 3, &[0, 1]).unwrap();
+    let fixture = Fixture::new("namespace-cut");
+    let (gate, store, reader) = namespace_publisher(&fixture, 0, &manifest);
+    let parent = manifest.root();
+    let child = local_file_id(2);
+    let names: Vec<_> = (0..100).map(|n| format!("file-{n}")).collect();
+    let owned = names
+        .iter()
+        .find(|n| manifest.route(parent, n.as_bytes()).unwrap().authority == 0)
+        .unwrap();
+    let other = names
+        .iter()
+        .find(|n| manifest.route(parent, n.as_bytes()).unwrap().authority == 1)
+        .unwrap();
+    let root_offset = fixture.layout.metadata_anchor_offset;
+    let sequence = fixture
+        .client
+        .mapping()
+        .load_u64(root_offset, Ordering::Acquire)
+        .unwrap();
+    assert!(store
+        .publish_batch(&[DirectMetadataMutation::Dentry {
+            key: DentryKey::new(parent, other.as_bytes()).unwrap(),
+            target: DirectDentryTarget::Present(child)
+        }])
+        .is_err());
+    assert_eq!(
+        fixture
+            .client
+            .mapping()
+            .load_u64(root_offset, Ordering::Acquire)
+            .unwrap(),
+        sequence
+    );
+    store
+        .publish_batch(&[DirectMetadataMutation::Dentry {
+            key: DentryKey::new(parent, owned.as_bytes()).unwrap(),
+            target: DirectDentryTarget::Present(child),
+        }])
+        .unwrap();
+    let published = fixture
+        .client
+        .mapping()
+        .load_u64(root_offset, Ordering::Acquire)
+        .unwrap();
+    fixture
+        .client
+        .mapping()
+        .store_u64(root_offset, sequence, Ordering::Release)
+        .unwrap();
+    assert_eq!(
+        reader
+            .lookup_component(&fixture.client, &manifest, parent, owned.as_bytes())
+            .unwrap(),
+        DirectNamespaceRead::Unavailable
+    );
+    assert_eq!(reader.audit().unstable_read_retries, 0);
+    fixture
+        .client
+        .mapping()
+        .store_u64(root_offset, published, Ordering::Release)
+        .unwrap();
+    assert_eq!(
+        reader
+            .lookup_component(&fixture.client, &manifest, parent, owned.as_bytes())
+            .unwrap(),
+        DirectNamespaceRead::Hit(child)
+    );
+    // Closing the gate cannot turn the existing dentry into a valid miss.
+    gate.transition(
+        gate.current().unwrap(),
+        ServingGateState::AdmissionClosed,
+        1,
+    )
+    .unwrap();
+    assert_eq!(
+        reader
+            .lookup_component(&fixture.client, &manifest, parent, owned.as_bytes())
+            .unwrap(),
+        DirectNamespaceRead::Unavailable
+    );
+}
+
+#[test]
+fn namespace_rebuild_publishes_recovered_identity_index_only_before_serving() {
+    use badfs_common::namespace::{
+        DentryUpdate, InodeUpdate, NamespaceBatch, NamespaceInode, NamespaceJournal,
+        NamespaceManifest,
+    };
+    use badfs_common::serving_transport::direct_metadata::DirectNamespaceRead;
+    let fixture = Fixture::new("namespace-rebuild");
+    let manifest = NamespaceManifest::new([7; 16], 3, &[0, 1]).unwrap();
+    let root = manifest.root();
+    let child = FileId {
+        home_authority: 1,
+        home_generation: 3,
+        local_ino: 2,
+    };
+    let name = (0..100)
+        .map(|n| format!("recovered-{n}"))
+        .find(|n| manifest.route(root, n.as_bytes()).unwrap().authority == 0)
+        .unwrap();
+    let wal = fixture.path.with_extension("namespace.wal");
+    let mut journal = NamespaceJournal::create_new(&wal, manifest.clone(), 0).unwrap();
+    let mut metadata = Metadata::new_dir(0o755, 0, 0, 0);
+    metadata.ino = root.local_ino;
+    metadata.home_authority = Some(0);
+    metadata.home_generation = 3;
+    journal
+        .append(&NamespaceBatch {
+            dentries: vec![DentryUpdate {
+                parent: root,
+                name: name.as_bytes().to_vec(),
+                expected_version: None,
+                after: Some(child),
+            }],
+            inodes: vec![InodeUpdate {
+                file: root,
+                expected_version: None,
+                after: Some(NamespaceInode {
+                    metadata,
+                    parent: Some(root),
+                    control_epoch: 1,
+                }),
+            }],
+        })
+        .unwrap();
+    drop(journal);
+    let recovered = NamespaceJournal::open(&wal, manifest.clone(), 0).unwrap();
+    let mapping = fixture.client.mapping_arc();
+    let gate =
+        CxlServingGate::initialize_genesis(mapping.clone(), fixture.layout, 0, 3, 1, 1, 1).unwrap();
+    let mut store = CxlDirectMetadataStore::initialize_namespace(
+        mapping.clone(),
+        fixture.layout,
+        0,
+        1,
+        manifest.clone(),
+    )
+    .unwrap();
+    let reader = CxlDirectMetadataReader::open(mapping, fixture.layout, 0, 3).unwrap();
+    store.rebuild_namespace(recovered.state().unwrap()).unwrap();
+    assert_eq!(
+        reader
+            .lookup_component(&fixture.client, &manifest, root, name.as_bytes())
+            .unwrap(),
+        DirectNamespaceRead::Unavailable
+    );
+    gate.transition(gate.current().unwrap(), ServingGateState::Serving, 1)
+        .unwrap();
+    assert_eq!(
+        reader
+            .lookup_component(&fixture.client, &manifest, root, name.as_bytes())
+            .unwrap(),
+        DirectNamespaceRead::Hit(child)
+    );
+    assert!(matches!(
+        reader
+            .read_namespace_inode(&fixture.client, &manifest, root)
+            .unwrap(),
+        DirectNamespaceRead::Hit(_)
+    ));
+    assert!(store.rebuild_namespace(recovered.state().unwrap()).is_err());
+    gate.transition(
+        gate.current().unwrap(),
+        ServingGateState::AdmissionClosed,
+        1,
+    )
+    .unwrap();
+    assert!(store.rebuild_namespace(recovered.state().unwrap()).is_err());
+    drop(recovered);
+    std::fs::remove_file(wal).unwrap();
+}
+
+#[test]
+fn namespace_rebuild_failure_disables_runtime_publication() {
+    use badfs_common::namespace::{
+        InodeUpdate, NamespaceBatch, NamespaceInode, NamespaceManifest, NamespaceShard,
+    };
+    use badfs_common::serving_transport::direct_metadata::DirectNamespaceRead;
+    let fixture = Fixture::new("namespace-rebuild-failure");
+    let manifest = NamespaceManifest::new([7; 16], 3, &[0]).unwrap();
+    let mut shard = NamespaceShard::new(manifest.clone(), 0).unwrap();
+    let root = manifest.root();
+    let too_large = fixture.layout.metadata_inode_length / DIRECT_METADATA_INODE_BYTES + 1;
+    let mut updates = Vec::new();
+    for (file, is_root) in [
+        (root, true),
+        (
+            FileId {
+                local_ino: too_large,
+                ..root
+            },
+            false,
+        ),
+    ] {
+        let mut metadata = if is_root {
+            Metadata::new_dir(0o755, 0, 0, 0)
+        } else {
+            Metadata::new_file(0o644, 0, 0, 0)
+        };
+        metadata.ino = file.local_ino;
+        metadata.home_authority = Some(0);
+        metadata.home_generation = 3;
+        updates.push(InodeUpdate {
+            file,
+            expected_version: None,
+            after: Some(NamespaceInode {
+                metadata,
+                parent: is_root.then_some(root),
+                control_epoch: 1,
+            }),
+        });
+    }
+    shard
+        .replay(
+            1,
+            &NamespaceBatch {
+                dentries: vec![],
+                inodes: updates,
+            },
+        )
+        .unwrap();
+    let mapping = fixture.client.mapping_arc();
+    let gate =
+        CxlServingGate::initialize_genesis(mapping.clone(), fixture.layout, 0, 3, 1, 1, 1).unwrap();
+    let mut store = CxlDirectMetadataStore::initialize_namespace(
+        mapping.clone(),
+        fixture.layout,
+        0,
+        1,
+        manifest.clone(),
+    )
+    .unwrap();
+    assert!(store.rebuild_namespace(&shard).is_err());
+    let reader = CxlDirectMetadataReader::open(mapping, fixture.layout, 0, 3).unwrap();
+    // Even a mistaken later gate transition must not expose a failed rebuild.
+    gate.transition(gate.current().unwrap(), ServingGateState::Serving, 1)
+        .unwrap();
+    assert_eq!(
+        reader
+            .read_namespace_inode(&fixture.client, &manifest, root)
+            .unwrap(),
+        DirectNamespaceRead::Unavailable
+    );
 }

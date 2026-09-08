@@ -110,6 +110,26 @@ impl NamespaceShard {
         self.dentries.len()
     }
 
+    /// Startup publication walks the accepted state without constructing a
+    /// second full-namespace snapshot. The immutable borrow excludes mutation.
+    pub fn dentries(&self) -> impl Iterator<Item = (FileId, &[u8], &Versioned<FileId>)> {
+        self.dentries.iter().map(|((parent, name), entry)| {
+            (
+                FileId {
+                    home_authority: parent.0,
+                    home_generation: parent.1,
+                    local_ino: parent.2,
+                },
+                name.as_slice(),
+                entry,
+            )
+        })
+    }
+
+    pub fn inodes(&self) -> impl Iterator<Item = (FileId, &Versioned<NamespaceInode>)> {
+        self.inodes.iter().map(|(file, inode)| (*file, inode))
+    }
+
     fn check_owner(&self, parent: FileId, name: &[u8]) -> io::Result<()> {
         if self.manifest.route(parent, name)?.authority != self.authority {
             return Err(invalid("dentry belongs to another authority"));

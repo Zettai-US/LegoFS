@@ -1001,3 +1001,156 @@ async fn live_direct_ofd_pin_materializes_by_file_id_on_same_cxl_lane() {
     progress.abort();
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn identity_namespace_client_reads_components_without_commands_or_fallback() {
+    use badfs_common::serving_transport::direct_metadata::DirectNamespaceRead;
+    let path = std::env::temp_dir().join(format!(
+        "legofs-namespace-client-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let layout =
+        ServingRegionLayout::new(0, 128 * 1024 * 1024, 2, DEFAULT_LANE_DEPTH, 4096).unwrap();
+    let file = OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    file.set_len(layout.region_length).unwrap();
+    drop(file);
+
+    let owner_mapping = Arc::new(
+        FabricRegionMapping::open(&path, 0, layout.region_length, FabricMapAccess::ReadWrite)
+            .unwrap(),
+    );
+    let owner = ServingRegionOwner::initialize(
+        Arc::clone(&owner_mapping),
+        layout,
+        DIRECT_FORMAT_GENERATION,
+        layout.layout_digest(),
+    )
+    .unwrap();
+    owner
+        .initialize_lane(0, ServingLaneRole::CLIENT_FS, 7, 9)
+        .unwrap();
+    let gate = CxlServingGate::initialize_genesis(
+        Arc::clone(&owner_mapping),
+        layout,
+        0,
+        DIRECT_FORMAT_GENERATION,
+        11,
+        13,
+        17,
+    )
+    .unwrap();
+    let closed = gate.current().unwrap();
+    gate.transition(closed, ServingGateState::Serving, 11)
+        .unwrap();
+    let root = FileId {
+        home_authority: 0,
+        home_generation: DIRECT_FORMAT_GENERATION,
+        local_ino: 1,
+    };
+    let child = FileId {
+        home_authority: 0,
+        home_generation: DIRECT_FORMAT_GENERATION,
+        local_ino: 2,
+    };
+    let mut metadata = Metadata::new_file(0o644, 0, 0, 1);
+    metadata.ino = child.local_ino;
+    metadata.home_authority = Some(0);
+    metadata.home_generation = DIRECT_FORMAT_GENERATION;
+    let manifest =
+        badfs_common::namespace::NamespaceManifest::new([7; 16], DIRECT_FORMAT_GENERATION, &[0, 1])
+            .unwrap();
+    let parent = FileId {
+        home_authority: 1,
+        ..root
+    };
+    let name = (0..100)
+        .map(|n| format!("child-{n}"))
+        .find(|n| manifest.route(parent, n.as_bytes()).unwrap().authority == 0)
+        .unwrap();
+    let store = CxlDirectMetadataStore::initialize_namespace(
+        owner_mapping.clone(),
+        layout,
+        0,
+        11,
+        manifest.clone(),
+    )
+    .unwrap();
+    let key = DentryKey::new(parent, name.as_bytes()).unwrap();
+    store
+        .publish_batch(&[
+            DirectMetadataMutation::Dentry {
+                key: key.clone(),
+                target: DirectDentryTarget::Present(child),
+            },
+            DirectMetadataMutation::Inode {
+                file: child,
+                metadata: metadata.clone(),
+                layout_root: 0,
+            },
+        ])
+        .unwrap();
+
+    let client_mapping = Arc::new(
+        FabricRegionMapping::open(&path, 0, layout.region_length, FabricMapAccess::ReadWrite)
+            .unwrap(),
+    );
+    let client_lane = ClientLane::open(
+        Arc::clone(&client_mapping),
+        layout,
+        0,
+        ServingLaneRole::CLIENT_FS,
+        DIRECT_FORMAT_GENERATION,
+        layout.layout_digest(),
+        7,
+        9,
+    )
+    .unwrap();
+    let reader =
+        CxlDirectMetadataReader::open(client_mapping, layout, 0, DIRECT_FORMAT_GENERATION).unwrap();
+    let client = CxlServingClient::from_lane_with_direct_metadata_for_test(
+        client_lane,
+        reader,
+        layout.metadata_dentry_length as usize / 128,
+    );
+
+    assert_eq!(
+        client
+            .read_namespace_component(&manifest, parent, name.as_bytes())
+            .unwrap(),
+        DirectNamespaceRead::Hit(child)
+    );
+    assert!(matches!(
+        client.read_namespace_inode(&manifest, child).unwrap(),
+        DirectNamespaceRead::Hit(_)
+    ));
+    store
+        .publish_batch(&[DirectMetadataMutation::Dentry {
+            key,
+            target: DirectDentryTarget::Tombstone,
+        }])
+        .unwrap();
+    assert_eq!(
+        client
+            .read_namespace_component(&manifest, parent, name.as_bytes())
+            .unwrap(),
+        DirectNamespaceRead::NotFound
+    );
+    let counters = client.counters();
+    assert_eq!(counters.sqe_submitted, 0);
+    assert_eq!(counters.cqe_consumed, 0);
+    drop(client);
+    drop(store);
+    drop(gate);
+    drop(owner);
+    drop(owner_mapping);
+    std::fs::remove_file(path).unwrap();
+}

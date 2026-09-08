@@ -28,7 +28,11 @@ use crate::serving_transport::lane::ClientLane;
 use crate::serving_transport::lane::DirectReadEpochToken;
 use crate::serving_transport::layout::ServingRegionLayout;
 
+mod namespace;
+pub use namespace::DirectNamespaceRead;
+
 pub const DIRECT_METADATA_ROOT_BYTES: usize = 128;
+const DIRECT_NAMESPACE_ROOT_BYTES: usize = 192;
 pub const DIRECT_METADATA_DENTRY_BYTES: u64 = 128;
 pub const DIRECT_METADATA_INODE_BYTES: u64 = 128;
 // The immutable root uses bytes 0..120, including its digest. Keep it in one
@@ -44,6 +48,7 @@ const DIRECT_FILE_LAYOUT_QUEUE_DEPTH: usize = 4096;
 
 const ROOT_MAGIC: u64 = 0x3154_4f4f_524d_444c; // "LDMROOT1"
 const ROOT_VERSION: u32 = 2;
+const NAMESPACE_ROOT_VERSION: u32 = 3;
 const DENTRY_MAGIC: u64 = 0x3159_5254_4e45_444c; // "LDENTRY1"
 const DENTRY_VERSION: u32 = 1;
 const DENTRY_PRESENT: u32 = 1;
@@ -80,6 +85,7 @@ impl DirectMetadataRootState {
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct DirectMetadataRootSnapshot {
+    pub namespace_fingerprint: Option<[u8; 32]>,
     pub authority_id: u32,
     pub format_generation: u32,
     pub layout_digest: u64,
@@ -93,11 +99,25 @@ pub struct DirectMetadataRootSnapshot {
 }
 
 impl DirectMetadataRootSnapshot {
-    pub fn encode_le(self) -> io::Result<[u8; DIRECT_METADATA_ROOT_BYTES]> {
+    pub fn encode_le(self) -> io::Result<Vec<u8>> {
         self.validate()?;
-        let mut bytes = [0u8; DIRECT_METADATA_ROOT_BYTES];
+        let mut bytes = vec![
+            0u8;
+            if self.namespace_fingerprint.is_some() {
+                DIRECT_NAMESPACE_ROOT_BYTES
+            } else {
+                DIRECT_METADATA_ROOT_BYTES
+            }
+        ];
         bytes[0..8].copy_from_slice(&ROOT_MAGIC.to_le_bytes());
-        bytes[8..12].copy_from_slice(&ROOT_VERSION.to_le_bytes());
+        bytes[8..12].copy_from_slice(
+            &if self.namespace_fingerprint.is_some() {
+                NAMESPACE_ROOT_VERSION
+            } else {
+                ROOT_VERSION
+            }
+            .to_le_bytes(),
+        );
         bytes[12..16].copy_from_slice(&(self.state as u32).to_le_bytes());
         bytes[16..20].copy_from_slice(&self.authority_id.to_le_bytes());
         bytes[20..24].copy_from_slice(&self.format_generation.to_le_bytes());
@@ -110,19 +130,38 @@ impl DirectMetadataRootSnapshot {
         bytes[88..96].copy_from_slice(&self.inode_capacity.to_le_bytes());
         let digest: [u8; 32] = Sha256::digest(&bytes[..96]).into();
         bytes[96..128].copy_from_slice(&digest);
+        if let Some(fingerprint) = self.namespace_fingerprint {
+            bytes[128..160].copy_from_slice(&fingerprint);
+            let digest = Sha256::digest(&bytes[..160]);
+            bytes[160..192].copy_from_slice(&digest);
+        }
         Ok(bytes)
     }
 
     pub fn decode_le(bytes: &[u8]) -> io::Result<Self> {
-        if bytes.len() != DIRECT_METADATA_ROOT_BYTES
-            || u64::from_le_bytes(bytes[0..8].try_into().unwrap()) != ROOT_MAGIC
-            || u32::from_le_bytes(bytes[8..12].try_into().unwrap()) != ROOT_VERSION
+        if !matches!(
+            bytes.len(),
+            DIRECT_METADATA_ROOT_BYTES | DIRECT_NAMESPACE_ROOT_BYTES
+        ) || u64::from_le_bytes(bytes[0..8].try_into().unwrap()) != ROOT_MAGIC
+            || u32::from_le_bytes(bytes[8..12].try_into().unwrap())
+                != if bytes.len() == DIRECT_METADATA_ROOT_BYTES {
+                    ROOT_VERSION
+                } else {
+                    NAMESPACE_ROOT_VERSION
+                }
+            || (bytes.len() == DIRECT_NAMESPACE_ROOT_BYTES
+                && Sha256::digest(&bytes[..160]).as_slice() != &bytes[160..192])
             || bytes[72..80].iter().any(|byte| *byte != 0)
             || Sha256::digest(&bytes[..96]).as_slice() != &bytes[96..128]
         {
             return Err(invalid("corrupt direct metadata root"));
         }
         let result = Self {
+            namespace_fingerprint: if bytes.len() == DIRECT_NAMESPACE_ROOT_BYTES {
+                Some(bytes[128..160].try_into().unwrap())
+            } else {
+                None
+            },
             state: DirectMetadataRootState::decode(u32::from_le_bytes(
                 bytes[12..16].try_into().unwrap(),
             ))?,
@@ -1009,6 +1048,7 @@ pub struct CxlDirectMetadataStore {
     layout: ServingRegionLayout,
     authority_id: u32,
     format_generation: u32,
+    namespace_manifest: Option<crate::namespace::NamespaceManifest>,
     writer: Mutex<DirectMetadataStoreState>,
     layout_resolver: RwLock<Option<Arc<dyn DirectFileLayoutResolver>>>,
     pending_layout_jobs: Mutex<HashMap<FileId, DirectFileLayoutJob>>,
@@ -1036,11 +1076,31 @@ impl CxlDirectMetadataStore {
         segment_generation: u64,
         root_file_id: FileId,
     ) -> io::Result<Self> {
+        Self::initialize_impl(
+            mapping,
+            layout,
+            authority_id,
+            format_generation,
+            segment_generation,
+            root_file_id,
+            None,
+        )
+    }
+
+    fn initialize_impl(
+        mapping: Arc<FabricRegionMapping>,
+        layout: ServingRegionLayout,
+        authority_id: u32,
+        format_generation: u32,
+        segment_generation: u64,
+        root_file_id: FileId,
+        namespace_manifest: Option<crate::namespace::NamespaceManifest>,
+    ) -> io::Result<Self> {
         validate_direct_metadata_geometry(layout)?;
         root_file_id
             .validate()
             .map_err(|_| invalid("invalid direct metadata root FileId"))?;
-        if root_file_id.home_authority != authority_id
+        if (namespace_manifest.is_none() && root_file_id.home_authority != authority_id)
             || format_generation == 0
             || segment_generation == 0
         {
@@ -1050,6 +1110,7 @@ impl CxlDirectMetadataStore {
         let dentry_capacity = layout.metadata_dentry_length / DIRECT_METADATA_DENTRY_BYTES;
         let inode_capacity = layout.metadata_inode_length / DIRECT_METADATA_INODE_BYTES;
         let root = DirectMetadataRootSnapshot {
+            namespace_fingerprint: namespace_manifest.as_ref().map(|m| m.fingerprint()),
             authority_id,
             format_generation,
             layout_digest: layout.layout_digest(),
@@ -1087,6 +1148,7 @@ impl CxlDirectMetadataStore {
             layout,
             authority_id,
             format_generation,
+            namespace_manifest,
             writer: Mutex::new(DirectMetadataStoreState {
                 root,
                 dentries: HashMap::new(),
@@ -1400,14 +1462,20 @@ impl CxlDirectMetadataStore {
                 DirectMetadataMutation::Dentry { key, target } => {
                     key.validate()
                         .map_err(|_| invalid("invalid direct dentry mutation"))?;
-                    if key.parent.home_authority != self.authority_id {
+                    if let Some(manifest) = &self.namespace_manifest {
+                        if manifest.route(key.parent, &key.name)?.authority != self.authority_id {
+                            return Err(invalid("namespace dentry belongs to another publisher"));
+                        }
+                    } else if key.parent.home_authority != self.authority_id {
                         return Err(invalid("remote parent is not direct-readable"));
                     }
                     if let DirectDentryTarget::Present(child) = target {
                         child
                             .validate()
                             .map_err(|_| invalid("invalid direct dentry child"))?;
-                        if child.home_authority != self.authority_id {
+                        if let Some(manifest) = &self.namespace_manifest {
+                            manifest.validate_file_id(*child)?;
+                        } else if child.home_authority != self.authority_id {
                             return Err(invalid("remote child is not direct-readable"));
                         }
                     }
@@ -1482,6 +1550,12 @@ impl CxlDirectMetadataStore {
                     metadata,
                     layout_root,
                 } => {
+                    if let Some(manifest) = &self.namespace_manifest {
+                        manifest.validate_file_id(*file)?;
+                        if metadata.home_generation != manifest.format_generation() {
+                            return Err(invalid("namespace inode metadata generation mismatch"));
+                        }
+                    }
                     file.validate()
                         .map_err(|_| invalid("invalid direct inode mutation"))?;
                     if file.home_authority != self.authority_id
@@ -2360,6 +2434,7 @@ impl CxlDirectMetadataReader {
         let root_before = match load_root(&self.mapping, self.layout)? {
             Some(root)
                 if root.state == DirectMetadataRootState::Ready
+                    && root.namespace_fingerprint.is_none()
                     && root.authority_id == self.authority_id
                     && root.format_generation == self.format_generation
                     && root.layout_digest == self.layout.layout_digest()
@@ -2582,6 +2657,14 @@ fn load_root(
         layout.metadata_anchor_offset + ROOT_PAYLOAD_RELATIVE,
         DIRECT_METADATA_ROOT_BYTES,
     )?;
+    let bytes = if u32::from_le_bytes(bytes[8..12].try_into().unwrap()) == NAMESPACE_ROOT_VERSION {
+        mapping.read(
+            layout.metadata_anchor_offset + ROOT_PAYLOAD_RELATIVE,
+            DIRECT_NAMESPACE_ROOT_BYTES,
+        )?
+    } else {
+        bytes
+    };
     let Some(mut root) = DirectMetadataRootSnapshot::decode_le(&bytes)
         .ok()
         .filter(|root| {
@@ -2752,7 +2835,8 @@ fn validate_direct_metadata_geometry(layout: ServingRegionLayout) -> io::Result<
         .checked_add(layout.metadata_segment_length)
         .ok_or_else(|| invalid("direct metadata segment overflows"))?;
     if layout.metadata_anchor_offset != layout.metadata_segment_offset
-        || layout.metadata_anchor_length < ROOT_PAYLOAD_RELATIVE + DIRECT_METADATA_ROOT_BYTES as u64
+        || layout.metadata_anchor_length
+            < ROOT_PAYLOAD_RELATIVE + DIRECT_NAMESPACE_ROOT_BYTES as u64
         || layout.direct_directory_catalog_offset
             != layout.metadata_anchor_offset + layout.metadata_anchor_length
         || layout.direct_directory_catalog_length == 0

@@ -3670,6 +3670,47 @@ impl Drop for CxlPersistenceHandoff<'_> {
 }
 
 impl CxlServingClient {
+    /// Read one identity-namespace binding from its manifest-selected owner.
+    /// This primitive establishes a publication cut, not path authorization or
+    /// an OFD. Unavailable is propagated without a legacy/TCP fallback.
+    pub fn read_namespace_component(
+        &self,
+        manifest: &badfs_common::namespace::NamespaceManifest,
+        parent: FileId,
+        name: &[u8],
+    ) -> Result<
+        badfs_common::serving_transport::direct_metadata::DirectNamespaceRead<FileId>,
+        CxlServingClientError,
+    > {
+        use badfs_common::serving_transport::direct_metadata::DirectNamespaceRead;
+        match &self.direct_metadata_reader {
+            Some(reader) => reader
+                .lookup_component(&self.lane, manifest, parent, name)
+                .map_err(|_| CxlServingClientError::DirectMutation),
+            None => Ok(DirectNamespaceRead::Unavailable),
+        }
+    }
+
+    /// Fetch the inode record at its stable home, independently of dentry owner.
+    pub fn read_namespace_inode(
+        &self,
+        manifest: &badfs_common::namespace::NamespaceManifest,
+        file: FileId,
+    ) -> Result<
+        badfs_common::serving_transport::direct_metadata::DirectNamespaceRead<
+            badfs_common::serving_transport::direct_metadata::DirectInodeRecord,
+        >,
+        CxlServingClientError,
+    > {
+        use badfs_common::serving_transport::direct_metadata::DirectNamespaceRead;
+        match &self.direct_metadata_reader {
+            Some(reader) => reader
+                .read_namespace_inode(&self.lane, manifest, file)
+                .map_err(|_| CxlServingClientError::DirectMutation),
+            None => Ok(DirectNamespaceRead::Unavailable),
+        }
+    }
+
     fn enter_direct_mutation_fast(&self) -> Option<DirectMutationFastParticipant<'_>> {
         self.direct_mutation_fast_participants
             .fetch_add(1, Ordering::AcqRel);
