@@ -12,6 +12,8 @@ pub use enumeration::{
     NAMESPACE_DIRECTORY_PAGE_LIMIT,
 };
 mod journal;
+mod lifecycle_storage;
+pub use lifecycle_storage::NamespaceLifecycleStorage;
 mod manifest;
 mod operations;
 mod shard;
