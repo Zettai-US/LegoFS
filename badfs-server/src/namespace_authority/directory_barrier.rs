@@ -3,9 +3,24 @@
 //! the caller before invoking PREPARE. Startup must attach before opening gates.
 use super::*;
 use badfs_common::namespace::DirectoryBarrierIntent;
-use badfs_common::serving_transport::internal::PreparedParticipant;
+use badfs_common::serving_transport::internal::{DurableStreamRef, PreparedParticipant};
 
 impl NamespaceAuthority {
+    pub fn accepts_control_store(
+        &self,
+        store: &Arc<AuthorityTransactionStore>,
+        source: u32,
+    ) -> bool {
+        self.manifest.authorities().contains(&source)
+            && source != self.authority
+            && self.state().ok().is_some_and(|state| {
+                state
+                    .transactions
+                    .as_ref()
+                    .is_some_and(|attached| Arc::ptr_eq(attached, store))
+            })
+    }
+
     fn validate_barrier(&self, intent: &DirectoryBarrierIntent) -> Result<()> {
         if intent.validate().map_err(|_| Error::Invalid)? != self.manifest {
             return Err(Error::Invalid);
@@ -91,6 +106,23 @@ impl NamespaceAuthority {
         transactions
             .prepare_directory_barrier(intent)
             .map_err(|_| Error::Io)
+    }
+
+    pub fn import_directory_barrier(
+        &self,
+        transaction: TxId,
+        decision: DurableStreamRef,
+    ) -> Result<()> {
+        let mut state = self.state()?;
+        let store = state.transactions.clone().ok_or(Error::NotSupported)?;
+        store
+            .import_directory_commit(transaction, decision)
+            .map_err(|_| Error::Io)?;
+        let barrier = store
+            .directory_barrier(transaction)
+            .map_err(|_| Error::Io)?;
+        self.validate_barrier(&barrier.intent)?;
+        self.apply_barrier_locked(&mut state, &barrier.intent)
     }
 
     pub fn apply_directory_barrier(&self, transaction: TxId) -> Result<()> {

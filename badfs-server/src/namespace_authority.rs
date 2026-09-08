@@ -4,6 +4,7 @@
 //! On restart all views start closed; they are reinstalled only after control
 //! recovery. No timeout, client handle, or local restart grants permission.
 
+mod coordinator;
 mod directory_barrier;
 use crate::authority_transaction::AuthorityTransactionStore;
 

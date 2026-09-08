@@ -19,11 +19,40 @@ pub enum InternalDispatchError {
 pub struct AuthorityInternalDispatcher {
     store: Arc<AuthorityTransactionStore>,
     server: BadfsServer,
+    namespace: Option<(Arc<crate::namespace_authority::NamespaceAuthority>, u32)>,
 }
 
 impl AuthorityInternalDispatcher {
     pub fn new(store: Arc<AuthorityTransactionStore>, server: BadfsServer) -> Self {
-        Self { store, server }
+        Self {
+            store,
+            server,
+            namespace: None,
+        }
+    }
+
+    /// Source identity comes from the provisioned authority lane, never a
+    /// request field. register_internal_lane verifies this pair against its slot.
+    pub fn new_namespace_for_peer(
+        store: Arc<AuthorityTransactionStore>,
+        server: BadfsServer,
+        namespace: Arc<crate::namespace_authority::NamespaceAuthority>,
+        source: u32,
+    ) -> Result<Self, InternalDispatchError> {
+        if !namespace.accepts_control_store(&store, source) {
+            return Err(InternalDispatchError::OpcodeMismatch);
+        }
+        Ok(Self {
+            store,
+            server,
+            namespace: Some((namespace, source)),
+        })
+    }
+
+    pub fn bound_peer(&self) -> Option<(u32, u32)> {
+        self.namespace
+            .as_ref()
+            .map(|(_, source)| (*source, self.store.authority()))
     }
 
     pub async fn dispatch(
@@ -36,9 +65,63 @@ impl AuthorityInternalDispatcher {
         if operation.opcode() != opcode {
             return Err(InternalDispatchError::OpcodeMismatch);
         }
+        let is_directory = matches!(
+            &operation,
+            AuthorityInternalOp::DirectoryInstall { .. }
+                | AuthorityInternalOp::DirectoryPrepare { .. }
+                | AuthorityInternalOp::DirectoryApply { .. }
+        );
+        if self.namespace.is_some() && !is_directory {
+            return Err(InternalDispatchError::OpcodeMismatch);
+        }
+        if is_directory {
+            let namespace = self
+                .namespace
+                .clone()
+                .ok_or(InternalDispatchError::OpcodeMismatch)?;
+            let response = tokio::task::spawn_blocking(move || {
+                let (service, source) = namespace;
+                match operation {
+                    AuthorityInternalOp::DirectoryInstall { view } => {
+                        AuthorityInternalResponse::Unit(
+                            service
+                                .install_directory_from_home(source, view)
+                                .map_err(map_namespace_error),
+                        )
+                    }
+                    AuthorityInternalOp::DirectoryPrepare { intent } => {
+                        AuthorityInternalResponse::Prepared(
+                            service
+                                .prepare_directory_barrier(source, intent)
+                                .map_err(map_namespace_error),
+                        )
+                    }
+                    AuthorityInternalOp::DirectoryApply {
+                        transaction,
+                        decision,
+                    } => {
+                        let result = if source != transaction.coordinator_authority {
+                            Err(InternalOperationError::Invalid)
+                        } else {
+                            service
+                                .import_directory_barrier(transaction, decision)
+                                .map_err(map_namespace_error)
+                        };
+                        AuthorityInternalResponse::Unit(result)
+                    }
+                    _ => unreachable!(),
+                }
+            })
+            .await
+            .map_err(|_| InternalDispatchError::MalformedBody)?;
+            return encode_internal(&response).map_err(|_| InternalDispatchError::ResponseTooLarge);
+        }
         let store = Arc::clone(&self.store);
         let server = self.server.clone();
         let response = match operation {
+            AuthorityInternalOp::DirectoryInstall { .. }
+            | AuthorityInternalOp::DirectoryPrepare { .. }
+            | AuthorityInternalOp::DirectoryApply { .. } => unreachable!(),
             AuthorityInternalOp::Prepare {
                 txid,
                 participant_authority,

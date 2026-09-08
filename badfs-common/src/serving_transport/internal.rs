@@ -29,6 +29,9 @@ pub mod opcode {
     // is conditional publication.
     pub const READ_NAMESPACE: u16 = 5;
     pub const READ_INODE: u16 = 8;
+    pub const DIRECTORY_INSTALL: u16 = 9;
+    pub const DIRECTORY_PREPARE: u16 = 10;
+    pub const DIRECTORY_APPLY: u16 = 11;
 }
 
 #[derive(Debug, Clone, Copy, Eq, Hash, PartialEq, Serialize, Deserialize)]
@@ -610,6 +613,16 @@ pub enum AuthorityInternalOp {
     ReadInode {
         file: FileId,
     },
+    DirectoryInstall {
+        view: crate::namespace::DirectoryView,
+    },
+    DirectoryPrepare {
+        intent: crate::namespace::DirectoryBarrierIntent,
+    },
+    DirectoryApply {
+        transaction: TxId,
+        decision: DurableStreamRef,
+    },
 }
 
 impl AuthorityInternalOp {
@@ -620,6 +633,9 @@ impl AuthorityInternalOp {
             Self::Abort { .. } => opcode::ABORT,
             Self::ReadNamespace { .. } => opcode::READ_NAMESPACE,
             Self::ReadInode { .. } => opcode::READ_INODE,
+            Self::DirectoryInstall { .. } => opcode::DIRECTORY_INSTALL,
+            Self::DirectoryPrepare { .. } => opcode::DIRECTORY_PREPARE,
+            Self::DirectoryApply { .. } => opcode::DIRECTORY_APPLY,
         }
     }
 }

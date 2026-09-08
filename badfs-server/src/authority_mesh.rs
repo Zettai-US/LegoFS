@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use badfs_common::fabric_mapping::{FabricMapAccess, FabricRegionMapping};
 use badfs_common::serving_transport::abi::{CompletionDisposition, ServingSqe};
-use badfs_common::serving_transport::bootstrap::{ServingLaneRole, SERVING_FORMAT_GENERATION};
+use badfs_common::serving_transport::bootstrap::ServingLaneRole;
 use badfs_common::serving_transport::durable_journal::{DurableJournalError, DurableJournalReader};
 use badfs_common::serving_transport::gate::{CxlServingGate, ServingGateState};
 use badfs_common::serving_transport::internal::{
@@ -137,6 +137,7 @@ impl AuthorityMesh {
             .map(|slot| {
                 let slot = Arc::clone(slot);
                 let session_generation = self.session_generation;
+                let format_generation = self.format_generation;
                 tokio::spawn(async move {
                     loop {
                         match ClientLane::open(
@@ -144,7 +145,7 @@ impl AuthorityMesh {
                             slot.layout,
                             slot.lane_id,
                             ServingLaneRole::AUTHORITY_INTERNAL,
-                            SERVING_FORMAT_GENERATION,
+                            format_generation,
                             slot.layout.layout_digest(),
                             session_generation,
                             slot.lane_generation,
@@ -181,10 +182,14 @@ impl AuthorityMesh {
             .find(|slot| slot.destination == destination)
             .ok_or(AuthorityMeshError::Invalid)?;
         let peer = loop {
+            // Register before checking readiness: notify_waiters stores no permit.
+            let notified = slot.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if let Some(peer) = slot.ready.read().await.clone() {
                 break peer;
             }
-            slot.notify.notified().await;
+            notified.await;
         };
         let _transaction = peer.transaction.lock().await;
         let body = encode_internal(operation).map_err(|_| AuthorityMeshError::Protocol)?;
@@ -195,7 +200,7 @@ impl AuthorityMesh {
                 ServingSqe {
                     opcode: operation.opcode(),
                     flags: 0,
-                    format_generation: SERVING_FORMAT_GENERATION,
+                    format_generation: self.format_generation,
                     session_generation: self.session_generation,
                     lane_generation: slot.lane_generation,
                     request_id,
@@ -254,6 +259,12 @@ impl AuthorityMesh {
                 )
                 .map(|reader| (slot.destination, reader))
             })
+            .collect()
+    }
+
+    pub fn authority_ids(&self) -> Vec<u32> {
+        std::iter::once(self.source)
+            .chain(self.peers.iter().map(|p| p.destination))
             .collect()
     }
 

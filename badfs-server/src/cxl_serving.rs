@@ -842,6 +842,17 @@ impl CxlServingAuthority {
         lane_generation: u64,
         dispatcher: AuthorityInternalDispatcher,
     ) -> Result<(), CxlAuthorityError> {
+        if let Some((source, destination)) = dispatcher.bound_peer() {
+            if destination != self.authority_id
+                || self
+                    .layout
+                    .authority_internal_lane_id(source, destination)
+                    .ok()
+                    != Some(lane_id)
+            {
+                return Err(CxlAuthorityError::UnsupportedLaneRole);
+            }
+        }
         self.register_active_lane(
             lane_id,
             ServingLaneRole::AUTHORITY_INTERNAL,

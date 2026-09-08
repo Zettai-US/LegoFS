@@ -1,0 +1,422 @@
+use badfs_common::serving_transport::{
+    direct_metadata::CxlDirectMetadataStore,
+    durable_journal::CxlDurableJournal,
+    internal::{AuthorityInternalOp, AuthorityInternalResponse, MarkerSegmentDescriptor, TxId},
+    layout::{ServingRegionLayout, DEFAULT_LANE_DEPTH},
+};
+use badfs_common::{
+    fabric_mapping::{FabricMapAccess, FabricRegionMapping},
+    metadata::metadata::Metadata,
+    namespace::{
+        DirectoryBarrierIntent, DirectoryHandle, InodeUpdate, NamespaceBatch, NamespaceInode,
+        NamespaceJournal, NamespaceManifest,
+    },
+};
+use badfs_server::{
+    authority_mesh::{lane_generation, serving_incarnation, AuthorityMesh},
+    authority_transaction::AuthorityTransactionStore,
+    cxl_serving::CxlServingAuthority,
+    internal_dispatcher::AuthorityInternalDispatcher,
+    namespace_authority::NamespaceAuthority,
+    BadfsServer, ServerConfig,
+};
+use std::{collections::BTreeMap, fs::OpenOptions, sync::Arc, time::Duration};
+
+const PARTITION: u64 = 256 * 1024 * 1024;
+const CLUSTER: u64 = 7;
+const LANES: u32 = 24;
+
+struct Fixture {
+    directory: std::path::PathBuf,
+    manifest: NamespaceManifest,
+    services: Vec<Arc<NamespaceAuthority>>,
+    stores: Vec<Arc<AuthorityTransactionStore>>,
+    meshes: Vec<Arc<AuthorityMesh>>,
+    _authorities: Vec<Arc<CxlServingAuthority>>,
+    workers: Vec<tokio::task::JoinHandle<()>>,
+}
+impl Fixture {
+    async fn new(count: u32) -> Self {
+        let directory = std::env::temp_dir().join(format!(
+            "legofs-directory-mesh-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("region");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(PARTITION * count as u64).unwrap();
+        let ids: Vec<_> = (0..count).collect();
+        let manifest = NamespaceManifest::new([8; 16], 3, &ids).unwrap();
+        let mut mappings = Vec::new();
+        let mut layouts = Vec::new();
+        let mut authorities = Vec::new();
+        let mut journals = Vec::new();
+        for id in 0..count {
+            let layout = ServingRegionLayout::new(
+                id as u64 * PARTITION,
+                PARTITION,
+                LANES,
+                DEFAULT_LANE_DEPTH,
+                4096,
+            )
+            .unwrap();
+            let mapping = Arc::new(
+                FabricRegionMapping::open(
+                    &path,
+                    layout.region_offset,
+                    layout.region_length,
+                    FabricMapAccess::ReadWrite,
+                )
+                .unwrap(),
+            );
+            let authority = CxlServingAuthority::initialize_transport_only(
+                mapping.clone(),
+                layout,
+                3,
+                id,
+                serving_incarnation(CLUSTER, id),
+                1,
+                1,
+                1,
+            )
+            .unwrap();
+            journals.push(
+                CxlDurableJournal::open(
+                    mapping.clone(),
+                    layout.txn_journal_offset,
+                    layout.txn_journal_length,
+                    id,
+                    3,
+                    1,
+                )
+                .unwrap(),
+            );
+            mappings.push(mapping);
+            layouts.push(layout);
+            authorities.push(authority);
+        }
+        let readers: BTreeMap<_, _> = journals
+            .iter()
+            .enumerate()
+            .map(|(id, j)| (id as u32, j.reader()))
+            .collect();
+        let mut services = Vec::new();
+        let mut stores = Vec::new();
+        for (id, journal) in journals.into_iter().enumerate() {
+            let layout = layouts[id];
+            let mapping = mappings[id].clone();
+            let id = id as u32;
+            let store = Arc::new(
+                AuthorityTransactionStore::open(
+                    id,
+                    3,
+                    1,
+                    serving_incarnation(CLUSTER, id),
+                    MarkerSegmentDescriptor {
+                        authority: id,
+                        format_generation: 3,
+                        segment_generation: 1,
+                        region_offset: layout.marker_segment_offset,
+                        length: layout.marker_segment_length,
+                    },
+                    Some(mapping.clone()),
+                    journal,
+                    readers.clone(),
+                )
+                .unwrap(),
+            );
+            let mut namespace = NamespaceJournal::create_new(
+                &directory.join(format!("namespace-{id}.wal")),
+                manifest.clone(),
+                id,
+            )
+            .unwrap();
+            if id == 0 {
+                let mut metadata = Metadata::new_dir(0o777, 100, 100, 1);
+                metadata.ino = 1;
+                metadata.home_authority = Some(0);
+                metadata.home_generation = 3;
+                namespace
+                    .append(&NamespaceBatch {
+                        dentries: vec![],
+                        inodes: vec![InodeUpdate {
+                            file: manifest.root(),
+                            expected_version: None,
+                            after: Some(NamespaceInode {
+                                metadata,
+                                parent: Some(manifest.root()),
+                                control_epoch: 1,
+                            }),
+                        }],
+                    })
+                    .unwrap();
+            }
+            let publisher = CxlDirectMetadataStore::initialize_namespace(
+                mapping,
+                layout,
+                id,
+                1,
+                manifest.clone(),
+            )
+            .unwrap();
+            let service = Arc::new(
+                NamespaceAuthority::new(namespace, publisher, serving_incarnation(CLUSTER, id))
+                    .unwrap(),
+            );
+            service
+                .attach_directory_transactions(store.clone())
+                .unwrap();
+            services.push(service);
+            stores.push(store);
+        }
+        for destination in 0..count {
+            for source in 0..count {
+                if source == destination {
+                    continue;
+                }
+                let dispatcher = AuthorityInternalDispatcher::new_namespace_for_peer(
+                    stores[destination as usize].clone(),
+                    BadfsServer::new(&ServerConfig::memory_for_test()),
+                    services[destination as usize].clone(),
+                    source,
+                )
+                .unwrap();
+                let lane = layouts[destination as usize]
+                    .authority_internal_lane_id(source, destination)
+                    .unwrap();
+                // A source binding cannot be installed into another source's slot.
+                assert!(authorities[destination as usize]
+                    .register_internal_lane(
+                        lane + 1,
+                        CLUSTER,
+                        lane_generation(CLUSTER, lane + 1),
+                        dispatcher.clone()
+                    )
+                    .is_err());
+                authorities[destination as usize]
+                    .register_internal_lane(
+                        lane,
+                        CLUSTER,
+                        lane_generation(CLUSTER, lane),
+                        dispatcher,
+                    )
+                    .unwrap();
+            }
+            authorities[destination as usize]
+                .publish_genesis_serving()
+                .unwrap();
+        }
+        let workers = authorities.iter().map(|a| a.spawn_progress()).collect();
+        let mut meshes = Vec::new();
+        for source in 0..count {
+            let mesh = AuthorityMesh::map(
+                &path,
+                source,
+                count,
+                PARTITION * count as u64,
+                LANES,
+                4096,
+                CLUSTER,
+                3,
+                1,
+            )
+            .unwrap();
+            for connector in mesh.spawn_connectors() {
+                tokio::time::timeout(Duration::from_secs(5), connector)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            meshes.push(mesh);
+        }
+        Self {
+            directory,
+            manifest,
+            services,
+            stores,
+            meshes,
+            _authorities: authorities,
+            workers,
+        }
+    }
+    fn intent(&self) -> DirectoryBarrierIntent {
+        let before = self.services[0]
+            .directory_view(self.manifest.root())
+            .unwrap();
+        let mut after = before.clone();
+        after.handle = DirectoryHandle::new(
+            &self.manifest,
+            self.manifest.root(),
+            before.handle.control_epoch() + 1,
+        )
+        .unwrap();
+        after.mode = libc::S_IFDIR | 0o700;
+        DirectoryBarrierIntent {
+            manifest: self.manifest.encode(),
+            transaction: TxId {
+                coordinator_authority: 0,
+                coordinator_generation: 3,
+                sequence: 1,
+            },
+            before,
+            after,
+            changed_at: 42,
+        }
+    }
+    async fn close(mut self) {
+        for mesh in &self.meshes {
+            let (sq, cq) = mesh.counters();
+            assert_eq!(sq, cq);
+        }
+        for worker in self.workers.drain(..) {
+            worker.abort();
+            assert!(worker.await.unwrap_err().is_cancelled());
+        }
+        let directory = self.directory.clone();
+        drop(self);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_and_four_authorities_complete_permission_barrier_over_real_mesh() {
+    for count in [2, 4] {
+        let fixture = Fixture::new(count).await;
+        let mesh = &fixture.meshes[0];
+        let home = &fixture.services[0];
+        home.distribute_directory_view(fixture.manifest.root(), mesh)
+            .await
+            .unwrap();
+        let intent = fixture.intent();
+        home.advance_directory_barrier(intent.clone(), mesh)
+            .await
+            .unwrap();
+        for (store, service) in fixture.stores.iter().zip(&fixture.services) {
+            assert!(
+                store
+                    .directory_barrier(intent.transaction)
+                    .unwrap()
+                    .committed
+            );
+            service
+                .install_directory_from_home(0, intent.after.clone())
+                .unwrap();
+            assert!(service
+                .install_directory_from_home(0, intent.before.clone())
+                .is_err());
+            assert_eq!(store.durable_prefix(), 2);
+        }
+        assert_eq!(
+            mesh.counters(),
+            (3 * (count as u64 - 1), 3 * (count as u64 - 1))
+        );
+        // Resume an already-decided operation: only resend exact decision/apply,
+        // no new PREPARE or duplicate journal writes.
+        home.resume_directory_barriers(mesh).await.unwrap();
+        for store in &fixture.stores {
+            assert_eq!(store.durable_prefix(), 2);
+        }
+        assert_eq!(
+            mesh.counters(),
+            (4 * (count as u64 - 1), 4 * (count as u64 - 1))
+        );
+        fixture.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_prepare_stays_undecided_and_explicit_resume_completes_all_members() {
+    let fixture = Fixture::new(4).await;
+    let mesh = &fixture.meshes[0];
+    let home = &fixture.services[0];
+    let intent = fixture.intent();
+    home.install_directory_from_home(0, intent.before.clone())
+        .unwrap();
+    for peer in [1, 2] {
+        assert!(matches!(
+            mesh.call(
+                peer,
+                &AuthorityInternalOp::DirectoryInstall {
+                    view: intent.before.clone()
+                }
+            )
+            .await
+            .unwrap(),
+            AuthorityInternalResponse::Unit(Ok(()))
+        ));
+    }
+    assert!(home
+        .advance_directory_barrier(intent.clone(), mesh)
+        .await
+        .is_err());
+    assert!(
+        !fixture.stores[0]
+            .directory_barrier(intent.transaction)
+            .unwrap()
+            .committed
+    );
+    for store in &fixture.stores[..3] {
+        assert_eq!(store.durable_prefix(), 1);
+    }
+    assert_eq!(fixture.stores[3].durable_prefix(), 0);
+    assert!(home
+        .install_directory_from_home(0, intent.before.clone())
+        .is_err());
+    mesh.call(
+        3,
+        &AuthorityInternalOp::DirectoryInstall {
+            view: intent.before.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    home.resume_directory_barriers(mesh).await.unwrap();
+    for store in &fixture.stores {
+        assert_eq!(store.durable_prefix(), 2);
+    }
+    fixture.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lane_source_cannot_impersonate_directory_home() {
+    let fixture = Fixture::new(2).await;
+    let intent = fixture.intent();
+    let reply = fixture.meshes[1]
+        .call(
+            0,
+            &AuthorityInternalOp::DirectoryInstall {
+                view: intent.before.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(reply, AuthorityInternalResponse::Unit(Err(_))));
+    let reply = fixture.meshes[1]
+        .call(0, &AuthorityInternalOp::DirectoryPrepare { intent })
+        .await
+        .unwrap();
+    assert!(matches!(reply, AuthorityInternalResponse::Prepared(Err(_))));
+    let legacy = AuthorityInternalDispatcher::new(
+        fixture.stores[0].clone(),
+        BadfsServer::new(&ServerConfig::memory_for_test()),
+    );
+    let operation = AuthorityInternalOp::DirectoryInstall {
+        view: fixture.intent().before,
+    };
+    let body = badfs_common::serving_transport::internal::encode_internal(&operation).unwrap();
+    assert!(
+        legacy.dispatch(operation.opcode(), &body).await.is_err(),
+        "legacy dispatcher must not accept identity control"
+    );
+    assert_eq!(fixture.stores[0].durable_prefix(), 0);
+    fixture.close().await;
+}
