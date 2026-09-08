@@ -13,7 +13,7 @@ pub use enumeration::{
 };
 mod journal;
 mod lifecycle_storage;
-pub use lifecycle_storage::NamespaceLifecycleStorage;
+pub use lifecycle_storage::{NamespaceLifecyclePrepared, NamespaceLifecycleStorage};
 mod manifest;
 mod operations;
 mod shard;

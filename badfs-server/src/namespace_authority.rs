@@ -49,6 +49,7 @@ struct DirectoryAdmission {
 struct State {
     transactions: Option<Arc<AuthorityTransactionStore>>,
     journal: NamespaceJournal,
+    data: Option<crate::namespace_data::NamespaceData>,
     directories: HashMap<FileId, DirectoryAdmission>,
     failed: bool,
 }
@@ -148,10 +149,41 @@ impl NamespaceAuthority {
             state: Mutex::new(State {
                 transactions: None,
                 journal,
+                data: None,
                 directories: HashMap::new(),
                 failed: false,
             }),
         })
+    }
+
+    pub(crate) fn attach_data(&self, data: crate::namespace_data::NamespaceData) -> Result<()> {
+        let mut state = self.state()?;
+        if !data
+            .storage
+            .matches_namespace(&self.manifest, self.authority)
+            || state.data.is_some()
+            || self.gate.current().map_err(|_| Error::Io)?.state
+                != ServingGateState::AdmissionClosed
+        {
+            return Err(Error::Invalid);
+        }
+        state.data = Some(data);
+        Ok(())
+    }
+
+    /// Local data-state inspection. Filesystem access still requires OFD and
+    /// credential admission; this is not a transport operation.
+    pub fn data_file_info(
+        &self,
+        file: FileId,
+    ) -> Result<badfs_common::lifecycle::LifecycleFileInfo> {
+        let state = self.state()?;
+        state
+            .data
+            .as_ref()
+            .ok_or(Error::Invalid)?
+            .storage
+            .file_info(file)
     }
 
     pub(crate) fn accepts_transport(
@@ -462,6 +494,24 @@ impl NamespaceAuthority {
         // followed by more requests. Recovery decides the accepted prefix.
         state.failed = true;
         state.journal.append(batch).map_err(|_| Error::Io)?;
+        if let Some(data) = &state.data {
+            for update in &batch.inodes {
+                if update.expected_version.is_none()
+                    && update.after.as_ref().is_some_and(|inode| {
+                        inode.metadata.mode & libc::S_IFMT as u32 == libc::S_IFREG as u32
+                    })
+                {
+                    if data
+                        .storage
+                        .materialize(&state.journal, update.file)
+                        .is_err()
+                    {
+                        let _ = self.publisher.disable();
+                        return Err(Error::Io);
+                    }
+                }
+            }
+        }
         let mut publications = Vec::with_capacity(batch.dentries.len() + batch.inodes.len());
         for update in &batch.inodes {
             let inode = update.after.as_ref().ok_or(Error::NotSupported)?;

@@ -19,11 +19,15 @@ use std::{
     sync::Arc,
 };
 
-const MAGIC: &[u8; 8] = b"LGNL0001";
+const MAGIC: &[u8; 8] = b"LGNL0002";
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
-fn identity(manifest: &NamespaceManifest, authority: u32) -> io::Result<Vec<u8>> {
+fn identity(
+    manifest: &NamespaceManifest,
+    authority: u32,
+    pool_binding: [u8; 32],
+) -> io::Result<Vec<u8>> {
     if !manifest.authorities().contains(&authority) {
         return Err(invalid(
             "lifecycle authority is outside namespace membership",
@@ -32,6 +36,7 @@ fn identity(manifest: &NamespaceManifest, authority: u32) -> io::Result<Vec<u8>>
     let mut bytes = MAGIC.to_vec();
     bytes.extend_from_slice(&manifest.fingerprint());
     bytes.extend_from_slice(&authority.to_le_bytes());
+    bytes.extend_from_slice(&pool_binding);
     Ok(bytes)
 }
 fn lock_directory(path: &Path) -> io::Result<(File, PathBuf)> {
@@ -56,11 +61,47 @@ pub struct NamespaceLifecycleStorage {
     authority: u32,
     _directory: File,
 }
+/// Read-only identity validation plus exclusive ownership, held across serving
+/// gate admission. Dropping this object never starts lifecycle recovery.
+pub struct NamespaceLifecyclePrepared {
+    manifest: NamespaceManifest,
+    authority: u32,
+    max_extents: usize,
+    directory: File,
+    pinned: PathBuf,
+}
+impl NamespaceLifecyclePrepared {
+    pub fn open(
+        self,
+        backend: impl FnOnce() -> io::Result<Arc<dyn BlockBackend>>,
+    ) -> io::Result<NamespaceLifecycleStorage> {
+        let store = LifecycleStore::open_bounded(
+            backend()?,
+            self.pinned.join("state"),
+            self.pinned.join("trace.jsonl"),
+            "namespace",
+            false,
+            self.max_extents,
+        )
+        .map_err(|error| io::Error::other(format!("namespace lifecycle recovery: {error:?}")))?;
+        Ok(NamespaceLifecycleStorage {
+            store,
+            manifest: self.manifest,
+            authority: self.authority,
+            _directory: self.directory,
+        })
+    }
+}
 impl NamespaceLifecycleStorage {
     /// Offline formatting only. Never adopt an existing directory, even empty.
     /// An interrupted format is rejected by open; it is not recovery authority.
-    pub fn format_new(path: &Path, manifest: &NamespaceManifest, authority: u32) -> io::Result<()> {
-        let bytes = identity(manifest, authority)?;
+    pub fn format_new(
+        path: &Path,
+        manifest: &NamespaceManifest,
+        authority: u32,
+        pool_binding: [u8; 32],
+    ) -> io::Result<()> {
+        let bytes = identity(manifest, authority, pool_binding)?;
         std::fs::create_dir(path)?;
         let (directory, pinned) = lock_directory(path)?;
         let mut marker = OpenOptions::new()
@@ -84,10 +125,21 @@ impl NamespaceLifecycleStorage {
         path: &Path,
         manifest: NamespaceManifest,
         authority: u32,
+        pool_binding: [u8; 32],
         max_extents: usize,
         backend: impl FnOnce() -> io::Result<Arc<dyn BlockBackend>>,
     ) -> io::Result<Self> {
-        let expected = identity(&manifest, authority)?;
+        Self::prepare(path, manifest, authority, pool_binding, max_extents)?.open(backend)
+    }
+
+    pub fn prepare(
+        path: &Path,
+        manifest: NamespaceManifest,
+        authority: u32,
+        pool_binding: [u8; 32],
+        max_extents: usize,
+    ) -> io::Result<NamespaceLifecyclePrepared> {
+        let expected = identity(&manifest, authority, pool_binding)?;
         if max_extents == 0 {
             return Err(invalid("zero lifecycle extent limit"));
         }
@@ -118,21 +170,17 @@ impl NamespaceLifecycleStorage {
                 Err(error) => return Err(error),
             }
         }
-        let store = LifecycleStore::open_bounded(
-            backend()?,
-            pinned.join("state"),
-            pinned.join("trace.jsonl"),
-            "namespace",
-            false,
-            max_extents,
-        )
-        .map_err(|error| io::Error::other(format!("namespace lifecycle recovery: {error:?}")))?;
-        Ok(Self {
-            store,
+        Ok(NamespaceLifecyclePrepared {
             manifest,
             authority,
-            _directory: directory,
+            max_extents,
+            directory,
+            pinned,
         })
+    }
+
+    pub fn matches_namespace(&self, manifest: &NamespaceManifest, authority: u32) -> bool {
+        &self.manifest == manifest && self.authority == authority
     }
 
     fn local_id(&self, file: FileId) -> Result<u64, Error> {

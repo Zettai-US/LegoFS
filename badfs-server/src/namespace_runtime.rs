@@ -37,6 +37,8 @@ pub struct NamespaceGenesisConfig {
     pub max_clients: u32,
     pub alignment: u64,
     pub dispatch_workers: usize,
+    #[serde(default)]
+    pub data: Option<crate::namespace_data::NamespaceDataConfig>,
 }
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
@@ -89,6 +91,9 @@ impl NamespaceGenesisConfig {
                 return Err(invalid("invalid genesis root"));
             }
         }
+        if let Some(data) = &self.data {
+            data.geometry(layout, self.alignment)?;
+        }
         let device = std::fs::metadata(&self.device)?;
         if device.is_file() && device.len() < self.region_size {
             return Err(invalid(
@@ -123,6 +128,23 @@ impl NamespaceRuntime {
         let format = manifest.format_generation();
         let id = config.authority;
         let incarnation = serving_incarnation(config.cluster_generation, id);
+        // Hold read-only data identity validation/ownership across genesis gate
+        // admission. Rejected genesis must never start lifecycle recovery.
+        let data = config
+            .data
+            .as_ref()
+            .map(|data| {
+                data.prepare(
+                    manifest.clone(),
+                    id,
+                    &config.device,
+                    config.region,
+                    config.region_size,
+                    layout,
+                    config.alignment,
+                )
+            })
+            .transpose()?;
         let mapping = Arc::new(FabricRegionMapping::open_aligned(
             &config.device,
             layout.region_offset,
@@ -147,6 +169,7 @@ impl NamespaceRuntime {
             &config,
             &manifest,
             journal,
+            data,
             mapping,
             layout,
             authority.clone(),
@@ -195,6 +218,7 @@ impl NamespaceRuntime {
         config: &NamespaceGenesisConfig,
         manifest: &NamespaceManifest,
         journal: NamespaceJournal,
+        data: Option<crate::namespace_data::NamespacePreparedData>,
         mapping: Arc<FabricRegionMapping>,
         layout: ServingRegionLayout,
         authority: Arc<CxlServingAuthority>,
@@ -203,10 +227,14 @@ impl NamespaceRuntime {
         let id = config.authority;
         let format = manifest.format_generation();
         let incarnation = serving_incarnation(config.cluster_generation, id);
+        let data = data.map(|data| data.open()).transpose()?;
         let namespace = Arc::new(
             NamespaceAuthority::from_journal(journal, mapping.clone(), layout, incarnation)
                 .map_err(startup)?,
         );
+        if let Some(data) = data {
+            namespace.attach_data(data).map_err(startup)?;
+        }
         let txn = CxlDurableJournal::open(
             mapping.clone(),
             layout.txn_journal_offset,

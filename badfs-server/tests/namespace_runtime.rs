@@ -83,6 +83,7 @@ impl Image {
                 max_clients: 24,
                 alignment: 4096,
                 dispatch_workers: 1,
+                data: None,
             });
         }
         Self {
@@ -90,6 +91,36 @@ impl Image {
             manifest,
             configs,
         }
+    }
+    fn with_data(mut self) -> Self {
+        for config in &mut self.configs {
+            let data = badfs_server::namespace_data::NamespaceDataConfig {
+                storage: self.directory.join(format!("data-{}", config.authority)),
+                max_general_extents: 32,
+                small_segments: Some(2),
+            };
+            let layout = ServingRegionLayout::new(
+                config.authority as u64 * PARTITION,
+                PARTITION,
+                config.max_clients,
+                DEFAULT_LANE_DEPTH,
+                config.alignment,
+            )
+            .unwrap();
+            data.format_functional_model_new(
+                &self.manifest,
+                config.authority,
+                &config.device,
+                config.region,
+                config.region_size,
+                layout,
+                config.alignment,
+                1,
+            )
+            .unwrap();
+            config.data = Some(data);
+        }
+        self
     }
 }
 impl Drop for Image {
@@ -101,7 +132,7 @@ impl Drop for Image {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_two_four_authority_genesis_runs_real_bootstrap_and_partitioned_namespace() {
     for count in [1, 2, 4] {
-        let image = Image::new(count);
+        let image = Image::new(count).with_data();
         let runtimes =
             tokio::time::timeout(
                 std::time::Duration::from_secs(20),
@@ -160,10 +191,29 @@ async fn one_two_four_authority_genesis_runs_real_bootstrap_and_partitioned_name
                 .map(|n| format!("runtime-{n}").into_bytes())
                 .find(|name| image.manifest.route(root.file(), name).unwrap().authority == id)
                 .unwrap();
-            assert!(
-                matches!(client.create_at(&root, &name, &Cred::root(), 0o600).await.unwrap(),
-                NamespaceReply::Entry { file, .. } if file.home_authority == id)
+            let NamespaceReply::Entry { file, .. } = client
+                .create_at(&root, &name, &Cred::root(), 0o600)
+                .await
+                .unwrap()
+            else {
+                panic!("create reply")
+            };
+            assert_eq!(file.home_authority, id);
+            let info = runtimes[id as usize]
+                .namespace
+                .data_file_info(file)
+                .unwrap();
+            assert!(info.exists);
+            assert_eq!(
+                info.name,
+                format!("inode:{}:{}:{}", id, file.home_generation, file.local_ino)
             );
+            if count > 1 {
+                assert!(runtimes[((id + 1) % count) as usize]
+                    .namespace
+                    .data_file_info(file)
+                    .is_err());
+            }
         }
         assert_eq!(
             client
@@ -302,7 +352,7 @@ impl OwnedServer {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn separate_server_processes_start_through_product_entrypoint() {
     for count in [1, 2, 4] {
-        let image = Image::new(count);
+        let image = Image::new(count).with_data();
         let mut servers = Vec::new();
         for config in &image.configs {
             let path = image
@@ -662,4 +712,91 @@ async fn exercise_byte_paths(
             libc::ENAMETOOLONG
         )))
     ));
+}
+
+#[tokio::test]
+async fn data_binding_rejection_precedes_mutable_serving_publication() {
+    let image = Image::new(1).with_data();
+    let mut config = image.configs[0].clone();
+    config.data.as_mut().unwrap().small_segments = Some(3);
+    use std::io::Read;
+    let mut before = [0u8; 4096];
+    std::fs::File::open(&config.device)
+        .unwrap()
+        .read_exact(&mut before)
+        .unwrap();
+    let wal = config.data.as_ref().unwrap().storage.join("state.wal");
+    let state = std::fs::read(&wal).unwrap();
+    assert!(
+        NamespaceRuntime::open_genesis(config.clone(), ObserverHandle::off())
+            .await
+            .is_err()
+    );
+    let mut after = [0u8; 4096];
+    std::fs::File::open(&config.device)
+        .unwrap()
+        .read_exact(&mut after)
+        .unwrap();
+    assert_eq!(before, after);
+    assert_eq!(state, std::fs::read(wal).unwrap());
+}
+
+#[tokio::test]
+async fn rejected_second_genesis_never_runs_lifecycle_recovery() {
+    let image = Image::new(1).with_data();
+    let config = image.configs[0].clone();
+    let runtime = NamespaceRuntime::open_genesis(config.clone(), ObserverHandle::off())
+        .await
+        .unwrap();
+    runtime.shutdown().await;
+    let wal = config.data.as_ref().unwrap().storage.join("state.wal");
+    let before = std::fs::read(&wal).unwrap();
+    assert!(
+        NamespaceRuntime::open_genesis(config, ObserverHandle::off())
+            .await
+            .is_err()
+    );
+    assert_eq!(before, std::fs::read(wal).unwrap());
+}
+
+#[tokio::test]
+async fn startup_does_not_format_an_unformatted_data_pool() {
+    let mut image = Image::new(1);
+    let config = &mut image.configs[0];
+    let layout = ServingRegionLayout::new(
+        0,
+        PARTITION,
+        config.max_clients,
+        DEFAULT_LANE_DEPTH,
+        config.alignment,
+    )
+    .unwrap();
+    let data = badfs_server::namespace_data::NamespaceDataConfig {
+        storage: image.directory.join("data"),
+        max_general_extents: 32,
+        small_segments: Some(2),
+    };
+    let binding = data
+        .binding(config.region, config.region_size, layout, config.alignment)
+        .unwrap();
+    badfs_common::namespace::NamespaceLifecycleStorage::format_new(
+        &data.storage,
+        &image.manifest,
+        0,
+        binding,
+    )
+    .unwrap();
+    config.data = Some(data.clone());
+    assert!(
+        NamespaceRuntime::open_genesis(config.clone(), ObserverHandle::off())
+            .await
+            .is_err()
+    );
+    assert!(!data.storage.join("state.wal").exists());
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(&config.device).unwrap();
+    file.seek(SeekFrom::Start(layout.data_pool_offset)).unwrap();
+    let mut header = [0u8; 4096];
+    file.read_exact(&mut header).unwrap();
+    assert_eq!(header, [0; 4096]);
 }

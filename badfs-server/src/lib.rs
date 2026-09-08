@@ -6,6 +6,7 @@ pub mod dispatcher;
 pub mod internal_dispatcher;
 pub mod namespace_authority;
 pub mod namespace_bootstrap;
+pub mod namespace_data;
 pub mod namespace_runtime;
 pub mod recovery_dispatcher;
 mod rpc;

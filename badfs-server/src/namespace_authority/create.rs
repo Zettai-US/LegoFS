@@ -47,6 +47,11 @@ impl NamespaceAuthority {
             home_generation: self.manifest.format_generation(),
             local_ino: shard.next_inode(),
         };
+        // Reserve lifecycle's remote-shard/arena range before accepting the
+        // namespace WAL entry, rather than failing materialization afterwards.
+        if state.data.is_some() && !is_dir && target.is_none() && file.local_ino >= (1u64 << 63) {
+            return Err(Error::NoSpace);
+        }
         let gid = if view.mode & libc::S_ISGID != 0 {
             view.gid
         } else {

@@ -46,7 +46,7 @@ fn file() -> FileId {
     }
 }
 fn open(t: &Temp) -> NamespaceLifecycleStorage {
-    NamespaceLifecycleStorage::open(&t.storage(), manifest(), 1, 32, backend).unwrap()
+    NamespaceLifecycleStorage::open(&t.storage(), manifest(), 1, [7; 32], 32, backend).unwrap()
 }
 fn journal(t: &Temp) -> NamespaceJournal {
     let mut journal =
@@ -75,7 +75,7 @@ fn journal(t: &Temp) -> NamespaceJournal {
 #[test]
 fn identity_mismatch_never_opens_backend_or_repairs_wal() {
     let t = Temp::new();
-    NamespaceLifecycleStorage::format_new(&t.storage(), &manifest(), 1).unwrap();
+    NamespaceLifecycleStorage::format_new(&t.storage(), &manifest(), 1, [7; 32]).unwrap();
     let wal = t.storage().join("state.wal");
     std::fs::write(&wal, b"incomplete").unwrap();
     for (m, a) in [
@@ -83,34 +83,48 @@ fn identity_mismatch_never_opens_backend_or_repairs_wal() {
         (NamespaceManifest::new([1; 16], 4, &[0, 1]).unwrap(), 1),
         (manifest(), 0),
     ] {
-        assert!(
-            NamespaceLifecycleStorage::open(&t.storage(), m, a, 32, forbidden_backend).is_err()
-        );
+        assert!(NamespaceLifecycleStorage::open(
+            &t.storage(),
+            m,
+            a,
+            [7; 32],
+            32,
+            forbidden_backend
+        )
+        .is_err());
         assert_eq!(std::fs::read(&wal).unwrap(), b"incomplete");
     }
 }
 #[test]
 fn owns_directory_until_store_drop_and_pins_renames() {
     let t = Temp::new();
-    NamespaceLifecycleStorage::format_new(&t.storage(), &manifest(), 1).unwrap();
+    NamespaceLifecycleStorage::format_new(&t.storage(), &manifest(), 1, [7; 32]).unwrap();
     let s = open(&t);
-    assert!(
-        NamespaceLifecycleStorage::open(&t.storage(), manifest(), 1, 32, forbidden_backend)
-            .is_err()
-    );
+    assert!(NamespaceLifecycleStorage::open(
+        &t.storage(),
+        manifest(),
+        1,
+        [7; 32],
+        32,
+        forbidden_backend
+    )
+    .is_err());
     let moved = t.0.join("moved");
     std::fs::rename(t.storage(), &moved).unwrap();
-    assert!(NamespaceLifecycleStorage::open(&moved, manifest(), 1, 32, forbidden_backend).is_err());
+    assert!(
+        NamespaceLifecycleStorage::open(&moved, manifest(), 1, [7; 32], 32, forbidden_backend)
+            .is_err()
+    );
     let j = journal(&t);
     s.materialize(&j, file()).unwrap();
     assert!(s.file_info(file()).unwrap().exists);
     drop(s);
-    drop(NamespaceLifecycleStorage::open(&moved, manifest(), 1, 32, backend).unwrap());
+    drop(NamespaceLifecycleStorage::open(&moved, manifest(), 1, [7; 32], 32, backend).unwrap());
 }
 #[test]
 fn accepted_inode_materializes_without_name_and_survives_recovery_reconciliation() {
     let t = Temp::new();
-    NamespaceLifecycleStorage::format_new(&t.storage(), &manifest(), 1).unwrap();
+    NamespaceLifecycleStorage::format_new(&t.storage(), &manifest(), 1, [7; 32]).unwrap();
     let j = journal(&t);
     let s = open(&t);
     let wal_before = std::fs::read(t.storage().join("state.wal")).unwrap();
@@ -180,20 +194,26 @@ fn absent_partial_and_linked_identity_reject_before_backend() {
             &t.storage(),
             manifest(),
             1,
+            [7; 32],
             32,
             forbidden_backend
         )
         .is_err());
-        assert!(NamespaceLifecycleStorage::format_new(&t.storage(), &manifest(), 1).is_err());
+        assert!(
+            NamespaceLifecycleStorage::format_new(&t.storage(), &manifest(), 1, [7; 32]).is_err()
+        );
     }
 }
 #[test]
 fn linked_state_or_directory_reject_before_backend() {
     let t = Temp::new();
-    NamespaceLifecycleStorage::format_new(&t.storage(), &manifest(), 1).unwrap();
+    NamespaceLifecycleStorage::format_new(&t.storage(), &manifest(), 1, [7; 32]).unwrap();
     let alias = t.0.join("alias");
     std::os::unix::fs::symlink(t.storage(), &alias).unwrap();
-    assert!(NamespaceLifecycleStorage::open(&alias, manifest(), 1, 32, forbidden_backend).is_err());
+    assert!(
+        NamespaceLifecycleStorage::open(&alias, manifest(), 1, [7; 32], 32, forbidden_backend)
+            .is_err()
+    );
     let target = t.0.join("outside");
     std::fs::write(&target, b"preserve").unwrap();
     for name in ["state", "state.wal", "trace.jsonl"] {
@@ -203,6 +223,7 @@ fn linked_state_or_directory_reject_before_backend() {
             &t.storage(),
             manifest(),
             1,
+            [7; 32],
             32,
             forbidden_backend
         )
@@ -215,21 +236,26 @@ fn linked_state_or_directory_reject_before_backend() {
 #[test]
 fn hardlinked_state_cannot_bypass_directory_ownership() {
     let t = Temp::new();
-    NamespaceLifecycleStorage::format_new(&t.storage(), &manifest(), 1).unwrap();
+    NamespaceLifecycleStorage::format_new(&t.storage(), &manifest(), 1, [7; 32]).unwrap();
     let target = t.0.join("outside");
     std::fs::write(&target, b"preserve").unwrap();
     std::fs::hard_link(&target, t.storage().join("state.wal")).unwrap();
-    assert!(
-        NamespaceLifecycleStorage::open(&t.storage(), manifest(), 1, 32, forbidden_backend)
-            .is_err()
-    );
+    assert!(NamespaceLifecycleStorage::open(
+        &t.storage(),
+        manifest(),
+        1,
+        [7; 32],
+        32,
+        forbidden_backend
+    )
+    .is_err());
     assert_eq!(std::fs::read(target).unwrap(), b"preserve");
 }
 
 #[test]
 fn foreign_journal_cannot_materialize_matching_local_number() {
     let t = Temp::new();
-    NamespaceLifecycleStorage::format_new(&t.storage(), &manifest(), 1).unwrap();
+    NamespaceLifecycleStorage::format_new(&t.storage(), &manifest(), 1, [7; 32]).unwrap();
     let foreign = NamespaceManifest::new([2; 16], 3, &[0, 1]).unwrap();
     let j = NamespaceJournal::create_new(&t.0.join("foreign.wal"), foreign, 1).unwrap();
     let s = open(&t);
@@ -240,7 +266,7 @@ fn foreign_journal_cannot_materialize_matching_local_number() {
 #[test]
 fn nonregular_inode_is_not_a_data_file() {
     let t = Temp::new();
-    NamespaceLifecycleStorage::format_new(&t.storage(), &manifest(), 1).unwrap();
+    NamespaceLifecycleStorage::format_new(&t.storage(), &manifest(), 1, [7; 32]).unwrap();
     let mut j = journal(&t);
     let mut inode = j
         .state()
@@ -268,4 +294,34 @@ fn nonregular_inode_is_not_a_data_file() {
     let s = open(&t);
     assert_eq!(s.materialize(&j, special), Err(Error::Invalid));
     assert_eq!(s.file_info(special).unwrap_err(), Error::NotFound);
+}
+
+#[test]
+fn pool_binding_and_prepared_ownership_precede_recovery() {
+    let t = Temp::new();
+    NamespaceLifecycleStorage::format_new(&t.storage(), &manifest(), 1, [7; 32]).unwrap();
+    assert!(NamespaceLifecycleStorage::open(
+        &t.storage(),
+        manifest(),
+        1,
+        [8; 32],
+        32,
+        forbidden_backend
+    )
+    .is_err());
+    let prepared =
+        NamespaceLifecycleStorage::prepare(&t.storage(), manifest(), 1, [7; 32], 32).unwrap();
+    assert!(!t.storage().join("state.wal").exists());
+    assert!(NamespaceLifecycleStorage::open(
+        &t.storage(),
+        manifest(),
+        1,
+        [7; 32],
+        32,
+        forbidden_backend
+    )
+    .is_err());
+    drop(prepared);
+    assert!(!t.storage().join("state.wal").exists());
+    drop(open(&t));
 }
