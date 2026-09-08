@@ -655,3 +655,369 @@ async fn directory_gather_rejects_missing_frozen_and_mixed_epoch_contributions()
     std::fs::remove_dir_all(pa).unwrap();
     std::fs::remove_dir_all(pb).unwrap();
 }
+
+fn directory_transaction_stores(
+    nodes: &[&Node],
+) -> Vec<Arc<badfs_server::authority_transaction::AuthorityTransactionStore>> {
+    use badfs_common::serving_transport::durable_journal::CxlDurableJournal;
+    use badfs_common::serving_transport::internal::MarkerSegmentDescriptor;
+    use badfs_server::authority_transaction::AuthorityTransactionStore;
+    let journals: Vec<_> = nodes
+        .iter()
+        .map(|node| {
+            CxlDurableJournal::open(
+                node.mapping.clone(),
+                node.layout.txn_journal_offset,
+                node.layout.txn_journal_length,
+                node.authority.authority(),
+                3,
+                7,
+            )
+            .unwrap()
+        })
+        .collect();
+    let readers = nodes
+        .iter()
+        .zip(&journals)
+        .map(|(node, journal)| (node.authority.authority(), journal.reader()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    nodes
+        .iter()
+        .zip(journals)
+        .map(|(node, journal)| {
+            let id = node.authority.authority();
+            Arc::new(
+                AuthorityTransactionStore::open(
+                    id,
+                    3,
+                    7,
+                    100 + id as u64,
+                    MarkerSegmentDescriptor {
+                        authority: id,
+                        format_generation: 3,
+                        segment_generation: 1,
+                        region_offset: node.layout.marker_segment_offset,
+                        length: node.layout.marker_segment_length,
+                    },
+                    Some(node.mapping.clone()),
+                    journal,
+                    readers.clone(),
+                )
+                .unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_directory_barrier_gates_real_cxl_commands_until_decision_application() {
+    use badfs_common::error::Error;
+    use badfs_common::namespace::DirectoryBarrierIntent;
+    let manifest = manifest();
+    let a = Node::new(&manifest, 0);
+    let b = Node::new(&manifest, 1);
+    let stores = directory_transaction_stores(&[&a, &b]);
+    a.authority
+        .attach_directory_transactions(stores[0].clone())
+        .unwrap();
+    b.authority
+        .attach_directory_transactions(stores[1].clone())
+        .unwrap();
+    let before = a.authority.directory_view(manifest.root()).unwrap();
+    a.authority
+        .install_directory_from_home(0, before.clone())
+        .unwrap();
+    b.authority
+        .install_directory_from_home(0, before.clone())
+        .unwrap();
+    a.serve();
+    b.serve();
+    let mut after = before.clone();
+    after.handle = DirectoryHandle::new(&manifest, manifest.root(), 2).unwrap();
+    after.mode = libc::S_IFDIR | 0o700;
+    let intent = DirectoryBarrierIntent {
+        manifest: manifest.encode(),
+        transaction: TxId {
+            coordinator_authority: 0,
+            coordinator_generation: 3,
+            sequence: 1,
+        },
+        before: before.clone(),
+        after: after.clone(),
+        changed_at: 42,
+    };
+    let na = name_for(&manifest, 0);
+    let nb = name_for(&manifest, 1);
+    assert!(a
+        .authority
+        .prepare_directory_barrier(1, intent.clone())
+        .is_err());
+    let pa = a
+        .authority
+        .prepare_directory_barrier(0, intent.clone())
+        .unwrap();
+    assert!(stores[0]
+        .commit(
+            intent.transaction,
+            intent.digest().unwrap(),
+            vec![pa.receipt]
+        )
+        .is_err());
+    assert!(a
+        .authority
+        .apply_directory_barrier(intent.transaction)
+        .is_err());
+    assert!(matches!(
+        a.client
+            .namespace_command(create(&before.handle, &na, 100))
+            .await
+            .unwrap(),
+        Err(Error::Errno(libc::EBUSY))
+    ));
+    let pb = b
+        .authority
+        .prepare_directory_barrier(0, intent.clone())
+        .unwrap();
+    assert!(b
+        .authority
+        .install_directory_from_home(0, before.clone())
+        .is_err());
+    stores[0]
+        .commit(
+            intent.transaction,
+            intent.digest().unwrap(),
+            vec![pa.receipt, pb.receipt],
+        )
+        .unwrap();
+    a.authority
+        .apply_directory_barrier(intent.transaction)
+        .unwrap();
+    a.authority
+        .apply_directory_barrier(intent.transaction)
+        .unwrap();
+    assert!(b
+        .authority
+        .apply_directory_barrier(intent.transaction)
+        .is_err());
+    assert!(matches!(
+        b.client
+            .namespace_command(create(&before.handle, &nb, 100))
+            .await
+            .unwrap(),
+        Err(Error::Errno(libc::EBUSY))
+    ));
+    stores[1]
+        .import_directory_commit(
+            intent.transaction,
+            stores[0]
+                .directory_commit_evidence(intent.transaction)
+                .unwrap(),
+        )
+        .unwrap();
+    b.authority
+        .apply_directory_barrier(intent.transaction)
+        .unwrap();
+    for (node, name) in [(&a, &na), (&b, &nb)] {
+        assert!(matches!(
+            node.client
+                .namespace_command(create(&before.handle, name, 100))
+                .await
+                .unwrap(),
+            Err(Error::Errno(libc::ESTALE))
+        ));
+        assert!(matches!(
+            node.client
+                .namespace_command(create(&after.handle, name, 200))
+                .await
+                .unwrap(),
+            Err(Error::PermissionDenied)
+        ));
+        assert!(node
+            .client
+            .namespace_command(create(&after.handle, name, 100))
+            .await
+            .unwrap()
+            .is_ok());
+    }
+    // A delayed earlier application must not reopen the next prepared epoch.
+    let mut next = intent.clone();
+    next.transaction.sequence += 1;
+    next.before = after.clone();
+    next.after.handle = DirectoryHandle::new(&manifest, manifest.root(), 3).unwrap();
+    a.authority.prepare_directory_barrier(0, next).unwrap();
+    assert!(a
+        .authority
+        .apply_directory_barrier(intent.transaction)
+        .is_err());
+    let root = a.authority.directory_view(manifest.root()).unwrap();
+    assert_eq!(root, after);
+    let a_path = a.close().await;
+    let b_path = b.close().await;
+    // Rebuild application service from accepted WAL plus durable transaction
+    // state on a fresh publication mapping, while admission is still closed.
+    let (recovered, mapping) = recovered_directory_service(&a_path, &manifest, stores[0].clone());
+    assert!(
+        recovered.install_directory_from_home(0, after).is_err(),
+        "pending next barrier survives application restart"
+    );
+    assert!(recovered
+        .apply_directory_barrier(intent.transaction)
+        .is_err());
+    drop(recovered);
+    drop(mapping);
+    drop(stores);
+    std::fs::remove_dir_all(a_path).unwrap();
+    std::fs::remove_dir_all(b_path).unwrap();
+}
+
+fn recovered_directory_service(
+    directory: &std::path::Path,
+    manifest: &NamespaceManifest,
+    transactions: Arc<badfs_server::authority_transaction::AuthorityTransactionStore>,
+) -> (NamespaceAuthority, Arc<FabricRegionMapping>) {
+    let path = directory.join("recovered-region");
+    let layout =
+        ServingRegionLayout::new(0, 128 * 1024 * 1024, 2, DEFAULT_LANE_DEPTH, 4096).unwrap();
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    file.set_len(layout.region_length).unwrap();
+    let mapping = Arc::new(
+        FabricRegionMapping::open(&path, 0, layout.region_length, FabricMapAccess::ReadWrite)
+            .unwrap(),
+    );
+    let owner =
+        ServingRegionOwner::initialize(mapping.clone(), layout, 3, layout.layout_digest()).unwrap();
+    let authority = transactions.authority();
+    CxlServingGate::initialize_genesis(
+        mapping.clone(),
+        layout,
+        authority,
+        3,
+        transactions.serving_incarnation(),
+        1,
+        1,
+    )
+    .unwrap();
+    let publisher = CxlDirectMetadataStore::initialize_namespace(
+        mapping.clone(),
+        layout,
+        authority,
+        1,
+        manifest.clone(),
+    )
+    .unwrap();
+    let journal = NamespaceJournal::open(
+        &directory.join("namespace.wal"),
+        manifest.clone(),
+        authority,
+    )
+    .unwrap();
+    let service =
+        NamespaceAuthority::new(journal, publisher, transactions.serving_incarnation()).unwrap();
+    service.attach_directory_transactions(transactions).unwrap();
+    drop(owner);
+    (service, mapping)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn committed_barrier_recovery_finishes_missing_application_and_is_idempotent() {
+    use badfs_common::namespace::DirectoryBarrierIntent;
+    for applied in [false, true] {
+        let manifest = manifest();
+        let a = Node::new(&manifest, 0);
+        let b = Node::new(&manifest, 1);
+        let stores = directory_transaction_stores(&[&a, &b]);
+        a.authority
+            .attach_directory_transactions(stores[0].clone())
+            .unwrap();
+        b.authority
+            .attach_directory_transactions(stores[1].clone())
+            .unwrap();
+        let before = a.authority.directory_view(manifest.root()).unwrap();
+        a.authority
+            .install_directory_from_home(0, before.clone())
+            .unwrap();
+        b.authority
+            .install_directory_from_home(0, before.clone())
+            .unwrap();
+        let mut after = before.clone();
+        after.handle = DirectoryHandle::new(&manifest, manifest.root(), 2).unwrap();
+        after.mode = libc::S_IFDIR | 0o700;
+        let intent = DirectoryBarrierIntent {
+            manifest: manifest.encode(),
+            transaction: TxId {
+                coordinator_authority: 0,
+                coordinator_generation: 3,
+                sequence: 1,
+            },
+            before: before.clone(),
+            after: after.clone(),
+            changed_at: 42,
+        };
+        let pa = a
+            .authority
+            .prepare_directory_barrier(0, intent.clone())
+            .unwrap();
+        let pb = b
+            .authority
+            .prepare_directory_barrier(0, intent.clone())
+            .unwrap();
+        stores[0]
+            .commit(
+                intent.transaction,
+                intent.digest().unwrap(),
+                vec![pa.receipt, pb.receipt],
+            )
+            .unwrap();
+        if applied {
+            a.authority
+                .apply_directory_barrier(intent.transaction)
+                .unwrap();
+        }
+        let a_path = a.close().await;
+        let b_path = b.close().await;
+        let (home, home_mapping) =
+            recovered_directory_service(&a_path, &manifest, stores[0].clone());
+        assert_eq!(home.directory_view(manifest.root()).unwrap(), after);
+        home.apply_directory_barrier(intent.transaction).unwrap();
+        let (peer, peer_mapping) =
+            recovered_directory_service(&b_path, &manifest, stores[1].clone());
+        assert!(peer.install_directory_from_home(0, before).is_err());
+        assert!(peer.apply_directory_barrier(intent.transaction).is_err());
+        stores[1]
+            .import_directory_commit(
+                intent.transaction,
+                stores[0]
+                    .directory_commit_evidence(intent.transaction)
+                    .unwrap(),
+            )
+            .unwrap();
+        peer.apply_directory_barrier(intent.transaction).unwrap();
+        peer.install_directory_from_home(0, after).unwrap();
+        drop(home);
+        drop(peer);
+        drop(home_mapping);
+        drop(peer_mapping);
+        drop(stores);
+        let journal =
+            NamespaceJournal::open(&a_path.join("namespace.wal"), manifest.clone(), 0).unwrap();
+        let root = journal
+            .state()
+            .unwrap()
+            .inode(manifest.root())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            root.version, 2,
+            "recovery must not duplicate the accepted home-inode write"
+        );
+        assert_eq!(root.value.metadata.ctime, 42);
+        drop(journal);
+        std::fs::remove_dir_all(a_path).unwrap();
+        std::fs::remove_dir_all(b_path).unwrap();
+    }
+}

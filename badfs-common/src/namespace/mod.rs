@@ -3,6 +3,8 @@
 //! A manifest is necessary but not sufficient to activate the new namespace.
 //! In particular, changing a manifest never migrates existing objects.
 
+mod barrier;
+pub use barrier::{DirectoryBarrierIntent, DirectoryView};
 mod handle;
 mod journal;
 mod manifest;

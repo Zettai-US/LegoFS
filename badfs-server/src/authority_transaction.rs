@@ -1,3 +1,8 @@
+mod directory_barrier;
+use badfs_common::namespace::DirectoryBarrierIntent;
+use directory_barrier::directory_barrier_conflicts;
+pub use directory_barrier::RecoveredDirectoryBarrier;
+
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -63,6 +68,21 @@ enum DurableTxnRecord {
         txid: TxId,
         mutation_digest: [u8; 32],
     },
+    // Appended variant preserves the encoding of existing transaction records.
+    DirectoryPrepare {
+        durable_seq: u64,
+        intent: DirectoryBarrierIntent,
+        origin_serving_incarnation: u64,
+        marker_offset: u64,
+    },
+    DirectoryCommit {
+        durable_seq: u64,
+        txid: TxId,
+        mutation_digest: [u8; 32],
+        dependencies: Vec<ParticipantPrepareReceipt>,
+        dependency_digest: [u8; 32],
+        coordinator_decision: Option<DurableStreamRef>,
+    },
 }
 
 impl DurableTxnRecord {
@@ -70,13 +90,16 @@ impl DurableTxnRecord {
         match self {
             Self::Prepare { durable_seq, .. }
             | Self::Commit { durable_seq, .. }
-            | Self::Abort { durable_seq, .. } => *durable_seq,
+            | Self::Abort { durable_seq, .. }
+            | Self::DirectoryPrepare { durable_seq, .. }
+            | Self::DirectoryCommit { durable_seq, .. } => *durable_seq,
         }
     }
 }
 
 #[derive(Debug, Clone)]
 struct TxnEntry {
+    directory_barrier: Option<DirectoryBarrierIntent>,
     mutation_digest: [u8; 32],
     participants: Vec<u32>,
     origin_serving_incarnation: u64,
@@ -99,6 +122,7 @@ pub struct PreparedNamespacePublication {
 }
 
 struct TransactionState {
+    directory_barriers: HashMap<badfs_common::serving_transport::internal::FileId, TxId>,
     durable_prefix: u64,
     next_marker_offset: u64,
     entries: HashMap<TxId, TxnEntry>,
@@ -178,6 +202,7 @@ impl AuthorityTransactionStore {
             })
             .collect::<Result<Vec<DurableTxnRecord>, AuthorityTransactionError>>()?;
         let state = TransactionState {
+            directory_barriers: HashMap::new(),
             durable_prefix: 0,
             next_marker_offset: 0,
             entries: HashMap::new(),
@@ -205,7 +230,32 @@ impl AuthorityTransactionStore {
                 if record.durable_seq() != state.durable_prefix + 1 {
                     return Err(AuthorityTransactionError::NotDurable);
                 }
+                if let DurableTxnRecord::DirectoryPrepare { intent, .. } = &record {
+                    result.validate_directory_membership(intent)?;
+                }
+                if let DurableTxnRecord::DirectoryCommit {
+                    txid,
+                    mutation_digest,
+                    dependency_digest,
+                    coordinator_decision,
+                    ..
+                } = &record
+                {
+                    result.validate_directory_decision(
+                        *txid,
+                        *mutation_digest,
+                        *dependency_digest,
+                        *coordinator_decision,
+                    )?;
+                }
                 if let DurableTxnRecord::Commit {
+                    txid,
+                    mutation_digest,
+                    dependencies,
+                    dependency_digest,
+                    ..
+                }
+                | DurableTxnRecord::DirectoryCommit {
                     txid,
                     mutation_digest,
                     dependencies,
@@ -222,6 +272,7 @@ impl AuthorityTransactionStore {
                         *mutation_digest,
                         &entry.participants,
                         entry.namespace_intent.as_ref(),
+                        entry.directory_barrier.as_ref(),
                         dependencies,
                     )? != *dependency_digest
                     {
@@ -412,7 +463,8 @@ impl AuthorityTransactionStore {
             .lock()
             .map_err(|_| AuthorityTransactionError::Io)?;
         if let Some(entry) = state.entries.get(&txid) {
-            if entry.mutation_digest != mutation_digest
+            if entry.directory_barrier.is_some()
+                || entry.mutation_digest != mutation_digest
                 || entry.origin_serving_incarnation != origin_serving_incarnation
                 || entry.participants != participants
                 || entry.namespace_intent != namespace_intent
@@ -558,7 +610,17 @@ impl AuthorityTransactionStore {
         &self,
         txid: TxId,
         mutation_digest: [u8; 32],
+        dependencies: Vec<ParticipantPrepareReceipt>,
+    ) -> Result<(), AuthorityTransactionError> {
+        self.commit_validated(txid, mutation_digest, dependencies, None)
+    }
+
+    fn commit_validated(
+        &self,
+        txid: TxId,
+        mutation_digest: [u8; 32],
         mut dependencies: Vec<ParticipantPrepareReceipt>,
+        coordinator_import: Option<DurableStreamRef>,
     ) -> Result<(), AuthorityTransactionError> {
         dependencies.sort_by_key(|receipt| receipt.authority);
         let mut state = self
@@ -572,6 +634,12 @@ impl AuthorityTransactionStore {
         if entry.mutation_digest != mutation_digest {
             return Err(AuthorityTransactionError::Conflict);
         }
+        if entry.directory_barrier.is_some()
+            && self.authority != txid.coordinator_authority
+            && coordinator_import.is_none()
+        {
+            return Err(AuthorityTransactionError::Invalid);
+        }
         if entry.state == TxnMarkerState::ABORTED {
             return Err(AuthorityTransactionError::Conflict);
         }
@@ -580,6 +648,7 @@ impl AuthorityTransactionStore {
             mutation_digest,
             &entry.participants,
             entry.namespace_intent.as_ref(),
+            entry.directory_barrier.as_ref(),
             &dependencies,
         )?;
         if entry.state == TxnMarkerState::COMMITTED {
@@ -588,12 +657,29 @@ impl AuthorityTransactionStore {
                 .ok_or(AuthorityTransactionError::Conflict);
         }
         let durable_seq = state.durable_prefix + 1;
-        let record = DurableTxnRecord::Commit {
-            durable_seq,
-            txid,
-            mutation_digest,
-            dependencies,
-            dependency_digest,
+        let record = if entry.directory_barrier.is_some() {
+            self.validate_directory_decision(
+                txid,
+                mutation_digest,
+                dependency_digest,
+                coordinator_import,
+            )?;
+            DurableTxnRecord::DirectoryCommit {
+                durable_seq,
+                txid,
+                mutation_digest,
+                dependencies,
+                dependency_digest,
+                coordinator_decision: coordinator_import,
+            }
+        } else {
+            DurableTxnRecord::Commit {
+                durable_seq,
+                txid,
+                mutation_digest,
+                dependencies,
+                dependency_digest,
+            }
         };
         self.append_durable(&state, &record)?;
         apply_record(&mut state, &record)?;
@@ -694,7 +780,17 @@ impl AuthorityTransactionStore {
             }
             _ => return Err(AuthorityTransactionError::NotDurable),
         };
-        self.commit(reference.txid, reference.digest, dependencies)
+        self.commit_validated(
+            reference.txid,
+            reference.digest,
+            dependencies,
+            Some(DurableStreamRef {
+                authority: marker.authority,
+                format_generation: marker.format_generation,
+                log_stream_generation: marker.log_stream_generation,
+                durable_seq: marker.durable_seq,
+            }),
+        )
     }
 
     pub fn abort(
@@ -710,7 +806,12 @@ impl AuthorityTransactionStore {
             .entries
             .get(&txid)
             .ok_or(AuthorityTransactionError::NotFound)?;
-        if entry.mutation_digest != mutation_digest || entry.state == TxnMarkerState::COMMITTED {
+        // A participant cannot choose ABORT after another authority may have
+        // durably committed. Directory abort requires a coordinator proof path.
+        if entry.directory_barrier.is_some()
+            || entry.mutation_digest != mutation_digest
+            || entry.state == TxnMarkerState::COMMITTED
+        {
             return Err(AuthorityTransactionError::Conflict);
         }
         if entry.state == TxnMarkerState::ABORTED {
@@ -763,6 +864,7 @@ impl AuthorityTransactionStore {
         mutation_digest: [u8; 32],
         participants: &[u32],
         namespace_intent: Option<&NamespaceMutationIntent>,
+        directory_barrier: Option<&DirectoryBarrierIntent>,
         dependencies: &[ParticipantPrepareReceipt],
     ) -> Result<[u8; 32], AuthorityTransactionError> {
         if mutation_digest == [0; 32]
@@ -809,7 +911,8 @@ impl AuthorityTransactionStore {
                     namespace_intent: prepared_intent,
                     namespace_publication,
                     ..
-                } if durable_seq == receipt.durable.durable_seq
+                } if directory_barrier.is_none()
+                    && durable_seq == receipt.durable.durable_seq
                     && prepared_txid == txid
                     && prepared_participants == participants
                     && origin_serving_incarnation == receipt.origin_serving_incarnation
@@ -819,6 +922,26 @@ impl AuthorityTransactionStore {
                         prepared_intent.as_ref(),
                         namespace_publication.as_ref(),
                     )? == receipt.publication_digest => {}
+                DurableTxnRecord::DirectoryPrepare {
+                    durable_seq,
+                    intent,
+                    origin_serving_incarnation,
+                    ..
+                } if Some(&intent) == directory_barrier
+                    && namespace_intent.is_none()
+                    && durable_seq == receipt.durable.durable_seq
+                    && origin_serving_incarnation == receipt.origin_serving_incarnation
+                    && intent.transaction == txid
+                    && intent
+                        .validate()
+                        .map_err(|_| AuthorityTransactionError::DependencyOpen)?
+                        .authorities()
+                        == participants
+                    && intent
+                        .digest()
+                        .map_err(|_| AuthorityTransactionError::DependencyOpen)?
+                        == mutation_digest
+                    && receipt.publication_digest == [0; 32] => {}
                 _ => return Err(AuthorityTransactionError::DependencyOpen),
             }
             previous = Some(receipt.authority);
@@ -989,6 +1112,41 @@ fn apply_record(
     record: &DurableTxnRecord,
 ) -> Result<(), AuthorityTransactionError> {
     match record {
+        DurableTxnRecord::DirectoryPrepare {
+            durable_seq,
+            intent,
+            origin_serving_incarnation,
+            marker_offset,
+        } => {
+            let manifest = intent
+                .validate()
+                .map_err(|_| AuthorityTransactionError::Invalid)?;
+            if *origin_serving_incarnation == 0 || directory_barrier_conflicts(state, intent) {
+                return Err(AuthorityTransactionError::Conflict);
+            }
+            let ordinary = DurableTxnRecord::Prepare {
+                durable_seq: *durable_seq,
+                txid: intent.transaction,
+                participants: manifest.authorities().to_vec(),
+                origin_serving_incarnation: *origin_serving_incarnation,
+                mutation_digest: intent
+                    .digest()
+                    .map_err(|_| AuthorityTransactionError::Invalid)?,
+                marker_offset: *marker_offset,
+                namespace_intent: None,
+                coordinator_marker: None,
+                namespace_publication: None,
+            };
+            apply_record(state, &ordinary)?;
+            state
+                .entries
+                .get_mut(&intent.transaction)
+                .ok_or(AuthorityTransactionError::Io)?
+                .directory_barrier = Some(intent.clone());
+            state
+                .directory_barriers
+                .insert(intent.before.handle.file(), intent.transaction);
+        }
         DurableTxnRecord::Prepare {
             durable_seq,
             txid,
@@ -1012,6 +1170,7 @@ fn apply_record(
             state.entries.insert(
                 *txid,
                 TxnEntry {
+                    directory_barrier: None,
                     mutation_digest: *mutation_digest,
                     participants: participants.clone(),
                     origin_serving_incarnation: *origin_serving_incarnation,
@@ -1032,7 +1191,23 @@ fn apply_record(
             mutation_digest,
             dependency_digest,
             ..
+        }
+        | DurableTxnRecord::DirectoryCommit {
+            durable_seq,
+            txid,
+            mutation_digest,
+            dependency_digest,
+            ..
         } => {
+            let entry = state
+                .entries
+                .get(txid)
+                .ok_or(AuthorityTransactionError::NotFound)?;
+            if entry.directory_barrier.is_some()
+                != matches!(record, DurableTxnRecord::DirectoryCommit { .. })
+            {
+                return Err(AuthorityTransactionError::Invalid);
+            }
             let intent = {
                 let entry = state
                     .entries
@@ -1062,7 +1237,8 @@ fn apply_record(
                     .entries
                     .get_mut(txid)
                     .ok_or(AuthorityTransactionError::NotFound)?;
-                if entry.mutation_digest != *mutation_digest
+                if entry.directory_barrier.is_some()
+                    || entry.mutation_digest != *mutation_digest
                     || entry.state != TxnMarkerState::PREPARED
                 {
                     return Err(AuthorityTransactionError::Conflict);
@@ -1133,6 +1309,10 @@ mod tests {
 
     impl Fixture {
         fn new(name: &str) -> Self {
+            Self::new_with_peer(name, 2)
+        }
+
+        fn new_with_peer(name: &str, peer_authority: u32) -> Self {
             let path = std::env::temp_dir().join(format!(
                 "legofs-authority-txn-{name}-{}-{}",
                 std::process::id(),
@@ -1181,7 +1361,7 @@ mod tests {
                 Arc::clone(&peer_mapping),
                 peer_layout.txn_journal_offset,
                 peer_layout.txn_journal_length,
-                2,
+                peer_authority,
                 3,
                 12,
             )
@@ -1204,6 +1384,13 @@ mod tests {
         }
 
         fn open_result(&self) -> Result<AuthorityTransactionStore, AuthorityTransactionError> {
+            self.open_incarnation(17)
+        }
+
+        fn open_incarnation(
+            &self,
+            incarnation: u64,
+        ) -> Result<AuthorityTransactionStore, AuthorityTransactionError> {
             let journal = CxlDurableJournal::open(
                 Arc::clone(&self.mapping),
                 self.layout.txn_journal_offset,
@@ -1213,13 +1400,18 @@ mod tests {
                 11,
             )
             .unwrap();
-            let participant_journals =
-                BTreeMap::from([(1, journal.reader()), (2, self.peer_journal.reader())]);
+            let participant_journals = BTreeMap::from([
+                (1, journal.reader()),
+                (
+                    self.peer_journal.reader().read_prefix().unwrap().authority,
+                    self.peer_journal.reader(),
+                ),
+            ]);
             AuthorityTransactionStore::open(
                 1,
                 3,
                 11,
-                17,
+                incarnation,
                 self.segment,
                 Some(Arc::clone(&self.mapping)),
                 journal,
@@ -1767,5 +1959,262 @@ mod tests {
             fixture.open_result(),
             Err(AuthorityTransactionError::DependencyOpen)
         ));
+    }
+    fn barrier_intent() -> DirectoryBarrierIntent {
+        use badfs_common::namespace::{DirectoryHandle, DirectoryView, NamespaceManifest};
+        let manifest = NamespaceManifest::new([9; 16], 3, &[0, 1]).unwrap();
+        let file = FileId {
+            home_authority: 1,
+            home_generation: 3,
+            local_ino: 1,
+        };
+        let before = DirectoryView {
+            handle: DirectoryHandle::new(&manifest, file, 1).unwrap(),
+            mode: libc::S_IFDIR | 0o755,
+            uid: 100,
+            gid: 100,
+        };
+        let after = DirectoryView {
+            handle: DirectoryHandle::new(&manifest, file, 2).unwrap(),
+            mode: libc::S_IFDIR | 0o700,
+            ..before.clone()
+        };
+        DirectoryBarrierIntent {
+            manifest: manifest.encode(),
+            transaction: TxId {
+                coordinator_generation: 3,
+                ..txid()
+            },
+            before,
+            after,
+            changed_at: 42,
+        }
+    }
+
+    fn barrier_peer(fixture: &Fixture, incarnation: u64) -> AuthorityTransactionStore {
+        barrier_peer_result(fixture, incarnation).unwrap()
+    }
+
+    fn barrier_peer_result(
+        fixture: &Fixture,
+        incarnation: u64,
+    ) -> Result<AuthorityTransactionStore, AuthorityTransactionError> {
+        let layout = ServingRegionLayout::new(
+            PARTITION_BYTES,
+            PARTITION_BYTES,
+            2,
+            DEFAULT_LANE_DEPTH,
+            4096,
+        )
+        .unwrap();
+        let journal = CxlDurableJournal::open(
+            fixture.peer_mapping.clone(),
+            layout.txn_journal_offset,
+            layout.txn_journal_length,
+            0,
+            3,
+            12,
+        )
+        .unwrap();
+        let own_reader = DurableJournalReader::new(
+            fixture.mapping.clone(),
+            fixture.layout.txn_journal_offset,
+            fixture.layout.txn_journal_length,
+            1,
+            3,
+            11,
+        )
+        .map_err(map_journal_open_error)?;
+        let readers = BTreeMap::from([(0, journal.reader()), (1, own_reader)]);
+        AuthorityTransactionStore::open(
+            0,
+            3,
+            12,
+            incarnation,
+            MarkerSegmentDescriptor {
+                authority: 0,
+                format_generation: 3,
+                segment_generation: 4,
+                region_offset: layout.marker_segment_offset,
+                length: layout.marker_segment_length,
+            },
+            Some(fixture.peer_mapping.clone()),
+            journal,
+            readers,
+        )
+    }
+
+    #[test]
+    fn directory_barrier_requires_every_typed_prepare_and_exact_coordinator_decision() {
+        let fixture = Fixture::new_with_peer("directory-barrier", 0);
+        let coordinator = fixture.open();
+        let peer = barrier_peer(&fixture, 19);
+        let intent = barrier_intent();
+        let tx = intent.transaction;
+        let digest = intent.digest().unwrap();
+        let own = coordinator
+            .prepare_directory_barrier(intent.clone())
+            .unwrap();
+        assert!(coordinator.commit(tx, digest, vec![own.receipt]).is_err());
+        assert!(coordinator.directory_commit_evidence(tx).is_err());
+        let other = peer.prepare_directory_barrier(intent.clone()).unwrap();
+        let receipts = vec![other.receipt, own.receipt];
+        assert!(peer.commit(tx, digest, receipts.clone()).is_err());
+        assert!(peer.abort(tx, digest).is_err());
+        let mut forged = receipts.clone();
+        forged[0].origin_serving_incarnation += 1;
+        assert!(coordinator.commit(tx, digest, forged).is_err());
+        assert_eq!(coordinator.durable_prefix(), 1);
+        coordinator.commit(tx, digest, receipts).unwrap();
+        let evidence = coordinator.directory_commit_evidence(tx).unwrap();
+        drop(coordinator);
+        drop(peer);
+        let coordinator = fixture.open_incarnation(18).unwrap();
+        let peer = barrier_peer(&fixture, 20);
+        assert!(coordinator.directory_barriers().unwrap()[0].committed);
+        assert!(!peer.directory_barriers().unwrap()[0].committed);
+        assert_eq!(
+            peer.prepare_directory_barrier(intent.clone()).unwrap(),
+            other,
+            "restart must retain original durable receipt, not rewrite its incarnation"
+        );
+        let wrong = DurableStreamRef {
+            durable_seq: own.receipt.durable.durable_seq,
+            ..evidence
+        };
+        assert!(peer.import_directory_commit(tx, wrong).is_err());
+        assert_eq!(peer.durable_prefix(), 1);
+        peer.import_directory_commit(tx, evidence).unwrap();
+        peer.import_directory_commit(tx, evidence).unwrap();
+        assert_eq!(peer.durable_prefix(), 2);
+        assert!(peer.directory_barriers().unwrap()[0].committed);
+        assert!(
+            peer.directory_commit_evidence(tx).is_err(),
+            "participant cannot impersonate coordinator"
+        );
+        drop(peer);
+        assert!(barrier_peer(&fixture, 21).directory_barriers().unwrap()[0].committed);
+    }
+
+    #[test]
+    fn generic_prepare_with_same_digest_cannot_substitute_for_typed_barrier_prepare() {
+        let fixture = Fixture::new_with_peer("directory-untyped", 0);
+        let coordinator = fixture.open();
+        let peer = barrier_peer(&fixture, 19);
+        let intent = barrier_intent();
+        let digest = intent.digest().unwrap();
+        let own = coordinator
+            .prepare_directory_barrier(intent.clone())
+            .unwrap();
+        let other = peer
+            .prepare(intent.transaction, 0, vec![0, 1], 19, digest)
+            .unwrap();
+        assert!(coordinator
+            .commit(intent.transaction, digest, vec![own.receipt, other.receipt])
+            .is_err());
+        assert!(peer.prepare_directory_barrier(intent).is_err());
+        assert_eq!(coordinator.durable_prefix(), 1);
+    }
+
+    #[test]
+    fn directory_barrier_conflicts_preserve_latest_epoch_after_recovery() {
+        use badfs_common::namespace::DirectoryHandle;
+        let fixture = Fixture::new_with_peer("directory-epoch", 0);
+        let coordinator = fixture.open();
+        let peer = barrier_peer(&fixture, 19);
+        let intent = barrier_intent();
+        let own = coordinator
+            .prepare_directory_barrier(intent.clone())
+            .unwrap();
+        let mut competing = intent.clone();
+        competing.transaction.sequence += 1;
+        assert!(coordinator
+            .prepare_directory_barrier(competing.clone())
+            .is_err());
+        let other = peer.prepare_directory_barrier(intent.clone()).unwrap();
+        coordinator
+            .commit(
+                intent.transaction,
+                intent.digest().unwrap(),
+                vec![own.receipt, other.receipt],
+            )
+            .unwrap();
+        assert!(
+            coordinator
+                .prepare_directory_barrier(competing.clone())
+                .is_err(),
+            "old epoch cannot start a new barrier"
+        );
+        competing.before = intent.after.clone();
+        competing.after.handle =
+            DirectoryHandle::new(&intent.validate().unwrap(), intent.before.handle.file(), 3)
+                .unwrap();
+        coordinator
+            .prepare_directory_barrier(competing.clone())
+            .unwrap();
+        assert_eq!(coordinator.prepare_directory_barrier(intent).unwrap(), own);
+        drop(coordinator);
+        let recovered = fixture.open_incarnation(18).unwrap();
+        let barriers = recovered.directory_barriers().unwrap();
+        assert_eq!(barriers.len(), 1);
+        assert_eq!(barriers[0].intent, competing);
+        assert!(!barriers[0].committed);
+    }
+
+    #[test]
+    fn directory_intent_binds_permissions_membership_and_epoch() {
+        let intent = barrier_intent();
+        let digest = intent.digest().unwrap();
+        let mut changed = intent.clone();
+        changed.after.uid += 1;
+        assert_ne!(changed.digest().unwrap(), digest);
+        changed = intent.clone();
+        changed.changed_at += 1;
+        assert_ne!(changed.digest().unwrap(), digest);
+        changed.after.handle = changed.before.handle.clone();
+        assert!(changed.validate().is_err());
+        changed = intent.clone();
+        changed.manifest = badfs_common::namespace::NamespaceManifest::new([9; 16], 3, &[0, 1, 2])
+            .unwrap()
+            .encode();
+        assert!(changed.validate().is_err());
+        let fixture = Fixture::new("directory-wrong-members");
+        assert!(fixture.open().prepare_directory_barrier(intent).is_err());
+    }
+
+    #[test]
+    fn directory_recovery_rejects_lost_coordinator_decision_even_with_local_commit() {
+        let fixture = Fixture::new_with_peer("directory-decision-loss", 0);
+        let coordinator = fixture.open();
+        let peer = barrier_peer(&fixture, 19);
+        let intent = barrier_intent();
+        let own = coordinator
+            .prepare_directory_barrier(intent.clone())
+            .unwrap();
+        let other = peer.prepare_directory_barrier(intent.clone()).unwrap();
+        coordinator
+            .commit(
+                intent.transaction,
+                intent.digest().unwrap(),
+                vec![own.receipt, other.receipt],
+            )
+            .unwrap();
+        let evidence = coordinator
+            .directory_commit_evidence(intent.transaction)
+            .unwrap();
+        peer.import_directory_commit(intent.transaction, evidence)
+            .unwrap();
+        let offset = coordinator
+            .journal
+            .record_offset(evidence.durable_seq)
+            .unwrap();
+        drop(coordinator);
+        drop(peer);
+        fixture.mapping.zero(offset, 4096).unwrap();
+        fixture
+            .mapping
+            .persist_absolute_ranges(&[(offset, 4096)])
+            .unwrap();
+        assert!(barrier_peer_result(&fixture, 20).is_err());
     }
 }

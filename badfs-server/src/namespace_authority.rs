@@ -4,6 +4,9 @@
 //! On restart all views start closed; they are reinstalled only after control
 //! recovery. No timeout, client handle, or local restart grants permission.
 
+mod directory_barrier;
+use crate::authority_transaction::AuthorityTransactionStore;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -23,13 +26,7 @@ use badfs_common::serving_transport::internal::{DentryKey, FileId, TxId};
 
 type Result<T> = std::result::Result<T, Error>;
 
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub struct DirectoryView {
-    pub handle: DirectoryHandle,
-    pub mode: u32,
-    pub uid: u32,
-    pub gid: u32,
-}
+pub use badfs_common::namespace::DirectoryView;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct DirectoryFreezeAck {
@@ -47,6 +44,7 @@ struct DirectoryAdmission {
 }
 
 struct State {
+    transactions: Option<Arc<AuthorityTransactionStore>>,
     journal: NamespaceJournal,
     directories: HashMap<FileId, DirectoryAdmission>,
     failed: bool,
@@ -85,6 +83,7 @@ impl NamespaceAuthority {
             publisher: Arc::new(publisher),
             gate,
             state: Mutex::new(State {
+                transactions: None,
                 journal,
                 directories: HashMap::new(),
                 failed: false,
@@ -195,6 +194,9 @@ impl NamespaceAuthority {
             return Err(Error::Invalid);
         }
         let mut state = self.state()?;
+        if state.transactions.is_some() {
+            return Err(Error::NotSupported);
+        }
         let current = state
             .directories
             .get_mut(&directory)
@@ -224,6 +226,9 @@ impl NamespaceAuthority {
     ) -> Result<()> {
         self.check_home(source, &view)?;
         let mut state = self.state()?;
+        if state.transactions.is_some() {
+            return Err(Error::NotSupported);
+        }
         let current = state
             .directories
             .get(&view.handle.file())
