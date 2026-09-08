@@ -2539,8 +2539,13 @@ impl DirectMutationService {
         owner: u64,
         ofd_id: u64,
     ) -> Result<bool, DirectMutationError> {
-        self.coordinator
-            .complete_generic_close_handoff(requester, path, file_id, owner, ofd_id)
+        let changed = self
+            .coordinator
+            .complete_generic_close_handoff(requester, path, file_id, owner, ofd_id)?;
+        if changed {
+            self.signal_rollover_progress();
+        }
+        Ok(changed)
     }
 
     pub fn complete_generic_close_handoff_by_identity(
@@ -2550,8 +2555,13 @@ impl DirectMutationService {
         owner: u64,
         ofd_id: u64,
     ) -> Result<bool, DirectMutationError> {
-        self.coordinator
-            .complete_generic_close_handoff_by_identity(requester, file_id, owner, ofd_id)
+        let changed = self
+            .coordinator
+            .complete_generic_close_handoff_by_identity(requester, file_id, owner, ofd_id)?;
+        if changed {
+            self.signal_rollover_progress();
+        }
+        Ok(changed)
     }
 
     pub async fn try_grant_directory(
@@ -3411,6 +3421,10 @@ impl DirectMutationService {
                 error
             })?;
         }
+        // A can be advanced by a peer sync or write-ring dependency, not only
+        // the background worker. Notify at the transition so a parked capacity
+        // request cannot miss the last enabling prefix when that worker is idle.
+        self.signal_rollover_progress();
         let mark_ns = marked.elapsed().as_nanos();
         if queue_ns >= 100_000_000
             || sampled_timing_occurrence(&DIRECT_MUTATION_BATCH_TIMING_SAMPLES)
@@ -3473,6 +3487,9 @@ impl DirectMutationService {
             self.coordinator
                 .mark_write_proof_consumed(lane_id, ready.sequence)?;
             consumed = consumed.saturating_add(1);
+        }
+        if consumed != 0 {
+            self.signal_rollover_progress();
         }
         Ok(consumed)
     }
@@ -4037,8 +4054,12 @@ impl DirectMutationService {
                 break;
             }
             if durable % DIRECT_MUTATION_SCHEDULER_RECORD_BUDGET == 0 {
+                self.signal_rollover_progress();
                 tokio::task::yield_now().await;
             }
+        }
+        if durable != 0 {
+            self.signal_rollover_progress();
         }
         Ok(durable)
     }
@@ -4270,6 +4291,7 @@ impl DirectMutationService {
             && self.coordinator.finish_revoked_lane(lane_id)?
         {
             progressed = progressed.saturating_add(1);
+            self.signal_rollover_progress();
         }
         Ok(progressed)
     }
@@ -4339,9 +4361,6 @@ impl DirectMutationService {
                 match service.progress_background_round().await {
                     Ok(count) => {
                         progressed = count != 0;
-                        if progressed {
-                            service.signal_rollover_progress();
-                        }
                     }
                     Err(error) => {
                         service.apply_failed.store(true, Ordering::Release);
@@ -4355,7 +4374,6 @@ impl DirectMutationService {
                 match service.reap_revoked_lanes().await {
                     Ok(count) => {
                         if count != 0 {
-                            service.signal_rollover_progress();
                             progressed = true;
                         }
                     }
@@ -5447,6 +5465,219 @@ mod tests {
         drop(service);
         drop(coordinator);
         drop(mapping);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn capacity_rollover_wakes_when_peer_sync_applies_last_prefix() {
+        let root = std::env::temp_dir().join(format!(
+            "legofs-direct-mutation-service-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let region_path = root.join("region");
+        let layout =
+            ServingRegionLayout::new(0, 128 * 1024 * 1024, 4, DEFAULT_LANE_DEPTH, 4096).unwrap();
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&region_path)
+            .unwrap();
+        file.set_len(layout.region_length).unwrap();
+        drop(file);
+        let mapping = Arc::new(
+            FabricRegionMapping::open(
+                &region_path,
+                0,
+                layout.region_length,
+                FabricMapAccess::ReadWrite,
+            )
+            .unwrap(),
+        );
+        let gate = CxlServingGate::initialize_genesis(Arc::clone(&mapping), layout, 0, 10, 1, 1, 1)
+            .unwrap();
+        let closed = gate.current().unwrap();
+        gate.transition(closed, ServingGateState::Serving, 1)
+            .unwrap();
+
+        let mut config = ServerConfig::memory_for_test();
+        config.data_dir = Some(root.join("metadata"));
+        config.wal_enabled = true;
+        config.lifecycle_blob = true;
+        config.lifecycle_direct_final = true;
+        config.lifecycle_device = Some(root.join("lifecycle.pool").display().to_string());
+        config.lifecycle_max_extents = 128;
+        config.cxl_map_alignment = 4096;
+        config.lifecycle_pool_size =
+            CxlPoolGeometry::new_aligned(1, config.lifecycle_max_extents, config.cxl_map_alignment)
+                .unwrap()
+                .required_bytes as u64;
+        let server = BadfsServer::new(&config);
+        let coordinator =
+            DirectMutationCoordinator::open(Arc::clone(&mapping), layout, 0, 10).unwrap();
+        let service = DirectMutationService::new_command_free(Arc::clone(&coordinator), server);
+        let requester = DirectMutationLaneIdentity {
+            lane_id: 0,
+            session_generation: 11,
+            lane_generation: 13,
+        };
+        let lease = service
+            .try_grant_directory(requester, Cred::root(), "/first".to_owned())
+            .await
+            .unwrap();
+        service.accept_grant_handoff_for_test(requester).unwrap();
+        let writer = DirectMutationWriter::open(mapping, layout, lease).unwrap();
+        let file = FileId {
+            local_ino: lease.inode_start,
+            ..lease.parent
+        };
+        publish_empty_file_lifetime(&writer, lease, file, b"first", 1, 2, 7, 9);
+        struct WakeCount(std::sync::atomic::AtomicUsize);
+        impl std::task::Wake for WakeCount {
+            fn wake(self: Arc<Self>) {
+                self.wake_by_ref();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let wakes = Arc::new(WakeCount(std::sync::atomic::AtomicUsize::new(0)));
+        let waker = std::task::Waker::from(Arc::clone(&wakes));
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut waiting = Box::pin(service.complete_capacity_rollover(lease));
+        assert!(std::future::Future::poll(waiting.as_mut(), &mut cx).is_pending());
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
+        // Another rank's sync owns the last A/P/D transition. No background
+        // worker, clock advance, or manual repoll may supply a missing wake.
+        assert!(service.close_durable_dependencies(None).await.unwrap() > 0);
+        assert!(coordinator
+            .lane_visible_prefix_applied(lease.lane_id)
+            .unwrap());
+        assert!(coordinator.lane_runtime_empty(lease.lane_id).unwrap());
+        assert!(coordinator.lane_dependency_closed(lease.lane_id).unwrap());
+        assert!(
+            wakes.0.load(Ordering::Relaxed) > 0,
+            "peer sync reached V=A and closed D/OFD but did not wake capacity waiter"
+        );
+        assert!(matches!(
+            std::future::Future::poll(waiting.as_mut(), &mut cx),
+            std::task::Poll::Ready(Ok(()))
+        ));
+        drop(waiting);
+        drop(writer);
+        drop(service);
+        drop(coordinator);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn capacity_rollover_wakes_when_foreground_applies_last_prefix() {
+        let root = std::env::temp_dir().join(format!(
+            "legofs-direct-mutation-service-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let region_path = root.join("region");
+        let layout =
+            ServingRegionLayout::new(0, 128 * 1024 * 1024, 4, DEFAULT_LANE_DEPTH, 4096).unwrap();
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&region_path)
+            .unwrap();
+        file.set_len(layout.region_length).unwrap();
+        drop(file);
+        let mapping = Arc::new(
+            FabricRegionMapping::open(
+                &region_path,
+                0,
+                layout.region_length,
+                FabricMapAccess::ReadWrite,
+            )
+            .unwrap(),
+        );
+        let gate = CxlServingGate::initialize_genesis(Arc::clone(&mapping), layout, 0, 10, 1, 1, 1)
+            .unwrap();
+        let closed = gate.current().unwrap();
+        gate.transition(closed, ServingGateState::Serving, 1)
+            .unwrap();
+
+        let mut config = ServerConfig::memory_for_test();
+        config.data_dir = Some(root.join("metadata"));
+        config.wal_enabled = true;
+        config.lifecycle_blob = true;
+        config.lifecycle_direct_final = true;
+        config.lifecycle_device = Some(root.join("lifecycle.pool").display().to_string());
+        config.lifecycle_max_extents = 128;
+        config.cxl_map_alignment = 4096;
+        config.lifecycle_pool_size =
+            CxlPoolGeometry::new_aligned(1, config.lifecycle_max_extents, config.cxl_map_alignment)
+                .unwrap()
+                .required_bytes as u64;
+        let server = BadfsServer::new(&config);
+        let coordinator =
+            DirectMutationCoordinator::open(Arc::clone(&mapping), layout, 0, 10).unwrap();
+        let service = DirectMutationService::new_command_free(Arc::clone(&coordinator), server);
+        let requester = DirectMutationLaneIdentity {
+            lane_id: 0,
+            session_generation: 11,
+            lane_generation: 13,
+        };
+        let lease = service
+            .try_grant_directory(requester, Cred::root(), "/first".to_owned())
+            .await
+            .unwrap();
+        service.accept_grant_handoff_for_test(requester).unwrap();
+        let writer = DirectMutationWriter::open(mapping, layout, lease).unwrap();
+        let file = FileId {
+            local_ino: lease.inode_start,
+            ..lease.parent
+        };
+        publish_empty_file_lifetime(&writer, lease, file, b"first", 1, 2, 7, 9);
+        struct WakeCount(std::sync::atomic::AtomicUsize);
+        impl std::task::Wake for WakeCount {
+            fn wake(self: Arc<Self>) {
+                self.wake_by_ref();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let wakes = Arc::new(WakeCount(std::sync::atomic::AtomicUsize::new(0)));
+        let waker = std::task::Waker::from(Arc::clone(&wakes));
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut waiting = Box::pin(service.complete_capacity_rollover(lease));
+        assert!(std::future::Future::poll(waiting.as_mut(), &mut cx).is_pending());
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
+        // A foreground dependency drain owns the last A transition. No background
+        // worker, clock advance, or manual repoll may supply a missing wake.
+        assert!(service.drain_lane_applied(lease.lane_id).await.unwrap() > 0);
+        assert!(coordinator
+            .lane_visible_prefix_applied(lease.lane_id)
+            .unwrap());
+        assert!(coordinator.lane_runtime_empty(lease.lane_id).unwrap());
+        assert!(
+            wakes.0.load(Ordering::Relaxed) > 0,
+            "foreground drain reached V=A and closed OFD but did not wake capacity waiter"
+        );
+        assert!(matches!(
+            std::future::Future::poll(waiting.as_mut(), &mut cx),
+            std::task::Poll::Ready(Ok(()))
+        ));
+        drop(waiting);
+        drop(writer);
+        drop(service);
+        drop(coordinator);
         std::fs::remove_dir_all(root).unwrap();
     }
 
