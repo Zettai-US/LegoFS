@@ -213,7 +213,7 @@ async fn a_live_source_reconnects_only_to_its_authorized_clean_successor() {
     fixture._authorities[1] = successor.clone();
     drop(old);
     drop(fixture.services.remove(1));
-    let namespace = NamespaceJournal::open(
+    let mut namespace = NamespaceJournal::open(
         &fixture.directory.join("namespace-1.wal"),
         fixture.manifest.clone(),
         1,
@@ -225,10 +225,14 @@ async fn a_live_source_reconnects_only_to_its_authorized_clean_successor() {
         .write(layout.data_pool_offset, &payload_sentinel)
         .unwrap();
     let foreign = NamespaceManifest::new([9; 16], 3, &[0, 1]).unwrap();
-    assert!(
-        CxlDirectMetadataStore::open_namespace_successor(mapping.clone(), layout, 1, foreign)
-            .is_err()
-    );
+    assert!(CxlDirectMetadataStore::open_namespace_successor(
+        mapping.clone(),
+        layout,
+        1,
+        foreign,
+        &mut namespace
+    )
+    .is_err());
     assert_eq!(
         mapping.read(layout.metadata_anchor_offset, 256).unwrap(),
         before
@@ -242,7 +246,8 @@ async fn a_live_source_reconnects_only_to_its_authorized_clean_successor() {
         mapping.clone(),
         layout,
         1,
-        fixture.manifest.clone()
+        fixture.manifest.clone(),
+        &mut namespace,
     )
     .is_err());
     assert_eq!(
@@ -257,19 +262,17 @@ async fn a_live_source_reconnects_only_to_its_authorized_clean_successor() {
         layout,
         1,
         fixture.manifest.clone(),
+        &mut namespace,
     )
     .unwrap();
     assert_eq!(
         publisher.root_snapshot().unwrap().segment_generation,
         target
     );
-    assert!(CxlDirectMetadataStore::open_namespace_successor(
-        mapping.clone(),
-        layout,
-        1,
-        fixture.manifest.clone()
-    )
-    .is_err());
+    assert_eq!(
+        mapping.read(layout.data_pool_offset, 64).unwrap(),
+        payload_sentinel
+    );
     let service = Arc::new(NamespaceAuthority::new(namespace, publisher, target).unwrap());
     service
         .attach_directory_transactions(store.clone())

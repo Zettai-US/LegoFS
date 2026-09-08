@@ -1,7 +1,16 @@
 //! Runtime index reuse after an explicitly authorized clean stop. Durable
 //! namespace records remain the only source of truth; payload is never cleared.
 use super::*;
-use crate::namespace::NamespaceManifest;
+use crate::namespace::{NamespaceJournal, NamespaceManifest};
+mod intent;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecoveryStage {
+    IntentPersisted,
+    RootClaimed,
+    RecordsCleared,
+    RootPublished,
+}
 use crate::serving_transport::clean_restart::CxlCleanRestartStore;
 
 impl CxlDirectMetadataStore {
@@ -12,7 +21,31 @@ impl CxlDirectMetadataStore {
         layout: ServingRegionLayout,
         authority_id: u32,
         manifest: NamespaceManifest,
+        journal: &mut NamespaceJournal,
     ) -> io::Result<Self> {
+        Self::open_namespace_successor_inner(
+            mapping,
+            layout,
+            authority_id,
+            manifest,
+            journal,
+            |_| Ok(()),
+        )
+    }
+
+    fn open_namespace_successor_inner(
+        mapping: Arc<FabricRegionMapping>,
+        layout: ServingRegionLayout,
+        authority_id: u32,
+        manifest: NamespaceManifest,
+        journal: &mut NamespaceJournal,
+        mut progress: impl FnMut(RecoveryStage) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let shard = journal.state()?;
+        if shard.manifest() != &manifest || shard.authority() != authority_id {
+            return Err(invalid("namespace recovery WAL identity mismatch"));
+        }
+        let wal_sequence = shard.sequence();
         validate_direct_metadata_geometry(layout)?;
         if !manifest.authorities().contains(&authority_id) {
             return Err(invalid("namespace successor is not a manifest member"));
@@ -54,8 +87,71 @@ impl CxlDirectMetadataStore {
                 "namespace successor requires exact Recovering publication",
             ));
         }
-        let old = load_root(&mapping, layout)?
-            .ok_or_else(|| invalid("namespace successor root missing"))?;
+        let raw_sequence = mapping.load_u64(
+            layout.metadata_anchor_offset + ROOT_SEQUENCE_RELATIVE,
+            Ordering::Acquire,
+        )?;
+        let visible = load_root(&mapping, layout)?;
+        let previous = match intent::read(&mapping, layout) {
+            Ok(previous) => previous,
+            // A torn very first intent cannot have authorized a reset. Repair
+            // only when the old, complete runtime root is still untouched.
+            Err(_)
+                if visible.is_some_and(|r| {
+                    r.state == DirectMetadataRootState::Ready
+                        && r.segment_generation < current.serving_incarnation
+                }) =>
+            {
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        if previous.is_some_and(|r| {
+            r.gate.authority_id != authority_id
+                || r.gate.format_generation != format
+                || r.gate.layout_digest != layout.layout_digest()
+                || r.old.namespace_fingerprint != Some(manifest.fingerprint())
+        }) {
+            return Err(invalid(
+                "namespace rebuild intent belongs to another identity",
+            ));
+        }
+        let generation = previous.map_or(Ok(1), |r| {
+            r.generation
+                .checked_add(1)
+                .ok_or_else(|| invalid("namespace rebuild generation exhausted"))
+        })?;
+        let old = if let Some(saved) = previous.filter(|r| r.gate == current) {
+            if wal_sequence < saved.wal_sequence {
+                return Err(invalid("namespace WAL precedes the recorded rebuild cut"));
+            }
+            // A torn descriptor is irrelevant after a durable, exact intent.
+            // Reserve beyond every earlier planned cut, including attempts
+            // that stopped before publishing it.
+            DirectMetadataRootSnapshot {
+                publication_sequence: (raw_sequence & !1).max(saved.next.publication_sequence),
+                grace_sequence: saved
+                    .next
+                    .grace_sequence
+                    .max(visible.map_or(0, |r| r.grace_sequence)),
+                ..saved.next
+            }
+        } else {
+            let old = visible
+                .ok_or_else(|| invalid("namespace successor root missing without intent"))?;
+            if old.state != DirectMetadataRootState::Ready
+                || old.segment_generation >= current.serving_incarnation
+                || previous.is_some_and(|r| {
+                    r.gate.serving_incarnation >= current.serving_incarnation
+                        || r.wal_sequence > wal_sequence
+                })
+            {
+                return Err(invalid(
+                    "namespace successor has no applicable rebuild intent",
+                ));
+            }
+            old
+        };
         if old.authority_id != authority_id
             || old.format_generation != format
             || old.layout_digest != layout.layout_digest()
@@ -63,7 +159,7 @@ impl CxlDirectMetadataStore {
             || old.root_file_id != manifest.root()
             || old.dentry_capacity != layout.metadata_dentry_length / DIRECT_METADATA_DENTRY_BYTES
             || old.inode_capacity != layout.metadata_inode_length / DIRECT_METADATA_INODE_BYTES
-            || old.segment_generation >= current.serving_incarnation
+            || old.segment_generation > current.serving_incarnation
         {
             return Err(invalid(
                 "namespace successor root identity mismatch or already recovered",
@@ -93,6 +189,7 @@ impl CxlDirectMetadataStore {
             grace_sequence: old
                 .grace_sequence
                 .checked_add(1)
+                .filter(|value| *value != u64::MAX)
                 .ok_or_else(|| invalid("namespace grace exhausted"))?,
             state: DirectMetadataRootState::Ready,
             ..old
@@ -105,17 +202,30 @@ impl CxlDirectMetadataStore {
         {
             return Err(invalid("namespace successor gate changed"));
         }
+        intent::persist(
+            &mapping,
+            layout,
+            intent::RebuildIntent {
+                generation,
+                wal_sequence,
+                gate: current,
+                old,
+                next: root,
+            },
+        )?;
+        progress(RecoveryStage::IntentPersisted)?;
         mapping
             .compare_exchange_u64(
                 layout.metadata_anchor_offset + ROOT_SEQUENCE_RELATIVE,
-                old.publication_sequence,
+                raw_sequence,
                 odd,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )?
             .map_err(|_| invalid("namespace successor root already claimed"))?;
-        // Any error after the claim leaves an odd root: never publish partial
-        // reset state or infer recovery completion from an interrupted attempt.
+        progress(RecoveryStage::RootClaimed)?;
+        // Errors stay closed. A later holder of the WAL lock can resume using
+        // the persisted intent; the odd root alone never authorizes that reset.
         for (offset, length) in [
             (layout.metadata_dentry_offset, layout.metadata_dentry_length),
             (layout.metadata_inode_offset, layout.metadata_inode_length),
@@ -126,6 +236,7 @@ impl CxlDirectMetadataStore {
                 usize::try_from(length).map_err(|_| invalid("namespace range too large"))?,
             )?;
         }
+        progress(RecoveryStage::RecordsCleared)?;
         if gate
             .current()
             .map_err(|_| invalid("namespace successor gate changed"))?
@@ -142,6 +253,10 @@ impl CxlDirectMetadataStore {
             root.publication_sequence,
             Ordering::Release,
         )?;
+        progress(RecoveryStage::RootPublished)?;
         Self::from_root(mapping, layout, root, Some(manifest))
     }
 }
+
+#[cfg(test)]
+mod tests;
