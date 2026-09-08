@@ -20,6 +20,9 @@ pub struct Versioned<T> {
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct NamespaceInode {
+    /// Identity namespace link text is raw bytes; the legacy metadata string
+    /// field remains absent. Link contents never change for a live FileId.
+    pub symlink_target: Option<Vec<u8>>,
     pub metadata: Metadata,
     /// Only directories have a topology parent. Root points to itself. Moving
     /// a directory changes this one record; its descendants retain their keys.
@@ -314,6 +317,14 @@ impl NamespaceShard {
                         || metadata.home_authority != Some(update.file.home_authority)
                         || metadata.home_generation != update.file.home_generation
                         || inode.control_epoch == 0
+                        || metadata.symlink_target.is_some()
+                        || metadata.is_symlink() != inode.symlink_target.is_some()
+                        || inode.symlink_target.as_ref().is_some_and(|target| {
+                            target.is_empty()
+                                || target.len() > 4095
+                                || target.contains(&0)
+                                || metadata.size != target.len()
+                        })
                         || metadata.is_dir() != inode.parent.is_some()
                         || (update.file == self.manifest.root() && !metadata.is_dir())
                     {
@@ -326,6 +337,9 @@ impl NamespaceShard {
                         }
                     }
                     if let Some(previous) = self.inodes.get(&update.file) {
+                        if inode.symlink_target != previous.value.symlink_target {
+                            return Err(invalid("namespace symlink target changed"));
+                        }
                         if inode.control_epoch < previous.value.control_epoch {
                             return Err(invalid("namespace control epoch regressed"));
                         }

@@ -97,9 +97,7 @@ impl AuthorityInternalDispatcher {
                 match operation {
                     AuthorityInternalOp::DirectoryResolve { file } => {
                         AuthorityInternalResponse::DirectoryView(
-                            service
-                                .resolve_directory_view(file)
-                                .map_err(map_namespace_error),
+                            service.resolve_directory_view(file),
                         )
                     }
                     AuthorityInternalOp::DirectoryInstall { view } => {

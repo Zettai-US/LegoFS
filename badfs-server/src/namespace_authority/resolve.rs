@@ -1,8 +1,6 @@
 use super::*;
 use crate::authority_mesh::AuthorityMesh;
-use badfs_common::serving_transport::internal::{
-    AuthorityInternalOp, AuthorityInternalResponse, InternalOperationError,
-};
+use badfs_common::serving_transport::internal::{AuthorityInternalOp, AuthorityInternalResponse};
 
 impl NamespaceAuthority {
     pub fn attach_mesh(&self, mesh: Arc<AuthorityMesh>) -> Result<()> {
@@ -62,9 +60,7 @@ impl NamespaceAuthority {
                 .map_err(|_| Error::Io)?
             {
                 AuthorityInternalResponse::DirectoryView(Ok(view)) => view,
-                AuthorityInternalResponse::DirectoryView(Err(InternalOperationError::NotFound)) => {
-                    return Err(Error::NotFound)
-                }
+                AuthorityInternalResponse::DirectoryView(Err(error)) => return Err(error),
                 _ => return Err(Error::Io),
             }
         };
@@ -94,6 +90,8 @@ impl NamespaceAuthority {
                 NamespaceOp::Lookup { directory, .. }
                 | NamespaceOp::CreateFile { directory, .. }
                 | NamespaceOp::CreateDirectory { directory, .. }
+                | NamespaceOp::CreateSymlink { directory, .. }
+                | NamespaceOp::TraverseDirectory { directory, .. }
                 | NamespaceOp::UnlinkFile { directory, .. }
                 | NamespaceOp::ReadDirectoryAttributes { directory, .. }
                 | NamespaceOp::ReadDirectoryPage { directory, .. } => Some(directory),

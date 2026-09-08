@@ -88,6 +88,7 @@ impl Fixture {
                         file: root,
                         expected_version: None,
                         after: Some(NamespaceInode {
+                            symlink_target: None,
                             metadata: directory,
                             parent: Some(root),
                             control_epoch: 1,
@@ -97,6 +98,7 @@ impl Fixture {
                         file,
                         expected_version: None,
                         after: Some(NamespaceInode {
+                            symlink_target: None,
                             metadata,
                             parent: None,
                             control_epoch: 1,

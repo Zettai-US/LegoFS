@@ -60,6 +60,7 @@ impl Image {
                             file: manifest.root(),
                             expected_version: None,
                             after: Some(NamespaceInode {
+                                symlink_target: None,
                                 metadata,
                                 parent: Some(manifest.root()),
                                 control_epoch: 1,
@@ -423,6 +424,28 @@ async fn separate_server_processes_start_through_product_entrypoint() {
                 .len();
         }
         assert_eq!(count_entries, count as usize);
+        exercise_byte_paths(&client, &root).await;
+        let before: u64 = endpoints
+            .iter()
+            .map(|(_, endpoint)| endpoint.counters().sqe_submitted)
+            .sum();
+        let context = badfs_client::namespace::NamespacePathContext {
+            root: root.clone(),
+            start: root.clone(),
+        };
+        client
+            .resolve_path(&context, b"subdirectory", &Cred::root(), true)
+            .await
+            .unwrap();
+        let after: u64 = endpoints
+            .iter()
+            .map(|(_, endpoint)| endpoint.counters().sqe_submitted)
+            .sum();
+        assert_eq!(
+            after - before,
+            1,
+            "ordinary path lookup must not prepend a root-home RPC"
+        );
         // Kill/wait only exact owned children. This checks process isolation,
         // not clean-stop durability or crash recovery after their exits.
         drop((client, endpoints, servers));
@@ -477,4 +500,166 @@ async fn cancelling_startup_with_missing_peer_closes_admission() {
         gate.current().unwrap().state,
         ServingGateState::AdmissionClosed
     );
+}
+
+async fn exercise_byte_paths(
+    client: &NamespaceClient,
+    root: &badfs_common::namespace::DirectoryHandle,
+) {
+    use badfs_client::namespace::{NamespaceClientError, NamespacePathContext};
+    use badfs_common::error::Error;
+    let context = NamespacePathContext {
+        root: root.clone(),
+        start: root.clone(),
+    };
+    let dir = client
+        .mkdir_at(root, b"paths", &Cred::root(), 0o755)
+        .await
+        .unwrap();
+    let NamespaceReply::Entry { file, .. } = client
+        .create_at(&dir, b"v\xff", &Cred::root(), 0o600)
+        .await
+        .unwrap()
+    else {
+        panic!("file")
+    };
+    client
+        .symlink_at(root, b"relative", b"paths/v\xff", &Cred::root())
+        .await
+        .unwrap();
+    client
+        .symlink_at(root, b"absolute", b"/paths/v\xff", &Cred::root())
+        .await
+        .unwrap();
+    client
+        .symlink_at(&dir, b"inner", b"v\xff", &Cred::root())
+        .await
+        .unwrap();
+    client
+        .symlink_at(root, b"linkdir", b"paths", &Cred::root())
+        .await
+        .unwrap();
+    for path in [
+        b"/paths//./v\xff".as_slice(),
+        b"paths/../relative",
+        b"absolute",
+        b"paths/inner",
+    ] {
+        assert_eq!(
+            client
+                .resolve_path(&context, path, &Cred::root(), true)
+                .await
+                .unwrap()
+                .file,
+            file
+        );
+    }
+    let link = client
+        .resolve_path(&context, b"relative", &Cred::root(), false)
+        .await
+        .unwrap();
+    assert!(link.inode.metadata.is_symlink());
+    assert_eq!(
+        link.inode.symlink_target.as_deref(),
+        Some(b"paths/v\xff".as_slice())
+    );
+    assert_eq!(
+        client
+            .resolve_path(&context, b"linkdir/", &Cred::root(), false)
+            .await
+            .unwrap()
+            .file,
+        dir.file()
+    );
+    assert!(matches!(
+        client
+            .resolve_path(&context, b"relative/", &Cred::root(), true)
+            .await,
+        Err(NamespaceClientError::Filesystem(Error::NotDir))
+    ));
+    assert!(matches!(
+        client
+            .resolve_path(&context, b"paths/v\xff/..", &Cred::root(), true)
+            .await,
+        Err(NamespaceClientError::Filesystem(Error::NotDir))
+    ));
+    assert!(matches!(
+        client
+            .resolve_path(&context, b"missing/../relative", &Cred::root(), true)
+            .await,
+        Err(NamespaceClientError::Filesystem(Error::NotFound))
+    ));
+    let blocked = client
+        .mkdir_at(root, b"blocked", &Cred::root(), 0)
+        .await
+        .unwrap();
+    let user = Cred {
+        uid: 900,
+        gid: 900,
+        groups: vec![],
+    };
+    assert_eq!(
+        client
+            .resolve_path(&context, b"blocked", &user, true)
+            .await
+            .unwrap()
+            .file,
+        blocked.file()
+    );
+    assert!(matches!(
+        client
+            .resolve_path(&context, b"blocked/../relative", &user, true)
+            .await,
+        Err(NamespaceClientError::Filesystem(Error::PermissionDenied))
+    ));
+    let relative = NamespacePathContext {
+        root: root.clone(),
+        start: dir,
+    };
+    assert_eq!(
+        client
+            .resolve_path(&relative, b"../relative", &Cred::root(), true)
+            .await
+            .unwrap()
+            .file,
+        file
+    );
+    assert_eq!(
+        client
+            .resolve_path(&relative, b"/../../", &Cred::root(), true)
+            .await
+            .unwrap()
+            .file,
+        root.file()
+    );
+    client
+        .symlink_at(root, b"cycle", b"cycle", &Cred::root())
+        .await
+        .unwrap();
+    assert!(matches!(
+        client
+            .resolve_path(&context, b"cycle", &Cred::root(), true)
+            .await,
+        Err(NamespaceClientError::Filesystem(Error::Errno(libc::ELOOP)))
+    ));
+    assert!(matches!(
+        client
+            .resolve_path(&context, b"", &Cred::root(), true)
+            .await,
+        Err(NamespaceClientError::Filesystem(Error::NotFound))
+    ));
+    assert!(matches!(
+        client
+            .resolve_path(&context, b"bad\0name", &Cred::root(), true)
+            .await,
+        Err(NamespaceClientError::Filesystem(Error::Invalid))
+    ));
+    assert!(matches!(
+        client
+            .resolve_path(&context, &vec![b'x'; 256], &Cred::root(), true)
+            .await,
+        Err(NamespaceClientError::Filesystem(Error::Errno(
+            libc::ENAMETOOLONG
+        )))
+    ));
 }

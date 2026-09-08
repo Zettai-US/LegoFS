@@ -672,7 +672,7 @@ pub enum AuthorityInternalResponse {
     Prepared(Result<PreparedParticipant, InternalOperationError>),
     Unit(Result<(), InternalOperationError>),
     Metadata(Result<Option<Metadata>, InternalOperationError>),
-    DirectoryView(Result<crate::namespace::DirectoryView, InternalOperationError>),
+    DirectoryView(Result<crate::namespace::DirectoryView, crate::error::Error>),
 }
 
 impl MarkerSegmentDescriptor {

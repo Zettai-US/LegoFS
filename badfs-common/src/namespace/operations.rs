@@ -44,6 +44,17 @@ pub enum NamespaceOp {
         cred: Cred,
         mode: u32,
     },
+    TraverseDirectory {
+        directory: DirectoryHandle,
+        cred: Cred,
+        parent: bool,
+    },
+    CreateSymlink {
+        directory: DirectoryHandle,
+        name: Vec<u8>,
+        cred: Cred,
+        target: Vec<u8>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

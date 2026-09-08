@@ -28,6 +28,7 @@ fn inode(ino: u64, parent: Option<FileId>) -> InodeUpdate {
         file: id(ino),
         expected_version: None,
         after: Some(NamespaceInode {
+            symlink_target: None,
             metadata,
             parent,
             control_epoch: 1,
@@ -476,10 +477,68 @@ fn old_journal_format_is_rejected_without_truncation_or_migration() {
     let journal = NamespaceJournal::create_new(&temp.path(), manifest(), 0).unwrap();
     drop(journal);
     let mut bytes = std::fs::read(temp.path()).unwrap();
-    assert_eq!(&bytes[..8], b"LGNJ0002");
-    bytes[..8].copy_from_slice(b"LGNJ0001");
-    bytes.extend_from_slice(b"incomplete old-format tail");
-    std::fs::write(temp.path(), &bytes).unwrap();
-    assert!(NamespaceJournal::open(&temp.path(), manifest(), 0).is_err());
-    assert_eq!(std::fs::read(temp.path()).unwrap(), bytes);
+    assert_eq!(&bytes[..8], b"LGNJ0003");
+    for old in [b"LGNJ0001", b"LGNJ0002"] {
+        bytes[..8].copy_from_slice(old);
+        bytes.extend_from_slice(b"incomplete old-format tail");
+        std::fs::write(temp.path(), &bytes).unwrap();
+        assert!(NamespaceJournal::open(&temp.path(), manifest(), 0).is_err());
+        assert_eq!(std::fs::read(temp.path()).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn raw_symlink_target_reopens_exactly_and_cannot_change_under_one_file_id() {
+    let temp = Temp::new();
+    let mut journal = NamespaceJournal::create_new(&temp.path(), manifest(), 0).unwrap();
+    journal.append(&root_batch()).unwrap();
+    let mut link = inode(2, None);
+    let value = link.after.as_mut().unwrap();
+    value.metadata.mode = libc::S_IFLNK | 0o777;
+    value.symlink_target = Some(vec![b'.', b'/', 0xff]);
+    value.metadata.size = 3;
+    journal
+        .append(&NamespaceBatch {
+            inodes: vec![link.clone()],
+            dentries: vec![name(1, b"link", 2)],
+        })
+        .unwrap();
+    drop(journal);
+    let journal = NamespaceJournal::open(&temp.path(), manifest(), 0).unwrap();
+    let stored = journal.state().unwrap().inode(id(2)).unwrap().unwrap();
+    assert_eq!(
+        stored.value.symlink_target.as_deref(),
+        Some([b'.', b'/', 0xff].as_slice())
+    );
+    assert!(stored.value.metadata.symlink_target.is_none());
+    link.expected_version = Some(stored.version);
+    link.after.as_mut().unwrap().symlink_target = Some(b"new".to_vec());
+    assert!(journal
+        .state()
+        .unwrap()
+        .check(&NamespaceBatch {
+            inodes: vec![link],
+            dentries: vec![]
+        })
+        .is_err());
+    for target in [None, Some(vec![]), Some(vec![0]), Some(vec![b'x'; 4096])] {
+        let mut value = stored.value.clone();
+        value.metadata.size = target.as_ref().map_or(0, |target| target.len());
+        value.symlink_target = target;
+        let update = InodeUpdate {
+            file: id(3),
+            expected_version: None,
+            after: Some(value),
+        };
+        let mut update = update;
+        update.after.as_mut().unwrap().metadata.ino = 3;
+        assert!(journal
+            .state()
+            .unwrap()
+            .check(&NamespaceBatch {
+                inodes: vec![update],
+                dentries: vec![]
+            })
+            .is_err());
+    }
 }

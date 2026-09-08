@@ -1,10 +1,12 @@
-//! Identity-relative namespace commands. A stable directory handle is analogous
-//! to a directory FD, not a cached pathname resolution: using it after rename
-//! still names that directory. Full POSIX pathname/symlink resolution and peer
-//! bootstrap negotiation are separate integration steps.
+//! Identity-relative namespace commands and byte-path resolution. A stable
+//! directory handle names an inode across renames; it is neither a pathname
+//! cache nor an open-file description. POSIX syscall/OFD integration remains
+//! separate from these protocol operations.
 
 mod enumeration;
+mod path;
 pub use enumeration::NamespaceDirectoryReader;
+pub use path::{NamespacePathContext, NamespaceResolvedPath};
 
 use std::collections::HashMap;
 use std::convert::TryFrom;

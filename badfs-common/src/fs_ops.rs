@@ -24,7 +24,7 @@ use crate::rpc::{
 use crate::serving_transport::internal::FileId;
 use crate::serving_transport::layout::{REQUEST_CELL_BYTES, RESPONSE_CELL_BYTES};
 
-pub const FS_OP_CODEC_VERSION: u16 = 32;
+pub const FS_OP_CODEC_VERSION: u16 = 33;
 /// Leave space for the enum/result envelope and snapshot identity.
 pub const DIRECTORY_PAGE_BYTES: usize = RESPONSE_CELL_BYTES - 128;
 
@@ -131,6 +131,8 @@ pub mod opcode {
     pub const NAMESPACE_DIRECTORY_ATTRIBUTES: u16 = 74;
     pub const NAMESPACE_DIRECTORY_PAGE: u16 = 75;
     pub const NAMESPACE_CREATE_DIRECTORY: u16 = 76;
+    pub const NAMESPACE_TRAVERSE_DIRECTORY: u16 = 77;
+    pub const NAMESPACE_CREATE_SYMLINK: u16 = 78;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -581,6 +583,12 @@ impl FsOp {
             Self::ReadDirentsPage { .. } => opcode::READ_DIRENTS_PAGE,
             Self::Namespace(op) => match op {
                 crate::namespace::NamespaceOp::Lookup { .. } => opcode::NAMESPACE_LOOKUP,
+                crate::namespace::NamespaceOp::TraverseDirectory { .. } => {
+                    opcode::NAMESPACE_TRAVERSE_DIRECTORY
+                }
+                crate::namespace::NamespaceOp::CreateSymlink { .. } => {
+                    opcode::NAMESPACE_CREATE_SYMLINK
+                }
                 crate::namespace::NamespaceOp::CreateDirectory { .. } => {
                     opcode::NAMESPACE_CREATE_DIRECTORY
                 }
@@ -612,11 +620,13 @@ pub const fn semantic_family_for_opcode(opcode: u16) -> Option<SemanticOperation
     Some(match opcode {
         opcode::NAMESPACE_CREATE_FILE
         | opcode::NAMESPACE_CREATE_DIRECTORY
+        | opcode::NAMESPACE_CREATE_SYMLINK
         | opcode::CREATE_METADATA
         | opcode::LINK
         | opcode::SYMLINK
         | opcode::OPEN_OR_CREATE_LIFECYCLE_PATH => Family::Create,
         opcode::NAMESPACE_LOOKUP
+        | opcode::NAMESPACE_TRAVERSE_DIRECTORY
         | opcode::NAMESPACE_READ_INODE
         | opcode::NAMESPACE_DIRECTORY_ATTRIBUTES
         | opcode::READ_METADATA
@@ -865,7 +875,7 @@ mod tests {
 
     #[test]
     fn every_serving_opcode_has_one_observation_semantic_family() {
-        for value in opcode::CREATE_METADATA..=opcode::NAMESPACE_CREATE_DIRECTORY {
+        for value in opcode::CREATE_METADATA..=opcode::NAMESPACE_CREATE_SYMLINK {
             assert!(
                 semantic_family_for_opcode(value).is_some(),
                 "opcode {} lacks an observation semantic family",

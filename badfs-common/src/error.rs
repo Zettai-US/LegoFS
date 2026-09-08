@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 #[repr(i32)]
-#[derive(thiserror::Error, Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(thiserror::Error, Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Error {
     #[error("file not found")]
     NotFound,

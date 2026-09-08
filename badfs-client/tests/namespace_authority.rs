@@ -68,6 +68,7 @@ impl Node {
                         file: manifest.root(),
                         expected_version: None,
                         after: Some(NamespaceInode {
+                            symlink_target: None,
                             metadata,
                             parent: Some(manifest.root()),
                             control_epoch: 1,

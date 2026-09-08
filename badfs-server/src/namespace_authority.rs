@@ -5,6 +5,7 @@
 //! recovery. No timeout, client handle, or local restart grants permission.
 
 mod coordinator;
+mod create;
 mod directory_barrier;
 mod resolve;
 use crate::authority_transaction::AuthorityTransactionStore;
@@ -502,7 +503,6 @@ impl NamespaceAuthority {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| Error::Io)?
             .as_secs() as i64;
-        let creating_directory = matches!(&operation, NamespaceOp::CreateDirectory { .. });
         match operation {
             NamespaceOp::ReadDirectoryPage {
                 directory,
@@ -626,80 +626,68 @@ impl NamespaceAuthority {
                 name,
                 cred,
                 mode,
-            }
-            | NamespaceOp::CreateDirectory {
+            } => self.create_entry(
+                &mut state,
+                directory,
+                name,
+                cred,
+                create::CreateKind::File(mode),
+                now,
+            ),
+            NamespaceOp::CreateDirectory {
                 directory,
                 name,
                 cred,
                 mode,
+            } => self.create_entry(
+                &mut state,
+                directory,
+                name,
+                cred,
+                create::CreateKind::Directory(mode),
+                now,
+            ),
+            NamespaceOp::CreateSymlink {
+                directory,
+                name,
+                cred,
+                target,
+            } => self.create_entry(
+                &mut state,
+                directory,
+                name,
+                cred,
+                create::CreateKind::Symlink(target),
+                now,
+            ),
+            NamespaceOp::TraverseDirectory {
+                directory,
+                cred,
+                parent,
             } => {
-                let view = self.admit(&state, &directory, &name, &cred, true)?;
-                if mode & !(if creating_directory { 0o7777 } else { 0o777 }) != 0 {
+                if directory.file().home_authority != self.authority {
                     return Err(Error::Invalid);
                 }
+                self.admit_directory(&state, &directory, &cred, false)?;
                 let shard = state.journal.state().map_err(|_| Error::Io)?;
-                if shard
-                    .lookup(directory.file(), &name)
+                let current = shard
+                    .inode(directory.file())
                     .map_err(|_| Error::Invalid)?
-                    .is_some()
-                {
-                    return Err(Error::Exists);
-                }
-                let file = FileId {
-                    home_authority: self.authority,
-                    home_generation: self.manifest.format_generation(),
-                    local_ino: shard.next_inode(),
-                };
-                let gid = if view.mode & libc::S_ISGID != 0 {
-                    view.gid
+                    .ok_or(Error::NotFound)?;
+                let file = if parent {
+                    current.value.parent.ok_or(Error::NotDir)?
                 } else {
-                    cred.gid
+                    directory.file()
                 };
-                let mut metadata = if creating_directory {
-                    Metadata::new_dir(mode | (view.mode & libc::S_ISGID), cred.uid, gid, now)
+                let inode = if file.home_authority == self.authority {
+                    shard
+                        .inode(file)
+                        .map_err(|_| Error::Io)?
+                        .map(|i| i.value.clone())
                 } else {
-                    Metadata::new_file(mode, cred.uid, gid, now)
+                    None
                 };
-                metadata.ino = file.local_ino;
-                metadata.home_authority = Some(self.authority);
-                metadata.home_generation = file.home_generation;
-                let inode = NamespaceInode {
-                    metadata,
-                    parent: creating_directory.then_some(directory.file()),
-                    control_epoch: 1,
-                };
-                let batch = NamespaceBatch {
-                    dentries: vec![DentryUpdate {
-                        after_is_directory: creating_directory,
-                        modified_at: now,
-                        parent: directory.file(),
-                        name,
-                        expected_version: None,
-                        after: Some(file),
-                    }],
-                    inodes: vec![InodeUpdate {
-                        file,
-                        expected_version: None,
-                        after: Some(inode.clone()),
-                    }],
-                };
-                self.commit(&mut state, &batch)?;
-                if creating_directory {
-                    let view = self.view_from_inode(&state, file)?;
-                    state.directories.insert(
-                        file,
-                        DirectoryAdmission {
-                            view,
-                            frozen: None,
-                            last_install: None,
-                        },
-                    );
-                    self.directory_installed.notify_waiters();
-                }
-                Ok(NamespaceReply::Entry {
-                    file,
-                    inode: Some(inode),
-                })
+                Ok(NamespaceReply::Entry { file, inode })
             }
             NamespaceOp::UnlinkFile {
                 directory,

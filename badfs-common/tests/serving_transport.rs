@@ -2954,6 +2954,7 @@ fn namespace_rebuild_publishes_recovered_identity_index_only_before_serving() {
                 file: root,
                 expected_version: None,
                 after: Some(NamespaceInode {
+                    symlink_target: None,
                     metadata,
                     parent: Some(root),
                     control_epoch: 1,
@@ -3042,6 +3043,7 @@ fn namespace_rebuild_failure_disables_runtime_publication() {
             file,
             expected_version: None,
             after: Some(NamespaceInode {
+                symlink_target: None,
                 metadata,
                 parent: is_root.then_some(root),
                 control_epoch: 1,
