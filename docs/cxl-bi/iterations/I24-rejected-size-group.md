@@ -25,7 +25,7 @@ workspace 309 个非忽略测试及远端 RISC-V 全量构建通过。随后在�
 `3,326,976/4,194,304` bytes，Blob=0，无残留状态或进程。结果位于：
 
 ```text
-/root/legofs/platform/CXLMemSim-riscv/target/results/legofs-io500/
+${SOURCE_ROOT}/platform/CXLMemSim-riscv/target/results/legofs-io500/
   hard-smoke-i24-size-group-10c2s-run1..3/result.json
 ```
 
@@ -33,7 +33,7 @@ workspace 309 个非忽略测试及远端 RISC-V 全量构建通过。随后在�
 
 请求抵达并不同步，1 ms 等待只让 home server 的 state-log barriers 从 I23 的 49 降到 47–48；10 次
 metadata-update 累计延迟中位数仅从 6.176 s 降到 6.162 s，却增加调度与尾延迟。候选没有实际收益，
-已从本地与 `giga2:/root/legofs` 源码撤销，I23 继续作为接受基线。
+已从本地与 `${REMOTE_SOURCE}` 源码撤销，I23 继续作为接受基线。
 
 P22 仍开放。下一方案不再加定时聚合层；应从 close 的语义提交结构本身消除重复 home RPC，例如让
 home-shard data commit 同时携带单调 EOF，或使用无需等待窗口的持久化 max/reduction。任何方案仍须

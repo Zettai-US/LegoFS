@@ -63,8 +63,8 @@ quarantine 和残留进程均为 0。tiny 因缩短时长仍按设计为 invalid
 当前结果：
 
 ```text
-/root/legofs/platform/CXLMemSim-riscv/target/results/legofs-io500/hard-smoke/result.json
-/root/legofs/platform/CXLMemSim-riscv/target/results/legofs-io500/tiny/result.json
+${SOURCE_ROOT}/platform/CXLMemSim-riscv/target/results/legofs-io500/hard-smoke/result.json
+${SOURCE_ROOT}/platform/CXLMemSim-riscv/target/results/legofs-io500/tiny/result.json
 ```
 
 下一轮应处理真正剩余的 COW/zero materialization 和 payload persistence，不能再优化已证明非热点的

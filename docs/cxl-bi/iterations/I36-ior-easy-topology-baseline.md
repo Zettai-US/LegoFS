@@ -6,7 +6,7 @@
 ## 目的与配置
 
 本轮只建立固定工作量的 IOR-easy 基线，不修改数据路径。运行工作树为
-`giga2:/root/io500-legofs-cxlmemsim`，平台位于其
+`${REMOTE_SOURCE}`，平台位于其
 `platform/CXLMemSim-riscv`。每种拓扑独立运行三次：
 
 - 1C1S、2C1S、2C2S、10C1S、10C2S；每 client guest 放置一个 MPI rank；
@@ -23,7 +23,7 @@
 配置源码见 `platform/CXLMemSim-riscv/configs/io500-easy-smoke.ini`。每轮完整结果位于：
 
 ```text
-/root/io500-legofs-cxlmemsim/platform/CXLMemSim-riscv/
+${SOURCE_ROOT}/platform/CXLMemSim-riscv/
   target/results/legofs-io500/easy-base-c{1,2,10}s{1,2}-r{1,2,3}/
 ```
 

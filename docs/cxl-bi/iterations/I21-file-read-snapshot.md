@@ -65,8 +65,8 @@ trusted direct read 完全一致。
 
 ## 验证
 
-唯一源码、构建和运行工作树是 `giga2:/root/legofs`；平台位于
-`/root/legofs/platform/CXLMemSim-riscv`。旧 `/root/io500-legofs-cxlmemsim` 未参与源码、构建或运行。
+唯一源码、构建和运行工作树是 `${REMOTE_SOURCE}`；平台位于
+`${SOURCE_ROOT}/platform/CXLMemSim-riscv`。旧 `${SOURCE_ROOT}` 未参与源码、构建或运行。
 
 - 本地 `badfs-common` 203/203、`badfs-client` 41/41（另 2 个显式 ignored）、`badfs-server` 38/38；
   multiclient history 3/3、process-crash 2/2 和 retired-lifecycle 2/2 均通过；

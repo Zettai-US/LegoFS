@@ -154,8 +154,8 @@ git -C platform/CXLMemSim-riscv submodule status
 - parent LegoFS、BI platform 和各 component 的 HEAD，以及当时的简短 `git status`；
 - 实际 LegoFS 源目录；该目录必须是当前父仓库，不能是另一份嵌套 checkout；
 - 自 2026-08-16 起，giga2 的唯一源码、构建和评测工作树是
-  `/root/io500-legofs-cxlmemsim`。原同名旧目录已删除，原 `/root/legofs` 已原位重命名到这里；
-  里程碑文档中的 `/root/legofs` 仅表示重命名前的历史运行路径；
+  `${SOURCE_ROOT}`。原同名旧目录已删除，原 `${SOURCE_ROOT}` 已原位重命名到这里；
+  里程碑文档中的 `${SOURCE_ROOT}` 仅表示重命名前的历史运行路径；
 - 实际 build/run 目录、构建命令和被执行 binary 路径；
 - topology、host ID、DAX range、QEMU argv 和关键环境变量；
 - trace/proof、persistence 和 fallback profile。

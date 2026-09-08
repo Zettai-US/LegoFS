@@ -33,7 +33,7 @@ server membership/order 是 mount-level layout invariant；改变拓扑必须显
 10c2s tiny 结果：
 
 ```text
-/root/legofs/platform/CXLMemSim-riscv/target/results/legofs-io500/
+${SOURCE_ROOT}/platform/CXLMemSim-riscv/target/results/legofs-io500/
   tiny-i23-striped-10c2s/result.json
 ```
 

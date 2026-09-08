@@ -39,13 +39,13 @@ server 1: [32 GiB,  64 GiB)
 
 ## 正确性
 
-唯一源码、构建和运行树是 `giga2:/root/legofs`，平台是
-`/root/legofs/platform/CXLMemSim-riscv`。旧 `/root/io500-legofs-cxlmemsim` 没有参与源码、构建或运行。
+唯一源码、构建和运行树是 `${REMOTE_SOURCE}`，平台是
+`${SOURCE_ROOT}/platform/CXLMemSim-riscv`。旧 `${SOURCE_ROOT}` 没有参与源码、构建或运行。
 
 10c2s tiny 结果保存在：
 
 ```text
-/root/legofs/platform/CXLMemSim-riscv/target/results/legofs-io500/
+${SOURCE_ROOT}/platform/CXLMemSim-riscv/target/results/legofs-io500/
   tiny-i22-10c2s-accepted/result.json
 ```
 

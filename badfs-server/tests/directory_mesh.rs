@@ -504,3 +504,55 @@ async fn mesh_abort_covers_unprepared_members_and_cannot_thaw_a_later_barrier() 
     }
     fixture.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelled_mesh_calls_drain_exact_reply_before_submitting_again() {
+    let mut fixture = Fixture::new(2).await;
+    let worker = fixture.workers.pop().unwrap();
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+    let mesh = &fixture.meshes[0];
+    let before = fixture.services[0]
+        .directory_view(fixture.manifest.root())
+        .unwrap();
+    let install = AuthorityInternalOp::DirectoryInstall { view: before };
+    {
+        let call = mesh.call(1, &install);
+        tokio::pin!(call);
+        assert!(futures::poll!(call.as_mut()).is_pending());
+        assert_eq!(mesh.counters(), (1, 0));
+        // Drop after publication, while the destination cannot produce a CQE.
+    }
+    // Calling startup again must preserve the lane and its abandoned SQE.
+    for connector in mesh.spawn_connectors() {
+        tokio::time::timeout(Duration::from_secs(5), connector)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let prepare = AuthorityInternalOp::DirectoryPrepare {
+        intent: fixture.intent(),
+    };
+    {
+        let call = mesh.call(1, &prepare);
+        tokio::pin!(call);
+        assert!(futures::poll!(call.as_mut()).is_pending());
+        // Cancelling a second time during drain must not publish another SQE.
+        assert_eq!(mesh.counters(), (1, 0));
+    }
+    fixture
+        .workers
+        .push(fixture._authorities[1].spawn_progress());
+    let response = tokio::time::timeout(Duration::from_secs(5), mesh.call(1, &prepare))
+        .await
+        .unwrap()
+        .unwrap();
+    // The abandoned install returned Unit; it cannot satisfy this PREPARE.
+    assert!(matches!(
+        response,
+        AuthorityInternalResponse::Prepared(Ok(_))
+    ));
+    assert_eq!(mesh.counters(), (2, 2));
+    assert_eq!(fixture.stores[1].durable_prefix(), 1);
+    fixture.close().await;
+}

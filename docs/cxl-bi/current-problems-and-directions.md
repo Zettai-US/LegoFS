@@ -38,7 +38,7 @@ IO500 专用建议与现有 COW 的逐项核对、实际两 rank 基线及 I10--
 权威结果位于 6787p：
 
 ```text
-/root/cxl-u-boot/CXLMemSim-riscv-legofs/out/legofs-type3/runs/
+${WORKSPACE_ROOT}/CXLMemSim-riscv-legofs/out/legofs-type3/runs/
   20260814T043507.034157Z-1345446/result.json
 ```
 

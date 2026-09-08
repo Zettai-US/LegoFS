@@ -40,7 +40,7 @@ the serving ABI, nor durable formats.
 
 ## Verification
 
-Remote checks on `vlm-server` passed:
+Remote checks passed:
 
 - the new three-inode grouped-unlink test observes exactly one inspector call;
 - injected snapshot failure keeps all three inodes pending, and one later

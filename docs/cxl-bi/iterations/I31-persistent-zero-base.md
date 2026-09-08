@@ -62,8 +62,8 @@ tiny 使用 1 秒 stonewall，各 phase 工作量会变化，因此这里只用�
 当前结果：
 
 ```text
-/root/legofs/platform/CXLMemSim-riscv/target/results/legofs-io500/hard-smoke/result.json
-/root/legofs/platform/CXLMemSim-riscv/target/results/legofs-io500/tiny/result.json
+${SOURCE_ROOT}/platform/CXLMemSim-riscv/target/results/legofs-io500/hard-smoke/result.json
+${SOURCE_ROOT}/platform/CXLMemSim-riscv/target/results/legofs-io500/tiny/result.json
 ```
 
 下一步应建立固定工作量的 IOR-easy、MDTest-easy/hard、find 分阶段测量，避免继续依赖 tiny stonewall 的

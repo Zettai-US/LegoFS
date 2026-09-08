@@ -351,7 +351,7 @@ performance evidence.
 ### Latest multi-QEMU development measurement
 
 The latest complete development measurement is the 2026-09-04 `tiny` run
-`batched-ofd-pin-v119-10c1s-tiny-r1` on `vlm-server`: 10 MPI ranks in 10
+`batched-ofd-pin-v119-10c1s-tiny-r1`: 10 MPI ranks in 10
 client QEMU guests, one LegoFS server guest, and one shared 64 GiB CXL Type 3
 region backed by the CXLMemSim `ssd-stream` functional model. The run used the
 real syscall-intercept path and CXL serving transport and completed all 13
@@ -458,7 +458,7 @@ are recorded in
 [`docs/perf/io500-giga2-standard.md`](docs/perf/io500-giga2-standard.md).
 Because this run used a different host and an official 300-second profile, its
 absolute values are historical context and must not be used as a direct
-performance A/B for the 2026-09-04 `vlm-server` tiny run.
+performance A/B for the 2026-09-04 tiny run.
 
 ## Known Limitations
 

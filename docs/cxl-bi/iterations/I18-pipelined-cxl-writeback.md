@@ -28,8 +28,8 @@ wire request ID 严格连续、响应可以逆序。
 
 ## 验证
 
-平台和结果均位于 `giga2:/root/legofs/platform/CXLMemSim-riscv`。旧的
-`/root/io500-legofs-cxlmemsim` 未参与源码、构建或运行。
+平台和结果均位于 `${REMOTE_SOURCE}/platform/CXLMemSim-riscv`。旧的
+`${SOURCE_ROOT}` 未参与源码、构建或运行。
 
 - QEMU CXL cache unit：13/13 通过；新增 peer 在收到两条 `PUTM` 前不回复任何一条；
 - CXLMemSim server/trace/TCP targeted tests：3/3 通过；

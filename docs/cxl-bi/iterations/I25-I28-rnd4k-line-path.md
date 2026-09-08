@@ -45,7 +45,7 @@ prefetch 仍通过 IO500 integrity、MPI、protocol 和 BI 门禁，但只完成
 结果位于：
 
 ```text
-/root/legofs/platform/CXLMemSim-riscv/target/results/legofs-io500/
+${SOURCE_ROOT}/platform/CXLMemSim-riscv/target/results/legofs-io500/
   rnd4k-i25-baseline-10c2s/
   rnd4k-i26-cleanup-only-run1-10c2s/
   rnd4k-i26-cleanup-only-run2-10c2s/

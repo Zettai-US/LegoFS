@@ -55,8 +55,8 @@ arena batch，合计留下 251 个 32 KiB slot。16 KiB 把同一通用 size cla
 
 ## 验证
 
-唯一源码、构建和运行工作树是 `giga2:/root/legofs`；平台位于
-`/root/legofs/platform/CXLMemSim-riscv`。旧 `/root/io500-legofs-cxlmemsim` 未参与源码、构建或运行。
+唯一源码、构建和运行工作树是 `${REMOTE_SOURCE}`；平台位于
+`${SOURCE_ROOT}/platform/CXLMemSim-riscv`。旧 `${SOURCE_ROOT}` 未参与源码、构建或运行。
 
 - `cargo test --workspace` 全部通过：`badfs-common` 202/202、`badfs-client` 41/41（另 2 个显式 ignored）、
   `badfs-server` 38/38，以及 multiclient history、process-crash、retired-lifecycle 等集成测试；

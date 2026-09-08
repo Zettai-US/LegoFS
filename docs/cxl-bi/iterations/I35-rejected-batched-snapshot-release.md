@@ -28,8 +28,8 @@ signal 11 结束，CXLMemSim 记录 3 次 timeout 和 1 次 partial ACK。它不
 
 证据仅保存在新工作区：
 
-- `giga2:/root/legofs/platform/CXLMemSim-riscv/target/results/legofs-io500/metadata-smoke-batched-release-s1`
-- `giga2:/root/legofs/platform/CXLMemSim-riscv/target/results/legofs-io500/metadata-smoke-batched-release-s2-failed`
+- `${REMOTE_SOURCE}/platform/CXLMemSim-riscv/target/results/legofs-io500/metadata-smoke-batched-release-s1`
+- `${REMOTE_SOURCE}/platform/CXLMemSim-riscv/target/results/legofs-io500/metadata-smoke-batched-release-s2-failed`
 
 ## 判断
 

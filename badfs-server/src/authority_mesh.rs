@@ -28,7 +28,14 @@ pub enum AuthorityMeshError {
 
 struct PeerLane {
     lane: ClientLane,
-    transaction: tokio::sync::Mutex<()>,
+    transaction: tokio::sync::Mutex<PeerTransaction>,
+}
+
+#[derive(Clone, Copy)]
+enum PeerTransaction {
+    Idle,
+    Outstanding { request_id: u64, op_id: u64 },
+    Failed,
 }
 
 struct PeerSlot {
@@ -140,6 +147,12 @@ impl AuthorityMesh {
                 let format_generation = self.format_generation;
                 tokio::spawn(async move {
                     loop {
+                        // Repeated connector startup must not replace a live
+                        // lane and discard its outstanding request ownership.
+                        let mut ready = slot.ready.write().await;
+                        if ready.is_some() {
+                            return;
+                        }
                         match ClientLane::open(
                             Arc::clone(&slot.mapping),
                             slot.layout,
@@ -151,17 +164,19 @@ impl AuthorityMesh {
                             slot.lane_generation,
                         ) {
                             Ok(lane) => {
-                                *slot.ready.write().await = Some(Arc::new(PeerLane {
+                                *ready = Some(Arc::new(PeerLane {
                                     lane,
-                                    transaction: tokio::sync::Mutex::new(()),
+                                    transaction: tokio::sync::Mutex::new(PeerTransaction::Idle),
                                 }));
                                 slot.notify.notify_waiters();
                                 return;
                             }
                             Err(ServingTransportError::GenerationMismatch) => {
+                                drop(ready);
                                 tokio::time::sleep(Duration::from_millis(10)).await;
                             }
                             Err(_) => {
+                                drop(ready);
                                 tokio::time::sleep(Duration::from_millis(10)).await;
                             }
                         }
@@ -191,10 +206,22 @@ impl AuthorityMesh {
             }
             notified.await;
         };
-        let _transaction = peer.transaction.lock().await;
         let body = encode_internal(operation).map_err(|_| AuthorityMeshError::Protocol)?;
+        let body_len = u32::try_from(body.len()).map_err(|_| AuthorityMeshError::Protocol)?;
+        let mut transaction = peer.transaction.lock().await;
+        // A dropped call future releases the lock, not ownership of its SQE.
+        // Consume its exact reply before admitting another request on this lane.
+        if matches!(*transaction, PeerTransaction::Outstanding { .. }) {
+            self.complete(&peer, &mut transaction).await?;
+        }
+        if matches!(*transaction, PeerTransaction::Failed) {
+            return Err(AuthorityMeshError::Transport);
+        }
         let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
         let op_id = self.next_op_id.fetch_add(1, Ordering::Relaxed) | (1u64 << 63);
+        // Submission errors can be ambiguous. Keep the lane closed unless the
+        // successful publication below establishes an outstanding identity.
+        *transaction = PeerTransaction::Failed;
         peer.lane
             .submit(
                 ServingSqe {
@@ -205,20 +232,37 @@ impl AuthorityMesh {
                     lane_generation: slot.lane_generation,
                     request_id,
                     op_id,
-                    body_len: u32::try_from(body.len())
-                        .map_err(|_| AuthorityMeshError::Protocol)?,
+                    body_len,
                     response_capacity: RESPONSE_CELL_BYTES as u32,
                 },
                 &body,
             )
             .map_err(|_| AuthorityMeshError::Transport)?;
         self.submitted.fetch_add(1, Ordering::Relaxed);
+        *transaction = PeerTransaction::Outstanding { request_id, op_id };
+        self.complete(&peer, &mut transaction).await
+    }
+
+    async fn complete(
+        &self,
+        peer: &PeerLane,
+        transaction: &mut PeerTransaction,
+    ) -> Result<AuthorityInternalResponse, AuthorityMeshError> {
+        let PeerTransaction::Outstanding { request_id, op_id } = *transaction else {
+            return Err(AuthorityMeshError::Transport);
+        };
         loop {
-            if let Some(completion) = peer
-                .lane
-                .poll_completion()
-                .map_err(|_| AuthorityMeshError::Transport)?
-            {
+            // No await between consuming a CQE and publishing Idle/Failed.
+            // Cancellation at yield retains Outstanding for the next caller.
+            let completion = match peer.lane.poll_completion() {
+                Ok(completion) => completion,
+                Err(_) => {
+                    *transaction = PeerTransaction::Failed;
+                    return Err(AuthorityMeshError::Transport);
+                }
+            };
+            if let Some(completion) = completion {
+                *transaction = PeerTransaction::Failed;
                 if completion.cqe.disposition != CompletionDisposition::Completed
                     || completion.cqe.request_id != request_id
                     || completion.cqe.op_id != op_id
@@ -228,6 +272,7 @@ impl AuthorityMesh {
                 let response = decode_internal(&completion.response)
                     .map_err(|_| AuthorityMeshError::Protocol)?;
                 self.completed.fetch_add(1, Ordering::Relaxed);
+                *transaction = PeerTransaction::Idle;
                 return Ok(response);
             }
             tokio::task::yield_now().await;
