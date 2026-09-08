@@ -252,12 +252,21 @@ async fn two_cxl_authorities_mutate_one_directory_and_retain_unlinked_inodes() {
     .unwrap();
     assert_eq!(routed.root_handle().await.unwrap(), view.handle);
     let user = cred(100);
+    let empty = routed.directory_stat(&view.handle, &user).await.unwrap();
+    assert_eq!(empty.entries, 0);
+    assert_eq!(empty.versions, vec![(0, 0), (1, 0)]);
+    assert_eq!(empty.inode.metadata.mtime, 0);
     let (ra, rb) = tokio::join!(
         routed.create_at(&view.handle, &na, &user, 0o640),
         routed.create_at(&view.handle, &nb, &user, 0o640)
     );
     let fa = created(ra.unwrap(), 0);
     let fb = created(rb.unwrap(), 1);
+    let populated = routed.directory_stat(&view.handle, &user).await.unwrap();
+    assert_eq!(populated.entries, 2);
+    assert_eq!(populated.inode.metadata.nlink, 2);
+    assert_eq!(populated.versions, vec![(0, 2), (1, 1)]);
+    assert!(populated.inode.metadata.mtime > 0);
     assert!(matches!(
         b.client
             .namespace_command(create(&view.handle, &nb, 100))
@@ -306,6 +315,10 @@ async fn two_cxl_authorities_mutate_one_directory_and_retain_unlinked_inodes() {
         view,
         "ordinary child mutations must not synchronously mutate directory-home control"
     );
+    let deleted = routed.directory_stat(&view.handle, &user).await.unwrap();
+    assert_eq!(deleted.entries, 0);
+    assert_eq!(deleted.versions, vec![(0, 3), (1, 2)]);
+    assert!(deleted.inode.metadata.mtime >= populated.inode.metadata.mtime);
     drop(routed);
     let pa = a.close().await;
     let pb = b.close().await;
@@ -325,6 +338,26 @@ async fn two_cxl_authorities_mutate_one_directory_and_retain_unlinked_inodes() {
             0
         );
         assert_eq!(recovered.state().unwrap().dentry_count(), 0);
+        let attrs = recovered
+            .state()
+            .unwrap()
+            .directory_attributes(manifest.root())
+            .unwrap();
+        assert_eq!(attrs.entries, 0);
+        assert!(attrs.modified_at.unwrap() >= populated.inode.metadata.mtime);
+        if owner == 0 {
+            let root = recovered
+                .state()
+                .unwrap()
+                .inode(manifest.root())
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                root.version, 1,
+                "child mutations must not write the directory inode"
+            );
+            assert_eq!(root.value.metadata.mtime, 0);
+        }
     }
     std::fs::remove_dir_all(pa).unwrap();
     std::fs::remove_dir_all(pb).unwrap();
@@ -535,4 +568,90 @@ async fn identity_dispatcher_never_mutates_legacy_namespace() {
     ));
     let path = node.close().await;
     std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn directory_gather_rejects_missing_frozen_and_mixed_epoch_contributions() {
+    use badfs_client::namespace::{NamespaceClient, NamespaceClientError};
+    use badfs_common::error::Error;
+    let manifest = manifest();
+    let a = Node::new(&manifest, 0);
+    let b = Node::new(&manifest, 1);
+    let view = a.authority.directory_view(manifest.root()).unwrap();
+    a.authority
+        .install_directory_from_home(0, view.clone())
+        .unwrap();
+    a.serve();
+    b.serve();
+    let routed = NamespaceClient::new(
+        manifest.clone(),
+        vec![(0, a.client.clone()), (1, b.client.clone())],
+    )
+    .unwrap();
+    assert!(matches!(
+        routed.directory_stat(&view.handle, &cred(100)).await,
+        Err(NamespaceClientError::Filesystem(Error::Errno(libc::ESTALE)))
+    ));
+    b.authority
+        .install_directory_from_home(0, view.clone())
+        .unwrap();
+    assert_eq!(
+        routed
+            .directory_stat(&view.handle, &cred(100))
+            .await
+            .unwrap()
+            .entries,
+        0
+    );
+    let tx = TxId {
+        coordinator_authority: 0,
+        coordinator_generation: 3,
+        sequence: 1,
+    };
+    let ack = b
+        .authority
+        .freeze_directory(0, manifest.root(), 1, tx)
+        .unwrap();
+    assert!(matches!(
+        routed.directory_stat(&view.handle, &cred(100)).await,
+        Err(NamespaceClientError::Filesystem(Error::Errno(libc::EBUSY)))
+    ));
+    let mut next = view.clone();
+    next.handle = DirectoryHandle::new(&manifest, manifest.root(), 2).unwrap();
+    next.mode = libc::S_IFDIR | 0o700;
+    // Simulate a partially applied, already-decided barrier. Neither old nor new
+    // handle may gather a mixed result. This is not a coordinator proof.
+    b.authority
+        .install_committed_directory(0, next.clone(), ack)
+        .unwrap();
+    for handle in [&view.handle, &next.handle] {
+        assert!(matches!(
+            routed.directory_stat(handle, &cred(100)).await,
+            Err(NamespaceClientError::Filesystem(Error::Errno(libc::ESTALE)))
+        ));
+    }
+    let home_ack = a
+        .authority
+        .freeze_directory(0, manifest.root(), 1, tx)
+        .unwrap();
+    a.authority
+        .install_committed_directory(0, next.clone(), home_ack)
+        .unwrap();
+    assert!(matches!(
+        routed.directory_stat(&next.handle, &cred(200)).await,
+        Err(NamespaceClientError::Filesystem(Error::PermissionDenied))
+    ));
+    assert_eq!(
+        routed
+            .directory_stat(&next.handle, &cred(100))
+            .await
+            .unwrap()
+            .entries,
+        0
+    );
+    drop(routed);
+    let pa = a.close().await;
+    let pb = b.close().await;
+    std::fs::remove_dir_all(pa).unwrap();
+    std::fs::remove_dir_all(pb).unwrap();
 }

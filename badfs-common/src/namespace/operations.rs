@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use super::{DirectoryHandle, NamespaceInode};
+use super::{DirectoryAttributes, DirectoryHandle, NamespaceInode};
 use crate::cred::Cred;
 use crate::serving_transport::internal::FileId;
 
@@ -28,6 +28,10 @@ pub enum NamespaceOp {
     ReadInode {
         file: FileId,
     },
+    ReadDirectoryAttributes {
+        directory: DirectoryHandle,
+        cred: Cred,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,4 +44,11 @@ pub enum NamespaceReply {
         file: FileId,
     },
     Inode(NamespaceInode),
+    DirectoryAttributes {
+        directory: DirectoryHandle,
+        authority: u32,
+        attributes: DirectoryAttributes,
+        /// The home contribution carries its base inode from the same lock cut.
+        inode: Option<NamespaceInode>,
+    },
 }

@@ -2943,6 +2943,8 @@ fn namespace_rebuild_publishes_recovered_identity_index_only_before_serving() {
     journal
         .append(&NamespaceBatch {
             dentries: vec![DentryUpdate {
+                after_is_directory: false,
+                modified_at: 1,
                 parent: root,
                 name: name.as_bytes().to_vec(),
                 expected_version: None,

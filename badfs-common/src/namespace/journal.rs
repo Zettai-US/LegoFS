@@ -15,7 +15,9 @@ use sha2::{Digest, Sha256};
 use super::manifest::publish_new;
 use super::{NamespaceBatch, NamespaceManifest, NamespaceShard};
 
-const MAGIC: &[u8; 8] = b"LGNJ0001";
+// v2 makes target kind and mutation time mandatory in each dentry record.
+// v1 is rejected before tail repair; it cannot reconstruct deletion timestamps.
+const MAGIC: &[u8; 8] = b"LGNJ0002";
 const HEADER_BYTES: usize = 44;
 const FRAME_HEADER_BYTES: usize = 48;
 const MAX_RECORD_BYTES: usize = 4 * 1024 * 1024;

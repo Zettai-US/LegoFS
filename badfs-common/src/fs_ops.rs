@@ -24,7 +24,7 @@ use crate::rpc::{
 use crate::serving_transport::internal::FileId;
 use crate::serving_transport::layout::{REQUEST_CELL_BYTES, RESPONSE_CELL_BYTES};
 
-pub const FS_OP_CODEC_VERSION: u16 = 29;
+pub const FS_OP_CODEC_VERSION: u16 = 30;
 /// Leave space for the enum/result envelope and snapshot identity.
 pub const DIRECTORY_PAGE_BYTES: usize = RESPONSE_CELL_BYTES - 128;
 
@@ -128,6 +128,7 @@ pub mod opcode {
     pub const NAMESPACE_CREATE_FILE: u16 = 71;
     pub const NAMESPACE_UNLINK_FILE: u16 = 72;
     pub const NAMESPACE_READ_INODE: u16 = 73;
+    pub const NAMESPACE_DIRECTORY_ATTRIBUTES: u16 = 74;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -581,6 +582,9 @@ impl FsOp {
                 crate::namespace::NamespaceOp::CreateFile { .. } => opcode::NAMESPACE_CREATE_FILE,
                 crate::namespace::NamespaceOp::UnlinkFile { .. } => opcode::NAMESPACE_UNLINK_FILE,
                 crate::namespace::NamespaceOp::ReadInode { .. } => opcode::NAMESPACE_READ_INODE,
+                crate::namespace::NamespaceOp::ReadDirectoryAttributes { .. } => {
+                    opcode::NAMESPACE_DIRECTORY_ATTRIBUTES
+                }
             },
         }
     }
@@ -605,6 +609,7 @@ pub const fn semantic_family_for_opcode(opcode: u16) -> Option<SemanticOperation
         | opcode::OPEN_OR_CREATE_LIFECYCLE_PATH => Family::Create,
         opcode::NAMESPACE_LOOKUP
         | opcode::NAMESPACE_READ_INODE
+        | opcode::NAMESPACE_DIRECTORY_ATTRIBUTES
         | opcode::READ_METADATA
         | opcode::READ_LIFECYCLE_METADATA
         | opcode::READ_METADATA_BY_INODE
@@ -849,7 +854,7 @@ mod tests {
 
     #[test]
     fn every_serving_opcode_has_one_observation_semantic_family() {
-        for value in opcode::CREATE_METADATA..=opcode::NAMESPACE_READ_INODE {
+        for value in opcode::CREATE_METADATA..=opcode::NAMESPACE_DIRECTORY_ATTRIBUTES {
             assert!(
                 semantic_family_for_opcode(value).is_some(),
                 "opcode {} lacks an observation semantic family",

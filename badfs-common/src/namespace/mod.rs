@@ -34,5 +34,6 @@ pub fn validate_legacy_namespace_directory(directory: &std::path::Path) -> std::
 }
 pub use manifest::{NamespaceManifest, NamespaceRoute, NAMESPACE_BUCKETS};
 pub use shard::{
-    DentryUpdate, InodeUpdate, NamespaceBatch, NamespaceInode, NamespaceShard, Versioned,
+    DentryUpdate, DirectoryAttributes, InodeUpdate, NamespaceBatch, NamespaceInode, NamespaceShard,
+    Versioned,
 };

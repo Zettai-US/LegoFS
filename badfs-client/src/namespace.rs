@@ -4,12 +4,15 @@
 //! bootstrap negotiation are separate integration steps.
 
 use std::collections::HashMap;
+use std::convert::TryFrom;
 use std::sync::Arc;
 
 use crate::cxl_serving::{CxlServingClient, CxlServingClientError};
 use badfs_common::cred::Cred;
 use badfs_common::error::Error;
-use badfs_common::namespace::{DirectoryHandle, NamespaceManifest, NamespaceOp, NamespaceReply};
+use badfs_common::namespace::{
+    DirectoryHandle, NamespaceInode, NamespaceManifest, NamespaceOp, NamespaceReply,
+};
 use badfs_common::serving_transport::internal::FileId;
 
 #[derive(Debug)]
@@ -18,6 +21,16 @@ pub enum NamespaceClientError {
     Transport(CxlServingClientError),
     Filesystem(Error),
     UnexpectedResponse,
+}
+
+/// A complete gather, exact while quiescent, with per-authority versions.
+/// Concurrent mutations may be observed at different cuts; this is not an
+/// emptiness proof or an atomic distributed snapshot and cannot authorize rmdir.
+#[derive(Debug)]
+pub struct DirectoryStat {
+    pub inode: NamespaceInode,
+    pub entries: u64,
+    pub versions: Vec<(u32, u64)>,
 }
 
 /// Endpoint keys are negotiated authority identities, never vector positions.
@@ -125,6 +138,97 @@ impl NamespaceClient {
             },
         )
         .await
+    }
+
+    /// Only queries fan out. A missing, frozen or stale authority fails the
+    /// entire gather; normal creates and unlinks still visit one selected shard.
+    /// This directory-handle API requires search permission, like lookup_at.
+    pub async fn directory_stat(
+        &self,
+        directory: &DirectoryHandle,
+        cred: &Cred,
+    ) -> Result<DirectoryStat, NamespaceClientError> {
+        directory
+            .validate(&self.manifest, directory.control_epoch())
+            .map_err(|_| NamespaceClientError::Filesystem(Error::Invalid))?;
+        let replies =
+            futures::future::join_all(self.manifest.authorities().iter().map(|&authority| {
+                self.command(
+                    authority,
+                    NamespaceOp::ReadDirectoryAttributes {
+                        directory: directory.clone(),
+                        cred: cred.clone(),
+                    },
+                )
+            }))
+            .await;
+        let mut entries = 0u64;
+        let mut subdirectories = 0u64;
+        let mut modified_at: Option<i64> = None;
+        let mut versions = Vec::with_capacity(replies.len());
+        let mut base = None;
+        for (&expected, reply) in self.manifest.authorities().iter().zip(replies) {
+            match reply? {
+                NamespaceReply::DirectoryAttributes {
+                    directory: returned,
+                    authority,
+                    attributes,
+                    inode,
+                } if returned == *directory && authority == expected => {
+                    if attributes.subdirectories > attributes.entries
+                        || (attributes.version == 0
+                            && (attributes.entries != 0 || attributes.modified_at.is_some()))
+                        || (attributes.version != 0 && attributes.modified_at.is_none())
+                    {
+                        return Err(NamespaceClientError::UnexpectedResponse);
+                    }
+                    entries = entries.checked_add(attributes.entries).ok_or(
+                        NamespaceClientError::Filesystem(Error::Errno(libc::EOVERFLOW)),
+                    )?;
+                    subdirectories = subdirectories
+                        .checked_add(attributes.subdirectories)
+                        .ok_or(NamespaceClientError::Filesystem(Error::Errno(
+                            libc::EOVERFLOW,
+                        )))?;
+                    if let Some(time) = attributes.modified_at {
+                        modified_at = Some(modified_at.map_or(time, |t| t.max(time)));
+                    }
+                    versions.push((authority, attributes.version));
+                    if authority == directory.file().home_authority {
+                        let inode = inode.ok_or(NamespaceClientError::UnexpectedResponse)?;
+                        if inode.control_epoch != directory.control_epoch()
+                            || !inode.metadata.is_dir()
+                            || inode.metadata.ino != directory.file().local_ino
+                            || inode.metadata.home_authority != Some(authority)
+                            || inode.metadata.home_generation != directory.file().home_generation
+                        {
+                            return Err(NamespaceClientError::UnexpectedResponse);
+                        }
+                        base = Some(inode);
+                    } else if inode.is_some() {
+                        return Err(NamespaceClientError::UnexpectedResponse);
+                    }
+                }
+                _ => return Err(NamespaceClientError::UnexpectedResponse),
+            }
+        }
+        let mut inode = base.ok_or(NamespaceClientError::UnexpectedResponse)?;
+        inode.metadata.nlink = u32::try_from(subdirectories)
+            .ok()
+            .and_then(|n| n.checked_add(2))
+            .ok_or(NamespaceClientError::Filesystem(Error::Errno(
+                libc::EOVERFLOW,
+            )))?;
+        if let Some(time) = modified_at {
+            inode.metadata.mtime = inode.metadata.mtime.max(time);
+            inode.metadata.ctime = inode.metadata.ctime.max(time);
+        }
+        // Directory byte size is filesystem-specific; preserve the home value.
+        Ok(DirectoryStat {
+            inode,
+            entries,
+            versions,
+        })
     }
 
     pub async fn read_inode(&self, file: FileId) -> Result<NamespaceReply, NamespaceClientError> {

@@ -36,10 +36,18 @@ fn inode(ino: u64, parent: Option<FileId>) -> InodeUpdate {
 }
 fn name(parent: u64, name: &[u8], child: u64) -> DentryUpdate {
     DentryUpdate {
+        after_is_directory: false,
+        modified_at: 1,
         parent: id(parent),
         name: name.to_vec(),
         expected_version: None,
         after: Some(id(child)),
+    }
+}
+fn directory_name(parent: u64, name_bytes: &[u8], child: u64) -> DentryUpdate {
+    DentryUpdate {
+        after_is_directory: true,
+        ..name(parent, name_bytes, child)
     }
 }
 fn root_batch() -> NamespaceBatch {
@@ -79,9 +87,11 @@ fn directory_move_preserves_all_descendant_keys_and_replays() {
         inode(3, Some(id(1))),
         inode(4, Some(id(2))),
     ]);
-    initial
-        .dentries
-        .extend([name(1, b"a", 2), name(1, b"b", 3), name(2, b"tree", 4)]);
+    initial.dentries.extend([
+        directory_name(1, b"a", 2),
+        directory_name(1, b"b", 3),
+        directory_name(2, b"tree", 4),
+    ]);
     for n in 5..1005 {
         initial.inodes.push(inode(n, None));
         initial
@@ -102,12 +112,14 @@ fn directory_move_preserves_all_descendant_keys_and_replays() {
     let update = NamespaceBatch {
         dentries: vec![
             DentryUpdate {
+                after_is_directory: false,
+                modified_at: 1,
                 parent: id(2),
                 name: b"tree".to_vec(),
                 expected_version: Some(1),
                 after: None,
             },
-            name(3, b"renamed", 4),
+            directory_name(3, b"renamed", 4),
         ],
         inodes: vec![InodeUpdate {
             file: id(4),
@@ -145,6 +157,15 @@ fn directory_move_preserves_all_descendant_keys_and_replays() {
     assert_eq!(names.len(), 1000);
     assert_eq!(state.dentry_count(), 1003);
     assert_eq!(state.inode_count(), 1004);
+    assert_eq!(state.directory_attributes(id(1)).unwrap().subdirectories, 2);
+    assert_eq!(state.directory_attributes(id(2)).unwrap().subdirectories, 0);
+    assert_eq!(state.directory_attributes(id(3)).unwrap().subdirectories, 1);
+    let descendants = state.directory_attributes(id(4)).unwrap();
+    assert_eq!(descendants.entries, 1000);
+    assert_eq!(
+        descendants.version, 1,
+        "move must not rewrite descendant attributes"
+    );
 }
 
 #[test]
@@ -152,7 +173,10 @@ fn stale_and_duplicate_batches_are_atomic_and_inodes_are_never_reused() {
     let mut state = NamespaceShard::new(manifest(), 0).unwrap();
     let mut initial = root_batch();
     initial.inodes.push(inode(2, None));
-    initial.dentries.push(name(1, b"file", 2));
+    initial.dentries.push(DentryUpdate {
+        after_is_directory: false,
+        ..name(1, b"file", 2)
+    });
     state.replay(1, &initial).unwrap();
     let stale = NamespaceBatch {
         dentries: vec![name(1, b"new", 2), name(1, b"file", 2)],
@@ -171,6 +195,8 @@ fn stale_and_duplicate_batches_are_atomic_and_inodes_are_never_reused() {
     // Detaching the final name must not implicitly erase an open inode.
     let detach = NamespaceBatch {
         dentries: vec![DentryUpdate {
+            after_is_directory: false,
+            modified_at: 1,
             parent: id(1),
             name: b"file".to_vec(),
             expected_version: Some(1),
@@ -214,6 +240,8 @@ fn independent_shards_partition_a_shared_directory_without_parent_mutation() {
         let shard = &mut shards[owner as usize];
         let update = NamespaceBatch {
             dentries: vec![DentryUpdate {
+                after_is_directory: false,
+                modified_at: 1,
                 parent: id(1),
                 name: name.into_bytes(),
                 expected_version: None,
@@ -226,6 +254,10 @@ fn independent_shards_partition_a_shared_directory_without_parent_mutation() {
     let mut names = std::collections::HashSet::new();
     for shard in &shards {
         assert!(shard.dentry_count() > 200);
+        assert_eq!(
+            shard.directory_attributes(id(1)).unwrap().entries,
+            shard.dentry_count() as u64
+        );
         for (name, _) in shard.entries(id(1), None, 4096).unwrap() {
             assert!(names.insert(name));
         }
@@ -330,4 +362,124 @@ fn permission_and_topology_changes_require_a_new_control_epoch() {
         assert!(state.replay(2, &batch).is_err());
         assert_eq!(state.inode(id(2)).unwrap().unwrap().value, original);
     }
+}
+
+#[test]
+fn final_delete_attributes_survive_replay_and_every_torn_tail() {
+    let temp = Temp::new();
+    let mut journal = NamespaceJournal::create_new(&temp.path(), manifest(), 0).unwrap();
+    let mut initial = root_batch();
+    initial.inodes.push(inode(2, None));
+    initial.dentries.push(DentryUpdate {
+        modified_at: 10,
+        ..name(1, b"last", 2)
+    });
+    journal.append(&initial).unwrap();
+    let before = std::fs::read(temp.path()).unwrap();
+    journal
+        .append(&NamespaceBatch {
+            dentries: vec![DentryUpdate {
+                parent: id(1),
+                name: b"last".to_vec(),
+                expected_version: Some(1),
+                after: None,
+                after_is_directory: false,
+                modified_at: 20,
+            }],
+            inodes: vec![],
+        })
+        .unwrap();
+    let attributes = journal
+        .state()
+        .unwrap()
+        .directory_attributes(id(1))
+        .unwrap();
+    assert_eq!(attributes.entries, 0);
+    assert_eq!(attributes.modified_at, Some(20));
+    assert_eq!(attributes.version, 2);
+    assert_eq!(
+        journal
+            .state()
+            .unwrap()
+            .inode(id(1))
+            .unwrap()
+            .unwrap()
+            .version,
+        1
+    );
+    drop(journal);
+    let complete = std::fs::read(temp.path()).unwrap();
+    for end in before.len()..complete.len() {
+        std::fs::write(temp.path(), &complete[..end]).unwrap();
+        let recovered = NamespaceJournal::open(&temp.path(), manifest(), 0).unwrap();
+        let attrs = recovered
+            .state()
+            .unwrap()
+            .directory_attributes(id(1))
+            .unwrap();
+        assert_eq!(attrs.entries, 1);
+        assert_eq!(attrs.modified_at, Some(10));
+        assert_eq!(attrs.version, 1);
+    }
+    std::fs::write(temp.path(), &complete).unwrap();
+    let recovered = NamespaceJournal::open(&temp.path(), manifest(), 0).unwrap();
+    assert_eq!(
+        recovered
+            .state()
+            .unwrap()
+            .directory_attributes(id(1))
+            .unwrap(),
+        attributes
+    );
+}
+
+#[test]
+fn malformed_kind_is_atomic_and_replacement_updates_counts_without_inode_scan() {
+    let mut shard = NamespaceShard::new(manifest(), 0).unwrap();
+    let mut initial = root_batch();
+    initial
+        .inodes
+        .extend([inode(2, Some(id(1))), inode(3, None)]);
+    initial.dentries.push(directory_name(1, b"child", 2));
+    shard.replay(1, &initial).unwrap();
+    let before = shard.directory_attributes(id(1)).unwrap();
+    let mut batch = NamespaceBatch {
+        dentries: vec![DentryUpdate {
+            parent: id(1),
+            name: b"child".to_vec(),
+            expected_version: Some(1),
+            after: Some(id(3)),
+            after_is_directory: true,
+            modified_at: 30,
+        }],
+        inodes: vec![],
+    };
+    assert!(shard.replay(2, &batch).is_err());
+    assert_eq!(shard.directory_attributes(id(1)).unwrap(), before);
+    assert_eq!(shard.lookup(id(1), b"child").unwrap().unwrap().value, id(2));
+    batch.dentries[0].after_is_directory = false;
+    shard.replay(2, &batch).unwrap();
+    let after = shard.directory_attributes(id(1)).unwrap();
+    assert_eq!(after.entries, 1);
+    assert_eq!(after.subdirectories, 0);
+    assert_eq!(after.modified_at, Some(30));
+    batch.dentries[0].expected_version = Some(2);
+    batch.dentries[0].after = None;
+    batch.dentries[0].after_is_directory = true;
+    assert!(shard.replay(3, &batch).is_err());
+    assert_eq!(shard.directory_attributes(id(1)).unwrap(), after);
+}
+
+#[test]
+fn old_journal_format_is_rejected_without_truncation_or_migration() {
+    let temp = Temp::new();
+    let journal = NamespaceJournal::create_new(&temp.path(), manifest(), 0).unwrap();
+    drop(journal);
+    let mut bytes = std::fs::read(temp.path()).unwrap();
+    assert_eq!(&bytes[..8], b"LGNJ0002");
+    bytes[..8].copy_from_slice(b"LGNJ0001");
+    bytes.extend_from_slice(b"incomplete old-format tail");
+    std::fs::write(temp.path(), &bytes).unwrap();
+    assert!(NamespaceJournal::open(&temp.path(), manifest(), 0).is_err());
+    assert_eq!(std::fs::read(temp.path()).unwrap(), bytes);
 }

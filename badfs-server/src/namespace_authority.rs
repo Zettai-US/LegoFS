@@ -298,6 +298,16 @@ impl NamespaceAuthority {
         {
             return Err(Error::Invalid);
         }
+        self.admit_directory(state, directory, cred, mutation)
+    }
+
+    fn admit_directory(
+        &self,
+        state: &State,
+        directory: &DirectoryHandle,
+        cred: &Cred,
+        mutation: bool,
+    ) -> Result<DirectoryView> {
         let current = state
             .directories
             .get(&directory.file())
@@ -360,6 +370,31 @@ impl NamespaceAuthority {
             .map_err(|_| Error::Io)?
             .as_secs() as i64;
         match operation {
+            NamespaceOp::ReadDirectoryAttributes { directory, cred } => {
+                self.admit_directory(&state, &directory, &cred, false)?;
+                let shard = state.journal.state().map_err(|_| Error::Io)?;
+                let attributes = shard
+                    .directory_attributes(directory.file())
+                    .map_err(|_| Error::Io)?;
+                let inode = if directory.file().home_authority == self.authority {
+                    Some(
+                        shard
+                            .inode(directory.file())
+                            .map_err(|_| Error::Io)?
+                            .ok_or(Error::NotFound)?
+                            .value
+                            .clone(),
+                    )
+                } else {
+                    None
+                };
+                Ok(NamespaceReply::DirectoryAttributes {
+                    directory,
+                    authority: self.authority,
+                    attributes,
+                    inode,
+                })
+            }
             NamespaceOp::ReadInode { file } => {
                 let inode = state
                     .journal
@@ -431,6 +466,8 @@ impl NamespaceAuthority {
                 };
                 let batch = NamespaceBatch {
                     dentries: vec![DentryUpdate {
+                        after_is_directory: false,
+                        modified_at: now,
                         parent: directory.file(),
                         name,
                         expected_version: None,
@@ -479,6 +516,8 @@ impl NamespaceAuthority {
                 inode.metadata.ctime = now;
                 let batch = NamespaceBatch {
                     dentries: vec![DentryUpdate {
+                        after_is_directory: false,
+                        modified_at: now,
                         parent: directory.file(),
                         name,
                         expected_version: Some(entry.version),

@@ -35,6 +35,11 @@ pub struct DentryUpdate {
     pub name: Vec<u8>,
     pub expected_version: Option<u64>,
     pub after: Option<FileId>,
+    /// Immutable target kind, supplied by the decided operation. Remote inode
+    /// homes must attest it in cross-authority transactions; clients cannot set it.
+    pub after_is_directory: bool,
+    /// Mutation time is part of the accepted WAL, including final deletion.
+    pub modified_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,6 +53,17 @@ pub struct InodeUpdate {
 pub struct NamespaceBatch {
     pub dentries: Vec<DentryUpdate>,
     pub inodes: Vec<InodeUpdate>,
+}
+
+/// Authority-local contribution, retained even after its last child disappears.
+/// Version zero denotes an untouched shard. Times aggregate by max; explicit
+/// timestamp assignment will require a separately versioned directory barrier.
+#[derive(Debug, Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DirectoryAttributes {
+    pub version: u64,
+    pub entries: u64,
+    pub subdirectories: u64,
+    pub modified_at: Option<i64>,
 }
 
 // Ordering includes the whole parent identity and raw name, not its digest.
@@ -74,6 +90,8 @@ pub struct NamespaceShard {
     next_inode: u64,
     dentries: BTreeMap<NameKey, Versioned<FileId>>,
     inodes: HashMap<FileId, Versioned<NamespaceInode>>,
+    directory_children: HashSet<NameKey>,
+    directory_attributes: HashMap<FileId, DirectoryAttributes>,
 }
 
 impl NamespaceShard {
@@ -88,6 +106,8 @@ impl NamespaceShard {
             next_inode: 1,
             dentries: BTreeMap::new(),
             inodes: HashMap::new(),
+            directory_children: HashSet::new(),
+            directory_attributes: HashMap::new(),
         })
     }
 
@@ -150,6 +170,57 @@ impl NamespaceShard {
         Ok(self.inodes.get(&file))
     }
 
+    pub fn directory_attributes(&self, directory: FileId) -> io::Result<DirectoryAttributes> {
+        self.manifest.validate_file_id(directory)?;
+        Ok(self
+            .directory_attributes
+            .get(&directory)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    /// Visits only touched names and parents, never scans a directory. Called
+    /// before append so overflow, malformed kinds and conflicts cannot partially
+    /// update either the names or the contribution.
+    fn attribute_updates(
+        &self,
+        batch: &NamespaceBatch,
+    ) -> io::Result<HashMap<FileId, DirectoryAttributes>> {
+        let mut updates = HashMap::new();
+        for update in &batch.dentries {
+            let key = (parent_key(update.parent), update.name.clone());
+            let attrs = updates.entry(update.parent).or_insert_with(|| {
+                self.directory_attributes
+                    .get(&update.parent)
+                    .cloned()
+                    .unwrap_or_default()
+            });
+            let previous = self.dentries.contains_key(&key) as u64;
+            let next = update.after.is_some() as u64;
+            attrs.entries = attrs
+                .entries
+                .checked_sub(previous)
+                .and_then(|n| n.checked_add(next))
+                .ok_or_else(|| invalid("directory entry count overflow"))?;
+            let previous_dir = self.directory_children.contains(&key) as u64;
+            attrs.subdirectories = attrs
+                .subdirectories
+                .checked_sub(previous_dir)
+                .and_then(|n| n.checked_add(update.after_is_directory as u64))
+                .ok_or_else(|| invalid("directory link count overflow"))?;
+            if attrs.subdirectories > attrs.entries {
+                return Err(invalid("directory kind count exceeds entry count"));
+            }
+            attrs.modified_at = Some(
+                attrs
+                    .modified_at
+                    .map_or(update.modified_at, |t| t.max(update.modified_at)),
+            );
+            attrs.version = self.sequence + 1;
+        }
+        Ok(updates)
+    }
+
     /// Authority-local page, ordered by raw name. Caller fans out enumeration
     /// only (not ordinary lookup/mutation). A stable directory has no omissions
     /// or duplicates. Concurrent namespace changes do not imply snapshot reads.
@@ -188,6 +259,13 @@ impl NamespaceShard {
         self.sequence
             .checked_add(1)
             .ok_or_else(|| invalid("namespace sequence exhausted"))?;
+        // O(batch size) lookup for target after-images, avoiding a quadratic
+        // scan of the inode list for every dentry in a grouped publication.
+        let after_inodes: HashMap<_, _> = batch
+            .inodes
+            .iter()
+            .map(|u| (u.file, u.after.as_ref()))
+            .collect();
         let mut names = HashSet::new();
         for update in &batch.dentries {
             self.check_owner(update.parent, &update.name)?;
@@ -203,6 +281,16 @@ impl NamespaceShard {
             }
             if let Some(file) = update.after {
                 self.manifest.validate_file_id(file)?;
+                let inode = after_inodes
+                    .get(&file)
+                    .copied()
+                    .flatten()
+                    .or_else(|| self.inodes.get(&file).map(|v| &v.value));
+                if inode.is_some_and(|i| i.metadata.is_dir() != update.after_is_directory) {
+                    return Err(invalid("dentry kind disagrees with local inode"));
+                }
+            } else if update.after_is_directory {
+                return Err(invalid("tombstone cannot be a directory"));
             } else if update.expected_version.is_none() {
                 return Err(invalid("cannot remove an absent dentry"));
             }
@@ -269,6 +357,7 @@ impl NamespaceShard {
                 }
             }
         }
+        self.attribute_updates(batch)?;
         Ok(())
     }
 
@@ -280,8 +369,14 @@ impl NamespaceShard {
             return Err(invalid("namespace journal sequence discontinuity"));
         }
         self.check(batch)?;
+        let attributes = self.attribute_updates(batch)?;
         for update in &batch.dentries {
             let key = (parent_key(update.parent), update.name.clone());
+            if update.after_is_directory {
+                self.directory_children.insert(key.clone());
+            } else {
+                self.directory_children.remove(&key);
+            }
             match update.after {
                 Some(file) => {
                     self.dentries.insert(
@@ -314,6 +409,7 @@ impl NamespaceShard {
                 }
             }
         }
+        self.directory_attributes.extend(attributes);
         self.sequence = sequence;
         Ok(())
     }
