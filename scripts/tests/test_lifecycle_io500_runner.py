@@ -1238,6 +1238,27 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
             with self.assertRaisesRegex(MODULE.RunnerError, "missing=.*writer_host_persist_jobs_failed"):
                 MODULE.parse_posix_summaries(directory, 1)
 
+    def test_retained_mapping_counter_extension_is_complete_and_strict(self):
+        record = cxl_posix_record(0)
+        record["stats"].update({key: 0 for key in MODULE.CURRENT_POSIX_ADDITIONAL_COUNTERS})
+        record["stats"].update(direct_write_region_mmap_calls=1, direct_write_region_view_calls=99)
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            path = directory / "posix-path-0.json"
+            path.write_text(json.dumps(record))
+            summary = MODULE.parse_posix_summaries(directory, 1)
+            self.assertEqual(summary["aggregate"]["direct_write_region_mmap_calls"], 1)
+            self.assertEqual(summary["aggregate"]["direct_write_region_view_calls"], 99)
+            del record["stats"]["direct_write_region_mmap_calls"]
+            path.write_text(json.dumps(record))
+            with self.assertRaisesRegex(MODULE.RunnerError, "missing=.*direct_write_region_mmap_calls"):
+                MODULE.parse_posix_summaries(directory, 1)
+            record["stats"]["direct_write_region_mmap_calls"] = 1
+            record["stats"]["unknown_mapping_counter"] = 1
+            path.write_text(json.dumps(record))
+            with self.assertRaisesRegex(MODULE.RunnerError, "extra=.*unknown_mapping_counter"):
+                MODULE.parse_posix_summaries(directory, 1)
+
     def test_native_writer_requires_every_job_and_receipt_complete(self):
         values = {
             "writer_host_persist_jobs_queued": 7,

@@ -2130,6 +2130,11 @@ CURRENT_POSIX_ADDITIONAL_COUNTERS = frozenset({
     "writer_host_zicbom_persist_jobs",
 })
 
+RETAINED_WRITE_MAPPING_COUNTERS = frozenset({
+    "direct_write_region_mmap_calls",
+    "direct_write_region_view_calls",
+})
+
 POSIX_MAX_COUNTERS = frozenset({
     "read_max_bytes",
     "write_max_bytes",
@@ -2262,6 +2267,12 @@ def parse_posix_summaries(directory: Path, mpi_ranks: int = 2) -> dict[str, Any]
             CURRENT_POSIX_ADDITIONAL_COUNTERS
             if record["schema_version"] == "badfs.posix.path-summary.v4" else set()
         )
+        # Accept the historical v4 set or its complete retained-mapping
+        # extension. A partial pair or any other unknown field still fails.
+        if (record["schema_version"] == "badfs.posix.path-summary.v4"
+                and isinstance(stats, dict)
+                and RETAINED_WRITE_MAPPING_COUNTERS.intersection(stats)):
+            expected_keys |= RETAINED_WRITE_MAPPING_COUNTERS
         if not isinstance(stats, dict) or set(stats) != expected_keys:
             actual = set(stats) if isinstance(stats, dict) else set()
             raise RunnerError(

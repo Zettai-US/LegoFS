@@ -17,7 +17,7 @@ use badfs_common::fabric::{
 use badfs_common::fabric_mapping::{
     clean_local_range_sets_with_checkpoint, drain_local_persistence_with,
     persist_local_range_sets_with, FabricLocalPersistMechanism, FabricLocalPersistRangeSet,
-    FabricMapAccess, FabricMapProtection, FabricRegionMapping,
+    FabricMapAccess, FabricMapProtection, FabricRegionMapping, FabricWriteMappingPool,
 };
 use badfs_common::fs_ops::{
     fixed_request_close_prefix_len, DirectMutationCapacitySignal, FIXED_READ_CONTROL_MAX_ITEMS,
@@ -3108,6 +3108,8 @@ pub struct PosixPathStats {
     pub direct_read_cache_invalidations: u64,
     pub direct_read_descriptor_loads: u64,
     pub direct_read_data_maps: u64,
+    pub direct_write_region_mmap_calls: u64,
+    pub direct_write_region_view_calls: u64,
     pub direct_read_region_mmap_calls: u64,
     pub direct_read_dynamic_mmap_calls: u64,
     pub direct_read_acquire_rpcs: u64,
@@ -3301,6 +3303,8 @@ struct PosixPathCounters {
     direct_read_cache_invalidations: AtomicU64,
     direct_read_descriptor_loads: AtomicU64,
     direct_read_data_maps: AtomicU64,
+    direct_write_region_mmap_calls: AtomicU64,
+    direct_write_region_view_calls: AtomicU64,
     direct_read_region_mmap_calls: AtomicU64,
     direct_read_dynamic_mmap_calls: AtomicU64,
     direct_read_acquire_rpcs: AtomicU64,
@@ -3691,6 +3695,8 @@ impl PosixPathCounters {
             direct_read_cache_invalidations: load(&self.direct_read_cache_invalidations),
             direct_read_descriptor_loads: load(&self.direct_read_descriptor_loads),
             direct_read_data_maps: load(&self.direct_read_data_maps),
+            direct_write_region_mmap_calls: load(&self.direct_write_region_mmap_calls),
+            direct_write_region_view_calls: load(&self.direct_write_region_view_calls),
             direct_read_region_mmap_calls: load(&self.direct_read_region_mmap_calls),
             direct_read_dynamic_mmap_calls: load(&self.direct_read_dynamic_mmap_calls),
             direct_read_acquire_rpcs: load(&self.direct_read_acquire_rpcs),
@@ -3772,6 +3778,9 @@ pub struct BadfsClient {
     lifecycle_write_arenas: Vec<tokio::sync::Mutex<LifecycleWriteArena>>,
     lifecycle_write_windows:
         tokio::sync::Mutex<HashMap<LifecycleWriteWindowKey, PendingLifecycleWrite>>,
+    lifecycle_write_region_cache: Mutex<
+        HashMap<(FabricRegionId, u64, u64), (FabricWriteMappingPool, DirectDeviceFacts, String)>,
+    >,
     lifecycle_write_segment_cache:
         Mutex<HashMap<LifecycleWriteSegmentKey, Arc<CachedLifecycleWriteSegment>>>,
     /// Lazily materialized non-home data identities. Payload never crosses
@@ -4412,6 +4421,7 @@ impl BadfsClient {
             lifecycle_write_arenas,
             lifecycle_write_windows: tokio::sync::Mutex::new(HashMap::new()),
             lifecycle_write_segment_cache: Mutex::new(HashMap::new()),
+            lifecycle_write_region_cache: Mutex::new(HashMap::new()),
             lifecycle_data_shards: tokio::sync::Mutex::new(HashSet::new()),
             lifecycle_direct_read_devices,
             lifecycle_direct_read_regions,
@@ -5028,6 +5038,30 @@ impl BadfsClient {
             }),
             LifecyclePhysicalRef::LegacyWindow { .. } => None,
         };
+        let retained_key = if packed_key.is_none() {
+            let end = grant
+                .mapping_offset
+                .checked_add(grant.mapping_length)
+                .ok_or(Error::Invalid)?;
+            let partition = self
+                .fabric_sessions
+                .iter()
+                .find_map(|session| {
+                    let p = session.server_partition?;
+                    let partition_end = p.offset.checked_add(p.length)?;
+                    (session.selected_region == Some(grant.region_id)
+                        && p.region_id == grant.region_id
+                        && p.owner == session.server_owner
+                        && partition_end <= session.region_size
+                        && grant.mapping_offset >= p.offset
+                        && end <= partition_end)
+                        .then_some(p)
+                })
+                .ok_or(Error::Invalid)?;
+            Some((grant.region_id, partition.offset, partition.length))
+        } else {
+            None
+        };
         if let Some(key) = packed_key {
             if let Some(segment) = self
                 .lifecycle_write_segment_cache
@@ -5066,6 +5100,25 @@ impl BadfsClient {
                     LifecycleWriteMapping::Packed(segment.clone()),
                     segment.facts,
                 ));
+            }
+        }
+        if let Some(key) = retained_key {
+            let cache = self
+                .lifecycle_write_region_cache
+                .lock()
+                .map_err(|_| Error::Io)?;
+            if let Some((pool, facts, source_path)) = cache.get(&key) {
+                if source_path != path {
+                    return Err(Error::Io);
+                }
+                let view = pool
+                    .acquire(grant.mapping_offset, grant.mapping_length)
+                    .map_err(|_| Error::Io)?;
+                self.posix_counters
+                    .direct_write_region_view_calls
+                    .fetch_add(1, Ordering::Relaxed);
+                self.trace_direct_map_event("view", op_id, grant, Some(*facts), &Ok(()))?;
+                return Ok((LifecycleWriteMapping::Dynamic(view), *facts));
             }
         }
         let packed_mmap_started = packed_key.map(|_| Instant::now());
@@ -5131,6 +5184,37 @@ impl BadfsClient {
                 &Err(std::io::Error::from_raw_os_error(libc::ENODEV)),
             )?;
             return Err(Error::Io);
+        }
+        if let Some(key) = retained_key {
+            let mut cache = self
+                .lifecycle_write_region_cache
+                .lock()
+                .map_err(|_| Error::Io)?;
+            if !cache.contains_key(&key) {
+                let pool = FabricWriteMappingPool::open_file_aligned(
+                    &file,
+                    key.1,
+                    key.2,
+                    self.cxl_map_alignment,
+                )
+                .map_err(|_| Error::Io)?;
+                cache.insert(key, (pool, facts, path.to_owned()));
+                self.posix_counters
+                    .direct_write_region_mmap_calls
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            let (pool, facts, source_path) = cache.get(&key).ok_or(Error::Io)?;
+            if source_path != path {
+                return Err(Error::Io);
+            }
+            let view = pool
+                .acquire(grant.mapping_offset, grant.mapping_length)
+                .map_err(|_| Error::Io)?;
+            self.posix_counters
+                .direct_write_region_view_calls
+                .fetch_add(1, Ordering::Relaxed);
+            self.trace_direct_map_event("view", op_id, grant, Some(*facts), &Ok(()))?;
+            return Ok((LifecycleWriteMapping::Dynamic(view), *facts));
         }
         let mapping = match FabricRegionMapping::open_file_aligned(
             &file,
@@ -14329,6 +14413,7 @@ mod test {
             lifecycle_write_arenas: vec![tokio::sync::Mutex::new(HashMap::new())],
             lifecycle_write_windows: tokio::sync::Mutex::new(HashMap::new()),
             lifecycle_write_segment_cache: Mutex::new(HashMap::new()),
+            lifecycle_write_region_cache: Mutex::new(HashMap::new()),
             lifecycle_data_shards: tokio::sync::Mutex::new(HashSet::new()),
             lifecycle_direct_read_devices: vec![None],
             lifecycle_direct_read_regions: vec![None],
@@ -14578,6 +14663,7 @@ mod test {
                 lifecycle_write_arenas: vec![tokio::sync::Mutex::new(HashMap::new())],
                 lifecycle_write_windows: tokio::sync::Mutex::new(HashMap::new()),
                 lifecycle_write_segment_cache: Mutex::new(HashMap::new()),
+                lifecycle_write_region_cache: Mutex::new(HashMap::new()),
                 lifecycle_data_shards: tokio::sync::Mutex::new(HashSet::new()),
                 lifecycle_direct_read_devices: vec![Some(pool.display().to_string())],
                 lifecycle_direct_read_regions: vec![None],
@@ -14782,6 +14868,7 @@ mod test {
             lifecycle_write_arenas: vec![tokio::sync::Mutex::new(HashMap::new())],
             lifecycle_write_windows: tokio::sync::Mutex::new(HashMap::new()),
             lifecycle_write_segment_cache: Mutex::new(HashMap::new()),
+            lifecycle_write_region_cache: Mutex::new(HashMap::new()),
             lifecycle_data_shards: tokio::sync::Mutex::new(HashSet::new()),
             lifecycle_direct_read_devices: vec![Some(pool.display().to_string())],
             lifecycle_direct_read_regions: vec![None],
@@ -14949,6 +15036,7 @@ mod test {
                 lifecycle_write_arenas: vec![tokio::sync::Mutex::new(HashMap::new())],
                 lifecycle_write_windows: tokio::sync::Mutex::new(HashMap::new()),
                 lifecycle_write_segment_cache: Mutex::new(HashMap::new()),
+                lifecycle_write_region_cache: Mutex::new(HashMap::new()),
                 lifecycle_data_shards: tokio::sync::Mutex::new(HashSet::new()),
                 lifecycle_direct_read_devices: vec![None],
                 lifecycle_direct_read_regions: vec![None],
@@ -15161,6 +15249,7 @@ mod test {
             ],
             lifecycle_write_windows: tokio::sync::Mutex::new(HashMap::new()),
             lifecycle_write_segment_cache: Mutex::new(HashMap::new()),
+            lifecycle_write_region_cache: Mutex::new(HashMap::new()),
             lifecycle_data_shards: tokio::sync::Mutex::new(HashSet::new()),
             lifecycle_direct_read_devices: if direct {
                 pools
@@ -15410,6 +15499,7 @@ mod test {
             lifecycle_write_arenas: vec![tokio::sync::Mutex::new(HashMap::new())],
             lifecycle_write_windows: tokio::sync::Mutex::new(HashMap::new()),
             lifecycle_write_segment_cache: Mutex::new(HashMap::new()),
+            lifecycle_write_region_cache: Mutex::new(HashMap::new()),
             lifecycle_data_shards: tokio::sync::Mutex::new(HashSet::new()),
             lifecycle_direct_read_devices: vec![Some(lifecycle_path.display().to_string())],
             lifecycle_direct_read_regions: vec![None],

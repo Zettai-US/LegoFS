@@ -1,11 +1,11 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::convert::TryFrom;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::sync::atomic::{fence, AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
 #[cfg(target_arch = "riscv64")]
@@ -183,6 +183,79 @@ pub struct FabricRegionMapping {
     base_offset: u64,
     len: usize,
     access: FabricMapAccess,
+    retained: Option<Arc<RetainedWriteRegion>>,
+}
+
+/// Retains virtual address space, never a fabric lease. Every active view is
+/// disjoint and must still be authorized by the caller's current grant.
+pub struct FabricWriteMappingPool(Arc<RetainedWriteRegion>);
+
+#[derive(Debug)]
+struct RetainedWriteRegion {
+    mapping: FabricRegionMapping,
+    alignment: u64,
+    active: Mutex<BTreeMap<u64, u64>>,
+}
+
+impl FabricWriteMappingPool {
+    pub fn open_file_aligned(
+        file: &File,
+        offset: u64,
+        length: u64,
+        alignment: u64,
+    ) -> io::Result<Self> {
+        let mapping = FabricRegionMapping::open_file_aligned(
+            file,
+            offset,
+            length,
+            FabricMapAccess::ReadWrite,
+            alignment,
+        )?;
+        mapping.protect_range(offset, mapping.len, FabricMapProtection::None)?;
+        Ok(Self(Arc::new(RetainedWriteRegion {
+            mapping,
+            alignment,
+            active: Mutex::new(BTreeMap::new()),
+        })))
+    }
+
+    pub fn acquire(&self, offset: u64, length: u64) -> io::Result<FabricRegionMapping> {
+        let region = &self.0;
+        let len = usize::try_from(length).map_err(|_| invalid_input("view length overflow"))?;
+        if len == 0
+            || !offset.is_multiple_of(region.alignment)
+            || !length.is_multiple_of(region.alignment)
+        {
+            return Err(invalid_input("unaligned retained write view"));
+        }
+        let local = region.mapping.checked_local_range(offset, len)?;
+        let end = offset
+            .checked_add(length)
+            .ok_or_else(|| invalid_input("view end overflow"))?;
+        let mut active = region
+            .active
+            .lock()
+            .map_err(|_| io::Error::from_raw_os_error(libc::EIO))?;
+        if active
+            .range(..=offset)
+            .next_back()
+            .is_some_and(|(_, end)| *end > offset)
+            || active.range(offset..end).next().is_some()
+        {
+            return Err(io::Error::from_raw_os_error(libc::EBUSY));
+        }
+        region
+            .mapping
+            .protect_range(offset, len, FabricMapProtection::ReadWrite)?;
+        active.insert(offset, end);
+        Ok(FabricRegionMapping {
+            ptr: unsafe { region.mapping.ptr.add(local) },
+            base_offset: offset,
+            len,
+            access: FabricMapAccess::ReadWrite,
+            retained: Some(region.clone()),
+        })
+    }
 }
 
 // Access is safe only while callers obey the fabric lease protocol. The
@@ -319,6 +392,7 @@ impl FabricRegionMapping {
             base_offset,
             len,
             access,
+            retained: None,
         })
     }
 
@@ -656,6 +730,23 @@ impl FabricRegionMapping {
 
     fn unmap_inner(&mut self) -> io::Result<()> {
         if self.ptr.is_null() || self.len == 0 {
+            return Ok(());
+        }
+        if let Some(region) = self.retained.as_ref() {
+            let mut active = region
+                .active
+                .lock()
+                .map_err(|_| io::Error::from_raw_os_error(libc::EIO))?;
+            // Keep the reservation on failure: another grant must never obtain
+            // a range whose previous writer could still access it.
+            region
+                .mapping
+                .protect_range(self.base_offset, self.len, FabricMapProtection::None)?;
+            active.remove(&self.base_offset);
+            drop(active);
+            self.retained = None;
+            self.ptr = std::ptr::null_mut();
+            self.len = 0;
             return Ok(());
         }
         let rc = unsafe { libc::munmap(self.ptr as *mut libc::c_void, self.len) };
@@ -1350,6 +1441,76 @@ mod tests {
             "badfs-fabric-mapping-{}-{nonce}",
             std::process::id()
         ))
+    }
+
+    #[test]
+    fn retained_write_views_revoke_reuse_and_keep_exact_persistence_origin() {
+        fn permissions(address: usize) -> String {
+            std::fs::read_to_string("/proc/self/maps")
+                .unwrap()
+                .lines()
+                .find_map(|line| {
+                    let mut fields = line.split_whitespace();
+                    let (start, end) = fields.next()?.split_once('-')?;
+                    let start = usize::from_str_radix(start, 16).ok()?;
+                    let end = usize::from_str_radix(end, 16).ok()?;
+                    (start <= address && address < end).then(|| fields.next().unwrap().to_owned())
+                })
+                .unwrap()
+        }
+        let path = test_file();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(32768).unwrap();
+        let pool = FabricWriteMappingPool::open_file_aligned(&file, 4096, 16384, 4096).unwrap();
+        let base = pool.0.mapping.ptr as usize;
+        assert!(permissions(base).starts_with("---"));
+        assert!(pool.acquire(0, 4096).is_err());
+        assert!(pool.acquire(4097, 4096).is_err());
+        assert!(pool.acquire(20480, 4096).is_err());
+        assert!(pool.acquire(8192, 0).is_err());
+        let first = pool.acquire(8192, 8192).unwrap();
+        let address = first.ptr as usize;
+        assert!(permissions(address).starts_with("rw-"));
+        assert_eq!(
+            pool.acquire(12288, 4096).err().unwrap().raw_os_error(),
+            Some(libc::EBUSY)
+        );
+        assert_eq!(
+            pool.acquire(4096, 16384).err().unwrap().raw_os_error(),
+            Some(libc::EBUSY)
+        );
+        let neighbor = pool.acquire(16384, 4096).unwrap();
+        first.write(8192 + 64, b"writer").unwrap();
+        assert!(first.write(4096, b"outside").is_err());
+        first
+            .protect_range(8192, 8192, FabricMapProtection::ReadOnly)
+            .unwrap();
+        assert!(permissions(address).starts_with("r--"));
+        assert!(permissions(neighbor.ptr as usize).starts_with("rw-"));
+        assert!(pool.acquire(8192, 8192).is_err());
+        first.persist_local_ranges(&[(64, 6)]).unwrap();
+        first.unmap().unwrap();
+        assert!(permissions(address).starts_with("---"));
+        let next = pool.acquire(8192, 8192).unwrap();
+        assert_eq!(next.ptr as usize, address);
+        assert_eq!(next.read(8256, 6).unwrap(), b"writer");
+        // A view owns the reservation and backing mmap, even if the cache dies.
+        drop(pool);
+        neighbor.write(16384, b"peer").unwrap();
+        drop(neighbor);
+        assert_eq!(next.read(8256, 6).unwrap(), b"writer");
+        drop(next);
+        let mut file = file;
+        file.seek(SeekFrom::Start(8256)).unwrap();
+        let mut bytes = [0; 6];
+        file.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"writer");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
