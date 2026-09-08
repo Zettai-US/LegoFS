@@ -1,3 +1,6 @@
+#[path = "directory_mesh/reconnect.rs"]
+mod reconnect;
+
 use badfs_common::serving_transport::{
     direct_metadata::CxlDirectMetadataStore,
     durable_journal::CxlDurableJournal,
@@ -523,6 +526,8 @@ async fn cancelled_mesh_calls_drain_exact_reply_before_submitting_again() {
         assert_eq!(mesh.counters(), (1, 0));
         // Drop after publication, while the destination cannot produce a CQE.
     }
+    assert!(mesh.quiesce_peer(1).await.is_err());
+    assert!(mesh.reconnect_peer(1).await.is_err());
     // Calling startup again must preserve the lane and its abandoned SQE.
     for connector in mesh.spawn_connectors() {
         tokio::time::timeout(Duration::from_secs(5), connector)

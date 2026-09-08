@@ -1,3 +1,5 @@
+mod reconnect;
+
 use std::convert::TryFrom;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,7 +10,9 @@ use badfs_common::fabric_mapping::{FabricMapAccess, FabricRegionMapping};
 use badfs_common::serving_transport::abi::{CompletionDisposition, ServingSqe};
 use badfs_common::serving_transport::bootstrap::ServingLaneRole;
 use badfs_common::serving_transport::durable_journal::{DurableJournalError, DurableJournalReader};
-use badfs_common::serving_transport::gate::{CxlServingGate, ServingGateState};
+use badfs_common::serving_transport::gate::{
+    CxlServingGate, ServingGateSnapshot, ServingGateState,
+};
 use badfs_common::serving_transport::internal::{
     decode_internal, encode_internal, AuthorityInternalOp, AuthorityInternalResponse,
     MarkerSegmentDescriptor, TxnMarker, TxnRef, TXN_MARKER_BYTES,
@@ -36,6 +40,7 @@ enum PeerTransaction {
     Idle,
     Outstanding { request_id: u64, op_id: u64 },
     Failed,
+    Quiesced(ServingGateSnapshot),
 }
 
 struct PeerSlot {
@@ -44,6 +49,7 @@ struct PeerSlot {
     layout: ServingRegionLayout,
     lane_id: u32,
     lane_generation: u64,
+    accepted_incarnation: AtomicU64,
     ready: tokio::sync::RwLock<Option<Arc<PeerLane>>>,
     notify: tokio::sync::Notify,
 }
@@ -77,6 +83,9 @@ impl AuthorityMesh {
             || source >= authority_count
             || authority_count > badfs_common::serving_transport::layout::MAX_AUTHORITY_LANES
             || cluster_generation == 0
+            || cluster_generation > u64::from(u32::MAX)
+            || alignment == 0
+            || !alignment.is_power_of_two()
             || format_generation == 0
             || log_stream_generation == 0
         {
@@ -121,6 +130,10 @@ impl AuthorityMesh {
                 layout,
                 lane_id,
                 lane_generation: lane_generation(cluster_generation, lane_id),
+                accepted_incarnation: AtomicU64::new(serving_incarnation(
+                    cluster_generation,
+                    destination,
+                )),
                 ready: tokio::sync::RwLock::new(None),
                 notify: tokio::sync::Notify::new(),
             }));
@@ -214,7 +227,10 @@ impl AuthorityMesh {
         if matches!(*transaction, PeerTransaction::Outstanding { .. }) {
             self.complete(&peer, &mut transaction).await?;
         }
-        if matches!(*transaction, PeerTransaction::Failed) {
+        if matches!(
+            *transaction,
+            PeerTransaction::Failed | PeerTransaction::Quiesced(_)
+        ) {
             return Err(AuthorityMeshError::Transport);
         }
         let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
@@ -228,8 +244,8 @@ impl AuthorityMesh {
                     opcode: operation.opcode(),
                     flags: 0,
                     format_generation: self.format_generation,
-                    session_generation: self.session_generation,
-                    lane_generation: slot.lane_generation,
+                    session_generation: peer.lane.session_generation(),
+                    lane_generation: peer.lane.lane_generation(),
                     request_id,
                     op_id,
                     body_len,
@@ -320,8 +336,8 @@ impl AuthorityMesh {
     pub fn serving_incarnation(&self, authority: u32) -> Result<u64, AuthorityMeshError> {
         self.peers
             .iter()
-            .any(|slot| slot.destination == authority)
-            .then(|| serving_incarnation(self.session_generation, authority))
+            .find(|slot| slot.destination == authority)
+            .map(|slot| slot.accepted_incarnation.load(Ordering::Acquire))
             .ok_or(AuthorityMeshError::Invalid)
     }
 
@@ -354,8 +370,7 @@ impl AuthorityMesh {
         .map_err(|_| AuthorityMeshError::Protocol)?;
         let before = gate.current().map_err(|_| AuthorityMeshError::Protocol)?;
         if before.state != ServingGateState::Serving
-            || before.serving_incarnation
-                != serving_incarnation(self.session_generation, slot.destination)
+            || before.serving_incarnation != slot.accepted_incarnation.load(Ordering::Acquire)
         {
             return Err(AuthorityMeshError::Rejected);
         }
@@ -428,6 +443,26 @@ mod generation_tests {
         assert!(successor > old);
         assert!(serving_session_generation(0, 1).is_err());
         assert!(serving_session_generation(1, 0).is_err());
+    }
+
+    #[test]
+    fn mesh_rejects_wrapping_generation_and_invalid_alignment_before_mapping() {
+        for (generation, alignment) in [(u64::from(u32::MAX) + 1, 4096), (1, 0), (1, 3)] {
+            assert!(matches!(
+                AuthorityMesh::map(
+                    "unused",
+                    0,
+                    2,
+                    512 * 1024 * 1024,
+                    24,
+                    alignment,
+                    generation,
+                    3,
+                    1
+                ),
+                Err(AuthorityMeshError::Invalid)
+            ));
+        }
     }
 
     #[test]
