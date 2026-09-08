@@ -4,6 +4,7 @@ pub mod cxl_serving;
 pub mod direct_mutation;
 pub mod dispatcher;
 pub mod internal_dispatcher;
+pub mod namespace_authority;
 pub mod recovery_dispatcher;
 mod rpc;
 

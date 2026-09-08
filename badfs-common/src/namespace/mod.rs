@@ -6,7 +6,9 @@
 mod handle;
 mod journal;
 mod manifest;
+mod operations;
 mod shard;
+pub use operations::{NamespaceOp, NamespaceReply};
 
 pub use handle::DirectoryHandle;
 pub use journal::NamespaceJournal;

@@ -47,6 +47,7 @@ enum DirectMutationBarrierScope<'a> {
 /// after unlink/rename would resurrect stale state.
 fn direct_mutation_barrier_scope(op: &FsOp) -> DirectMutationBarrierScope<'_> {
     match op {
+        FsOp::Namespace(_) => DirectMutationBarrierScope::None,
         FsOp::ReadMetadata { path }
         | FsOp::ReadLifecycleMetadata { path, .. }
         | FsOp::AccessCheck { path, .. }
@@ -103,6 +104,7 @@ pub struct CxlFsDispatcher {
     direct_mutation: Option<(Arc<DirectMutationService>, DirectMutationLaneIdentity)>,
     cxl_lane: Option<(u32, DirectMutationLaneIdentity)>,
     directory_read: Arc<Mutex<DirectoryReadCursor>>,
+    namespace: Option<Arc<crate::namespace_authority::NamespaceAuthority>>,
 }
 
 /// One captured base directory per lane. A new read replaces an abandoned
@@ -154,6 +156,16 @@ impl DirectoryReadCursor {
 }
 
 impl CxlFsDispatcher {
+    /// Explicit identity-only dispatcher. Production bootstrap activation is
+    /// separate: this constructor never falls through to the legacy namespace.
+    pub fn new_namespace(
+        server: BadfsServer,
+        authority: Arc<crate::namespace_authority::NamespaceAuthority>,
+    ) -> Self {
+        let mut dispatcher = Self::new(server);
+        dispatcher.namespace = Some(authority);
+        dispatcher
+    }
     pub fn new(server: BadfsServer) -> Self {
         let observer = server.observer_handle();
         Self {
@@ -162,6 +174,7 @@ impl CxlFsDispatcher {
             direct_mutation: None,
             cxl_lane: None,
             directory_read: Arc::default(),
+            namespace: None,
         }
     }
 
@@ -177,6 +190,7 @@ impl CxlFsDispatcher {
             direct_mutation: Some((direct_mutation, lane)),
             cxl_lane: Some((0, lane)),
             directory_read: Arc::default(),
+            namespace: None,
         }
     }
 
@@ -193,6 +207,7 @@ impl CxlFsDispatcher {
             direct_mutation: direct_mutation.map(|service| (service, lane)),
             cxl_lane: Some((authority_id, lane)),
             directory_read: Arc::default(),
+            namespace: None,
         }
     }
 
@@ -229,6 +244,9 @@ impl CxlFsDispatcher {
         );
         let op = decoded?;
         if op.opcode() != opcode {
+            return Err(DispatchError::OpcodeMismatch);
+        }
+        if self.namespace.is_some() && !matches!(&op, FsOp::Namespace(_)) {
             return Err(DispatchError::OpcodeMismatch);
         }
         let post_remove_lease = match (&self.direct_mutation, &op) {
@@ -431,10 +449,25 @@ impl CxlFsDispatcher {
     }
 
     pub async fn dispatch_owned(&self, op: FsOp) -> Result<FsResponse, DispatchError> {
+        if let FsOp::Namespace(operation) = op {
+            let result = match self.namespace.clone() {
+                Some(authority) => {
+                    tokio::task::spawn_blocking(move || authority.execute(operation))
+                        .await
+                        .map_err(|_| DispatchError::DirectMutation)?
+                }
+                None => Err(badfs_common::error::Error::NotSupported),
+            };
+            return Ok(FsResponse::NamespaceResult(result));
+        }
+        if self.namespace.is_some() {
+            return Err(DispatchError::OpcodeMismatch);
+        }
         let server = self.server.clone();
         let cxl_lane = self.cxl_lane;
         let context = Context::current();
         Ok(match op {
+            FsOp::Namespace(_) => unreachable!("namespace handled before legacy dispatcher"),
             FsOp::CreateMetadata {
                 cred,
                 path,

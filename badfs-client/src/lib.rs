@@ -1,4 +1,5 @@
 pub mod cxl_serving;
+pub mod namespace;
 mod rpc;
 
 use crate::cxl_serving::{

@@ -3670,6 +3670,19 @@ impl Drop for CxlPersistenceHandoff<'_> {
 }
 
 impl CxlServingClient {
+    pub async fn namespace_command(
+        &self,
+        operation: badfs_common::namespace::NamespaceOp,
+    ) -> Result<
+        badfs_common::rpc::RPCResult<badfs_common::namespace::NamespaceReply>,
+        CxlServingClientError,
+    > {
+        match self.call(FsOp::Namespace(operation)).await? {
+            FsResponse::NamespaceResult(result) => Ok(result),
+            _ => Err(CxlServingClientError::Codec(CodecError::Malformed)),
+        }
+    }
+
     /// Read one identity-namespace binding from its manifest-selected owner.
     /// This primitive establishes a publication cut, not path authorization or
     /// an OFD. Unavailable is propagated without a legacy/TCP fallback.

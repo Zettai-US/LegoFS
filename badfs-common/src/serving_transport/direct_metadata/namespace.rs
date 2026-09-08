@@ -16,6 +16,24 @@ pub enum DirectNamespaceRead<T> {
 }
 
 impl CxlDirectMetadataStore {
+    pub fn namespace_identity(&self) -> Option<(&NamespaceManifest, u32)> {
+        self.namespace_manifest
+            .as_ref()
+            .map(|manifest| (manifest, self.authority_id))
+    }
+
+    pub fn open_namespace_gate(&self) -> io::Result<CxlServingGate> {
+        if self.namespace_manifest.is_none() {
+            return Err(invalid("legacy publisher has no identity namespace gate"));
+        }
+        CxlServingGate::open(
+            self.mapping.clone(),
+            self.layout,
+            self.authority_id,
+            self.format_generation,
+        )
+        .map_err(|_| invalid("identity namespace gate unavailable"))
+    }
     /// Rebuild only while this pristine publisher is exclusively owned and
     /// admission is closed. The durable shard is the source of truth; no legacy
     /// path aliases or remote-parent metadata copies are manufactured.

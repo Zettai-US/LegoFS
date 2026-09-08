@@ -24,7 +24,7 @@ use crate::rpc::{
 use crate::serving_transport::internal::FileId;
 use crate::serving_transport::layout::{REQUEST_CELL_BYTES, RESPONSE_CELL_BYTES};
 
-pub const FS_OP_CODEC_VERSION: u16 = 28;
+pub const FS_OP_CODEC_VERSION: u16 = 29;
 /// Leave space for the enum/result envelope and snapshot identity.
 pub const DIRECTORY_PAGE_BYTES: usize = RESPONSE_CELL_BYTES - 128;
 
@@ -124,6 +124,10 @@ pub mod opcode {
     pub const LIFECYCLE_AUDIT_SUMMARY: u16 = 67;
     pub const LIFECYCLE_AUDIT_EXTENT_STATES_PAGE: u16 = 68;
     pub const READ_DIRENTS_PAGE: u16 = 69;
+    pub const NAMESPACE_LOOKUP: u16 = 70;
+    pub const NAMESPACE_CREATE_FILE: u16 = 71;
+    pub const NAMESPACE_UNLINK_FILE: u16 = 72;
+    pub const NAMESPACE_READ_INODE: u16 = 73;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -483,6 +487,7 @@ pub enum FsOp {
         snapshot_id: u64,
         offset: u64,
     },
+    Namespace(crate::namespace::NamespaceOp),
 }
 
 impl FsOp {
@@ -571,6 +576,12 @@ impl FsOp {
                 opcode::LIFECYCLE_AUDIT_EXTENT_STATES_PAGE
             }
             Self::ReadDirentsPage { .. } => opcode::READ_DIRENTS_PAGE,
+            Self::Namespace(op) => match op {
+                crate::namespace::NamespaceOp::Lookup { .. } => opcode::NAMESPACE_LOOKUP,
+                crate::namespace::NamespaceOp::CreateFile { .. } => opcode::NAMESPACE_CREATE_FILE,
+                crate::namespace::NamespaceOp::UnlinkFile { .. } => opcode::NAMESPACE_UNLINK_FILE,
+                crate::namespace::NamespaceOp::ReadInode { .. } => opcode::NAMESPACE_READ_INODE,
+            },
         }
     }
 
@@ -587,11 +598,14 @@ pub const fn semantic_family_for_opcode(opcode: u16) -> Option<SemanticOperation
     use SemanticOperationFamily as Family;
 
     Some(match opcode {
-        opcode::CREATE_METADATA
+        opcode::NAMESPACE_CREATE_FILE
+        | opcode::CREATE_METADATA
         | opcode::LINK
         | opcode::SYMLINK
         | opcode::OPEN_OR_CREATE_LIFECYCLE_PATH => Family::Create,
-        opcode::READ_METADATA
+        opcode::NAMESPACE_LOOKUP
+        | opcode::NAMESPACE_READ_INODE
+        | opcode::READ_METADATA
         | opcode::READ_LIFECYCLE_METADATA
         | opcode::READ_METADATA_BY_INODE
         | opcode::ACCESS_CHECK
@@ -625,7 +639,9 @@ pub const fn semantic_family_for_opcode(opcode: u16) -> Option<SemanticOperation
         | opcode::LIFECYCLE_FINISH_DIRECT_WRITE
         | opcode::LIFECYCLE_COMMIT
         | opcode::LIFECYCLE_PUBLISH => Family::Write,
-        opcode::REMOVE_METADATA | opcode::LIFECYCLE_UNLINK_DATA_SHARD => Family::Unlink,
+        opcode::NAMESPACE_UNLINK_FILE
+        | opcode::REMOVE_METADATA
+        | opcode::LIFECYCLE_UNLINK_DATA_SHARD => Family::Unlink,
         opcode::RENAME => Family::Rename,
         opcode::FSYNC
         | opcode::LIFECYCLE_PERSIST
@@ -707,6 +723,7 @@ pub enum FsResponse {
     DirectWriteOutcomesResult(RPCResult<Vec<LifecycleDirectWriteOutcome>>),
     LifecycleAuditExtentStatesPageResult(RPCResult<LifecycleAuditExtentStatesPage>),
     DirectoryPageResult(RPCResult<DirectoryPage>),
+    NamespaceResult(RPCResult<crate::namespace::NamespaceReply>),
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -832,7 +849,7 @@ mod tests {
 
     #[test]
     fn every_serving_opcode_has_one_observation_semantic_family() {
-        for value in opcode::CREATE_METADATA..=opcode::READ_DIRENTS_PAGE {
+        for value in opcode::CREATE_METADATA..=opcode::NAMESPACE_READ_INODE {
             assert!(
                 semantic_family_for_opcode(value).is_some(),
                 "opcode {} lacks an observation semantic family",
