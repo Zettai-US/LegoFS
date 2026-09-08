@@ -34,6 +34,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Instant;
 
+mod pending_payloads;
+use pending_payloads::PendingPayloads;
+
 const LIFECYCLE_MAGIC: [u8; 8] = *b"BDFSLFC1";
 const LIFECYCLE_VERSION_V1: u16 = 1;
 const LIFECYCLE_VERSION_V2: u16 = 2;
@@ -3555,6 +3558,7 @@ struct CapturedLifecycleStateCut {
 struct PendingDeferredStateCut {
     visible_sequence: u64,
     cut: CapturedLifecycleStateCut,
+    dependencies: Vec<DeferredPayloadDependency>,
 }
 
 #[derive(Clone, Copy)]
@@ -3691,7 +3695,7 @@ pub struct LifecycleStore {
     /// -> pending_payloads.
     durability_cut: Mutex<()>,
     pending_deferred_state_cut: Mutex<Option<PendingDeferredStateCut>>,
-    pending_payloads: Mutex<Vec<DeferredPayloadDependency>>,
+    pending_payloads: Mutex<PendingPayloads>,
     /// Access only under `state`; never acquire state from cut completion.
     deferred_retirements: Mutex<DeferredRetirements>,
     /// Published only after state append AND runtime payload completion.
@@ -4404,7 +4408,7 @@ impl LifecycleStore {
             completed_write_sets: Mutex::new(LifecycleWriteSet::default()),
             durability_cut: Mutex::new(()),
             pending_deferred_state_cut: Mutex::new(None),
-            pending_payloads: Mutex::new(Vec::new()),
+            pending_payloads: Mutex::new(PendingPayloads::default()),
             deferred_retirements: Mutex::new(DeferredRetirements::default()),
             payload_persistence_owner: PayloadPersistenceOwner::WriterReceipt,
             host_persist_receipts: Mutex::new(HostPersistReceiptLedger::default()),
@@ -4698,13 +4702,14 @@ impl LifecycleStore {
         let dependency = {
             let pending = self.pending_payloads.lock().map_err(|_| Error::Io)?;
             let found = pending
-                .iter()
-                .find(|dependency| {
-                    dependency.writer_domain_id == writer_domain_id
-                        && dependency.file_id == file_id
-                        && dependency.publication_identity == publication_identity
-                        && dependency.op_id == op_id
-                })
+                .find_proof(
+                    writer_domain_id,
+                    PayloadPersistDependencyId {
+                        file_id,
+                        publication_identity,
+                        op_id,
+                    },
+                )
                 .cloned();
             if found.is_none() {
                 eprintln!(
@@ -4970,13 +4975,10 @@ impl LifecycleStore {
     /// ordinary not-ready result; a present but mismatched receipt is a
     /// protocol violation and poisons the authority just like the blocking
     /// path above.
-    fn payload_receipts_ready(
+    fn payload_receipts_ready<'a>(
         &self,
-        dependencies: &[DeferredPayloadDependency],
+        dependencies: impl IntoIterator<Item = &'a DeferredPayloadDependency>,
     ) -> Result<bool, Error> {
-        if dependencies.is_empty() {
-            return Ok(true);
-        }
         let ledger = self.host_persist_receipts.lock().map_err(|_| Error::Io)?;
         let mut missing = false;
         for dependency in dependencies {
@@ -5014,15 +5016,11 @@ impl LifecycleStore {
             PayloadPersistenceOwner::AuthorityBiAcquire => Ok(true),
             PayloadPersistenceOwner::WriterReceipt => self.payload_receipts_ready(dependencies),
             PayloadPersistenceOwner::PlacementRouted => {
-                let writer_dependencies = dependencies
-                    .iter()
-                    .filter(|dependency| {
-                        self.payload_persistence_owner
-                            .uses_writer_receipt_for(dependency.physical)
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>();
-                self.payload_receipts_ready(&writer_dependencies)
+                let writer_dependencies = dependencies.iter().filter(|dependency| {
+                    self.payload_persistence_owner
+                        .uses_writer_receipt_for(dependency.physical)
+                });
+                self.payload_receipts_ready(writer_dependencies)
             }
             PayloadPersistenceOwner::WriterBeforeVisibility if dependencies.is_empty() => Ok(true),
             PayloadPersistenceOwner::WriterBeforeVisibility => Err(Error::Invalid),
@@ -5313,23 +5311,14 @@ impl LifecycleStore {
         layout_epoch: u64,
     ) -> Result<Vec<DeferredPayloadDependency>, Error> {
         let pending = self.pending_payloads.lock().map_err(|_| Error::Io)?;
-        Ok(pending
-            .iter()
-            .cloned()
-            .filter(|dependency| dependency.layout_epoch <= layout_epoch)
-            .collect())
+        Ok(pending.through(layout_epoch).cloned().collect())
     }
 
     fn complete_payloads_through(&self, layout_epoch: u64) -> Result<(), Error> {
         let mut pending = self.pending_payloads.lock().map_err(|_| Error::Io)?;
-        let completed = pending
-            .iter()
-            .cloned()
-            .filter(|dependency| dependency.layout_epoch <= layout_epoch)
-            .collect::<Vec<_>>();
         let mut authority_completed = 0u64;
         let mut writer_completed = 0u64;
-        for dependency in &completed {
+        for dependency in pending.through(layout_epoch) {
             let authority = self
                 .payload_persistence_owner
                 .uses_authority_persist_for(dependency.physical);
@@ -5346,7 +5335,7 @@ impl LifecycleStore {
                 writer_completed = writer_completed.saturating_add(1);
             }
         }
-        pending.retain(|dependency| dependency.layout_epoch > layout_epoch);
+        let completed = pending.take_through(layout_epoch);
         drop(pending);
 
         let packed_completed = completed
@@ -10080,7 +10069,11 @@ impl LifecycleStore {
             self.pending_payloads
                 .lock()
                 .map_err(|_| Error::Io)?
-                .extend(new_pending_payloads);
+                .extend(new_pending_payloads)
+                .map_err(|error| {
+                    self.healthy.store(false, Ordering::Release);
+                    error
+                })?;
             self.deferred_payload_dependencies_created
                 .fetch_add(created, Ordering::Relaxed);
         }
@@ -10429,6 +10422,7 @@ impl LifecycleStore {
             );
             *pending_cut = Some(PendingDeferredStateCut {
                 visible_sequence,
+                dependencies: self.pending_payloads_through(cut.layout_epoch)?,
                 cut,
             });
         }
@@ -10443,7 +10437,7 @@ impl LifecycleStore {
             .as_ref()
             .map(|pending| pending.cut.layout_epoch)
             .ok_or(Error::Io)?;
-        let dependencies = self.pending_payloads_through(layout_epoch)?;
+        let dependencies = &pending_cut.as_ref().ok_or(Error::Io)?.dependencies;
         drop(state);
 
         if !self.payload_dependencies_ready(&dependencies)? {
@@ -10546,6 +10540,7 @@ impl LifecycleStore {
         }
         let pending = pending_cut.take().ok_or(Error::Io)?;
         drop(pending_cut);
+        let dependencies = &pending.dependencies;
         let dependency_started = Instant::now();
         self.close_payload_dependencies(&dependencies)?;
         let dependency_ns =
@@ -16347,6 +16342,20 @@ mod tests {
             before_flush.state_log_barriers
         );
         assert_eq!(durable.audit().unwrap().deferred_state_not_ready_cuts, 1);
+        let captured_ranges = {
+            let cut = durable.pending_deferred_state_cut.lock().unwrap();
+            cut.as_ref().unwrap().dependencies[0]
+                .persist_ranges
+                .as_ptr()
+        };
+        assert_eq!(durable.persist_ready_deferred_state(8).unwrap(), None);
+        {
+            let cut = durable.pending_deferred_state_cut.lock().unwrap();
+            let cut = cut.as_ref().unwrap();
+            assert_eq!(cut.visible_sequence, 7);
+            assert_eq!(cut.dependencies[0].persist_ranges.as_ptr(), captured_ranges);
+        }
+
         let ranges = [(grant.data_offset, range.length)];
         let (range_set_digest, range_bytes) =
             payload_persist_range_set_digest(grant.mapping_length, &ranges).unwrap();
@@ -16740,7 +16749,14 @@ mod tests {
                 &[],
             )
             .unwrap();
-        let dep = store.pending_payloads.lock().unwrap()[0].clone();
+        let dep = store
+            .pending_payloads
+            .lock()
+            .unwrap()
+            .iter()
+            .next()
+            .unwrap()
+            .clone();
         let receipt = HostPersistReceipt::new(
             PayloadPersistTicket {
                 authority_id: 0,
@@ -16802,7 +16818,16 @@ mod tests {
                 .attributes,
             Some(attributes)
         );
-        assert_eq!(store.pending_payloads.lock().unwrap().as_slice(), &[dep]);
+        assert_eq!(
+            store
+                .pending_payloads
+                .lock()
+                .unwrap()
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec![dep]
+        );
         assert_eq!(store.persist_ready_deferred_state(1).unwrap(), None);
         store.record_host_persist_receipt(0, 13, receipt).unwrap();
         assert_eq!(store.persist_ready_deferred_state(1).unwrap(), Some(1));
@@ -16964,7 +16989,14 @@ mod tests {
             .unwrap());
         assert_eq!(store.persist_ready_deferred_state(1).unwrap(), None);
         let reader = store.acquire_read(77, 1, range, region).unwrap();
-        let dep = store.pending_payloads.lock().unwrap()[0].clone();
+        let dep = store
+            .pending_payloads
+            .lock()
+            .unwrap()
+            .iter()
+            .next()
+            .unwrap()
+            .clone();
         let receipt = HostPersistReceipt::new(
             PayloadPersistTicket {
                 authority_id: 0,
@@ -17025,7 +17057,16 @@ mod tests {
                 if outcomes == vec![first.clone(), second]));
         worker.join().unwrap();
         assert_eq!(&store.read(1, range).unwrap().data[..8], b"new!tail");
-        assert_eq!(store.pending_payloads.lock().unwrap().as_slice(), &[dep]);
+        assert_eq!(
+            store
+                .pending_payloads
+                .lock()
+                .unwrap()
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec![dep]
+        );
         let held = || {
             let audit = store.audit().unwrap();
             assert_eq!(
