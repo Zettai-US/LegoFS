@@ -1,0 +1,333 @@
+use badfs_common::metadata::metadata::Metadata;
+use badfs_common::namespace::{
+    DentryUpdate, InodeUpdate, NamespaceBatch, NamespaceInode, NamespaceJournal, NamespaceManifest,
+    NamespaceShard,
+};
+use badfs_common::serving_transport::internal::FileId;
+
+fn manifest() -> NamespaceManifest {
+    NamespaceManifest::new([9; 16], 3, &[0]).unwrap()
+}
+fn id(ino: u64) -> FileId {
+    FileId {
+        home_authority: 0,
+        home_generation: 3,
+        local_ino: ino,
+    }
+}
+fn inode(ino: u64, parent: Option<FileId>) -> InodeUpdate {
+    let mut metadata = if parent.is_some() {
+        Metadata::new_dir(0o755, 1, 1, 0)
+    } else {
+        Metadata::new_file(0o644, 1, 1, 0)
+    };
+    metadata.ino = ino;
+    metadata.home_authority = Some(0);
+    metadata.home_generation = 3;
+    InodeUpdate {
+        file: id(ino),
+        expected_version: None,
+        after: Some(NamespaceInode {
+            metadata,
+            parent,
+            control_epoch: 1,
+        }),
+    }
+}
+fn name(parent: u64, name: &[u8], child: u64) -> DentryUpdate {
+    DentryUpdate {
+        parent: id(parent),
+        name: name.to_vec(),
+        expected_version: None,
+        after: Some(id(child)),
+    }
+}
+fn root_batch() -> NamespaceBatch {
+    NamespaceBatch {
+        dentries: vec![],
+        inodes: vec![inode(1, Some(id(1)))],
+    }
+}
+struct Temp(std::path::PathBuf);
+impl Temp {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "legofs-namespace-shard-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+    fn path(&self) -> std::path::PathBuf {
+        self.0.join("namespace.wal")
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn directory_move_preserves_all_descendant_keys_and_replays() {
+    let temp = Temp::new();
+    let mut journal = NamespaceJournal::create_new(&temp.path(), manifest(), 0).unwrap();
+    let mut initial = root_batch();
+    initial.inodes.extend([
+        inode(2, Some(id(1))),
+        inode(3, Some(id(1))),
+        inode(4, Some(id(2))),
+    ]);
+    initial
+        .dentries
+        .extend([name(1, b"a", 2), name(1, b"b", 3), name(2, b"tree", 4)]);
+    for n in 5..1005 {
+        initial.inodes.push(inode(n, None));
+        initial
+            .dentries
+            .push(name(4, format!("file-{n}").as_bytes(), n));
+    }
+    journal.append(&initial).unwrap();
+    let mut moved = journal
+        .state()
+        .unwrap()
+        .inode(id(4))
+        .unwrap()
+        .unwrap()
+        .value
+        .clone();
+    moved.parent = Some(id(3));
+    moved.control_epoch += 1;
+    let update = NamespaceBatch {
+        dentries: vec![
+            DentryUpdate {
+                parent: id(2),
+                name: b"tree".to_vec(),
+                expected_version: Some(1),
+                after: None,
+            },
+            name(3, b"renamed", 4),
+        ],
+        inodes: vec![InodeUpdate {
+            file: id(4),
+            expected_version: Some(1),
+            after: Some(moved),
+        }],
+    };
+    journal.append(&update).unwrap();
+    drop(journal);
+    let recovered = NamespaceJournal::open(&temp.path(), manifest(), 0).unwrap();
+    let state = recovered.state().unwrap();
+    assert_eq!(state.sequence(), 2);
+    assert!(state.lookup(id(2), b"tree").unwrap().is_none());
+    assert_eq!(
+        state.lookup(id(3), b"renamed").unwrap().unwrap().value,
+        id(4)
+    );
+    assert_eq!(
+        state.inode(id(4)).unwrap().unwrap().value.parent,
+        Some(id(3))
+    );
+    let mut cursor = None;
+    let mut names = std::collections::HashSet::new();
+    loop {
+        let page = state.entries(id(4), cursor.as_deref(), 37).unwrap();
+        if page.is_empty() {
+            break;
+        }
+        cursor = Some(page.last().unwrap().0.clone());
+        for (name, entry) in page {
+            assert_eq!(entry.version, 1, "move must not republish descendants");
+            assert!(names.insert(name));
+        }
+    }
+    assert_eq!(names.len(), 1000);
+    assert_eq!(state.dentry_count(), 1003);
+    assert_eq!(state.inode_count(), 1004);
+}
+
+#[test]
+fn stale_and_duplicate_batches_are_atomic_and_inodes_are_never_reused() {
+    let mut state = NamespaceShard::new(manifest(), 0).unwrap();
+    let mut initial = root_batch();
+    initial.inodes.push(inode(2, None));
+    initial.dentries.push(name(1, b"file", 2));
+    state.replay(1, &initial).unwrap();
+    let stale = NamespaceBatch {
+        dentries: vec![name(1, b"new", 2), name(1, b"file", 2)],
+        inodes: vec![],
+    };
+    assert!(state.replay(2, &stale).is_err());
+    assert!(state.lookup(id(1), b"new").unwrap().is_none());
+    assert_eq!(state.sequence(), 1);
+    let duplicate = NamespaceBatch {
+        dentries: vec![name(1, b"new", 2), name(1, b"new", 2)],
+        inodes: vec![],
+    };
+    assert!(state.replay(2, &duplicate).is_err());
+    assert!(state.replay(1, &initial).is_err());
+    assert!(state.replay(3, &duplicate).is_err());
+    // Detaching the final name must not implicitly erase an open inode.
+    let detach = NamespaceBatch {
+        dentries: vec![DentryUpdate {
+            parent: id(1),
+            name: b"file".to_vec(),
+            expected_version: Some(1),
+            after: None,
+        }],
+        inodes: vec![],
+    };
+    state.replay(2, &detach).unwrap();
+    assert!(state.inode(id(2)).unwrap().is_some());
+    let reclaim = NamespaceBatch {
+        dentries: vec![],
+        inodes: vec![InodeUpdate {
+            file: id(2),
+            expected_version: Some(1),
+            after: None,
+        }],
+    };
+    state.replay(3, &reclaim).unwrap();
+    assert_eq!(state.next_inode(), 3);
+    assert!(state
+        .replay(
+            4,
+            &NamespaceBatch {
+                dentries: vec![],
+                inodes: vec![inode(2, None)]
+            }
+        )
+        .is_err());
+}
+
+#[test]
+fn independent_shards_partition_a_shared_directory_without_parent_mutation() {
+    let manifest = NamespaceManifest::new([9; 16], 3, &[0, 1, 2, 3]).unwrap();
+    let mut shards: Vec<_> = (0..4)
+        .map(|a| NamespaceShard::new(manifest.clone(), a).unwrap())
+        .collect();
+    shards[0].replay(1, &root_batch()).unwrap();
+    for n in 0..1000 {
+        let name = format!("child-{n}");
+        let owner = manifest.route(id(1), name.as_bytes()).unwrap().authority;
+        let shard = &mut shards[owner as usize];
+        let update = NamespaceBatch {
+            dentries: vec![DentryUpdate {
+                parent: id(1),
+                name: name.into_bytes(),
+                expected_version: None,
+                after: Some(id(2)),
+            }],
+            inodes: vec![],
+        };
+        shard.replay(shard.sequence() + 1, &update).unwrap();
+    }
+    let mut names = std::collections::HashSet::new();
+    for shard in &shards {
+        assert!(shard.dentry_count() > 200);
+        for (name, _) in shard.entries(id(1), None, 4096).unwrap() {
+            assert!(names.insert(name));
+        }
+    }
+    assert_eq!(names.len(), 1000);
+    assert_eq!(shards[0].inode(id(1)).unwrap().unwrap().version, 1);
+    let candidate = (0..100)
+        .map(|n| format!("wrong-{n}"))
+        .find(|name| manifest.route(id(1), name.as_bytes()).unwrap().authority != 0)
+        .unwrap();
+    assert!(shards[0].lookup(id(1), candidate.as_bytes()).is_err());
+}
+
+#[test]
+fn journal_rejects_wrong_identity_and_second_writer_without_modification() {
+    let temp = Temp::new();
+    let mut journal = NamespaceJournal::create_new(&temp.path(), manifest(), 0).unwrap();
+    journal.append(&root_batch()).unwrap();
+    let bytes = std::fs::read(temp.path()).unwrap();
+    assert!(NamespaceJournal::open(&temp.path(), manifest(), 0).is_err());
+    drop(journal);
+    let foreign = NamespaceManifest::new([8; 16], 3, &[0]).unwrap();
+    assert!(NamespaceJournal::open(&temp.path(), foreign, 0).is_err());
+    assert_eq!(std::fs::read(temp.path()).unwrap(), bytes);
+    let changed_map = NamespaceManifest::new([9; 16], 3, &[0, 1]).unwrap();
+    assert!(NamespaceJournal::open(&temp.path(), changed_map, 0).is_err());
+    assert_eq!(std::fs::read(temp.path()).unwrap(), bytes);
+    assert!(NamespaceJournal::create_new(&temp.path(), manifest(), 0).is_err());
+    assert_eq!(std::fs::read(temp.path()).unwrap(), bytes);
+}
+
+#[test]
+fn torn_last_record_recovers_prefix_but_complete_corruption_is_not_repaired() {
+    let temp = Temp::new();
+    let mut journal = NamespaceJournal::create_new(&temp.path(), manifest(), 0).unwrap();
+    journal.append(&root_batch()).unwrap();
+    let prefix = std::fs::read(temp.path()).unwrap();
+    journal
+        .append(&NamespaceBatch {
+            dentries: vec![],
+            inodes: vec![inode(2, None)],
+        })
+        .unwrap();
+    drop(journal);
+    let all = std::fs::read(temp.path()).unwrap();
+    for end in prefix.len()..all.len() {
+        std::fs::write(temp.path(), &all[..end]).unwrap();
+        let recovered = NamespaceJournal::open(&temp.path(), manifest(), 0).unwrap();
+        assert_eq!(recovered.state().unwrap().sequence(), 1);
+        assert_eq!(
+            recovered.recovered_tail_bytes(),
+            (end - prefix.len()) as u64
+        );
+        assert_eq!(std::fs::read(temp.path()).unwrap(), prefix);
+    }
+    for offset in [0, 8, 20, prefix.len(), prefix.len() + 8, all.len() - 1] {
+        let mut corrupt = all.clone();
+        corrupt[offset] ^= 1;
+        std::fs::write(temp.path(), &corrupt).unwrap();
+        assert!(NamespaceJournal::open(&temp.path(), manifest(), 0).is_err());
+        assert_eq!(std::fs::read(temp.path()).unwrap(), corrupt);
+    }
+    std::fs::write(temp.path(), &all[..all.len() - 1]).unwrap();
+    let mut recovered = NamespaceJournal::open(&temp.path(), manifest(), 0).unwrap();
+    assert_eq!(
+        recovered
+            .append(&NamespaceBatch {
+                dentries: vec![],
+                inodes: vec![inode(2, None)]
+            })
+            .unwrap(),
+        2
+    );
+    assert_eq!(std::fs::read(temp.path()).unwrap(), all);
+}
+
+#[test]
+fn permission_and_topology_changes_require_a_new_control_epoch() {
+    let mut state = NamespaceShard::new(manifest(), 0).unwrap();
+    let mut initial = root_batch();
+    initial
+        .inodes
+        .extend([inode(2, Some(id(1))), inode(3, Some(id(1)))]);
+    state.replay(1, &initial).unwrap();
+    let original = state.inode(id(2)).unwrap().unwrap().value.clone();
+    for kind in 0..4 {
+        let mut changed = original.clone();
+        match kind {
+            0 => changed.parent = Some(id(3)),
+            1 => changed.metadata.uid += 1,
+            2 => changed.metadata.gid += 1,
+            _ => changed.metadata.mode ^= 0o002,
+        }
+        let batch = NamespaceBatch {
+            dentries: vec![],
+            inodes: vec![InodeUpdate {
+                file: id(2),
+                expected_version: Some(1),
+                after: Some(changed),
+            }],
+        };
+        assert!(state.replay(2, &batch).is_err());
+        assert_eq!(state.inode(id(2)).unwrap().unwrap().value, original);
+    }
+}

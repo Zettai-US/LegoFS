@@ -2833,6 +2833,16 @@ impl BadfsServerInner {
         persistence_faults: Option<Arc<PersistenceFaults>>,
         lifecycle_persist_provider_override: Option<Arc<dyn RangePersistProvider>>,
     ) -> Self {
+        // This guard must precede mutable backend opens and root creation.
+        // Identity namespace operations are activated separately once their
+        // dispatcher/recovery gates pass; never fall back to path-keyed state.
+        let namespace_directory = cfg.data_dir.clone().or_else(|| {
+            matches!(cfg.backend_kind, BackendKind::Mmap).then(|| PathBuf::from("/tmp/badfs"))
+        });
+        if let Some(directory) = namespace_directory {
+            badfs_common::namespace::validate_legacy_namespace_directory(&directory)
+                .expect("namespace format validation failed before backend open");
+        }
         validate_persistent_cxl_g3_contract(cfg)
             .expect("persistent CXL G3 contract validation failed");
         let (backend, data_dir): (Arc<dyn BlockBackend>, Option<PathBuf>) = match cfg.backend_kind {

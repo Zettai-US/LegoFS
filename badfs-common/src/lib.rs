@@ -12,6 +12,7 @@ pub mod fs_ops;
 pub mod lifecycle;
 pub mod locks;
 pub mod metadata;
+pub mod namespace;
 pub mod observation;
 pub mod openset;
 pub mod persistence;
