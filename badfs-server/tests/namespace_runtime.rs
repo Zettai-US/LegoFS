@@ -331,6 +331,18 @@ async fn separate_server_processes_start_through_product_entrypoint() {
             assert_eq!(evidence.bootstrap_tcp_connections, 1);
             assert_eq!(evidence.sqe_submitted, evidence.cqe_consumed);
         }
+        let mut directory = client.open_directory(&root).unwrap();
+        let mut names = std::collections::BTreeSet::new();
+        while !directory.is_complete() {
+            for entry in client
+                .read_directory_batch(&mut directory, &Cred::root(), 1)
+                .await
+                .unwrap()
+            {
+                assert!(names.insert(entry.name));
+            }
+        }
+        assert_eq!(names.len(), count as usize);
         // Kill/wait only exact owned children. This checks process isolation,
         // not clean-stop durability or crash recovery after their exits.
         drop((client, endpoints, servers));

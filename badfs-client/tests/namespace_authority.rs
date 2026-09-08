@@ -37,6 +37,9 @@ struct Node {
 
 impl Node {
     fn new(manifest: &NamespaceManifest, authority: u32) -> Self {
+        Self::with_root_mode(manifest, authority, 0o1777)
+    }
+    fn with_root_mode(manifest: &NamespaceManifest, authority: u32, root_mode: u32) -> Self {
         let directory = std::env::temp_dir().join(format!(
             "legofs-namespace-authority-{}-{}-{}",
             std::process::id(),
@@ -54,7 +57,7 @@ impl Node {
         )
         .unwrap();
         if authority == 0 {
-            let mut metadata = Metadata::new_dir(0o1777, 100, 100, 0);
+            let mut metadata = Metadata::new_dir(root_mode, 100, 100, 0);
             metadata.ino = 1;
             metadata.home_authority = Some(0);
             metadata.home_generation = 3;
@@ -1156,4 +1159,115 @@ async fn namespace_startup_rejects_wrong_incarnation_before_rebuilding() {
     );
     drop((mapping, gate));
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn directory_pages_preserve_raw_names_and_cursor_permissions_across_shards() {
+    use badfs_client::namespace::NamespaceClient;
+    use badfs_common::error::Error;
+    use std::collections::BTreeMap;
+    let manifest = manifest();
+    let a = Node::with_root_mode(&manifest, 0, 0o400);
+    let b = Node::new(&manifest, 1);
+    let view = a.authority.directory_view(manifest.root()).unwrap();
+    a.authority
+        .install_directory_from_home(0, view.clone())
+        .unwrap();
+    b.authority
+        .install_directory_from_home(0, view.clone())
+        .unwrap();
+    a.serve();
+    b.serve();
+    let client = NamespaceClient::new(
+        manifest.clone(),
+        vec![(1, b.client.clone()), (0, a.client.clone())],
+    )
+    .unwrap();
+    let mut expected = BTreeMap::new();
+    for n in 0..19 {
+        let mut name = format!("entry-{n:02}").into_bytes();
+        name.push(0xff);
+        if n == 18 {
+            name.resize(255, 0xfe);
+        }
+        let NamespaceReply::Entry { file, .. } = client
+            .create_at(&view.handle, &name, &Cred::root(), 0o600)
+            .await
+            .unwrap()
+        else {
+            panic!("create")
+        };
+        expected.insert(name, file);
+    }
+    let mut reader = client.open_directory(&view.handle).unwrap();
+    // An unreadable credential must not advance any shard's iterator.
+    assert!(client
+        .read_directory_batch(&mut reader, &cred(200), 2)
+        .await
+        .is_err());
+    let mut found = BTreeMap::new();
+    let mut batches = 0;
+    while !reader.is_complete() {
+        let entries = client
+            .read_directory_batch(&mut reader, &cred(100), 2)
+            .await
+            .unwrap();
+        assert!(entries.len() <= 4);
+        for entry in entries {
+            assert!(found.insert(entry.name, entry.file).is_none());
+        }
+        batches += 1;
+        assert!(batches < 20);
+    }
+    assert!(batches > 1);
+    assert_eq!(found, expected);
+    assert!(client
+        .read_directory_batch(&mut reader, &cred(100), 2)
+        .await
+        .unwrap()
+        .is_empty());
+    // Read permission alone allows listing; lookup still requires search.
+    assert!(matches!(
+        a.authority.execute(NamespaceOp::Lookup {
+            directory: view.handle.clone(),
+            name: name_for(&manifest, 0),
+            cred: cred(100)
+        }),
+        Err(Error::PermissionDenied)
+    ));
+    let NamespaceReply::DirectoryPage(first) = a
+        .authority
+        .execute(NamespaceOp::ReadDirectoryPage {
+            directory: view.handle.clone(),
+            cred: cred(100),
+            cursor: None,
+            limit: 1,
+        })
+        .unwrap()
+    else {
+        panic!("page")
+    };
+    assert!(first.next.is_some());
+    assert!(matches!(
+        b.authority.execute(NamespaceOp::ReadDirectoryPage {
+            directory: view.handle.clone(),
+            cred: cred(100),
+            cursor: first.next,
+            limit: 1
+        }),
+        Err(Error::Invalid)
+    ));
+    assert!(matches!(
+        a.authority.execute(NamespaceOp::ReadDirectoryPage {
+            directory: view.handle.clone(),
+            cred: cred(100),
+            cursor: None,
+            limit: 129
+        }),
+        Err(Error::Invalid)
+    ));
+    let ap = a.close().await;
+    let bp = b.close().await;
+    std::fs::remove_dir_all(ap).unwrap();
+    std::fs::remove_dir_all(bp).unwrap();
 }

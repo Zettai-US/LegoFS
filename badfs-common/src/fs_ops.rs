@@ -24,7 +24,7 @@ use crate::rpc::{
 use crate::serving_transport::internal::FileId;
 use crate::serving_transport::layout::{REQUEST_CELL_BYTES, RESPONSE_CELL_BYTES};
 
-pub const FS_OP_CODEC_VERSION: u16 = 30;
+pub const FS_OP_CODEC_VERSION: u16 = 31;
 /// Leave space for the enum/result envelope and snapshot identity.
 pub const DIRECTORY_PAGE_BYTES: usize = RESPONSE_CELL_BYTES - 128;
 
@@ -129,6 +129,7 @@ pub mod opcode {
     pub const NAMESPACE_UNLINK_FILE: u16 = 72;
     pub const NAMESPACE_READ_INODE: u16 = 73;
     pub const NAMESPACE_DIRECTORY_ATTRIBUTES: u16 = 74;
+    pub const NAMESPACE_DIRECTORY_PAGE: u16 = 75;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -582,6 +583,9 @@ impl FsOp {
                 crate::namespace::NamespaceOp::CreateFile { .. } => opcode::NAMESPACE_CREATE_FILE,
                 crate::namespace::NamespaceOp::UnlinkFile { .. } => opcode::NAMESPACE_UNLINK_FILE,
                 crate::namespace::NamespaceOp::ReadInode { .. } => opcode::NAMESPACE_READ_INODE,
+                crate::namespace::NamespaceOp::ReadDirectoryPage { .. } => {
+                    opcode::NAMESPACE_DIRECTORY_PAGE
+                }
                 crate::namespace::NamespaceOp::ReadDirectoryAttributes { .. } => {
                     opcode::NAMESPACE_DIRECTORY_ATTRIBUTES
                 }
@@ -652,7 +656,9 @@ pub const fn semantic_family_for_opcode(opcode: u16) -> Option<SemanticOperation
         | opcode::LIFECYCLE_PERSIST
         | opcode::LIFECYCLE_WAIT_DURABLE
         | opcode::LIFECYCLE_PAYLOAD_PERSIST_RECEIPT => Family::Fsync,
-        opcode::READ_DIRENTS | opcode::READ_DIRENTS_PAGE => Family::Readdir,
+        opcode::READ_DIRENTS | opcode::READ_DIRENTS_PAGE | opcode::NAMESPACE_DIRECTORY_PAGE => {
+            Family::Readdir
+        }
         opcode::LIFECYCLE_READ
         | opcode::LIFECYCLE_ACQUIRE_READ
         | opcode::LIFECYCLE_ACQUIRE_READS
@@ -854,7 +860,7 @@ mod tests {
 
     #[test]
     fn every_serving_opcode_has_one_observation_semantic_family() {
-        for value in opcode::CREATE_METADATA..=opcode::NAMESPACE_DIRECTORY_ATTRIBUTES {
+        for value in opcode::CREATE_METADATA..=opcode::NAMESPACE_DIRECTORY_PAGE {
             assert!(
                 semantic_family_for_opcode(value).is_some(),
                 "opcode {} lacks an observation semantic family",

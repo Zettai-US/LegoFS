@@ -32,6 +32,12 @@ pub enum NamespaceOp {
         directory: DirectoryHandle,
         cred: Cred,
     },
+    ReadDirectoryPage {
+        directory: DirectoryHandle,
+        cred: Cred,
+        cursor: Option<super::NamespaceDirectoryCursor>,
+        limit: u32,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,4 +57,5 @@ pub enum NamespaceReply {
         /// The home contribution carries its base inode from the same lock cut.
         inode: Option<NamespaceInode>,
     },
+    DirectoryPage(super::NamespaceDirectoryPage),
 }

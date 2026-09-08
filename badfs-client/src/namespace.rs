@@ -3,6 +3,9 @@
 //! still names that directory. Full POSIX pathname/symlink resolution and peer
 //! bootstrap negotiation are separate integration steps.
 
+mod enumeration;
+pub use enumeration::NamespaceDirectoryReader;
+
 use std::collections::HashMap;
 use std::convert::TryFrom;
 use std::sync::Arc;

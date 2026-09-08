@@ -5,7 +5,12 @@
 
 mod barrier;
 pub use barrier::{DirectoryBarrierIntent, DirectoryView};
+mod enumeration;
 mod handle;
+pub use enumeration::{
+    NamespaceDirectoryCursor, NamespaceDirectoryEntry, NamespaceDirectoryPage,
+    NAMESPACE_DIRECTORY_PAGE_LIMIT,
+};
 mod journal;
 mod manifest;
 mod operations;

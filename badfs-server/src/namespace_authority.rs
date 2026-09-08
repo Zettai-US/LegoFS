@@ -415,6 +415,21 @@ impl NamespaceAuthority {
         cred: &Cred,
         mutation: bool,
     ) -> Result<DirectoryView> {
+        self.admit_directory_access(
+            state,
+            directory,
+            cred,
+            libc::X_OK | if mutation { libc::W_OK } else { 0 },
+        )
+    }
+
+    fn admit_directory_access(
+        &self,
+        state: &State,
+        directory: &DirectoryHandle,
+        cred: &Cred,
+        want: i32,
+    ) -> Result<DirectoryView> {
         let current = state
             .directories
             .get(&directory.file())
@@ -425,7 +440,6 @@ impl NamespaceAuthority {
         if current.frozen.is_some() {
             return Err(Error::Errno(libc::EBUSY));
         }
-        let want = libc::X_OK | if mutation { libc::W_OK } else { 0 };
         if !cred.check_access(
             current.view.mode,
             current.view.uid,
@@ -477,6 +491,66 @@ impl NamespaceAuthority {
             .map_err(|_| Error::Io)?
             .as_secs() as i64;
         match operation {
+            NamespaceOp::ReadDirectoryPage {
+                directory,
+                cred,
+                cursor,
+                limit,
+            } => {
+                use badfs_common::namespace::{
+                    NamespaceDirectoryCursor, NamespaceDirectoryEntry, NamespaceDirectoryPage,
+                    NAMESPACE_DIRECTORY_PAGE_LIMIT,
+                };
+                self.admit_directory_access(&state, &directory, &cred, libc::R_OK)?;
+                if limit == 0 || limit > NAMESPACE_DIRECTORY_PAGE_LIMIT {
+                    return Err(Error::Invalid);
+                }
+                if let Some(cursor) = &cursor {
+                    cursor
+                        .validate(&self.manifest, &directory, self.authority)
+                        .map_err(|_| Error::Invalid)?;
+                }
+                let shard = state.journal.state().map_err(|_| Error::Io)?;
+                let mut entries = shard
+                    .entries(
+                        directory.file(),
+                        cursor.as_ref().map(|c| c.after()),
+                        limit as usize + 1,
+                    )
+                    .map_err(|_| Error::Io)?;
+                let more = entries.len() > limit as usize;
+                entries.truncate(limit as usize);
+                let next = if more {
+                    Some(
+                        NamespaceDirectoryCursor::new(
+                            &self.manifest,
+                            directory.clone(),
+                            self.authority,
+                            entries.last().ok_or(Error::Io)?.0.clone(),
+                        )
+                        .map_err(|_| Error::Io)?,
+                    )
+                } else {
+                    None
+                };
+                Ok(NamespaceReply::DirectoryPage(NamespaceDirectoryPage {
+                    version: shard
+                        .directory_attributes(directory.file())
+                        .map_err(|_| Error::Io)?
+                        .version,
+                    directory,
+                    authority: self.authority,
+                    next,
+                    entries: entries
+                        .into_iter()
+                        .map(|(name, entry)| NamespaceDirectoryEntry {
+                            name,
+                            file: entry.value,
+                            version: entry.version,
+                        })
+                        .collect(),
+                }))
+            }
             NamespaceOp::ReadDirectoryAttributes { directory, cred } => {
                 self.admit_directory(&state, &directory, &cred, false)?;
                 let shard = state.journal.state().map_err(|_| Error::Io)?;
