@@ -215,6 +215,7 @@ dependencies = [
 name = "badfs-server"
 version = "0.1.0"
 dependencies = [
+ "badfs-client",
  "badfs-common",
  "bincode",
  "env_logger 0.9.3",

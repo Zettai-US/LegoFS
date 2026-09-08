@@ -1,3 +1,5 @@
+#[path = "directory_mesh/bootstrap.rs"]
+mod bootstrap;
 #[path = "directory_mesh/client_lanes.rs"]
 mod client_lanes;
 #[path = "directory_mesh/reconnect.rs"]

@@ -164,6 +164,13 @@ impl NamespaceAuthority {
             })
     }
 
+    pub(crate) fn matches_bootstrap_manifest(
+        &self,
+        request: &badfs_common::serving_transport::namespace_bootstrap::NamespaceBootstrapRequest,
+    ) -> bool {
+        request.matches_manifest(&self.manifest)
+    }
+
     pub fn authority(&self) -> u32 {
         self.authority
     }

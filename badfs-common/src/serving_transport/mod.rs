@@ -10,4 +10,5 @@ pub mod gate;
 pub mod internal;
 pub mod lane;
 pub mod layout;
+pub mod namespace_bootstrap;
 pub mod recovery;

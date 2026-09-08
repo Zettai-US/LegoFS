@@ -1,3 +1,5 @@
+mod namespace_bootstrap;
+
 use std::collections::{BTreeMap, HashMap};
 use std::convert::TryFrom;
 use std::fmt;

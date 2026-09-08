@@ -197,6 +197,19 @@ impl CxlDirectMetadataReader {
         Ok(result)
     }
 
+    /// Check the exact namespace root under the lane's reader admission and
+    /// before/after gate validation. Bootstrap uses this before exposing a lane.
+    pub fn validate_namespace_binding(
+        &self,
+        lane: &ClientLane,
+        manifest: &NamespaceManifest,
+    ) -> io::Result<bool> {
+        Ok(matches!(
+            self.namespace_read(lane, manifest, |_| Ok(DirectNamespaceRead::Hit(())))?,
+            DirectNamespaceRead::Hit(())
+        ))
+    }
+
     pub fn lookup_component(
         &self,
         lane: &ClientLane,

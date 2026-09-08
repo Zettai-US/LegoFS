@@ -835,6 +835,22 @@ impl CxlServingAuthority {
         )
     }
 
+    pub(crate) fn namespace_layout(
+        &self,
+        namespace: &crate::namespace_authority::NamespaceAuthority,
+    ) -> Result<ServingRegionLayout, CxlAuthorityError> {
+        if !namespace.accepts_transport(
+            &self.mapping,
+            self.layout,
+            self.authority_id,
+            self.format_generation,
+            false,
+        ) {
+            return Err(CxlAuthorityError::AdmissionClosed);
+        }
+        Ok(self.layout)
+    }
+
     /// Register the identity namespace directly, without constructing legacy
     /// metadata/lifecycle state. Bootstrap must already have checked manifest
     /// compatibility; this boundary also binds the exact publication mapping.

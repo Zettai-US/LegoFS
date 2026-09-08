@@ -5,6 +5,7 @@ pub mod direct_mutation;
 pub mod dispatcher;
 pub mod internal_dispatcher;
 pub mod namespace_authority;
+pub mod namespace_bootstrap;
 pub mod recovery_dispatcher;
 mod rpc;
 

@@ -33,3 +33,4 @@ path="src/bin/badfs-lifecycle-multiclient.rs"
 
 [dev-dependencies]
 tokio = { version = "1.0", features = ["test-util"] }
+badfs-client = { path = "../badfs-client" }
