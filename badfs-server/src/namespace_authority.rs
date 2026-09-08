@@ -61,6 +61,50 @@ pub struct NamespaceAuthority {
 }
 
 impl NamespaceAuthority {
+    /// Assemble the identity namespace from its exclusively opened WAL before
+    /// any client lane is admitted. The serving gate selects fresh construction
+    /// or the exact authorized clean recovery path.
+    pub fn from_journal(
+        mut journal: NamespaceJournal,
+        mapping: Arc<badfs_common::fabric_mapping::FabricRegionMapping>,
+        layout: badfs_common::serving_transport::layout::ServingRegionLayout,
+        incarnation: u64,
+    ) -> Result<Self> {
+        let shard = journal.state().map_err(|_| Error::Io)?;
+        let manifest = shard.manifest().clone();
+        let authority = shard.authority();
+        let gate = CxlServingGate::open(
+            mapping.clone(),
+            layout,
+            authority,
+            manifest.format_generation(),
+        )
+        .map_err(|_| Error::Invalid)?;
+        let current = gate.current().map_err(|_| Error::Io)?;
+        if incarnation == 0 || current.serving_incarnation != incarnation {
+            return Err(Error::Invalid);
+        }
+        let publisher = match current.state {
+            ServingGateState::AdmissionClosed => CxlDirectMetadataStore::initialize_namespace(
+                mapping,
+                layout,
+                authority,
+                incarnation,
+                manifest,
+            ),
+            ServingGateState::Recovering => CxlDirectMetadataStore::open_namespace_successor(
+                mapping,
+                layout,
+                authority,
+                manifest,
+                &mut journal,
+            ),
+            _ => return Err(Error::Invalid),
+        }
+        .map_err(|_| Error::Io)?;
+        Self::new(journal, publisher, incarnation)
+    }
+
     pub fn new(
         journal: NamespaceJournal,
         mut publisher: CxlDirectMetadataStore,
@@ -72,9 +116,19 @@ impl NamespaceAuthority {
         {
             return Err(Error::Invalid);
         }
-        publisher.rebuild_namespace(shard).map_err(|_| Error::Io)?;
         let gate = publisher.open_namespace_gate().map_err(|_| Error::Io)?;
-        if gate.current().map_err(|_| Error::Io)?.serving_incarnation != incarnation {
+        let before = gate.current().map_err(|_| Error::Io)?;
+        if before.serving_incarnation != incarnation
+            || !matches!(
+                before.state,
+                ServingGateState::AdmissionClosed | ServingGateState::Recovering
+            )
+        {
+            return Err(Error::Invalid);
+        }
+        publisher.rebuild_namespace(shard).map_err(|_| Error::Io)?;
+        if gate.current().map_err(|_| Error::Io)? != before {
+            publisher.disable().map_err(|_| Error::Io)?;
             return Err(Error::Invalid);
         }
         Ok(Self {
@@ -90,6 +144,24 @@ impl NamespaceAuthority {
                 failed: false,
             }),
         })
+    }
+
+    pub(crate) fn accepts_transport(
+        &self,
+        mapping: &badfs_common::fabric_mapping::FabricRegionMapping,
+        layout: badfs_common::serving_transport::layout::ServingRegionLayout,
+        authority: u32,
+        format: u32,
+        require_serving: bool,
+    ) -> bool {
+        self.authority == authority
+            && self.manifest.format_generation() == format
+            && self.publisher.namespace_mapping_matches(mapping, layout)
+            && self.gate.current().is_ok_and(|gate| {
+                (!require_serving || gate.state == ServingGateState::Serving)
+                    && gate.state != ServingGateState::CleanStopped
+                    && gate.serving_incarnation == self.incarnation
+            })
     }
 
     pub fn authority(&self) -> u32 {

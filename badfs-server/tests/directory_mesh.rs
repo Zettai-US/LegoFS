@@ -1,3 +1,5 @@
+#[path = "directory_mesh/client_lanes.rs"]
+mod client_lanes;
 #[path = "directory_mesh/reconnect.rs"]
 mod reconnect;
 
@@ -163,17 +165,14 @@ impl Fixture {
                     })
                     .unwrap();
             }
-            let publisher = CxlDirectMetadataStore::initialize_namespace(
-                mapping,
-                layout,
-                id,
-                1,
-                manifest.clone(),
-            )
-            .unwrap();
             let service = Arc::new(
-                NamespaceAuthority::new(namespace, publisher, serving_incarnation(CLUSTER, id))
-                    .unwrap(),
+                NamespaceAuthority::from_journal(
+                    namespace,
+                    mapping,
+                    layout,
+                    serving_incarnation(CLUSTER, id),
+                )
+                .unwrap(),
             );
             service
                 .attach_directory_transactions(store.clone())
@@ -188,7 +187,6 @@ impl Fixture {
                 }
                 let dispatcher = AuthorityInternalDispatcher::new_namespace_for_peer(
                     stores[destination as usize].clone(),
-                    BadfsServer::new(&ServerConfig::memory_for_test()),
                     services[destination as usize].clone(),
                     source,
                 )

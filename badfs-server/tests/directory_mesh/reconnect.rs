@@ -273,7 +273,16 @@ async fn a_live_source_reconnects_only_to_its_authorized_clean_successor() {
         mapping.read(layout.data_pool_offset, 64).unwrap(),
         payload_sentinel
     );
-    let service = Arc::new(NamespaceAuthority::new(namespace, publisher, target).unwrap());
+    // The production assembly entry also resumes an interrupted/prepared
+    // publisher under the same WAL lock before attaching transaction recovery.
+    drop(publisher);
+    let service = Arc::new(
+        NamespaceAuthority::from_journal(namespace, mapping.clone(), layout, target).unwrap(),
+    );
+    assert_eq!(
+        mapping.read(layout.data_pool_offset, 64).unwrap(),
+        payload_sentinel
+    );
     service
         .attach_directory_transactions(store.clone())
         .unwrap();
@@ -284,13 +293,8 @@ async fn a_live_source_reconnects_only_to_its_authorized_clean_successor() {
             lane_id,
             CLUSTER + 1,
             lane_generation(CLUSTER + 1, lane_id),
-            AuthorityInternalDispatcher::new_namespace_for_peer(
-                store.clone(),
-                BadfsServer::new(&ServerConfig::memory_for_test()),
-                service.clone(),
-                0,
-            )
-            .unwrap(),
+            AuthorityInternalDispatcher::new_namespace_for_peer(store.clone(), service.clone(), 0)
+                .unwrap(),
         )
         .unwrap();
     successor.publish_recovered_successor().unwrap();

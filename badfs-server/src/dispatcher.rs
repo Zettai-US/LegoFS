@@ -99,7 +99,7 @@ fn direct_mutation_barrier_scope(op: &FsOp) -> DirectMutationBarrierScope<'_> {
 
 #[derive(Clone)]
 pub struct CxlFsDispatcher {
-    server: BadfsServer,
+    server: Option<BadfsServer>,
     observer: ObserverHandle,
     direct_mutation: Option<(Arc<DirectMutationService>, DirectMutationLaneIdentity)>,
     cxl_lane: Option<(u32, DirectMutationLaneIdentity)>,
@@ -159,17 +159,22 @@ impl CxlFsDispatcher {
     /// Explicit identity-only dispatcher. Production bootstrap activation is
     /// separate: this constructor never falls through to the legacy namespace.
     pub fn new_namespace(
-        server: BadfsServer,
         authority: Arc<crate::namespace_authority::NamespaceAuthority>,
+        observer: ObserverHandle,
     ) -> Self {
-        let mut dispatcher = Self::new(server);
-        dispatcher.namespace = Some(authority);
-        dispatcher
+        Self {
+            server: None,
+            observer,
+            direct_mutation: None,
+            cxl_lane: None,
+            directory_read: Arc::default(),
+            namespace: Some(authority),
+        }
     }
     pub fn new(server: BadfsServer) -> Self {
         let observer = server.observer_handle();
         Self {
-            server,
+            server: Some(server),
             observer,
             direct_mutation: None,
             cxl_lane: None,
@@ -185,7 +190,7 @@ impl CxlFsDispatcher {
     ) -> Self {
         let observer = server.observer_handle();
         Self {
-            server,
+            server: Some(server),
             observer,
             direct_mutation: Some((direct_mutation, lane)),
             cxl_lane: Some((0, lane)),
@@ -202,7 +207,7 @@ impl CxlFsDispatcher {
     ) -> Self {
         let observer = server.observer_handle();
         Self {
-            server,
+            server: Some(server),
             observer,
             direct_mutation: direct_mutation.map(|service| (service, lane)),
             cxl_lane: Some((authority_id, lane)),
@@ -312,16 +317,21 @@ impl CxlFsDispatcher {
                             // Directories, symlinks and hard links must stay on
                             // the authority path because direct unlink cannot
                             // establish their recursive/link-count semantics.
-                            let direct_unlink_eligible =
-                                match self.server.internal_read_namespace(path.clone()).await {
-                                    Ok(None) => true,
-                                    Ok(Some(metadata)) => {
-                                        !metadata.is_dir()
-                                            && !metadata.is_symlink()
-                                            && metadata.nlink == 1
-                                    }
-                                    Err(_) => return Err(DispatchError::DirectMutation),
-                                };
+                            let direct_unlink_eligible = match self
+                                .server
+                                .as_ref()
+                                .ok_or(DispatchError::OpcodeMismatch)?
+                                .internal_read_namespace(path.clone())
+                                .await
+                            {
+                                Ok(None) => true,
+                                Ok(Some(metadata)) => {
+                                    !metadata.is_dir()
+                                        && !metadata.is_symlink()
+                                        && metadata.nlink == 1
+                                }
+                                Err(_) => return Err(DispatchError::DirectMutation),
+                            };
                             let redirect = if direct_unlink_eligible {
                                 match service
                                     .try_grant_directory_for_open(
@@ -463,7 +473,7 @@ impl CxlFsDispatcher {
         if self.namespace.is_some() {
             return Err(DispatchError::OpcodeMismatch);
         }
-        let server = self.server.clone();
+        let server = self.server.clone().ok_or(DispatchError::OpcodeMismatch)?;
         let cxl_lane = self.cxl_lane;
         let context = Context::current();
         Ok(match op {

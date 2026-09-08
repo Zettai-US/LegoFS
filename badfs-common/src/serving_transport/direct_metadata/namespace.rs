@@ -16,6 +16,16 @@ pub enum DirectNamespaceRead<T> {
 }
 
 impl CxlDirectMetadataStore {
+    pub fn namespace_mapping_matches(
+        &self,
+        mapping: &FabricRegionMapping,
+        layout: ServingRegionLayout,
+    ) -> bool {
+        self.namespace_manifest.is_some()
+            && self.layout == layout
+            && std::ptr::eq(self.mapping.as_ref(), mapping)
+    }
+
     pub fn namespace_identity(&self) -> Option<(&NamespaceManifest, u32)> {
         self.namespace_manifest
             .as_ref()

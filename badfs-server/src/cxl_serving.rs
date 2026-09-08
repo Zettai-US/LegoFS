@@ -835,6 +835,46 @@ impl CxlServingAuthority {
         )
     }
 
+    /// Register the identity namespace directly, without constructing legacy
+    /// metadata/lifecycle state. Bootstrap must already have checked manifest
+    /// compatibility; this boundary also binds the exact publication mapping.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_namespace_lane(
+        &self,
+        lane_id: u32,
+        session_generation: u64,
+        lane_generation: u64,
+        peer_process_id: u32,
+        peer_exec_incarnation: u64,
+        namespace: Arc<crate::namespace_authority::NamespaceAuthority>,
+        observer: ObserverHandle,
+    ) -> Result<(), CxlAuthorityError> {
+        if !self.serving_admission_open()
+            || !namespace.accepts_transport(
+                &self.mapping,
+                self.layout,
+                self.authority_id,
+                self.format_generation,
+                true,
+            )
+        {
+            return Err(CxlAuthorityError::AdmissionClosed);
+        }
+        let observer = observer.for_workload_endpoint(lane_id);
+        let dispatcher = CxlFsDispatcher::new_namespace(namespace, observer.clone());
+        self.register_active_lane(
+            lane_id,
+            ServingLaneRole::CLIENT_FS,
+            session_generation,
+            lane_generation,
+            observer,
+            peer_process_id,
+            peer_exec_incarnation,
+            LaneDispatcher::ClientFs(dispatcher),
+            None,
+        )
+    }
+
     pub fn register_internal_lane(
         &self,
         lane_id: u32,
@@ -842,6 +882,14 @@ impl CxlServingAuthority {
         lane_generation: u64,
         dispatcher: AuthorityInternalDispatcher,
     ) -> Result<(), CxlAuthorityError> {
+        if !dispatcher.accepts_namespace_transport(
+            &self.mapping,
+            self.layout,
+            self.authority_id,
+            self.format_generation,
+        ) {
+            return Err(CxlAuthorityError::AdmissionClosed);
+        }
         if let Some((source, destination)) = dispatcher.bound_peer() {
             if destination != self.authority_id
                 || self

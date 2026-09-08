@@ -104,16 +104,15 @@ impl Node {
             1,
         )
         .unwrap();
-        let publisher = CxlDirectMetadataStore::initialize_namespace(
-            mapping.clone(),
-            layout,
-            authority,
-            1,
-            manifest.clone(),
-        )
-        .unwrap();
-        let service =
-            Arc::new(NamespaceAuthority::new(journal, publisher, 100 + authority as u64).unwrap());
+        let service = Arc::new(
+            NamespaceAuthority::from_journal(
+                journal,
+                mapping.clone(),
+                layout,
+                100 + authority as u64,
+            )
+            .unwrap(),
+        );
         let client_mapping = Arc::new(
             FabricRegionMapping::open(&path, 0, layout.region_length, FabricMapAccess::ReadWrite)
                 .unwrap(),
@@ -141,8 +140,8 @@ impl Node {
         )
         .unwrap();
         let dispatcher = CxlFsDispatcher::new_namespace(
-            BadfsServer::new(&ServerConfig::memory_for_test()),
             service.clone(),
+            badfs_common::observation::ObserverHandle::off(),
         );
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
@@ -527,13 +526,14 @@ async fn publication_failure_is_unknown_and_requires_recovery_not_rollback() {
 }
 
 #[tokio::test]
-async fn identity_dispatcher_never_mutates_legacy_namespace() {
+async fn identity_dispatcher_rejects_legacy_operations_without_a_legacy_backend() {
     use badfs_common::fs_ops::{FsOp, FsResponse};
-    use badfs_common::rpc::BadfsService;
     use badfs_server::dispatcher::DispatchError;
     let node = Node::new(&manifest(), 0);
-    let legacy = BadfsServer::new(&ServerConfig::memory_for_test());
-    let dispatcher = CxlFsDispatcher::new_namespace(legacy.clone(), node.authority.clone());
+    let dispatcher = CxlFsDispatcher::new_namespace(
+        node.authority.clone(),
+        badfs_common::observation::ObserverHandle::off(),
+    );
     let operation = FsOp::CreateMetadata {
         cred: Cred::root(),
         path: "/must-not-create".into(),
@@ -548,15 +548,8 @@ async fn identity_dispatcher_never_mutates_legacy_namespace() {
         dispatcher.dispatch(operation.opcode(), &bytes).await,
         Err(DispatchError::OpcodeMismatch)
     ));
-    assert!(legacy
-        .clone()
-        .read_metadata(
-            tarpc::context::Context::current(),
-            "/must-not-create".into()
-        )
-        .await
-        .is_none());
-    let legacy_dispatcher = CxlFsDispatcher::new(legacy);
+    let legacy_dispatcher =
+        CxlFsDispatcher::new(BadfsServer::new(&ServerConfig::memory_for_test()));
     assert!(matches!(
         legacy_dispatcher
             .dispatch_owned(FsOp::Namespace(NamespaceOp::ReadInode {
@@ -1116,4 +1109,51 @@ async fn aborted_barrier_restores_old_permissions_without_advancing_directory_ep
     drop(stores);
     std::fs::remove_dir_all(pa).unwrap();
     std::fs::remove_dir_all(pb).unwrap();
+}
+
+#[tokio::test]
+async fn namespace_startup_rejects_wrong_incarnation_before_rebuilding() {
+    let manifest = manifest();
+    let node = Node::new(&manifest, 0);
+    let directory = node.close().await;
+    let path = directory.join("mismatched-incarnation-region");
+    let layout =
+        ServingRegionLayout::new(0, 128 * 1024 * 1024, 2, DEFAULT_LANE_DEPTH, 4096).unwrap();
+    OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(layout.region_length)
+        .unwrap();
+    let mapping = Arc::new(
+        FabricRegionMapping::open(&path, 0, layout.region_length, FabricMapAccess::ReadWrite)
+            .unwrap(),
+    );
+    let gate =
+        CxlServingGate::initialize_genesis(mapping.clone(), layout, 0, 3, 999, 1, 1).unwrap();
+    let publisher = CxlDirectMetadataStore::initialize_namespace(
+        mapping.clone(),
+        layout,
+        0,
+        1,
+        manifest.clone(),
+    )
+    .unwrap();
+    let before = mapping.read(layout.metadata_anchor_offset, 256).unwrap();
+    let journal =
+        NamespaceJournal::open(&directory.join("namespace.wal"), manifest.clone(), 0).unwrap();
+    assert!(NamespaceAuthority::new(journal, publisher, 1000).is_err());
+    assert_eq!(
+        mapping.read(layout.metadata_anchor_offset, 256).unwrap(),
+        before
+    );
+    let journal = NamespaceJournal::open(&directory.join("namespace.wal"), manifest, 0).unwrap();
+    assert!(NamespaceAuthority::from_journal(journal, mapping.clone(), layout, 1000).is_err());
+    assert_eq!(
+        mapping.read(layout.metadata_anchor_offset, 256).unwrap(),
+        before
+    );
+    drop((mapping, gate));
+    std::fs::remove_dir_all(directory).unwrap();
 }

@@ -18,7 +18,7 @@ pub enum InternalDispatchError {
 #[derive(Clone)]
 pub struct AuthorityInternalDispatcher {
     store: Arc<AuthorityTransactionStore>,
-    server: BadfsServer,
+    server: Option<BadfsServer>,
     namespace: Option<(Arc<crate::namespace_authority::NamespaceAuthority>, u32)>,
 }
 
@@ -26,7 +26,7 @@ impl AuthorityInternalDispatcher {
     pub fn new(store: Arc<AuthorityTransactionStore>, server: BadfsServer) -> Self {
         Self {
             store,
-            server,
+            server: Some(server),
             namespace: None,
         }
     }
@@ -35,7 +35,6 @@ impl AuthorityInternalDispatcher {
     /// request field. register_internal_lane verifies this pair against its slot.
     pub fn new_namespace_for_peer(
         store: Arc<AuthorityTransactionStore>,
-        server: BadfsServer,
         namespace: Arc<crate::namespace_authority::NamespaceAuthority>,
         source: u32,
     ) -> Result<Self, InternalDispatchError> {
@@ -44,8 +43,20 @@ impl AuthorityInternalDispatcher {
         }
         Ok(Self {
             store,
-            server,
+            server: None,
             namespace: Some((namespace, source)),
+        })
+    }
+
+    pub(crate) fn accepts_namespace_transport(
+        &self,
+        mapping: &badfs_common::fabric_mapping::FabricRegionMapping,
+        layout: badfs_common::serving_transport::layout::ServingRegionLayout,
+        authority: u32,
+        format: u32,
+    ) -> bool {
+        self.namespace.as_ref().map_or(true, |(service, _)| {
+            service.accepts_transport(mapping, layout, authority, format, false)
         })
     }
 
@@ -125,7 +136,10 @@ impl AuthorityInternalDispatcher {
             return encode_internal(&response).map_err(|_| InternalDispatchError::ResponseTooLarge);
         }
         let store = Arc::clone(&self.store);
-        let server = self.server.clone();
+        let server = self
+            .server
+            .clone()
+            .ok_or(InternalDispatchError::OpcodeMismatch)?;
         let response = match operation {
             AuthorityInternalOp::DirectoryInstall { .. }
             | AuthorityInternalOp::DirectoryPrepare { .. }
