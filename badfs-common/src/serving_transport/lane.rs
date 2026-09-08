@@ -826,6 +826,9 @@ impl ClientLane {
     pub fn enter_direct_metadata_read(
         &self,
     ) -> Result<DirectMetadataReadAdmission<'_>, ServingTransportError> {
+        // Reject retired-generation handles before touching a successor's
+        // reader slot. Admission is still revalidated after publication below.
+        self.validate_direct_reader_identity()?;
         let mut state = self
             .direct_readers
             .lock()
@@ -851,15 +854,30 @@ impl ClientLane {
             lane: self,
             active: true,
         };
+        if let Err(error) = self.validate_direct_reader_identity() {
+            drop(admission);
+            return Err(error);
+        }
+        Ok(admission)
+    }
+
+    fn validate_direct_reader_identity(&self) -> Result<(), ServingTransportError> {
         if self.mapping.load_u64(
             self.layout.descriptor_offset + LANE_STATE,
             Ordering::Acquire,
         )? != READY
+            || self.mapping.load_u64(
+                self.layout.descriptor_offset + LANE_SESSION_GENERATION,
+                Ordering::Acquire,
+            )? != self.session_generation
+            || self.mapping.load_u64(
+                self.layout.descriptor_offset + LANE_GENERATION,
+                Ordering::Acquire,
+            )? != self.lane_generation
         {
-            drop(admission);
             return Err(ServingTransportError::GenerationMismatch);
         }
-        Ok(admission)
+        Ok(())
     }
 
     fn capture_direct_reader_grace(

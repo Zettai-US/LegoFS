@@ -29,6 +29,7 @@ use crate::serving_transport::lane::DirectReadEpochToken;
 use crate::serving_transport::layout::ServingRegionLayout;
 
 mod namespace;
+mod namespace_recovery;
 pub use namespace::DirectNamespaceRead;
 
 pub const DIRECT_METADATA_ROOT_BYTES: usize = 128;
@@ -1049,6 +1050,7 @@ pub struct CxlDirectMetadataStore {
     authority_id: u32,
     format_generation: u32,
     namespace_manifest: Option<crate::namespace::NamespaceManifest>,
+    namespace_initial_sequence: u64,
     writer: Mutex<DirectMetadataStoreState>,
     layout_resolver: RwLock<Option<Arc<dyn DirectFileLayoutResolver>>>,
     pending_layout_jobs: Mutex<HashMap<FileId, DirectFileLayoutJob>>,
@@ -1142,6 +1144,19 @@ impl CxlDirectMetadataStore {
             root.publication_sequence,
             Ordering::Release,
         )?;
+        Self::from_root(mapping, layout, root, namespace_manifest)
+    }
+
+    fn from_root(
+        mapping: Arc<FabricRegionMapping>,
+        layout: ServingRegionLayout,
+        root: DirectMetadataRootSnapshot,
+        namespace_manifest: Option<crate::namespace::NamespaceManifest>,
+    ) -> io::Result<Self> {
+        let authority_id = root.authority_id;
+        let format_generation = root.format_generation;
+        let dentry_capacity = root.dentry_capacity;
+        let inode_capacity = root.inode_capacity;
         let (layout_worker_wake, layout_worker_receiver) = mpsc::sync_channel(1);
         Ok(Self {
             mapping,
@@ -1149,6 +1164,7 @@ impl CxlDirectMetadataStore {
             authority_id,
             format_generation,
             namespace_manifest,
+            namespace_initial_sequence: root.publication_sequence,
             writer: Mutex::new(DirectMetadataStoreState {
                 root,
                 dentries: HashMap::new(),
@@ -2668,7 +2684,8 @@ fn load_root(
     let Some(mut root) = DirectMetadataRootSnapshot::decode_le(&bytes)
         .ok()
         .filter(|root| {
-            root.publication_sequence == 2 && root.state == DirectMetadataRootState::Ready
+            root.publication_sequence <= (sequence & !1)
+                && root.state == DirectMetadataRootState::Ready
         })
     else {
         return Ok(None);

@@ -1,5 +1,8 @@
 use super::*;
 use badfs_common::fs_ops::{decode_response, encode_op, FsOp, FsResponse};
+use badfs_common::serving_transport::direct_metadata::{
+    CxlDirectMetadataReader, DirectNamespaceRead,
+};
 use badfs_common::serving_transport::{
     abi::ServingSqe,
     bootstrap::ServingLaneRole,
@@ -11,6 +14,10 @@ use badfs_common::serving_transport::{
     layout::RESPONSE_CELL_BYTES,
     recovery::{RecoveryCheckpoint, RecoveryControlIdentity, RecoveryDataDomain},
 };
+use badfs_common::{
+    cred::Cred,
+    namespace::{NamespaceOp, NamespaceReply},
+};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_live_source_reconnects_only_to_its_authorized_clean_successor() {
@@ -21,6 +28,22 @@ async fn a_live_source_reconnects_only_to_its_authorized_clean_successor() {
         .distribute_directory_view(root, &mesh)
         .await
         .unwrap();
+    let handle = fixture.services[0].directory_view(root).unwrap().handle;
+    let name = (0..100)
+        .map(|n| format!("retained-{n}").into_bytes())
+        .find(|name| fixture.manifest.route(root, name).unwrap().authority == 1)
+        .unwrap();
+    let NamespaceReply::Entry { file: retained, .. } = fixture.services[1]
+        .execute(NamespaceOp::CreateFile {
+            directory: handle.clone(),
+            name: name.clone(),
+            cred: Cred::root(),
+            mode: 0o640,
+        })
+        .unwrap()
+    else {
+        panic!("create must return identity")
+    };
     assert!(mesh.reconnect_peer(1).await.is_err());
     let quiesced = mesh.quiesce_peer(1).await.unwrap();
     assert_eq!(mesh.quiesce_peer(1).await.unwrap(), quiesced);
@@ -187,19 +210,84 @@ async fn a_live_source_reconnects_only_to_its_authorized_clean_successor() {
         )
         .unwrap(),
     );
-    // Use the existing transport/transaction dispatcher for the successor.
-    // Identity publication recovery on the same region has its own activation
-    // gate and is not manufactured by reinitializing a nonpristine RootAnchor.
+    fixture._authorities[1] = successor.clone();
+    drop(old);
+    drop(fixture.services.remove(1));
+    let namespace = NamespaceJournal::open(
+        &fixture.directory.join("namespace-1.wal"),
+        fixture.manifest.clone(),
+        1,
+    )
+    .unwrap();
+    let before = mapping.read(layout.metadata_anchor_offset, 256).unwrap();
+    let payload_sentinel = [0x6du8; 64];
+    mapping
+        .write(layout.data_pool_offset, &payload_sentinel)
+        .unwrap();
+    let foreign = NamespaceManifest::new([9; 16], 3, &[0, 1]).unwrap();
+    assert!(
+        CxlDirectMetadataStore::open_namespace_successor(mapping.clone(), layout, 1, foreign)
+            .is_err()
+    );
+    assert_eq!(
+        mapping.read(layout.metadata_anchor_offset, 256).unwrap(),
+        before
+    );
+    // Inject an admitted-reader witness; recovery must not mutate the root.
+    let active = layout.lane(0).unwrap().direct_reader_active_offset;
+    mapping
+        .store_u64(active, 1, std::sync::atomic::Ordering::Release)
+        .unwrap();
+    assert!(CxlDirectMetadataStore::open_namespace_successor(
+        mapping.clone(),
+        layout,
+        1,
+        fixture.manifest.clone()
+    )
+    .is_err());
+    assert_eq!(
+        mapping.read(layout.metadata_anchor_offset, 256).unwrap(),
+        before
+    );
+    mapping
+        .store_u64(active, 0, std::sync::atomic::Ordering::Release)
+        .unwrap();
+    let publisher = CxlDirectMetadataStore::open_namespace_successor(
+        mapping.clone(),
+        layout,
+        1,
+        fixture.manifest.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        publisher.root_snapshot().unwrap().segment_generation,
+        target
+    );
+    assert!(CxlDirectMetadataStore::open_namespace_successor(
+        mapping.clone(),
+        layout,
+        1,
+        fixture.manifest.clone()
+    )
+    .is_err());
+    let service = Arc::new(NamespaceAuthority::new(namespace, publisher, target).unwrap());
+    service
+        .attach_directory_transactions(store.clone())
+        .unwrap();
+    fixture.services.insert(1, service.clone());
     let lane_id = layout.authority_internal_lane_id(0, 1).unwrap();
     successor
         .register_internal_lane(
             lane_id,
             CLUSTER + 1,
             lane_generation(CLUSTER + 1, lane_id),
-            AuthorityInternalDispatcher::new(
+            AuthorityInternalDispatcher::new_namespace_for_peer(
                 store.clone(),
                 BadfsServer::new(&ServerConfig::memory_for_test()),
-            ),
+                service.clone(),
+                0,
+            )
+            .unwrap(),
         )
         .unwrap();
     successor.publish_recovered_successor().unwrap();
@@ -213,24 +301,69 @@ async fn a_live_source_reconnects_only_to_its_authorized_clean_successor() {
         connector.await.unwrap();
     }
     assert!(matches!(
-        mesh.call(1, &AuthorityInternalOp::ReadNamespace { path: "/".into() })
-            .await
-            .unwrap(),
-        AuthorityInternalResponse::Metadata(Ok(_))
+        mesh.call(1, &install).await.unwrap(),
+        AuthorityInternalResponse::Unit(Ok(()))
     ));
+    let NamespaceReply::Entry { file, .. } = service
+        .execute(NamespaceOp::Lookup {
+            directory: handle,
+            name: name.clone(),
+            cred: Cred::root(),
+        })
+        .unwrap()
+    else {
+        panic!("recovered lookup must retain identity")
+    };
+    assert_eq!(file, retained);
+    successor
+        .register_lane(
+            0,
+            ServingLaneRole::CLIENT_FS,
+            81,
+            83,
+            BadfsServer::new(&ServerConfig::memory_for_test()).for_connection_for_test(),
+        )
+        .unwrap();
+    let new_client = ClientLane::open(
+        mapping.clone(),
+        layout,
+        0,
+        ServingLaneRole::CLIENT_FS,
+        3,
+        layout.layout_digest(),
+        81,
+        83,
+    )
+    .unwrap();
+    let reader = CxlDirectMetadataReader::open(mapping.clone(), layout, 1, 3).unwrap();
+    assert_eq!(
+        reader
+            .lookup_component(&new_client, &fixture.manifest, root, &name)
+            .unwrap(),
+        DirectNamespaceRead::Hit(retained)
+    );
+    let active_reader = new_client.enter_direct_metadata_read().unwrap();
+    assert_eq!(
+        reader
+            .lookup_component(&client, &fixture.manifest, root, &name)
+            .unwrap(),
+        DirectNamespaceRead::Unavailable
+    );
+    assert_ne!(
+        mapping
+            .load_u64(active, std::sync::atomic::Ordering::Acquire)
+            .unwrap(),
+        0
+    );
+    drop(active_reader);
+    assert!(
+        matches!(reader.read_namespace_inode(&new_client, &fixture.manifest, retained).unwrap(), DirectNamespaceRead::Hit(record) if record.file_id == retained)
+    );
     let prepared = mesh
         .call(
             1,
-            &AuthorityInternalOp::Prepare {
-                txid: fixture.intent().transaction,
-                participant_authority: 1,
-                participants: vec![0, 1],
-                origin_serving_incarnation: target,
-                mutation_digest: [5; 32],
-                namespace_intent: None,
-                coordinator_marker: None,
-                namespace_publication: None,
-                cred: None,
+            &AuthorityInternalOp::DirectoryPrepare {
+                intent: fixture.intent(),
             },
         )
         .await
@@ -242,6 +375,6 @@ async fn a_live_source_reconnects_only_to_its_authorized_clean_successor() {
     assert_eq!(mesh.counters(), (3, 3));
     fixture.stores[1] = store;
     fixture._authorities[1] = successor;
-    drop((old, records, client));
+    drop((records, client, new_client, reader, service));
     fixture.close().await;
 }

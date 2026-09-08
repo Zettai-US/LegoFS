@@ -69,7 +69,7 @@ impl CxlDirectMetadataStore {
             .map_err(|_| invalid("namespace publisher poisoned"))?
             .root
             .publication_sequence
-            != 2
+            != self.namespace_initial_sequence
         {
             return Err(invalid("namespace rebuild requires a pristine publisher"));
         }
