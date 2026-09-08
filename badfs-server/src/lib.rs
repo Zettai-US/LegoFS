@@ -6,6 +6,7 @@ pub mod dispatcher;
 pub mod internal_dispatcher;
 pub mod namespace_authority;
 pub mod namespace_bootstrap;
+pub mod namespace_runtime;
 pub mod recovery_dispatcher;
 mod rpc;
 
@@ -87,9 +88,32 @@ pub async fn start_server(server_address: &str) {
         .trim()
         .to_ascii_lowercase();
     match transport.as_str() {
+        "namespace-cxl-genesis" => {
+            let config_path = std::env::var("BADFS_NAMESPACE_CONFIG")
+                .expect("namespace startup requires BADFS_NAMESPACE_CONFIG");
+            let config: namespace_runtime::NamespaceGenesisConfig = serde_json::from_slice(
+                &std::fs::read(config_path).expect("cannot read namespace configuration"),
+            )
+            .expect("invalid namespace configuration");
+            let observer = ObserverHandle::initialize_from_env(ProcessIdentity {
+                role: ProcessRole::Server,
+                endpoint_id: config.authority,
+                pid: std::process::id(),
+                exec_incarnation: serving_incarnation(config.cluster_generation, config.authority),
+                serving_generation: config.cluster_generation,
+                mpi_rank: None,
+            });
+            let runtime = namespace_runtime::NamespaceRuntime::open_genesis(config, observer)
+                .await
+                .expect("namespace genesis startup failed");
+            runtime
+                .serve(server_address)
+                .await
+                .expect("namespace bootstrap listener failed");
+        }
         "legacy" => start_legacy_server(server_address, ServerConfig::from_env()).await,
         "cxl" => start_cxl_server(server_address, ServerConfig::from_env()).await,
-        _ => panic!("BADFS_SERVING_TRANSPORT must be legacy or cxl"),
+        _ => panic!("BADFS_SERVING_TRANSPORT must be legacy, cxl or namespace-cxl-genesis"),
     }
 }
 

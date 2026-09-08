@@ -58,6 +58,7 @@ pub struct NamespaceAuthority {
     publisher: Arc<CxlDirectMetadataStore>,
     gate: CxlServingGate,
     state: Mutex<State>,
+    directory_installed: tokio::sync::Notify,
 }
 
 impl NamespaceAuthority {
@@ -137,6 +138,7 @@ impl NamespaceAuthority {
             incarnation,
             publisher: Arc::new(publisher),
             gate,
+            directory_installed: tokio::sync::Notify::new(),
             state: Mutex::new(State {
                 transactions: None,
                 journal,
@@ -198,6 +200,25 @@ impl NamespaceAuthority {
         self.view_from_inode(&state, file)
     }
 
+    pub(crate) async fn wait_directory_install(&self, file: FileId) -> Result<()> {
+        loop {
+            let notified = self.directory_installed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let state = self.state()?;
+                if let Some(view) = state.directories.get(&file) {
+                    return if view.frozen.is_none() {
+                        Ok(())
+                    } else {
+                        Err(Error::Errno(libc::ESTALE))
+                    };
+                }
+            }
+            notified.await;
+        }
+    }
+
     fn view_from_inode(&self, state: &State, file: FileId) -> Result<DirectoryView> {
         let inode = state
             .journal
@@ -253,6 +274,7 @@ impl NamespaceAuthority {
                 last_install: None,
             },
         );
+        self.directory_installed.notify_waiters();
         Ok(())
     }
 

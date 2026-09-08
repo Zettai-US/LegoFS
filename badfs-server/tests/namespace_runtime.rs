@@ -1,0 +1,388 @@
+use badfs_client::{cxl_serving::CxlServingClient, namespace::NamespaceClient};
+use badfs_common::{
+    cred::Cred,
+    fabric::FabricRegionId,
+    metadata::metadata::Metadata,
+    namespace::{
+        InodeUpdate, NamespaceBatch, NamespaceInode, NamespaceJournal, NamespaceManifest,
+        NamespaceReply,
+    },
+    observation::ObserverHandle,
+    serving_transport::{
+        layout::{ServingRegionLayout, DEFAULT_LANE_DEPTH},
+        namespace_bootstrap::NamespaceBootstrapRequest,
+    },
+};
+use badfs_server::namespace_runtime::{NamespaceGenesisConfig, NamespaceRuntime};
+use std::{fs::OpenOptions, path::PathBuf, sync::Arc};
+const PARTITION: u64 = 256 * 1024 * 1024;
+
+struct Image {
+    directory: PathBuf,
+    manifest: NamespaceManifest,
+    configs: Vec<NamespaceGenesisConfig>,
+}
+impl Image {
+    fn new(count: u32) -> Self {
+        let directory = std::env::temp_dir().join(format!(
+            "legofs-namespace-runtime-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let device = directory.join("region");
+        OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&device)
+            .unwrap()
+            .set_len(PARTITION * count as u64)
+            .unwrap();
+        let region = FabricRegionId::derive_from_local_path(&device).unwrap();
+        let manifest = NamespaceManifest::new([6; 16], 3, &(0..count).collect::<Vec<_>>()).unwrap();
+        manifest.create_new(&directory.join("manifest")).unwrap();
+        let mut configs = Vec::new();
+        for id in 0..count {
+            let path = directory.join(format!("namespace-{id}.wal"));
+            let mut journal = NamespaceJournal::create_new(&path, manifest.clone(), id).unwrap();
+            if id == 0 {
+                let mut metadata = Metadata::new_dir(0o777, 0, 0, 1);
+                metadata.ino = 1;
+                metadata.home_authority = Some(0);
+                metadata.home_generation = 3;
+                journal
+                    .append(&NamespaceBatch {
+                        dentries: vec![],
+                        inodes: vec![InodeUpdate {
+                            file: manifest.root(),
+                            expected_version: None,
+                            after: Some(NamespaceInode {
+                                metadata,
+                                parent: Some(manifest.root()),
+                                control_epoch: 1,
+                            }),
+                        }],
+                    })
+                    .unwrap();
+            }
+            drop(journal);
+            configs.push(NamespaceGenesisConfig {
+                manifest: directory.join("manifest"),
+                journal: path,
+                device: device.clone(),
+                region,
+                region_size: PARTITION * count as u64,
+                authority: id,
+                authority_count: count,
+                cluster_generation: 9,
+                log_stream_generation: 1,
+                max_clients: 24,
+                alignment: 4096,
+                dispatch_workers: 1,
+            });
+        }
+        Self {
+            directory,
+            manifest,
+            configs,
+        }
+    }
+}
+impl Drop for Image {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.directory).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_two_four_authority_genesis_runs_real_bootstrap_and_partitioned_namespace() {
+    for count in [1, 2, 4] {
+        let image = Image::new(count);
+        let runtimes =
+            tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                futures::future::try_join_all(
+                    image.configs.iter().cloned().map(|config| {
+                        NamespaceRuntime::open_genesis(config, ObserverHandle::off())
+                    }),
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let mut endpoints = Vec::new();
+        for (id, runtime) in runtimes.iter().enumerate() {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap().to_string();
+            let registrar = runtime.registrar.clone();
+            let worker = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                registrar.serve_connection(stream).await.unwrap();
+            });
+            let config = &image.configs[id];
+            let layout = ServingRegionLayout::new(
+                id as u64 * PARTITION,
+                PARTITION,
+                24,
+                DEFAULT_LANE_DEPTH,
+                4096,
+            )
+            .unwrap();
+            let endpoint = CxlServingClient::bootstrap_namespace(
+                &address,
+                config.device.to_str().unwrap(),
+                &image.manifest,
+                NamespaceBootstrapRequest {
+                    manifest: image.manifest.fingerprint(),
+                    authority: id as u32,
+                    format_generation: 3,
+                    region: config.region,
+                    layout_digest: layout.layout_digest(),
+                    lane_id: 0,
+                    process_id: std::process::id(),
+                    exec_incarnation: 21,
+                },
+                4096,
+            )
+            .await
+            .unwrap();
+            worker.await.unwrap();
+            endpoints.push((id as u32, Arc::new(endpoint)));
+        }
+        let client = NamespaceClient::new(image.manifest.clone(), endpoints).unwrap();
+        let root = client.root_handle().await.unwrap();
+        for id in 0..count {
+            let name = (0..1000)
+                .map(|n| format!("runtime-{n}").into_bytes())
+                .find(|name| image.manifest.route(root.file(), name).unwrap().authority == id)
+                .unwrap();
+            assert!(
+                matches!(client.create_at(&root, &name, &Cred::root(), 0o600).await.unwrap(),
+                NamespaceReply::Entry { file, .. } if file.home_authority == id)
+            );
+        }
+        assert_eq!(
+            client
+                .directory_stat(&root, &Cred::root())
+                .await
+                .unwrap()
+                .entries,
+            count as u64
+        );
+        drop(client);
+        for runtime in runtimes {
+            runtime.shutdown().await;
+        }
+        // Existing application WAL cannot silently be replayed as fresh genesis.
+        assert!(
+            NamespaceRuntime::open_genesis(image.configs[0].clone(), ObserverHandle::off())
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn startup_membership_failure_precedes_mutable_region_open() {
+    let image = Image::new(2);
+    let mut config = image.configs[0].clone();
+    config.authority_count = 1;
+    // An invalid device makes the order observable: the error must come from
+    // membership verification, not from attempting to open a shared mapping.
+    config.device = image.directory.join("missing-device");
+    let result = NamespaceRuntime::open_genesis(config, ObserverHandle::off()).await;
+    let error = match result {
+        Err(error) => error,
+        Ok(_) => panic!("mismatch accepted"),
+    };
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert!(!image.directory.join("missing-device").exists());
+    let journal =
+        NamespaceJournal::open(&image.configs[0].journal, image.manifest.clone(), 0).unwrap();
+    assert_eq!(journal.state().unwrap().sequence(), 1);
+}
+
+struct OwnedServer {
+    child: std::process::Child,
+    log: PathBuf,
+}
+impl Drop for OwnedServer {
+    fn drop(&mut self) {
+        // Another thread/process may exit between try_wait and kill. Always
+        // reap this exact child, including during a failing test's unwinding.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+impl OwnedServer {
+    async fn address(&mut self) -> String {
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                let log = std::fs::read_to_string(&self.log).unwrap();
+                assert!(
+                    self.child.try_wait().unwrap().is_none(),
+                    "server exited: {log}"
+                );
+                if let Some(line) = log
+                    .lines()
+                    .find(|line| line.starts_with("BADFS_NAMESPACE_READY "))
+                {
+                    return line.split("address=").nth(1).unwrap().to_owned();
+                }
+                // Observe readiness of this exact live child; no bootstrap
+                // request is retried and no process is restarted.
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn separate_server_processes_start_through_product_entrypoint() {
+    for count in [1, 2, 4] {
+        let image = Image::new(count);
+        let mut servers = Vec::new();
+        for config in &image.configs {
+            let path = image
+                .directory
+                .join(format!("server-{}.json", config.authority));
+            std::fs::write(&path, serde_json::to_vec(config).unwrap()).unwrap();
+            let log = image
+                .directory
+                .join(format!("server-{}.log", config.authority));
+            let child = std::process::Command::new(env!("CARGO_BIN_EXE_badfs-server"))
+                .env("BADFS_SERVING_TRANSPORT", "namespace-cxl-genesis")
+                .env("BADFS_NAMESPACE_CONFIG", &path)
+                .env("BADFS_SERVER_ADDR", "127.0.0.1:0")
+                .env("BADFS_SERVER_RUNTIME_WORKERS", "1")
+                .env("BADFS_OBSERVATION_MODE", "off")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::fs::File::create(&log).unwrap())
+                .spawn()
+                .unwrap();
+            servers.push(OwnedServer { child, log });
+        }
+        let mut endpoints = Vec::new();
+        for (id, server) in servers.iter_mut().enumerate() {
+            let address = server.address().await;
+            let config = &image.configs[id];
+            let layout = ServingRegionLayout::new(
+                id as u64 * PARTITION,
+                PARTITION,
+                24,
+                DEFAULT_LANE_DEPTH,
+                4096,
+            )
+            .unwrap();
+            let endpoint = CxlServingClient::bootstrap_namespace(
+                &address,
+                config.device.to_str().unwrap(),
+                &image.manifest,
+                NamespaceBootstrapRequest {
+                    manifest: image.manifest.fingerprint(),
+                    authority: id as u32,
+                    format_generation: 3,
+                    region: config.region,
+                    layout_digest: layout.layout_digest(),
+                    lane_id: 0,
+                    process_id: std::process::id(),
+                    exec_incarnation: 25,
+                },
+                4096,
+            )
+            .await
+            .unwrap();
+            endpoints.push((id as u32, Arc::new(endpoint)));
+        }
+        let client = NamespaceClient::new(image.manifest.clone(), endpoints.clone()).unwrap();
+        let root = client.root_handle().await.unwrap();
+        for id in 0..count {
+            let name = (0..1000)
+                .map(|n| format!("process-{n}").into_bytes())
+                .find(|name| image.manifest.route(root.file(), name).unwrap().authority == id)
+                .unwrap();
+            let created = client
+                .create_at(&root, &name, &Cred::root(), 0o600)
+                .await
+                .unwrap();
+            let NamespaceReply::Entry { file, .. } = created else {
+                panic!("not created")
+            };
+            assert_eq!(file.home_authority, id);
+            assert!(
+                matches!(client.lookup_at(&root, &name, &Cred::root()).await.unwrap(), NamespaceReply::Entry { file: found, .. } if found == file)
+            );
+        }
+        assert_eq!(
+            client
+                .directory_stat(&root, &Cred::root())
+                .await
+                .unwrap()
+                .entries,
+            count as u64
+        );
+        for (id, endpoint) in &endpoints {
+            let evidence = endpoint.evidence(*id).unwrap();
+            assert_eq!(evidence.bootstrap_tcp_connections, 1);
+            assert_eq!(evidence.sqe_submitted, evidence.cqe_consumed);
+        }
+        // Kill/wait only exact owned children. This checks process isolation,
+        // not clean-stop durability or crash recovery after their exits.
+        drop((client, endpoints, servers));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_startup_with_missing_peer_closes_admission() {
+    use badfs_common::{
+        fabric_mapping::{FabricMapAccess, FabricRegionMapping},
+        serving_transport::gate::{CxlServingGate, ServingGateState},
+    };
+    let image = Image::new(2);
+    let config = image.configs[1].clone();
+    let layout =
+        ServingRegionLayout::new(PARTITION, PARTITION, 24, DEFAULT_LANE_DEPTH, 4096).unwrap();
+    let mapping = Arc::new(
+        FabricRegionMapping::open(
+            &config.device,
+            layout.region_offset,
+            layout.region_length,
+            FabricMapAccess::ReadOnly,
+        )
+        .unwrap(),
+    );
+    let task = tokio::spawn(NamespaceRuntime::open_genesis(
+        config,
+        ObserverHandle::off(),
+    ));
+    let gate = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            assert!(
+                !task.is_finished(),
+                "startup should wait for the missing root authority"
+            );
+            if let Ok(gate) = CxlServingGate::open(mapping.clone(), layout, 1, 3) {
+                if gate
+                    .current()
+                    .is_ok_and(|current| current.state == ServingGateState::Serving)
+                {
+                    break gate;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    task.abort();
+    assert!(matches!(task.await, Err(error) if error.is_cancelled()));
+    assert_eq!(
+        gate.current().unwrap().state,
+        ServingGateState::AdmissionClosed
+    );
+}
