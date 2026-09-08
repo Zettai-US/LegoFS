@@ -67,7 +67,11 @@ impl NamespaceAuthority {
                 intent.before.handle.file(),
                 DirectoryAdmission {
                     view: intent.before.clone(),
-                    frozen: Some(intent.transaction),
+                    frozen: if barrier.aborted {
+                        None
+                    } else {
+                        Some(intent.transaction)
+                    },
                     last_install: None,
                 },
             );
@@ -91,6 +95,12 @@ impl NamespaceAuthority {
         }
         let mut state = self.state()?;
         let transactions = state.transactions.clone().ok_or(Error::NotSupported)?;
+        if transactions
+            .directory_is_aborted(intent.transaction)
+            .map_err(|_| Error::Io)?
+        {
+            return Err(Error::Errno(libc::ESTALE));
+        }
         let current = state
             .directories
             .get_mut(&intent.before.handle.file())
@@ -106,6 +116,32 @@ impl NamespaceAuthority {
         transactions
             .prepare_directory_barrier(intent)
             .map_err(|_| Error::Io)
+    }
+
+    pub fn abort_directory_with_decision(
+        &self,
+        source: u32,
+        intent: DirectoryBarrierIntent,
+        decision: Option<DurableStreamRef>,
+    ) -> Result<()> {
+        self.validate_barrier(&intent)?;
+        if source != intent.transaction.coordinator_authority {
+            return Err(Error::Invalid);
+        }
+        let mut state = self.state()?;
+        let store = state.transactions.clone().ok_or(Error::NotSupported)?;
+        store
+            .record_directory_abort(intent.clone(), decision)
+            .map_err(|_| Error::Io)?;
+        if let Some(current) = state.directories.get_mut(&intent.before.handle.file()) {
+            if current.frozen == Some(intent.transaction) {
+                if current.view != intent.before {
+                    return Err(Error::Errno(libc::ESTALE));
+                }
+                current.frozen = None;
+            }
+        }
+        Ok(())
     }
 
     pub fn import_directory_barrier(

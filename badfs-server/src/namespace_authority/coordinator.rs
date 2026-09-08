@@ -60,7 +60,64 @@ impl NamespaceAuthority {
             .retain(|barrier| barrier.intent.transaction.coordinator_authority == self.authority);
         barriers.sort_by_key(|barrier| barrier.intent.transaction.sequence);
         for barrier in barriers {
-            self.advance_directory_barrier(barrier.intent, mesh).await?;
+            if barrier.aborted {
+                self.cancel_directory_barrier(barrier.intent.transaction, mesh)
+                    .await?;
+            } else {
+                self.advance_directory_barrier(barrier.intent, mesh).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Explicit cancellation; transport failures never invoke it automatically.
+    pub async fn cancel_directory_barrier(
+        self: &Arc<Self>,
+        transaction: TxId,
+        mesh: &AuthorityMesh,
+    ) -> Result<()> {
+        self.check_mesh(mesh)?;
+        if transaction.coordinator_authority != self.authority {
+            return Err(Error::Invalid);
+        }
+        let store = self
+            .state()?
+            .transactions
+            .clone()
+            .ok_or(Error::NotSupported)?;
+        let progress = store
+            .directory_barrier(transaction)
+            .map_err(|_| Error::Io)?;
+        let intent = progress.intent;
+        let local = self.clone();
+        let deciding = intent.clone();
+        tokio::task::spawn_blocking(move || {
+            local.abort_directory_with_decision(local.authority, deciding, None)
+        })
+        .await
+        .map_err(|_| Error::Io)??;
+        let evidence = store
+            .directory_abort_evidence(transaction)
+            .map_err(|_| Error::Io)?;
+        let replies = futures::future::join_all(
+            self.manifest
+                .authorities()
+                .iter()
+                .copied()
+                .filter(|&peer| peer != self.authority)
+                .map(|peer| {
+                    let operation = AuthorityInternalOp::DirectoryAbort {
+                        intent: intent.clone(),
+                        decision: evidence,
+                    };
+                    async move { mesh.call(peer, &operation).await }
+                }),
+        )
+        .await;
+        for reply in replies {
+            if !matches!(reply, Ok(AuthorityInternalResponse::Unit(Ok(())))) {
+                return Err(Error::Io);
+            }
         }
         Ok(())
     }
@@ -82,7 +139,7 @@ impl NamespaceAuthority {
             .clone()
             .ok_or(Error::NotSupported)?;
         let already_committed = match store.directory_barrier(intent.transaction) {
-            Ok(progress) if progress.intent == intent => progress.committed,
+            Ok(progress) if progress.intent == intent && !progress.aborted => progress.committed,
             Ok(_) => return Err(Error::Invalid),
             Err(crate::authority_transaction::AuthorityTransactionError::NotFound) => false,
             Err(_) => return Err(Error::Io),

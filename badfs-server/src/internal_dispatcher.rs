@@ -70,6 +70,7 @@ impl AuthorityInternalDispatcher {
             AuthorityInternalOp::DirectoryInstall { .. }
                 | AuthorityInternalOp::DirectoryPrepare { .. }
                 | AuthorityInternalOp::DirectoryApply { .. }
+                | AuthorityInternalOp::DirectoryAbort { .. }
         );
         if self.namespace.is_some() && !is_directory {
             return Err(InternalDispatchError::OpcodeMismatch);
@@ -93,6 +94,13 @@ impl AuthorityInternalDispatcher {
                         AuthorityInternalResponse::Prepared(
                             service
                                 .prepare_directory_barrier(source, intent)
+                                .map_err(map_namespace_error),
+                        )
+                    }
+                    AuthorityInternalOp::DirectoryAbort { intent, decision } => {
+                        AuthorityInternalResponse::Unit(
+                            service
+                                .abort_directory_with_decision(source, intent, Some(decision))
                                 .map_err(map_namespace_error),
                         )
                     }
@@ -121,7 +129,8 @@ impl AuthorityInternalDispatcher {
         let response = match operation {
             AuthorityInternalOp::DirectoryInstall { .. }
             | AuthorityInternalOp::DirectoryPrepare { .. }
-            | AuthorityInternalOp::DirectoryApply { .. } => unreachable!(),
+            | AuthorityInternalOp::DirectoryApply { .. }
+            | AuthorityInternalOp::DirectoryAbort { .. } => unreachable!(),
             AuthorityInternalOp::Prepare {
                 txid,
                 participant_authority,

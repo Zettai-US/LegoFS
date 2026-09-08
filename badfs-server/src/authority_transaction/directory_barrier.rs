@@ -8,6 +8,7 @@ pub struct RecoveredDirectoryBarrier {
     pub intent: DirectoryBarrierIntent,
     pub prepared: PreparedParticipant,
     pub committed: bool,
+    pub aborted: bool,
 }
 
 pub(super) fn directory_barrier_conflicts(
@@ -20,11 +21,17 @@ pub(super) fn directory_barrier_conflicts(
     let Some(entry) = state.entries.get(previous) else {
         return true;
     };
-    entry.state != TxnMarkerState::COMMITTED
-        || entry
-            .directory_barrier
-            .as_ref()
-            .is_none_or(|prior| prior.after != intent.before || prior.manifest != intent.manifest)
+    !matches!(
+        entry.state,
+        TxnMarkerState::COMMITTED | TxnMarkerState::ABORTED
+    ) || entry.directory_barrier.as_ref().is_none_or(|prior| {
+        (if entry.state == TxnMarkerState::ABORTED {
+            &prior.before
+        } else {
+            &prior.after
+        }) != &intent.before
+            || prior.manifest != intent.manifest
+    })
 }
 
 impl AuthorityTransactionStore {
@@ -128,6 +135,9 @@ impl AuthorityTransactionStore {
             .state
             .lock()
             .map_err(|_| AuthorityTransactionError::Io)?;
+        if state.directory_aborts.contains_key(&intent.transaction) {
+            return Err(AuthorityTransactionError::Conflict);
+        }
         if let Some(entry) = state.entries.get(&intent.transaction) {
             if entry.directory_barrier.as_ref() != Some(&intent)
                 || entry.state == TxnMarkerState::ABORTED
@@ -189,6 +199,7 @@ impl AuthorityTransactionStore {
                 .ok_or(AuthorityTransactionError::Invalid)?,
             prepared: self.prepared_participant(txid, entry),
             committed: entry.state == TxnMarkerState::COMMITTED,
+            aborted: entry.state == TxnMarkerState::ABORTED,
         })
     }
 
@@ -217,6 +228,7 @@ impl AuthorityTransactionStore {
                         .ok_or(AuthorityTransactionError::Io)?,
                     prepared: self.prepared_participant(*txid, entry),
                     committed: entry.state == TxnMarkerState::COMMITTED,
+                    aborted: entry.state == TxnMarkerState::ABORTED,
                 })
             })
             .collect()

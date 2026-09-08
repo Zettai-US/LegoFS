@@ -32,6 +32,7 @@ pub mod opcode {
     pub const DIRECTORY_INSTALL: u16 = 9;
     pub const DIRECTORY_PREPARE: u16 = 10;
     pub const DIRECTORY_APPLY: u16 = 11;
+    pub const DIRECTORY_ABORT: u16 = 12;
 }
 
 #[derive(Debug, Clone, Copy, Eq, Hash, PartialEq, Serialize, Deserialize)]
@@ -623,6 +624,10 @@ pub enum AuthorityInternalOp {
         transaction: TxId,
         decision: DurableStreamRef,
     },
+    DirectoryAbort {
+        intent: crate::namespace::DirectoryBarrierIntent,
+        decision: DurableStreamRef,
+    },
 }
 
 impl AuthorityInternalOp {
@@ -636,6 +641,7 @@ impl AuthorityInternalOp {
             Self::DirectoryInstall { .. } => opcode::DIRECTORY_INSTALL,
             Self::DirectoryPrepare { .. } => opcode::DIRECTORY_PREPARE,
             Self::DirectoryApply { .. } => opcode::DIRECTORY_APPLY,
+            Self::DirectoryAbort { .. } => opcode::DIRECTORY_ABORT,
         }
     }
 }

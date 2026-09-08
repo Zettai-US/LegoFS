@@ -1021,3 +1021,99 @@ async fn committed_barrier_recovery_finishes_missing_application_and_is_idempote
         std::fs::remove_dir_all(b_path).unwrap();
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aborted_barrier_restores_old_permissions_without_advancing_directory_epoch() {
+    use badfs_common::namespace::DirectoryBarrierIntent;
+    let manifest = manifest();
+    let a = Node::new(&manifest, 0);
+    let b = Node::new(&manifest, 1);
+    let stores = directory_transaction_stores(&[&a, &b]);
+    let before = a.authority.directory_view(manifest.root()).unwrap();
+    for (node, store) in [(&a, &stores[0]), (&b, &stores[1])] {
+        node.authority
+            .attach_directory_transactions(store.clone())
+            .unwrap();
+        node.authority
+            .install_directory_from_home(0, before.clone())
+            .unwrap();
+        node.serve();
+    }
+    let mut after = before.clone();
+    after.handle = DirectoryHandle::new(&manifest, manifest.root(), 2).unwrap();
+    after.mode = libc::S_IFDIR | 0o700;
+    let intent = DirectoryBarrierIntent {
+        manifest: manifest.encode(),
+        before: before.clone(),
+        after,
+        transaction: TxId {
+            coordinator_authority: 0,
+            coordinator_generation: 3,
+            sequence: 1,
+        },
+        changed_at: 42,
+    };
+    a.authority
+        .prepare_directory_barrier(0, intent.clone())
+        .unwrap();
+    b.authority
+        .prepare_directory_barrier(0, intent.clone())
+        .unwrap();
+    a.authority
+        .abort_directory_with_decision(0, intent.clone(), None)
+        .unwrap();
+    let proof = stores[0]
+        .directory_abort_evidence(intent.transaction)
+        .unwrap();
+    b.authority
+        .abort_directory_with_decision(0, intent.clone(), Some(proof))
+        .unwrap();
+    for node in [&a, &b] {
+        assert!(node
+            .authority
+            .prepare_directory_barrier(0, intent.clone())
+            .is_err());
+        node.authority
+            .install_directory_from_home(0, before.clone())
+            .unwrap();
+        let name = name_for(&manifest, node.authority.authority());
+        assert!(
+            node.client
+                .namespace_command(create(&before.handle, &name, 200))
+                .await
+                .unwrap()
+                .is_ok(),
+            "old permissions remain effective"
+        );
+    }
+    let pa = a.close().await;
+    let pb = b.close().await;
+    for (path, store) in [(&pa, &stores[0]), (&pb, &stores[1])] {
+        let (service, mapping) = recovered_directory_service(path, &manifest, store.clone());
+        service
+            .install_directory_from_home(0, before.clone())
+            .unwrap();
+        assert!(service
+            .prepare_directory_barrier(0, intent.clone())
+            .is_err());
+        service
+            .install_directory_from_home(0, before.clone())
+            .unwrap();
+        drop(service);
+        drop(mapping);
+    }
+    let journal = NamespaceJournal::open(&pa.join("namespace.wal"), manifest.clone(), 0).unwrap();
+    let root = journal
+        .state()
+        .unwrap()
+        .inode(manifest.root())
+        .unwrap()
+        .unwrap();
+    assert_eq!(root.version, 1);
+    assert_eq!(root.value.control_epoch, 1);
+    assert_eq!(root.value.metadata.ctime, 0);
+    drop(journal);
+    drop(stores);
+    std::fs::remove_dir_all(pa).unwrap();
+    std::fs::remove_dir_all(pb).unwrap();
+}

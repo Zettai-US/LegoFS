@@ -420,3 +420,87 @@ async fn lane_source_cannot_impersonate_directory_home() {
     assert_eq!(fixture.stores[0].durable_prefix(), 0);
     fixture.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mesh_abort_covers_unprepared_members_and_cannot_thaw_a_later_barrier() {
+    let fixture = Fixture::new(4).await;
+    let home = &fixture.services[0];
+    let mesh = &fixture.meshes[0];
+    let intent = fixture.intent();
+    home.install_directory_from_home(0, intent.before.clone())
+        .unwrap();
+    for peer in [1, 2] {
+        mesh.call(
+            peer,
+            &AuthorityInternalOp::DirectoryInstall {
+                view: intent.before.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    assert!(home
+        .advance_directory_barrier(intent.clone(), mesh)
+        .await
+        .is_err());
+    home.cancel_directory_barrier(intent.transaction, mesh)
+        .await
+        .unwrap();
+    for store in &fixture.stores {
+        assert!(store.directory_is_aborted(intent.transaction).unwrap());
+    }
+    assert_eq!(fixture.stores[3].stats().prepare_receipts, 0);
+    assert_eq!(fixture.stores[3].durable_prefix(), 1);
+    home.resume_directory_barriers(mesh).await.unwrap();
+    home.distribute_directory_view(fixture.manifest.root(), mesh)
+        .await
+        .unwrap();
+    let late = mesh
+        .call(
+            3,
+            &AuthorityInternalOp::DirectoryPrepare {
+                intent: intent.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(late, AuthorityInternalResponse::Prepared(Err(_))));
+    fixture.services[3]
+        .install_directory_from_home(0, intent.before.clone())
+        .unwrap();
+    let mut next = intent.clone();
+    next.transaction.sequence += 1;
+    home.prepare_directory_barrier(0, next.clone()).unwrap();
+    for peer in [1, 2, 3] {
+        assert!(matches!(
+            mesh.call(
+                peer,
+                &AuthorityInternalOp::DirectoryPrepare {
+                    intent: next.clone()
+                }
+            )
+            .await
+            .unwrap(),
+            AuthorityInternalResponse::Prepared(Ok(_))
+        ));
+    }
+    home.cancel_directory_barrier(intent.transaction, mesh)
+        .await
+        .unwrap();
+    for service in &fixture.services {
+        assert!(service
+            .install_directory_from_home(0, intent.before.clone())
+            .is_err());
+    }
+    home.advance_directory_barrier(next.clone(), mesh)
+        .await
+        .unwrap();
+    assert!(home
+        .cancel_directory_barrier(next.transaction, mesh)
+        .await
+        .is_err());
+    for store in &fixture.stores {
+        assert!(store.directory_barrier(next.transaction).unwrap().committed);
+    }
+    fixture.close().await;
+}

@@ -1,3 +1,4 @@
+mod directory_abort;
 mod directory_barrier;
 use badfs_common::namespace::DirectoryBarrierIntent;
 use directory_barrier::directory_barrier_conflicts;
@@ -83,6 +84,11 @@ enum DurableTxnRecord {
         dependency_digest: [u8; 32],
         coordinator_decision: Option<DurableStreamRef>,
     },
+    DirectoryAbort {
+        durable_seq: u64,
+        intent: DirectoryBarrierIntent,
+        coordinator_decision: Option<DurableStreamRef>,
+    },
 }
 
 impl DurableTxnRecord {
@@ -92,7 +98,8 @@ impl DurableTxnRecord {
             | Self::Commit { durable_seq, .. }
             | Self::Abort { durable_seq, .. }
             | Self::DirectoryPrepare { durable_seq, .. }
-            | Self::DirectoryCommit { durable_seq, .. } => *durable_seq,
+            | Self::DirectoryCommit { durable_seq, .. }
+            | Self::DirectoryAbort { durable_seq, .. } => *durable_seq,
         }
     }
 }
@@ -122,6 +129,7 @@ pub struct PreparedNamespacePublication {
 }
 
 struct TransactionState {
+    directory_aborts: HashMap<TxId, (DirectoryBarrierIntent, u64)>,
     directory_barriers: HashMap<badfs_common::serving_transport::internal::FileId, TxId>,
     durable_prefix: u64,
     next_marker_offset: u64,
@@ -202,6 +210,7 @@ impl AuthorityTransactionStore {
             })
             .collect::<Result<Vec<DurableTxnRecord>, AuthorityTransactionError>>()?;
         let state = TransactionState {
+            directory_aborts: HashMap::new(),
             directory_barriers: HashMap::new(),
             durable_prefix: 0,
             next_marker_offset: 0,
@@ -229,6 +238,15 @@ impl AuthorityTransactionStore {
             for record in records {
                 if record.durable_seq() != state.durable_prefix + 1 {
                     return Err(AuthorityTransactionError::NotDurable);
+                }
+                if let DurableTxnRecord::DirectoryAbort {
+                    intent,
+                    coordinator_decision,
+                    ..
+                } = &record
+                {
+                    result.validate_directory_membership(intent)?;
+                    result.validate_directory_abort(intent, *coordinator_decision)?;
                 }
                 if let DurableTxnRecord::DirectoryPrepare { intent, .. } = &record {
                     result.validate_directory_membership(intent)?;
@@ -462,6 +480,9 @@ impl AuthorityTransactionStore {
             .state
             .lock()
             .map_err(|_| AuthorityTransactionError::Io)?;
+        if state.directory_aborts.contains_key(&txid) {
+            return Err(AuthorityTransactionError::Conflict);
+        }
         if let Some(entry) = state.entries.get(&txid) {
             if entry.directory_barrier.is_some()
                 || entry.mutation_digest != mutation_digest
@@ -1112,6 +1133,34 @@ fn apply_record(
     record: &DurableTxnRecord,
 ) -> Result<(), AuthorityTransactionError> {
     match record {
+        DurableTxnRecord::DirectoryAbort {
+            durable_seq,
+            intent,
+            coordinator_decision,
+        } => {
+            if state.directory_aborts.contains_key(&intent.transaction) {
+                return Err(AuthorityTransactionError::Conflict);
+            }
+            match state.entries.get_mut(&intent.transaction) {
+                Some(entry) => {
+                    if entry.directory_barrier.as_ref() != Some(intent)
+                        || entry.state != TxnMarkerState::PREPARED
+                    {
+                        return Err(AuthorityTransactionError::Conflict);
+                    }
+                    entry.state = TxnMarkerState::ABORTED;
+                    entry.latest_seq = *durable_seq;
+                }
+                None if coordinator_decision.is_some() => {}
+                None => return Err(AuthorityTransactionError::NotFound),
+            }
+            // An unprepared participant records a tombstone, not a fake PREPARE
+            // or a replacement for another transaction's directory index.
+            state
+                .directory_aborts
+                .insert(intent.transaction, (intent.clone(), *durable_seq));
+        }
+
         DurableTxnRecord::DirectoryPrepare {
             durable_seq,
             intent,
@@ -1121,7 +1170,10 @@ fn apply_record(
             let manifest = intent
                 .validate()
                 .map_err(|_| AuthorityTransactionError::Invalid)?;
-            if *origin_serving_incarnation == 0 || directory_barrier_conflicts(state, intent) {
+            if *origin_serving_incarnation == 0
+                || state.directory_aborts.contains_key(&intent.transaction)
+                || directory_barrier_conflicts(state, intent)
+            {
                 return Err(AuthorityTransactionError::Conflict);
             }
             let ordinary = DurableTxnRecord::Prepare {
@@ -1158,7 +1210,7 @@ fn apply_record(
             coordinator_marker,
             namespace_publication,
         } => {
-            if state.entries.contains_key(txid) {
+            if state.entries.contains_key(txid) || state.directory_aborts.contains_key(txid) {
                 return Err(AuthorityTransactionError::Conflict);
             }
             if let Some(intent) = namespace_intent {
@@ -2210,6 +2262,134 @@ mod tests {
             .unwrap();
         drop(coordinator);
         drop(peer);
+        fixture.mapping.zero(offset, 4096).unwrap();
+        fixture
+            .mapping
+            .persist_absolute_ranges(&[(offset, 4096)])
+            .unwrap();
+        assert!(barrier_peer_result(&fixture, 20).is_err());
+    }
+    #[test]
+    fn directory_abort_tombstone_rejects_late_prepare_after_restart() {
+        let fixture = Fixture::new_with_peer("abort-unprepared", 0);
+        let coordinator = fixture.open();
+        let peer = barrier_peer(&fixture, 19);
+        let intent = barrier_intent();
+        let prepared = coordinator
+            .prepare_directory_barrier(intent.clone())
+            .unwrap();
+        assert!(peer.record_directory_abort(intent.clone(), None).is_err());
+        assert!(peer
+            .record_directory_abort(intent.clone(), Some(prepared.receipt.durable))
+            .is_err());
+        coordinator
+            .record_directory_abort(intent.clone(), None)
+            .unwrap();
+        let proof = coordinator
+            .directory_abort_evidence(intent.transaction)
+            .unwrap();
+        let mut wrong = intent.clone();
+        wrong.after.uid += 1;
+        assert!(peer.record_directory_abort(wrong, Some(proof)).is_err());
+        peer.record_directory_abort(intent.clone(), Some(proof))
+            .unwrap();
+        peer.record_directory_abort(intent.clone(), Some(proof))
+            .unwrap();
+        assert_eq!(peer.durable_prefix(), 1);
+        assert_eq!(
+            peer.stats().prepare_receipts,
+            0,
+            "abort must not fabricate a prepare"
+        );
+        assert!(peer.prepare_directory_barrier(intent.clone()).is_err());
+        drop(peer);
+        drop(coordinator);
+        let peer = barrier_peer(&fixture, 20);
+        assert!(peer.directory_is_aborted(intent.transaction).unwrap());
+        assert!(peer.prepare_directory_barrier(intent.clone()).is_err());
+        assert!(peer
+            .prepare(
+                intent.transaction,
+                0,
+                vec![0, 1],
+                20,
+                intent.digest().unwrap()
+            )
+            .is_err());
+        let coordinator = fixture.open_incarnation(18).unwrap();
+        assert!(
+            coordinator
+                .directory_barrier(intent.transaction)
+                .unwrap()
+                .aborted
+        );
+        let mut next = intent.clone();
+        next.transaction.sequence += 1;
+        coordinator.prepare_directory_barrier(next.clone()).unwrap();
+        coordinator.record_directory_abort(intent, None).unwrap();
+        assert_eq!(coordinator.directory_barriers().unwrap()[0].intent, next);
+        assert!(!coordinator.directory_barriers().unwrap()[0].aborted);
+    }
+
+    #[test]
+    fn directory_commit_and_abort_race_has_one_durable_winner() {
+        for _ in 0..8 {
+            let fixture = Fixture::new_with_peer("abort-race", 0);
+            let coordinator = fixture.open();
+            let peer = barrier_peer(&fixture, 19);
+            let intent = barrier_intent();
+            let a = coordinator
+                .prepare_directory_barrier(intent.clone())
+                .unwrap();
+            let b = peer.prepare_directory_barrier(intent.clone()).unwrap();
+            let start = std::sync::Barrier::new(2);
+            let (commit, abort) = std::thread::scope(|scope| {
+                let c = scope.spawn(|| {
+                    start.wait();
+                    coordinator.commit(
+                        intent.transaction,
+                        intent.digest().unwrap(),
+                        vec![a.receipt, b.receipt],
+                    )
+                });
+                let a = scope.spawn(|| {
+                    start.wait();
+                    coordinator.record_directory_abort(intent.clone(), None)
+                });
+                (c.join().unwrap(), a.join().unwrap())
+            });
+            assert_ne!(commit.is_ok(), abort.is_ok());
+            assert_eq!(coordinator.durable_prefix(), 2);
+            drop(coordinator);
+            let recovered = fixture.open_incarnation(18).unwrap();
+            let result = recovered.directory_barrier(intent.transaction).unwrap();
+            assert_eq!(result.committed, commit.is_ok());
+            assert_eq!(result.aborted, abort.is_ok());
+        }
+    }
+
+    #[test]
+    fn abort_import_recovery_requires_the_exact_coordinator_record() {
+        let fixture = Fixture::new_with_peer("abort-decision-loss", 0);
+        let coordinator = fixture.open();
+        let peer = barrier_peer(&fixture, 19);
+        let intent = barrier_intent();
+        coordinator
+            .prepare_directory_barrier(intent.clone())
+            .unwrap();
+        coordinator
+            .record_directory_abort(intent.clone(), None)
+            .unwrap();
+        let proof = coordinator
+            .directory_abort_evidence(intent.transaction)
+            .unwrap();
+        peer.record_directory_abort(intent, Some(proof)).unwrap();
+        let offset = coordinator
+            .journal
+            .record_offset(proof.durable_seq)
+            .unwrap();
+        drop(peer);
+        drop(coordinator);
         fixture.mapping.zero(offset, 4096).unwrap();
         fixture
             .mapping
