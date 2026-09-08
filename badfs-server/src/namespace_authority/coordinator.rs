@@ -7,8 +7,10 @@ use badfs_common::namespace::DirectoryBarrierIntent;
 use badfs_common::serving_transport::internal::{AuthorityInternalOp, AuthorityInternalResponse};
 
 impl NamespaceAuthority {
-    fn check_mesh(&self, mesh: &AuthorityMesh) -> Result<()> {
-        if mesh.source() != self.authority {
+    pub(super) fn check_mesh(&self, mesh: &AuthorityMesh) -> Result<()> {
+        if mesh.source() != self.authority
+            || mesh.format_generation() != self.manifest.format_generation()
+        {
             return Err(Error::Invalid);
         }
         self.manifest

@@ -38,6 +38,12 @@ pub enum NamespaceOp {
         cursor: Option<super::NamespaceDirectoryCursor>,
         limit: u32,
     },
+    CreateDirectory {
+        directory: DirectoryHandle,
+        name: Vec<u8>,
+        cred: Cred,
+        mode: u32,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

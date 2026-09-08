@@ -101,6 +101,19 @@ impl NamespaceAuthority {
         {
             return Err(Error::Errno(libc::ESTALE));
         }
+        if source == self.authority
+            && self.view_from_inode(&state, intent.before.handle.file())? != intent.before
+        {
+            return Err(Error::Errno(libc::ESTALE));
+        }
+        state
+            .directories
+            .entry(intent.before.handle.file())
+            .or_insert_with(|| DirectoryAdmission {
+                view: intent.before.clone(),
+                frozen: None,
+                last_install: None,
+            });
         let current = state
             .directories
             .get_mut(&intent.before.handle.file())

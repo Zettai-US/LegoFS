@@ -33,6 +33,7 @@ pub mod opcode {
     pub const DIRECTORY_PREPARE: u16 = 10;
     pub const DIRECTORY_APPLY: u16 = 11;
     pub const DIRECTORY_ABORT: u16 = 12;
+    pub const DIRECTORY_RESOLVE: u16 = 13;
 }
 
 #[derive(Debug, Clone, Copy, Eq, Hash, PartialEq, Serialize, Deserialize)]
@@ -628,6 +629,9 @@ pub enum AuthorityInternalOp {
         intent: crate::namespace::DirectoryBarrierIntent,
         decision: DurableStreamRef,
     },
+    DirectoryResolve {
+        file: FileId,
+    },
 }
 
 impl AuthorityInternalOp {
@@ -642,6 +646,7 @@ impl AuthorityInternalOp {
             Self::DirectoryPrepare { .. } => opcode::DIRECTORY_PREPARE,
             Self::DirectoryApply { .. } => opcode::DIRECTORY_APPLY,
             Self::DirectoryAbort { .. } => opcode::DIRECTORY_ABORT,
+            Self::DirectoryResolve { .. } => opcode::DIRECTORY_RESOLVE,
         }
     }
 }
@@ -667,6 +672,7 @@ pub enum AuthorityInternalResponse {
     Prepared(Result<PreparedParticipant, InternalOperationError>),
     Unit(Result<(), InternalOperationError>),
     Metadata(Result<Option<Metadata>, InternalOperationError>),
+    DirectoryView(Result<crate::namespace::DirectoryView, InternalOperationError>),
 }
 
 impl MarkerSegmentDescriptor {

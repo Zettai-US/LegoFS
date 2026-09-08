@@ -263,6 +263,9 @@ impl NamespaceRuntime {
         namespace
             .attach_directory_transactions(store.clone())
             .map_err(startup)?;
+        if let Some(mesh) = &mesh {
+            namespace.attach_mesh(mesh.clone()).map_err(startup)?;
+        }
         for source in 0..config.authority_count {
             if source == id {
                 continue;

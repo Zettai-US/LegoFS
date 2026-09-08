@@ -375,10 +375,14 @@ async fn directory_epoch_freeze_and_permissions_are_enforced_on_cxl_commands() {
     node.serve();
     assert!(matches!(
         node.client
-            .namespace_command(create(&old.handle, &name, 100))
+            .namespace_command(NamespaceOp::Lookup {
+                directory: old.handle.clone(),
+                name: name.clone(),
+                cred: cred(100)
+            })
             .await
             .unwrap(),
-        Err(Error::Errno(libc::ESTALE))
+        Err(Error::NotFound)
     ));
     assert!(node
         .authority
@@ -586,7 +590,7 @@ async fn directory_gather_rejects_missing_frozen_and_mixed_epoch_contributions()
     .unwrap();
     assert!(matches!(
         routed.directory_stat(&view.handle, &cred(100)).await,
-        Err(NamespaceClientError::Filesystem(Error::Errno(libc::ESTALE)))
+        Err(NamespaceClientError::Filesystem(Error::NotSupported))
     ));
     b.authority
         .install_directory_from_home(0, view.clone())

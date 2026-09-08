@@ -329,6 +329,10 @@ impl AuthorityMesh {
             .collect()
     }
 
+    pub fn format_generation(&self) -> u32 {
+        self.format_generation
+    }
+
     pub fn source(&self) -> u32 {
         self.source
     }

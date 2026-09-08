@@ -241,6 +241,9 @@ impl Fixture {
             }
             meshes.push(mesh);
         }
+        for (service, mesh) in services.iter().zip(&meshes) {
+            service.attach_mesh(mesh.clone()).unwrap();
+        }
         Self {
             directory,
             manifest,
@@ -337,30 +340,30 @@ async fn two_and_four_authorities_complete_permission_barrier_over_real_mesh() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn failed_prepare_stays_undecided_and_explicit_resume_completes_all_members() {
+async fn interrupted_prepare_round_stays_undecided_and_explicit_resume_completes_all_members() {
     let fixture = Fixture::new(4).await;
     let mesh = &fixture.meshes[0];
     let home = &fixture.services[0];
     let intent = fixture.intent();
     home.install_directory_from_home(0, intent.before.clone())
         .unwrap();
+    home.prepare_directory_barrier(0, intent.clone()).unwrap();
+    // Model an interrupted coordinator round: only two remote PREPAREs have
+    // been sent. The last member has no receipt; no decision may be inferred.
     for peer in [1, 2] {
         assert!(matches!(
             mesh.call(
                 peer,
-                &AuthorityInternalOp::DirectoryInstall {
-                    view: intent.before.clone()
+                &AuthorityInternalOp::DirectoryPrepare {
+                    intent: intent.clone()
                 }
             )
             .await
             .unwrap(),
-            AuthorityInternalResponse::Unit(Ok(()))
+            AuthorityInternalResponse::Prepared(Ok(_))
         ));
     }
-    assert!(home
-        .advance_directory_barrier(intent.clone(), mesh)
-        .await
-        .is_err());
+
     assert!(
         !fixture.stores[0]
             .directory_barrier(intent.transaction)
@@ -432,20 +435,20 @@ async fn mesh_abort_covers_unprepared_members_and_cannot_thaw_a_later_barrier() 
     let intent = fixture.intent();
     home.install_directory_from_home(0, intent.before.clone())
         .unwrap();
+    home.prepare_directory_barrier(0, intent.clone()).unwrap();
+    // Model an interrupted coordinator round: only two remote PREPAREs have
+    // been sent. The last member has no receipt; no decision may be inferred.
     for peer in [1, 2] {
         mesh.call(
             peer,
-            &AuthorityInternalOp::DirectoryInstall {
-                view: intent.before.clone(),
+            &AuthorityInternalOp::DirectoryPrepare {
+                intent: intent.clone(),
             },
         )
         .await
         .unwrap();
     }
-    assert!(home
-        .advance_directory_barrier(intent.clone(), mesh)
-        .await
-        .is_err());
+
     home.cancel_directory_barrier(intent.transaction, mesh)
         .await
         .unwrap();
@@ -559,5 +562,53 @@ async fn cancelled_mesh_calls_drain_exact_reply_before_submitting_again() {
     ));
     assert_eq!(mesh.counters(), (2, 2));
     assert_eq!(fixture.stores[1].durable_prefix(), 1);
+    fixture.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn permission_barrier_freezes_uncached_members_and_rejects_delayed_resolve_views() {
+    use badfs_common::{cred::Cred, error::Error, namespace::NamespaceOp};
+    let fixture = Fixture::new(4).await;
+    let intent = fixture.intent();
+    fixture.services[0]
+        .install_directory_from_home(0, intent.before.clone())
+        .unwrap();
+    // This reply can race PREPARE on peers which have never cached the view.
+    let delayed = fixture.services[0]
+        .resolve_directory_view(fixture.manifest.root())
+        .unwrap();
+    fixture.services[0]
+        .advance_directory_barrier(intent.clone(), &fixture.meshes[0])
+        .await
+        .unwrap();
+    for (id, service) in fixture.services.iter().enumerate() {
+        assert!(service
+            .install_directory_from_home(0, delayed.clone())
+            .is_err());
+        let name = (0..1000)
+            .map(|n| format!("late-{n}").into_bytes())
+            .find(|name| {
+                fixture
+                    .manifest
+                    .route(fixture.manifest.root(), name)
+                    .unwrap()
+                    .authority
+                    == id as u32
+            })
+            .unwrap();
+        assert!(matches!(
+            service.execute(NamespaceOp::CreateFile {
+                directory: intent.after.handle.clone(),
+                name,
+                cred: Cred {
+                    uid: 200,
+                    gid: 200,
+                    groups: vec![]
+                },
+                mode: 0o600
+            }),
+            Err(Error::PermissionDenied)
+        ));
+    }
     fixture.close().await;
 }

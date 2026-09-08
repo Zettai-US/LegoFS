@@ -82,6 +82,7 @@ impl AuthorityInternalDispatcher {
                 | AuthorityInternalOp::DirectoryPrepare { .. }
                 | AuthorityInternalOp::DirectoryApply { .. }
                 | AuthorityInternalOp::DirectoryAbort { .. }
+                | AuthorityInternalOp::DirectoryResolve { .. }
         );
         if self.namespace.is_some() && !is_directory {
             return Err(InternalDispatchError::OpcodeMismatch);
@@ -94,6 +95,13 @@ impl AuthorityInternalDispatcher {
             let response = tokio::task::spawn_blocking(move || {
                 let (service, source) = namespace;
                 match operation {
+                    AuthorityInternalOp::DirectoryResolve { file } => {
+                        AuthorityInternalResponse::DirectoryView(
+                            service
+                                .resolve_directory_view(file)
+                                .map_err(map_namespace_error),
+                        )
+                    }
                     AuthorityInternalOp::DirectoryInstall { view } => {
                         AuthorityInternalResponse::Unit(
                             service
@@ -144,7 +152,8 @@ impl AuthorityInternalDispatcher {
             AuthorityInternalOp::DirectoryInstall { .. }
             | AuthorityInternalOp::DirectoryPrepare { .. }
             | AuthorityInternalOp::DirectoryApply { .. }
-            | AuthorityInternalOp::DirectoryAbort { .. } => unreachable!(),
+            | AuthorityInternalOp::DirectoryAbort { .. }
+            | AuthorityInternalOp::DirectoryResolve { .. } => unreachable!(),
             AuthorityInternalOp::Prepare {
                 txid,
                 participant_authority,

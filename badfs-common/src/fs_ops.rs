@@ -24,7 +24,7 @@ use crate::rpc::{
 use crate::serving_transport::internal::FileId;
 use crate::serving_transport::layout::{REQUEST_CELL_BYTES, RESPONSE_CELL_BYTES};
 
-pub const FS_OP_CODEC_VERSION: u16 = 31;
+pub const FS_OP_CODEC_VERSION: u16 = 32;
 /// Leave space for the enum/result envelope and snapshot identity.
 pub const DIRECTORY_PAGE_BYTES: usize = RESPONSE_CELL_BYTES - 128;
 
@@ -130,6 +130,7 @@ pub mod opcode {
     pub const NAMESPACE_READ_INODE: u16 = 73;
     pub const NAMESPACE_DIRECTORY_ATTRIBUTES: u16 = 74;
     pub const NAMESPACE_DIRECTORY_PAGE: u16 = 75;
+    pub const NAMESPACE_CREATE_DIRECTORY: u16 = 76;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -580,6 +581,9 @@ impl FsOp {
             Self::ReadDirentsPage { .. } => opcode::READ_DIRENTS_PAGE,
             Self::Namespace(op) => match op {
                 crate::namespace::NamespaceOp::Lookup { .. } => opcode::NAMESPACE_LOOKUP,
+                crate::namespace::NamespaceOp::CreateDirectory { .. } => {
+                    opcode::NAMESPACE_CREATE_DIRECTORY
+                }
                 crate::namespace::NamespaceOp::CreateFile { .. } => opcode::NAMESPACE_CREATE_FILE,
                 crate::namespace::NamespaceOp::UnlinkFile { .. } => opcode::NAMESPACE_UNLINK_FILE,
                 crate::namespace::NamespaceOp::ReadInode { .. } => opcode::NAMESPACE_READ_INODE,
@@ -607,6 +611,7 @@ pub const fn semantic_family_for_opcode(opcode: u16) -> Option<SemanticOperation
 
     Some(match opcode {
         opcode::NAMESPACE_CREATE_FILE
+        | opcode::NAMESPACE_CREATE_DIRECTORY
         | opcode::CREATE_METADATA
         | opcode::LINK
         | opcode::SYMLINK
@@ -860,7 +865,7 @@ mod tests {
 
     #[test]
     fn every_serving_opcode_has_one_observation_semantic_family() {
-        for value in opcode::CREATE_METADATA..=opcode::NAMESPACE_DIRECTORY_PAGE {
+        for value in opcode::CREATE_METADATA..=opcode::NAMESPACE_CREATE_DIRECTORY {
             assert!(
                 semantic_family_for_opcode(value).is_some(),
                 "opcode {} lacks an observation semantic family",

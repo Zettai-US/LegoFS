@@ -49,7 +49,7 @@ impl Image {
             let path = directory.join(format!("namespace-{id}.wal"));
             let mut journal = NamespaceJournal::create_new(&path, manifest.clone(), id).unwrap();
             if id == 0 {
-                let mut metadata = Metadata::new_dir(0o777, 0, 0, 1);
+                let mut metadata = Metadata::new_dir(0o2777, 0, 0, 1);
                 metadata.ino = 1;
                 metadata.home_authority = Some(0);
                 metadata.home_generation = 3;
@@ -171,6 +171,62 @@ async fn one_two_four_authority_genesis_runs_real_bootstrap_and_partitioned_name
                 .unwrap()
                 .entries,
             count as u64
+        );
+        let folder_name = (0..1000)
+            .map(|n| format!("folder-{n}").into_bytes())
+            .find(|name| image.manifest.route(root.file(), name).unwrap().authority == count - 1)
+            .unwrap();
+        let owner = Cred {
+            uid: 123,
+            gid: 456,
+            groups: vec![],
+        };
+        let folder = client
+            .mkdir_at(&root, &folder_name, &owner, 0o770)
+            .await
+            .unwrap();
+        let NamespaceReply::Inode(inode) = client.read_inode(folder.file()).await.unwrap() else {
+            panic!("directory inode")
+        };
+        assert_eq!(inode.parent, Some(root.file()));
+        assert_eq!((inode.metadata.uid, inode.metadata.gid), (123, 0));
+        assert_ne!(inode.metadata.mode & libc::S_ISGID, 0);
+        let before: Vec<_> = runtimes
+            .iter()
+            .map(|r| r.mesh.as_ref().map(|m| m.counters().0).unwrap_or(0))
+            .collect();
+        for round in 0..2 {
+            let creates = (0..count).map(|id| {
+                let name = (0..1000)
+                    .map(|n| format!("child-{round}-{n}").into_bytes())
+                    .find(|name| image.manifest.route(folder.file(), name).unwrap().authority == id)
+                    .unwrap();
+                let client = &client;
+                let folder = &folder;
+                async move { client.create_at(folder, &name, &Cred::root(), 0o600).await }
+            });
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                futures::future::try_join_all(creates),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            for (id, runtime) in runtimes.iter().enumerate() {
+                let calls = runtime.mesh.as_ref().map(|m| m.counters().0).unwrap_or(0);
+                assert_eq!(
+                    calls - before[id],
+                    u64::from(id as u32 != folder.file().home_authority)
+                );
+            }
+        }
+        assert_eq!(
+            client
+                .directory_stat(&folder, &Cred::root())
+                .await
+                .unwrap()
+                .entries,
+            2 * count as u64
         );
         drop(client);
         for runtime in runtimes {
@@ -343,6 +399,30 @@ async fn separate_server_processes_start_through_product_entrypoint() {
             }
         }
         assert_eq!(names.len(), count as usize);
+        let folder = client
+            .mkdir_at(&root, b"subdirectory", &Cred::root(), 0o755)
+            .await
+            .unwrap();
+        for id in 0..count {
+            let name = (0..1000)
+                .map(|n| format!("child-{n}").into_bytes())
+                .find(|name| image.manifest.route(folder.file(), name).unwrap().authority == id)
+                .unwrap();
+            client
+                .create_at(&folder, &name, &Cred::root(), 0o600)
+                .await
+                .unwrap();
+        }
+        let mut directory = client.open_directory(&folder).unwrap();
+        let mut count_entries = 0;
+        while !directory.is_complete() {
+            count_entries += client
+                .read_directory_batch(&mut directory, &Cred::root(), 1)
+                .await
+                .unwrap()
+                .len();
+        }
+        assert_eq!(count_entries, count as usize);
         // Kill/wait only exact owned children. This checks process isolation,
         // not clean-stop durability or crash recovery after their exits.
         drop((client, endpoints, servers));

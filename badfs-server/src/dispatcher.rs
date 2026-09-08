@@ -461,11 +461,7 @@ impl CxlFsDispatcher {
     pub async fn dispatch_owned(&self, op: FsOp) -> Result<FsResponse, DispatchError> {
         if let FsOp::Namespace(operation) = op {
             let result = match self.namespace.clone() {
-                Some(authority) => {
-                    tokio::task::spawn_blocking(move || authority.execute(operation))
-                        .await
-                        .map_err(|_| DispatchError::DirectMutation)?
-                }
+                Some(authority) => authority.execute_serving(operation).await,
                 None => Err(badfs_common::error::Error::NotSupported),
             };
             return Ok(FsResponse::NamespaceResult(result));

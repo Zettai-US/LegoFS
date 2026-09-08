@@ -126,6 +126,36 @@ impl NamespaceClient {
         .await
     }
 
+    pub async fn mkdir_at(
+        &self,
+        directory: &DirectoryHandle,
+        name: &[u8],
+        cred: &Cred,
+        mode: u32,
+    ) -> Result<DirectoryHandle, NamespaceClientError> {
+        match self
+            .command(
+                self.owner(directory, name)?,
+                NamespaceOp::CreateDirectory {
+                    directory: directory.clone(),
+                    name: name.to_vec(),
+                    cred: cred.clone(),
+                    mode,
+                },
+            )
+            .await?
+        {
+            NamespaceReply::Entry {
+                file,
+                inode: Some(inode),
+            } if inode.metadata.is_dir() && inode.parent == Some(directory.file()) => {
+                DirectoryHandle::new(&self.manifest, file, inode.control_epoch)
+                    .map_err(|_| NamespaceClientError::UnexpectedResponse)
+            }
+            _ => Err(NamespaceClientError::UnexpectedResponse),
+        }
+    }
+
     pub async fn unlink_at(
         &self,
         directory: &DirectoryHandle,

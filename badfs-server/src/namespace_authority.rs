@@ -6,6 +6,7 @@
 
 mod coordinator;
 mod directory_barrier;
+mod resolve;
 use crate::authority_transaction::AuthorityTransactionStore;
 
 use std::collections::HashMap;
@@ -59,6 +60,8 @@ pub struct NamespaceAuthority {
     gate: CxlServingGate,
     state: Mutex<State>,
     directory_installed: tokio::sync::Notify,
+    mesh: std::sync::OnceLock<Arc<crate::authority_mesh::AuthorityMesh>>,
+    directory_resolution: [tokio::sync::Mutex<()>; 256],
 }
 
 impl NamespaceAuthority {
@@ -139,6 +142,8 @@ impl NamespaceAuthority {
             publisher: Arc::new(publisher),
             gate,
             directory_installed: tokio::sync::Notify::new(),
+            mesh: std::sync::OnceLock::new(),
+            directory_resolution: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
             state: Mutex::new(State {
                 transactions: None,
                 journal,
@@ -482,7 +487,14 @@ impl NamespaceAuthority {
     }
 
     pub fn execute(&self, operation: NamespaceOp) -> Result<NamespaceReply> {
-        let mut state = self.state()?;
+        self.execute_locked(self.state()?, operation)
+    }
+
+    fn execute_locked(
+        &self,
+        mut state: std::sync::MutexGuard<'_, State>,
+        operation: NamespaceOp,
+    ) -> Result<NamespaceReply> {
         if self.gate.current().map_err(|_| Error::Io)?.state != ServingGateState::Serving {
             return Err(Error::Errno(libc::EHOSTDOWN));
         }
@@ -490,6 +502,7 @@ impl NamespaceAuthority {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| Error::Io)?
             .as_secs() as i64;
+        let creating_directory = matches!(&operation, NamespaceOp::CreateDirectory { .. });
         match operation {
             NamespaceOp::ReadDirectoryPage {
                 directory,
@@ -613,9 +626,15 @@ impl NamespaceAuthority {
                 name,
                 cred,
                 mode,
+            }
+            | NamespaceOp::CreateDirectory {
+                directory,
+                name,
+                cred,
+                mode,
             } => {
                 let view = self.admit(&state, &directory, &name, &cred, true)?;
-                if mode & !0o777 != 0 {
+                if mode & !(if creating_directory { 0o7777 } else { 0o777 }) != 0 {
                     return Err(Error::Invalid);
                 }
                 let shard = state.journal.state().map_err(|_| Error::Io)?;
@@ -636,18 +655,22 @@ impl NamespaceAuthority {
                 } else {
                     cred.gid
                 };
-                let mut metadata = Metadata::new_file(mode, cred.uid, gid, now);
+                let mut metadata = if creating_directory {
+                    Metadata::new_dir(mode | (view.mode & libc::S_ISGID), cred.uid, gid, now)
+                } else {
+                    Metadata::new_file(mode, cred.uid, gid, now)
+                };
                 metadata.ino = file.local_ino;
                 metadata.home_authority = Some(self.authority);
                 metadata.home_generation = file.home_generation;
                 let inode = NamespaceInode {
                     metadata,
-                    parent: None,
+                    parent: creating_directory.then_some(directory.file()),
                     control_epoch: 1,
                 };
                 let batch = NamespaceBatch {
                     dentries: vec![DentryUpdate {
-                        after_is_directory: false,
+                        after_is_directory: creating_directory,
                         modified_at: now,
                         parent: directory.file(),
                         name,
@@ -661,6 +684,18 @@ impl NamespaceAuthority {
                     }],
                 };
                 self.commit(&mut state, &batch)?;
+                if creating_directory {
+                    let view = self.view_from_inode(&state, file)?;
+                    state.directories.insert(
+                        file,
+                        DirectoryAdmission {
+                            view,
+                            frozen: None,
+                            last_install: None,
+                        },
+                    );
+                    self.directory_installed.notify_waiters();
+                }
                 Ok(NamespaceReply::Entry {
                     file,
                     inode: Some(inode),
