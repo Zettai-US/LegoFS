@@ -1,3 +1,5 @@
+mod move_control;
+mod move_request;
 use std::sync::Arc;
 
 use badfs_common::serving_transport::internal::{
@@ -13,6 +15,7 @@ pub enum InternalDispatchError {
     MalformedBody,
     OpcodeMismatch,
     ResponseTooLarge,
+    RecoveryOnly,
 }
 
 #[derive(Clone)]
@@ -66,6 +69,33 @@ impl AuthorityInternalDispatcher {
             .map(|(_, source)| (*source, self.store.authority()))
     }
 
+    /// Recovering transport may finish already evidenced directory decisions,
+    /// but may not admit new names, snapshots, warming or PREPARE work.
+    pub async fn dispatch_recovery(
+        &self,
+        opcode: u16,
+        body: &[u8],
+    ) -> Result<Vec<u8>, InternalDispatchError> {
+        let operation: AuthorityInternalOp =
+            decode_internal(body).map_err(|_| InternalDispatchError::MalformedBody)?;
+        if operation.opcode() != opcode {
+            return Err(InternalDispatchError::OpcodeMismatch);
+        }
+        if self.namespace.is_none()
+            || !matches!(
+                operation,
+                AuthorityInternalOp::MoveApply { .. }
+                    | AuthorityInternalOp::MoveAbort { .. }
+                    | AuthorityInternalOp::MoveDraftAbort { .. }
+                    | AuthorityInternalOp::MoveSettle { .. }
+                    | AuthorityInternalOp::MoveRelease { .. }
+            )
+        {
+            return Err(InternalDispatchError::RecoveryOnly);
+        }
+        self.dispatch(opcode, body).await
+    }
+
     pub async fn dispatch(
         &self,
         opcode: u16,
@@ -76,18 +106,152 @@ impl AuthorityInternalDispatcher {
         if operation.opcode() != opcode {
             return Err(InternalDispatchError::OpcodeMismatch);
         }
-        let is_directory = matches!(
+        if let Some(response) = self.dispatch_move_request(&operation).await? {
+            return encode_internal(&response).map_err(|_| InternalDispatchError::ResponseTooLarge);
+        }
+        if let AuthorityInternalOp::MoveWarm {
+            directories,
+            cache_only,
+        } = &operation
+        {
+            let (service, source) = self
+                .namespace
+                .clone()
+                .ok_or(InternalDispatchError::OpcodeMismatch)?;
+            let response = AuthorityInternalResponse::Unit(
+                service
+                    .warm_move_views(source, directories, *cache_only)
+                    .await
+                    .map_err(map_namespace_error),
+            );
+            return encode_internal(&response).map_err(|_| InternalDispatchError::ResponseTooLarge);
+        }
+        if let Some(response) = self.dispatch_move_control(&operation).await? {
+            return encode_internal(&response).map_err(|_| InternalDispatchError::ResponseTooLarge);
+        }
+        if let AuthorityInternalOp::RenameMutate {
+            file,
+            source,
+            source_version,
+            destination,
+            cred,
+        } = operation
+        {
+            let (service, peer) = self
+                .namespace
+                .clone()
+                .ok_or(InternalDispatchError::OpcodeMismatch)?;
+            let response = AuthorityInternalResponse::Renamed(
+                service
+                    .rename_file_from_owner(peer, file, source, source_version, destination, cred)
+                    .await,
+            );
+            return encode_internal(&response).map_err(|_| InternalDispatchError::ResponseTooLarge);
+        }
+        if let AuthorityInternalOp::RenameTarget {
+            source_file,
+            destination,
+            cred,
+        } = operation
+        {
+            let (service, peer) = self
+                .namespace
+                .clone()
+                .ok_or(InternalDispatchError::OpcodeMismatch)?;
+            let response = AuthorityInternalResponse::RenameTarget(
+                service
+                    .snapshot_rename_target(peer, source_file, destination, cred)
+                    .await,
+            );
+            return encode_internal(&response).map_err(|_| InternalDispatchError::ResponseTooLarge);
+        }
+        if let AuthorityInternalOp::FileMutate {
+            file,
+            source,
+            source_version,
+            kind,
+            cred,
+        } = operation
+        {
+            let (service, peer) = self
+                .namespace
+                .clone()
+                .ok_or(InternalDispatchError::OpcodeMismatch)?;
+            let response = AuthorityInternalResponse::FileMutated(
+                service
+                    .mutate_file_from_owner(peer, file, source, source_version, kind, cred)
+                    .await,
+            );
+            return encode_internal(&response).map_err(|_| InternalDispatchError::ResponseTooLarge);
+        }
+        if matches!(
             &operation,
-            AuthorityInternalOp::DirectoryInstall { .. }
+            AuthorityInternalOp::FilePrepare { .. } | AuthorityInternalOp::RenamePrepare { .. }
+        ) {
+            let (service, source) = self
+                .namespace
+                .as_ref()
+                .ok_or(InternalDispatchError::OpcodeMismatch)?;
+            let coordinator = match &operation {
+                AuthorityInternalOp::FilePrepare { intent } => {
+                    intent.transaction.coordinator_authority
+                }
+                AuthorityInternalOp::RenamePrepare { intent } => {
+                    intent.transaction.coordinator_authority
+                }
+                _ => unreachable!(),
+            };
+            let admission = if *source != coordinator {
+                Err(badfs_common::error::Error::Invalid)
+            } else {
+                match &operation {
+                    AuthorityInternalOp::FilePrepare { intent } => {
+                        service.ensure_file_views(intent).await
+                    }
+                    AuthorityInternalOp::RenamePrepare { intent } => {
+                        service.ensure_rename_views(intent).await
+                    }
+                    _ => unreachable!(),
+                }
+            };
+            if let Err(error) = admission {
+                return encode_internal(&AuthorityInternalResponse::Prepared(Err(
+                    map_directory_prepare_error(error),
+                )))
+                .map_err(|_| InternalDispatchError::ResponseTooLarge);
+            }
+        }
+        if let AuthorityInternalOp::DirectoryRemove { file, removal } = operation {
+            let (service, source) = self
+                .namespace
+                .clone()
+                .ok_or(InternalDispatchError::OpcodeMismatch)?;
+            let response = AuthorityInternalResponse::Removed(
+                service
+                    .remove_directory_from_owner(source, file, removal)
+                    .await,
+            );
+            return encode_internal(&response).map_err(|_| InternalDispatchError::ResponseTooLarge);
+        }
+        let is_namespace_control = matches!(
+            &operation,
+            AuthorityInternalOp::FilePrepare { .. }
+                | AuthorityInternalOp::FileApply { .. }
+                | AuthorityInternalOp::FileAbort { .. }
+                | AuthorityInternalOp::RenamePrepare { .. }
+                | AuthorityInternalOp::RenameApply { .. }
+                | AuthorityInternalOp::RenameAbort { .. }
+                | AuthorityInternalOp::RenameInode { .. }
+                | AuthorityInternalOp::DirectoryInstall { .. }
                 | AuthorityInternalOp::DirectoryPrepare { .. }
                 | AuthorityInternalOp::DirectoryApply { .. }
                 | AuthorityInternalOp::DirectoryAbort { .. }
                 | AuthorityInternalOp::DirectoryResolve { .. }
         );
-        if self.namespace.is_some() && !is_directory {
+        if self.namespace.is_some() && !is_namespace_control {
             return Err(InternalDispatchError::OpcodeMismatch);
         }
-        if is_directory {
+        if is_namespace_control {
             let namespace = self
                 .namespace
                 .clone()
@@ -111,7 +275,7 @@ impl AuthorityInternalDispatcher {
                         AuthorityInternalResponse::Prepared(
                             service
                                 .prepare_directory_barrier(source, intent)
-                                .map_err(map_namespace_error),
+                                .map_err(map_directory_prepare_error),
                         )
                     }
                     AuthorityInternalOp::DirectoryAbort { intent, decision } => {
@@ -134,6 +298,63 @@ impl AuthorityInternalDispatcher {
                         };
                         AuthorityInternalResponse::Unit(result)
                     }
+                    AuthorityInternalOp::RenameInode { file } => {
+                        AuthorityInternalResponse::RenameInode(service.snapshot_rename_inode(file))
+                    }
+                    AuthorityInternalOp::RenamePrepare { intent } => {
+                        AuthorityInternalResponse::Prepared(
+                            service
+                                .prepare_file_rename(source, intent)
+                                .map_err(map_directory_prepare_error),
+                        )
+                    }
+                    AuthorityInternalOp::RenameAbort { intent, decision } => {
+                        AuthorityInternalResponse::Unit(
+                            service
+                                .abort_rename_with_decision(source, intent, Some(decision))
+                                .map_err(map_namespace_error),
+                        )
+                    }
+                    AuthorityInternalOp::RenameApply {
+                        transaction,
+                        decision,
+                    } => {
+                        let result = if source != transaction.coordinator_authority {
+                            Err(InternalOperationError::Invalid)
+                        } else {
+                            service
+                                .import_file_rename(transaction, decision)
+                                .map_err(map_namespace_error)
+                        };
+                        AuthorityInternalResponse::Unit(result)
+                    }
+                    AuthorityInternalOp::FilePrepare { intent } => {
+                        AuthorityInternalResponse::Prepared(
+                            service
+                                .prepare_file_link(source, intent)
+                                .map_err(map_directory_prepare_error),
+                        )
+                    }
+                    AuthorityInternalOp::FileAbort { intent, decision } => {
+                        AuthorityInternalResponse::Unit(
+                            service
+                                .abort_file_with_decision(source, intent, Some(decision))
+                                .map_err(map_namespace_error),
+                        )
+                    }
+                    AuthorityInternalOp::FileApply {
+                        transaction,
+                        decision,
+                    } => {
+                        let result = if source != transaction.coordinator_authority {
+                            Err(InternalOperationError::Invalid)
+                        } else {
+                            service
+                                .import_file_link(transaction, decision)
+                                .map_err(map_namespace_error)
+                        };
+                        AuthorityInternalResponse::Unit(result)
+                    }
                     _ => unreachable!(),
                 }
             })
@@ -147,11 +368,32 @@ impl AuthorityInternalDispatcher {
             .clone()
             .ok_or(InternalDispatchError::OpcodeMismatch)?;
         let response = match operation {
-            AuthorityInternalOp::DirectoryInstall { .. }
+            AuthorityInternalOp::MoveInode { .. }
+            | AuthorityInternalOp::MoveTarget { .. }
+            | AuthorityInternalOp::MoveMutate { .. }
+            | AuthorityInternalOp::MoveWarm { .. }
+            | AuthorityInternalOp::MovePrepare { .. }
+            | AuthorityInternalOp::MoveApply { .. }
+            | AuthorityInternalOp::MoveAbort { .. }
+            | AuthorityInternalOp::MoveDraftAbort { .. }
+            | AuthorityInternalOp::MoveSettle { .. }
+            | AuthorityInternalOp::MoveRelease { .. }
+            | AuthorityInternalOp::FilePrepare { .. }
+            | AuthorityInternalOp::FileApply { .. }
+            | AuthorityInternalOp::FileAbort { .. }
+            | AuthorityInternalOp::RenamePrepare { .. }
+            | AuthorityInternalOp::RenameApply { .. }
+            | AuthorityInternalOp::RenameAbort { .. }
+            | AuthorityInternalOp::RenameTarget { .. }
+            | AuthorityInternalOp::RenameInode { .. }
+            | AuthorityInternalOp::RenameMutate { .. }
+            | AuthorityInternalOp::DirectoryInstall { .. }
             | AuthorityInternalOp::DirectoryPrepare { .. }
             | AuthorityInternalOp::DirectoryApply { .. }
             | AuthorityInternalOp::DirectoryAbort { .. }
-            | AuthorityInternalOp::DirectoryResolve { .. } => unreachable!(),
+            | AuthorityInternalOp::DirectoryResolve { .. }
+            | AuthorityInternalOp::DirectoryRemove { .. }
+            | AuthorityInternalOp::FileMutate { .. } => unreachable!(),
             AuthorityInternalOp::Prepare {
                 txid,
                 participant_authority,
@@ -258,9 +500,18 @@ impl AuthorityInternalDispatcher {
 fn map_namespace_error(error: badfs_common::error::Error) -> InternalOperationError {
     use badfs_common::error::Error;
     match error {
+        Error::Errno(libc::ENOTEMPTY) => InternalOperationError::NotEmpty,
         Error::NotFound => InternalOperationError::NotFound,
         Error::Exists => InternalOperationError::Conflict,
         Error::Invalid | Error::NotSupported => InternalOperationError::Invalid,
         _ => InternalOperationError::Io,
+    }
+}
+
+fn map_directory_prepare_error(error: badfs_common::error::Error) -> InternalOperationError {
+    if crate::namespace_authority::NamespaceAuthority::definite_removal_rejection(error) {
+        InternalOperationError::Rejected(error)
+    } else {
+        map_namespace_error(error)
     }
 }

@@ -13,6 +13,10 @@ pub struct NamespaceDirectoryReader {
     cursors: BTreeMap<u32, Option<NamespaceDirectoryCursor>>,
 }
 impl NamespaceDirectoryReader {
+    pub(super) fn directory(&self) -> &DirectoryHandle {
+        &self.directory
+    }
+
     pub fn is_complete(&self) -> bool {
         self.cursors.is_empty()
     }

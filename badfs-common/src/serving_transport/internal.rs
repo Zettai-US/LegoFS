@@ -16,7 +16,7 @@ use crate::fabric::fabric_checksum;
 use crate::metadata::metadata::Metadata;
 use crate::serving_transport::layout::{REQUEST_CELL_BYTES, RESPONSE_CELL_BYTES};
 
-pub const INTERNAL_CODEC_VERSION: u16 = 4;
+pub const INTERNAL_CODEC_VERSION: u16 = 12;
 pub const MAX_DENTRY_NAME_BYTES: usize = 255;
 pub const TXN_MARKER_BYTES: u64 = 128;
 
@@ -34,6 +34,27 @@ pub mod opcode {
     pub const DIRECTORY_APPLY: u16 = 11;
     pub const DIRECTORY_ABORT: u16 = 12;
     pub const DIRECTORY_RESOLVE: u16 = 13;
+    pub const DIRECTORY_REMOVE: u16 = 14;
+    pub const FILE_PREPARE: u16 = 15;
+    pub const FILE_APPLY: u16 = 16;
+    pub const FILE_ABORT: u16 = 17;
+    pub const FILE_MUTATE: u16 = 18;
+    pub const RENAME_PREPARE: u16 = 19;
+    pub const RENAME_APPLY: u16 = 20;
+    pub const RENAME_ABORT: u16 = 21;
+    pub const RENAME_TARGET: u16 = 22;
+    pub const RENAME_INODE: u16 = 23;
+    pub const RENAME_MUTATE: u16 = 24;
+    pub const MOVE_PREPARE: u16 = 25;
+    pub const MOVE_APPLY: u16 = 26;
+    pub const MOVE_ABORT: u16 = 27;
+    pub const MOVE_DRAFT_ABORT: u16 = 28;
+    pub const MOVE_SETTLE: u16 = 29;
+    pub const MOVE_RELEASE: u16 = 30;
+    pub const MOVE_WARM: u16 = 31;
+    pub const MOVE_INODE: u16 = 32;
+    pub const MOVE_TARGET: u16 = 33;
+    pub const MOVE_MUTATE: u16 = 34;
 }
 
 #[derive(Debug, Clone, Copy, Eq, Hash, PartialEq, Serialize, Deserialize)]
@@ -632,6 +653,95 @@ pub enum AuthorityInternalOp {
     DirectoryResolve {
         file: FileId,
     },
+    DirectoryRemove {
+        file: FileId,
+        removal: crate::namespace::DirectoryRemoval,
+    },
+    FilePrepare {
+        intent: crate::namespace::FileLinkIntent,
+    },
+    FileApply {
+        transaction: TxId,
+        decision: DurableStreamRef,
+    },
+    FileAbort {
+        intent: crate::namespace::FileLinkIntent,
+        decision: DurableStreamRef,
+    },
+    FileMutate {
+        file: FileId,
+        source: crate::namespace::FileLinkName,
+        source_version: u64,
+        kind: crate::namespace::FileLinkKind,
+        cred: Cred,
+    },
+    RenamePrepare {
+        intent: crate::namespace::FileRenameIntent,
+    },
+    RenameApply {
+        transaction: TxId,
+        decision: DurableStreamRef,
+    },
+    RenameAbort {
+        intent: crate::namespace::FileRenameIntent,
+        decision: DurableStreamRef,
+    },
+    RenameTarget {
+        source_file: FileId,
+        destination: crate::namespace::FileLinkName,
+        cred: Cred,
+    },
+    RenameInode {
+        file: FileId,
+    },
+    RenameMutate {
+        file: FileId,
+        source: crate::namespace::FileLinkName,
+        source_version: u64,
+        destination: crate::namespace::FileLinkName,
+        cred: Cred,
+    },
+    MovePrepare {
+        transaction: TxId,
+        digest: [u8; 32],
+        prepared: DurableStreamRef,
+    },
+    MoveApply {
+        transaction: TxId,
+        decision: DurableStreamRef,
+    },
+    MoveAbort {
+        transaction: TxId,
+        digest: [u8; 32],
+        decision: DurableStreamRef,
+    },
+    MoveDraftAbort {
+        transaction: TxId,
+        digest: [u8; 32],
+        decision: DurableStreamRef,
+    },
+    MoveSettle {
+        transaction: TxId,
+    },
+    MoveRelease {
+        transaction: TxId,
+        release: DurableStreamRef,
+    },
+    MoveWarm {
+        directories: Vec<crate::namespace::DirectoryHandle>,
+        cache_only: bool,
+    },
+    MoveInode {
+        file: FileId,
+    },
+    MoveTarget {
+        source: crate::namespace::FileLinkName,
+        destination: crate::namespace::FileLinkName,
+        cred: Cred,
+    },
+    MoveMutate {
+        request: crate::namespace::DirectoryMoveRequest,
+    },
 }
 
 impl AuthorityInternalOp {
@@ -647,6 +757,27 @@ impl AuthorityInternalOp {
             Self::DirectoryApply { .. } => opcode::DIRECTORY_APPLY,
             Self::DirectoryAbort { .. } => opcode::DIRECTORY_ABORT,
             Self::DirectoryResolve { .. } => opcode::DIRECTORY_RESOLVE,
+            Self::DirectoryRemove { .. } => opcode::DIRECTORY_REMOVE,
+            Self::FilePrepare { .. } => opcode::FILE_PREPARE,
+            Self::FileApply { .. } => opcode::FILE_APPLY,
+            Self::FileAbort { .. } => opcode::FILE_ABORT,
+            Self::FileMutate { .. } => opcode::FILE_MUTATE,
+            Self::RenamePrepare { .. } => opcode::RENAME_PREPARE,
+            Self::RenameApply { .. } => opcode::RENAME_APPLY,
+            Self::RenameAbort { .. } => opcode::RENAME_ABORT,
+            Self::RenameTarget { .. } => opcode::RENAME_TARGET,
+            Self::RenameInode { .. } => opcode::RENAME_INODE,
+            Self::RenameMutate { .. } => opcode::RENAME_MUTATE,
+            Self::MovePrepare { .. } => opcode::MOVE_PREPARE,
+            Self::MoveApply { .. } => opcode::MOVE_APPLY,
+            Self::MoveAbort { .. } => opcode::MOVE_ABORT,
+            Self::MoveDraftAbort { .. } => opcode::MOVE_DRAFT_ABORT,
+            Self::MoveSettle { .. } => opcode::MOVE_SETTLE,
+            Self::MoveRelease { .. } => opcode::MOVE_RELEASE,
+            Self::MoveWarm { .. } => opcode::MOVE_WARM,
+            Self::MoveInode { .. } => opcode::MOVE_INODE,
+            Self::MoveTarget { .. } => opcode::MOVE_TARGET,
+            Self::MoveMutate { .. } => opcode::MOVE_MUTATE,
         }
     }
 }
@@ -665,6 +796,8 @@ pub enum InternalOperationError {
     NotDurable,
     DependencyOpen,
     Io,
+    NotEmpty,
+    Rejected(crate::error::Error),
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -673,6 +806,15 @@ pub enum AuthorityInternalResponse {
     Unit(Result<(), InternalOperationError>),
     Metadata(Result<Option<Metadata>, InternalOperationError>),
     DirectoryView(Result<crate::namespace::DirectoryView, crate::error::Error>),
+    Removed(Result<FileId, crate::error::Error>),
+    FileMutated(Result<FileId, crate::error::Error>),
+    RenameTarget(Result<Option<(FileId, u64)>, crate::error::Error>),
+    RenameInode(Result<crate::namespace::RenameInode, crate::error::Error>),
+    Renamed(Result<FileId, crate::error::Error>),
+    MoveSettled(Result<DurableStreamRef, InternalOperationError>),
+    MoveInode(Result<crate::namespace::DirectoryMoveInode, crate::error::Error>),
+    MoveTarget(Result<Option<(FileId, u64)>, crate::error::Error>),
+    DirectoryMoved(Result<FileId, crate::error::Error>),
 }
 
 impl MarkerSegmentDescriptor {
@@ -1072,6 +1214,135 @@ mod tests {
             assert_eq!(
                 decode_internal::<AuthorityInternalOp>(&encoded),
                 Err(InternalCodecError::Malformed)
+            );
+        }
+    }
+
+    #[test]
+    fn directory_move_control_codec_is_bounded_and_typed() {
+        let reference = DurableStreamRef {
+            authority: 1,
+            format_generation: 3,
+            log_stream_generation: 4,
+            durable_seq: 5,
+        };
+        let operations = [
+            AuthorityInternalOp::MovePrepare {
+                transaction: txid(),
+                digest: [7; 32],
+                prepared: reference,
+            },
+            AuthorityInternalOp::MoveApply {
+                transaction: txid(),
+                decision: reference,
+            },
+            AuthorityInternalOp::MoveAbort {
+                transaction: txid(),
+                digest: [7; 32],
+                decision: reference,
+            },
+            AuthorityInternalOp::MoveDraftAbort {
+                transaction: txid(),
+                digest: [7; 32],
+                decision: reference,
+            },
+            AuthorityInternalOp::MoveSettle {
+                transaction: txid(),
+            },
+            AuthorityInternalOp::MoveRelease {
+                transaction: txid(),
+                release: reference,
+            },
+        ];
+        for (index, operation) in operations.iter().enumerate() {
+            assert_eq!(operation.opcode(), 25 + index as u16);
+            let mut bytes = encode_internal(&operation).unwrap();
+            assert!(bytes.len() <= 128);
+            assert_eq!(
+                decode_internal::<AuthorityInternalOp>(&bytes).unwrap(),
+                *operation
+            );
+            bytes.push(0);
+            assert!(decode_internal::<AuthorityInternalOp>(&bytes).is_err());
+        }
+        let reply = AuthorityInternalResponse::MoveSettled(Ok(reference));
+        let bytes = encode_internal(&reply).unwrap();
+        assert!(bytes.len() <= 128);
+        assert_eq!(
+            decode_internal::<AuthorityInternalResponse>(&bytes).unwrap(),
+            reply
+        );
+        let manifest = crate::namespace::NamespaceManifest::new([3; 16], 3, &[0, 1]).unwrap();
+        let handle = crate::namespace::DirectoryHandle::new(&manifest, manifest.root(), 1).unwrap();
+        let warm = AuthorityInternalOp::MoveWarm {
+            directories: vec![handle; 4],
+            cache_only: true,
+        };
+        assert_eq!(warm.opcode(), 31);
+        let bytes = encode_internal(&warm).unwrap();
+        assert!(bytes.len() <= 512);
+        assert_eq!(
+            decode_internal::<AuthorityInternalOp>(&bytes).unwrap(),
+            warm
+        );
+        let file = FileId {
+            local_ino: 10,
+            ..manifest.root()
+        };
+        let inode = crate::namespace::DirectoryMoveInode {
+            version: 2,
+            parent: manifest.root(),
+            view: crate::namespace::DirectoryView {
+                removed: false,
+                handle: crate::namespace::DirectoryHandle::new(&manifest, file, 1).unwrap(),
+                mode: libc::S_IFDIR | 0o755,
+                uid: 0,
+                gid: 0,
+            },
+        };
+        let source = crate::namespace::FileLinkName {
+            directory: crate::namespace::DirectoryHandle::new(&manifest, manifest.root(), 1)
+                .unwrap(),
+            name: vec![b's'; 255],
+        };
+        let destination = crate::namespace::FileLinkName {
+            name: vec![b't'; 255],
+            ..source.clone()
+        };
+        let request = crate::namespace::DirectoryMoveRequest {
+            source: source.clone(),
+            source_version: 2,
+            directory: inode.clone(),
+            destination: destination.clone(),
+            replacement: None,
+            cred: Cred::root(),
+        };
+        let operations = [
+            AuthorityInternalOp::MoveInode { file },
+            AuthorityInternalOp::MoveTarget {
+                source,
+                destination,
+                cred: Cred::root(),
+            },
+            AuthorityInternalOp::MoveMutate { request },
+        ];
+        for (index, op) in operations.iter().enumerate() {
+            assert_eq!(op.opcode(), 32 + index as u16);
+            let mut bytes = encode_internal(op).unwrap();
+            assert!(bytes.len() <= 2048);
+            assert_eq!(decode_internal::<AuthorityInternalOp>(&bytes).unwrap(), *op);
+            bytes.push(0);
+            assert!(decode_internal::<AuthorityInternalOp>(&bytes).is_err());
+        }
+        for reply in [
+            AuthorityInternalResponse::MoveInode(Ok(inode)),
+            AuthorityInternalResponse::MoveTarget(Ok(Some((file, 2)))),
+            AuthorityInternalResponse::DirectoryMoved(Ok(file)),
+        ] {
+            assert_eq!(
+                decode_internal::<AuthorityInternalResponse>(&encode_internal(&reply).unwrap())
+                    .unwrap(),
+                reply
             );
         }
     }

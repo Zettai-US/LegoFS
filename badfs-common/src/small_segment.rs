@@ -4,7 +4,7 @@
 //! state. Logical file versions, durable dependency closure, publication, and
 //! reader grace remain lifecycle responsibilities.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::TryFrom;
 
 use serde::{Deserialize, Serialize};
@@ -290,10 +290,126 @@ pub struct SmallSegmentPool {
     /// this runtime are materialized. An absent in-range segment is the
     /// implicit generation-1 `CleanFree` state.
     segments: BTreeMap<u64, SegmentRuntime>,
+    /// Derived from segment state, never recovery or reuse authority. These
+    /// indexes survive individual allocation transactions and owner interleaving.
+    active_by_owner: BTreeMap<u64, BTreeSet<u64>>,
+    clean_free: BTreeSet<u64>,
     /// Lowest segment id that may still be in the implicit state. This cursor
     /// makes fresh allocation proportional to claimed state, not pool
     /// capacity.
     next_unclaimed: u64,
+}
+
+/// Exclusive allocation transaction. Only touched headers and cells are saved;
+/// dropping an uncommitted batch restores cells, claims and the sparse cursor.
+/// The mutable borrow prevents concurrent observation or mutation of the pool.
+pub(crate) struct SmallSegmentAllocation<'a> {
+    pool: &'a mut SmallSegmentPool,
+    originals: BTreeMap<u64, Option<SegmentUndo>>,
+    next_unclaimed: u64,
+    active_segment: Option<(u64, u64)>,
+    committed: bool,
+}
+
+struct SegmentUndo {
+    generation: u64,
+    owner: u64,
+    state: SmallSegmentState,
+    next_free: u32,
+    cells: BTreeMap<u32, CellRuntime>,
+}
+
+impl SegmentUndo {
+    fn new(segment: &SegmentRuntime) -> Self {
+        Self {
+            generation: segment.generation,
+            owner: segment.owner,
+            state: segment.state,
+            next_free: segment.next_free,
+            cells: BTreeMap::new(),
+        }
+    }
+}
+
+impl SmallSegmentAllocation<'_> {
+    pub(crate) fn allocate(&mut self, owner: u64) -> Result<SmallCellGrant, SmallSegmentError> {
+        let cached = self.active_segment.filter(|&(cached_owner, id)| {
+            cached_owner == owner
+                && self.pool.segments.get(&id).is_some_and(|segment| {
+                    segment.owner == owner && segment.state == SmallSegmentState::ActiveAppend
+                })
+        });
+        let id = match cached {
+            Some((_, id)) => id,
+            None => self.pool.allocation_target(owner)?,
+        };
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.originals.entry(id) {
+            entry.insert(self.pool.segments.get(&id).map(SegmentUndo::new));
+        }
+        let grant = self.pool.allocate_at(owner, id)?;
+        if let Some(Some(original)) = self.originals.get_mut(&id) {
+            // allocate_at changes one Free cell to Granted without changing its
+            // generation. Newly materialized segments only need removal on undo.
+            original
+                .cells
+                .entry(grant.reference.cell_index)
+                .or_insert(CellRuntime {
+                    generation: grant.reference.cell_generation,
+                    state: SmallCellState::Free,
+                });
+        }
+        self.active_segment = Some((owner, id));
+        Ok(grant)
+    }
+
+    pub(crate) fn segment_state(&self, id: u64) -> Option<SmallSegmentState> {
+        self.pool.segment_state(id)
+    }
+
+    pub(crate) fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for SmallSegmentAllocation<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        for (id, original) in std::mem::take(&mut self.originals) {
+            let current = self
+                .pool
+                .segments
+                .get(&id)
+                .map(|segment| (segment.state, segment.owner));
+            self.pool.replace_allocation_index(id, current, None);
+            match original {
+                Some(original) => {
+                    let segment = self
+                        .pool
+                        .segments
+                        .get_mut(&id)
+                        .expect("original segment retained");
+                    segment.generation = original.generation;
+                    segment.owner = original.owner;
+                    segment.state = original.state;
+                    segment.next_free = original.next_free;
+                    for (cell, value) in original.cells {
+                        segment.cells[cell as usize] = value;
+                    }
+                    self.pool.replace_allocation_index(
+                        id,
+                        None,
+                        Some((original.state, original.owner)),
+                    );
+                }
+                None => {
+                    self.pool.segments.remove(&id);
+                }
+            }
+        }
+        self.pool.next_unclaimed = self.next_unclaimed;
+    }
 }
 
 impl SmallSegmentPool {
@@ -301,6 +417,8 @@ impl SmallSegmentPool {
         Self {
             geometry,
             segments: BTreeMap::new(),
+            active_by_owner: BTreeMap::new(),
+            clean_free: BTreeSet::new(),
             next_unclaimed: 0,
         }
     }
@@ -405,6 +523,7 @@ impl SmallSegmentPool {
             .map(|index| index as u32)
             .unwrap_or(self.geometry.cells_per_segment);
         self.segments.insert(segment_id, segment);
+        self.replace_allocation_index(segment_id, None, Some((state, owner)));
         while self.next_unclaimed < u64::from(self.geometry.small_segment_count)
             && self.segments.contains_key(&self.next_unclaimed)
         {
@@ -413,70 +532,141 @@ impl SmallSegmentPool {
         Ok(())
     }
 
-    pub fn allocate(&mut self, owner: u64) -> Result<SmallCellGrant, SmallSegmentError> {
+    pub(crate) fn allocation_transaction(&mut self) -> SmallSegmentAllocation<'_> {
+        let next_unclaimed = self.next_unclaimed;
+        SmallSegmentAllocation {
+            pool: self,
+            originals: BTreeMap::new(),
+            next_unclaimed,
+            active_segment: None,
+            committed: false,
+        }
+    }
+
+    fn replace_allocation_index(
+        &mut self,
+        id: u64,
+        before: Option<(SmallSegmentState, u64)>,
+        after: Option<(SmallSegmentState, u64)>,
+    ) {
+        if before == after {
+            return;
+        }
+        match before {
+            Some((SmallSegmentState::ActiveAppend, owner)) => {
+                if let Some(segments) = self.active_by_owner.get_mut(&owner) {
+                    segments.remove(&id);
+                    if segments.is_empty() {
+                        self.active_by_owner.remove(&owner);
+                    }
+                }
+            }
+            Some((SmallSegmentState::CleanFree, _)) => {
+                self.clean_free.remove(&id);
+            }
+            _ => {}
+        }
+        match after {
+            Some((SmallSegmentState::ActiveAppend, owner)) => {
+                self.active_by_owner.entry(owner).or_default().insert(id);
+            }
+            Some((SmallSegmentState::CleanFree, _)) => {
+                self.clean_free.insert(id);
+            }
+            _ => {}
+        }
+    }
+
+    fn allocation_target(&self, owner: u64) -> Result<u64, SmallSegmentError> {
         if owner == 0 {
             return Err(SmallSegmentError::WrongOwner);
         }
-        let existing = self.segments.iter().find_map(|(&segment_id, segment)| {
-            (segment.state == SmallSegmentState::ActiveAppend && segment.owner == owner)
-                .then_some(segment_id)
-        });
-        let (segment_id, claim) = match existing {
-            Some(segment_id) => (segment_id, None),
-            None => {
-                let explicit_clean = self.segments.iter().find_map(|(&segment_id, segment)| {
-                    (segment.state == SmallSegmentState::CleanFree).then_some(segment_id)
-                });
-                let segment_id = if let Some(segment_id) = explicit_clean {
-                    let segment = self
-                        .segments
-                        .get_mut(&segment_id)
-                        .ok_or(SmallSegmentError::StaleReference)?;
-                    segment.state = SmallSegmentState::ActiveAppend;
-                    segment.owner = owner;
-                    segment_id
-                } else {
-                    while self.next_unclaimed < u64::from(self.geometry.small_segment_count)
-                        && self.segments.contains_key(&self.next_unclaimed)
-                    {
-                        self.next_unclaimed += 1;
-                    }
-                    if self.next_unclaimed >= u64::from(self.geometry.small_segment_count) {
-                        return Err(SmallSegmentError::NoSpace);
-                    }
-                    let segment_id = self.next_unclaimed;
-                    self.next_unclaimed += 1;
-                    let segment =
-                        self.materialized_segment(1, owner, SmallSegmentState::ActiveAppend);
-                    self.segments.insert(segment_id, segment);
-                    segment_id
-                };
-                let generation = self
-                    .segments
-                    .get(&segment_id)
-                    .ok_or(SmallSegmentError::StaleReference)?
-                    .generation;
-                (
+        if let Some(&id) = self.active_by_owner.get(&owner).and_then(BTreeSet::first) {
+            if !self.segments.get(&id).is_some_and(|segment| {
+                segment.state == SmallSegmentState::ActiveAppend && segment.owner == owner
+            }) {
+                return Err(SmallSegmentError::InvalidTransition);
+            }
+            return Ok(id);
+        }
+        if let Some(&id) = self.clean_free.first() {
+            if !self.segments.get(&id).is_some_and(|segment| {
+                segment.state == SmallSegmentState::CleanFree && segment.owner == 0
+            }) {
+                return Err(SmallSegmentError::InvalidTransition);
+            }
+            return Ok(id);
+        }
+        let mut id = self.next_unclaimed;
+        while id < u64::from(self.geometry.small_segment_count) && self.segments.contains_key(&id) {
+            id += 1;
+        }
+        if id >= u64::from(self.geometry.small_segment_count) {
+            return Err(SmallSegmentError::NoSpace);
+        }
+        Ok(id)
+    }
+
+    pub fn allocate(&mut self, owner: u64) -> Result<SmallCellGrant, SmallSegmentError> {
+        let segment_id = self.allocation_target(owner)?;
+        self.allocate_at(owner, segment_id)
+    }
+
+    fn allocate_at(
+        &mut self,
+        owner: u64,
+        segment_id: u64,
+    ) -> Result<SmallCellGrant, SmallSegmentError> {
+        // Select before changing ownership/index state. An invalid restored
+        // full ActiveAppend segment is an error, not a reason to skip or retry.
+        let before = self
+            .segments
+            .get(&segment_id)
+            .map(|segment| (segment.state, segment.owner));
+        let cell_index = match self.segments.get(&segment_id) {
+            Some(segment)
+                if (segment.state == SmallSegmentState::ActiveAppend && segment.owner == owner)
+                    || (segment.state == SmallSegmentState::CleanFree && segment.owner == 0) =>
+            {
+                (segment.next_free..self.geometry.cells_per_segment)
+                    .chain(0..segment.next_free)
+                    .find(|&index| segment.cells[index as usize].state == SmallCellState::Free)
+                    .ok_or(SmallSegmentError::NoSpace)?
+            }
+            Some(_) => return Err(SmallSegmentError::WrongOwner),
+            None => 0,
+        };
+        let claim = match self.segments.get_mut(&segment_id) {
+            Some(segment)
+                if segment.state == SmallSegmentState::ActiveAppend && segment.owner == owner =>
+            {
+                None
+            }
+            Some(segment) if segment.state == SmallSegmentState::CleanFree => {
+                segment.state = SmallSegmentState::ActiveAppend;
+                segment.owner = owner;
+                Some(SmallSegmentClaim {
                     segment_id,
-                    Some(SmallSegmentClaim {
-                        segment_id,
-                        segment_generation: generation,
-                        owner,
-                    }),
-                )
+                    segment_generation: segment.generation,
+                    owner,
+                })
+            }
+            Some(_) => return Err(SmallSegmentError::WrongOwner),
+            None => {
+                let segment = self.materialized_segment(1, owner, SmallSegmentState::ActiveAppend);
+                self.segments.insert(segment_id, segment);
+                self.next_unclaimed = segment_id + 1;
+                Some(SmallSegmentClaim {
+                    segment_id,
+                    segment_generation: 1,
+                    owner,
+                })
             }
         };
         let segment = self
             .segments
             .get_mut(&segment_id)
             .ok_or(SmallSegmentError::StaleReference)?;
-        let cell_index = (segment.next_free..self.geometry.cells_per_segment)
-            .find(|&index| segment.cells[index as usize].state == SmallCellState::Free)
-            .or_else(|| {
-                (0..segment.next_free)
-                    .find(|&index| segment.cells[index as usize].state == SmallCellState::Free)
-            })
-            .ok_or(SmallSegmentError::NoSpace)?;
         let cell_generation = {
             let cell = &mut segment.cells[cell_index as usize];
             cell.state = SmallCellState::Granted;
@@ -491,10 +681,13 @@ impl SmallSegmentPool {
         {
             segment.state = SmallSegmentState::SealedLive;
         }
+        let after = (segment.state, segment.owner);
+        let segment_generation = segment.generation;
+        self.replace_allocation_index(segment_id, before, Some(after));
         Ok(SmallCellGrant {
             reference: SmallCellRef {
                 segment_id,
-                segment_generation: segment.generation,
+                segment_generation,
                 cell_index,
                 cell_generation,
             },
@@ -575,6 +768,51 @@ impl SmallSegmentPool {
         Ok(())
     }
 
+    /// Validate the entire exact-cell return before mutation. Touch only the
+    /// selected cells/segments; never clone or scan the historical pool.
+    pub(crate) fn retire_unpublished_batch(
+        &mut self,
+        owner: u64,
+        references: &[SmallCellRef],
+    ) -> Result<(), SmallSegmentError> {
+        let mut cells = std::collections::BTreeSet::new();
+        let mut segments = std::collections::BTreeSet::new();
+        for reference in references {
+            let (id, index) = self.resolve_indices(*reference)?;
+            let segment = self
+                .segments
+                .get(&id)
+                .ok_or(SmallSegmentError::StaleReference)?;
+            if segment.owner != owner {
+                return Err(SmallSegmentError::WrongOwner);
+            }
+            if !cells.insert((id, index))
+                || !matches!(
+                    segment.cells[index].state,
+                    SmallCellState::Granted | SmallCellState::Written | SmallCellState::Durable
+                )
+            {
+                return Err(SmallSegmentError::InvalidTransition);
+            }
+            segments.insert(id);
+        }
+        for (id, index) in cells {
+            self.segments.get_mut(&id).expect("validated segment").cells[index].state =
+                SmallCellState::Retired;
+        }
+        for id in segments {
+            let segment = self.segments.get_mut(&id).expect("validated segment");
+            if segment.state == SmallSegmentState::SealedLive
+                && segment.cells.iter().all(|cell| {
+                    matches!(cell.state, SmallCellState::Retired | SmallCellState::Free)
+                })
+            {
+                segment.state = SmallSegmentState::Retired;
+            }
+        }
+        Ok(())
+    }
+
     pub fn retire_unpublished(
         &mut self,
         owner: u64,
@@ -619,17 +857,16 @@ impl SmallSegmentPool {
         if owner == 0 {
             return Err(SmallSegmentError::WrongOwner);
         }
-        let mut sealed = Vec::new();
-        for (&segment_id, segment) in self.segments.iter_mut() {
+        let mut owned = Vec::new();
+        for (&segment_id, segment) in &self.segments {
             if segment.owner != owner {
                 continue;
             }
-            if segment.state == SmallSegmentState::ActiveAppend {
-                segment.state = SmallSegmentState::SealedLive;
-            }
             if !matches!(
                 segment.state,
-                SmallSegmentState::SealedLive | SmallSegmentState::Retired
+                SmallSegmentState::ActiveAppend
+                    | SmallSegmentState::SealedLive
+                    | SmallSegmentState::Retired
             ) {
                 return Err(SmallSegmentError::InvalidTransition);
             }
@@ -641,6 +878,18 @@ impl SmallSegmentPool {
             }) {
                 return Err(SmallSegmentError::InvalidTransition);
             }
+            owned.push(segment_id);
+        }
+        let mut sealed = Vec::with_capacity(owned.len());
+        for segment_id in owned {
+            let segment = self
+                .segments
+                .get_mut(&segment_id)
+                .expect("validated owner segment");
+            let before = (segment.state, segment.owner);
+            if segment.state == SmallSegmentState::ActiveAppend {
+                segment.state = SmallSegmentState::SealedLive;
+            }
             if segment.state == SmallSegmentState::SealedLive
                 && segment.cells.iter().all(|cell| {
                     matches!(cell.state, SmallCellState::Free | SmallCellState::Retired)
@@ -649,6 +898,8 @@ impl SmallSegmentPool {
                 segment.state = SmallSegmentState::Retired;
             }
             sealed.push((segment_id, segment.state));
+            let after = (segment.state, segment.owner);
+            self.replace_allocation_index(segment_id, Some(before), Some(after));
         }
         Ok(sealed)
     }
@@ -687,6 +938,7 @@ impl SmallSegmentPool {
         segment.owner = 0;
         segment.next_free = 0;
         segment.state = SmallSegmentState::CleanFree;
+        self.replace_allocation_index(segment_id, None, Some((SmallSegmentState::CleanFree, 0)));
         Ok(())
     }
 
@@ -695,7 +947,9 @@ impl SmallSegmentPool {
             .segments
             .get_mut(&segment_id)
             .ok_or(SmallSegmentError::StaleReference)?;
+        let before = (segment.state, segment.owner);
         segment.state = SmallSegmentState::Quarantined;
+        self.replace_allocation_index(segment_id, Some(before), None);
         Ok(())
     }
 
@@ -755,6 +1009,194 @@ mod tests {
 
     fn geometry(segments: u32) -> SmallSegmentGeometry {
         SmallSegmentGeometry::new(256 * MIB, 4096, Some(segments), 2 * MIB).unwrap()
+    }
+
+    #[test]
+    fn allocation_transaction_saves_only_changed_cells() {
+        let mut pool = SmallSegmentPool::new(
+            SmallSegmentGeometry::new(4096 * MIB, 4096, Some(1024), 2 * MIB).unwrap(),
+        );
+        for owner in 1..=1000 {
+            pool.allocate(owner).unwrap();
+        }
+        let before = pool.clone();
+        {
+            let mut transaction = pool.allocation_transaction();
+            transaction.allocate(998).unwrap();
+            transaction.allocate(999).unwrap();
+            transaction.allocate(998).unwrap();
+            let saved_cells: usize = transaction
+                .originals
+                .values()
+                .filter_map(Option::as_ref)
+                .map(|original| original.cells.len())
+                .sum();
+            assert_eq!(saved_cells, 3, "undo must not copy unchanged cells");
+        }
+        assert_eq!(
+            pool, before,
+            "rollback must restore indexes and exact cells"
+        );
+    }
+
+    fn assert_allocation_indexes(pool: &SmallSegmentPool) {
+        let mut active = BTreeMap::<u64, BTreeSet<u64>>::new();
+        let mut free = BTreeSet::new();
+        for (&id, segment) in &pool.segments {
+            match segment.state {
+                SmallSegmentState::ActiveAppend => {
+                    active.entry(segment.owner).or_default().insert(id);
+                }
+                SmallSegmentState::CleanFree => {
+                    free.insert(id);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(pool.active_by_owner, active);
+        assert_eq!(pool.clean_free, free);
+    }
+
+    #[test]
+    fn allocation_indexes_restore_select_and_roll_back_interleaved_owners() {
+        let mut pool = SmallSegmentPool::new(geometry(16));
+        for (id, owner, state) in [
+            (7, 11, SmallSegmentState::ActiveAppend),
+            (3, 11, SmallSegmentState::ActiveAppend),
+            (9, 0, SmallSegmentState::CleanFree),
+            (0, 12, SmallSegmentState::Quarantined),
+        ] {
+            pool.restore_segment(id, 2, owner, state, &[]).unwrap();
+        }
+        assert_allocation_indexes(&pool);
+        for _ in 0..512 {
+            assert_eq!(pool.allocate(11).unwrap().reference.segment_id, 3);
+        }
+        assert_eq!(pool.allocate(11).unwrap().reference.segment_id, 7);
+        assert_allocation_indexes(&pool);
+        pool.quarantine(7).unwrap();
+        let before = pool.clone();
+        {
+            let mut transaction = pool.allocation_transaction();
+            assert_eq!(transaction.allocate(13).unwrap().reference.segment_id, 9);
+            assert_eq!(transaction.allocate(14).unwrap().reference.segment_id, 1);
+            assert_eq!(transaction.allocate(13).unwrap().reference.segment_id, 9);
+            assert_allocation_indexes(transaction.pool);
+        }
+        assert_eq!(pool, before);
+        assert_allocation_indexes(&pool);
+        let grant = pool.allocate(11).unwrap();
+        assert_eq!(grant.reference.segment_id, 9);
+        assert_eq!(grant.reference.segment_generation, 2);
+        assert_allocation_indexes(&pool);
+    }
+
+    #[test]
+    fn allocation_indexes_preserve_failed_seal_sanitize_and_quarantine() {
+        let mut pool = SmallSegmentPool::new(geometry(4));
+        let grant = pool.allocate(10).unwrap();
+        let before = pool.clone();
+        assert_eq!(
+            pool.seal_owner(10),
+            Err(SmallSegmentError::InvalidTransition)
+        );
+        assert_eq!(
+            pool, before,
+            "a failed seal must retain active allocation state"
+        );
+        pool.retire_unpublished(10, grant.reference).unwrap();
+        assert_eq!(
+            pool.seal_owner(10).unwrap(),
+            vec![(0, SmallSegmentState::Retired)]
+        );
+        assert_allocation_indexes(&pool);
+        pool.begin_sanitize(0).unwrap();
+        pool.finish_sanitize(0).unwrap();
+        assert_allocation_indexes(&pool);
+        pool.quarantine(0).unwrap();
+        assert_allocation_indexes(&pool);
+        assert_eq!(pool.allocate(20).unwrap().reference.segment_id, 1);
+        // A stale index is an invariant failure, not an allocation hint that
+        // permits bypassing quarantine or silently falling back to a scan.
+        pool.clean_free.insert(0);
+        assert_eq!(pool.allocate(30), Err(SmallSegmentError::InvalidTransition));
+    }
+
+    #[test]
+    fn allocation_transaction_rolls_back_partial_capacity_and_claims() {
+        let mut pool = SmallSegmentPool::new(geometry(2));
+        pool.allocate(11).unwrap();
+        let before = pool.clone();
+        {
+            let mut transaction = pool.allocation_transaction();
+            // Finish the existing segment and exhaust a newly claimed one.
+            for _ in 0..1023 {
+                transaction.allocate(11).unwrap();
+            }
+            assert_eq!(transaction.allocate(11), Err(SmallSegmentError::NoSpace));
+        }
+        assert_eq!(pool, before);
+        assert_eq!(pool.allocate(11).unwrap().reference.cell_index, 1);
+        let before = pool.clone();
+        {
+            let mut transaction = pool.allocation_transaction();
+            transaction.allocate(12).unwrap();
+            assert_eq!(transaction.allocate(0), Err(SmallSegmentError::WrongOwner));
+        }
+        assert_eq!(pool, before);
+    }
+
+    #[test]
+    fn allocation_transaction_matches_sequential_and_keeps_untouched_storage() {
+        let mut pool = SmallSegmentPool::new(geometry(32));
+        for owner in 1..=16 {
+            pool.allocate(owner).unwrap();
+        }
+        let untouched = pool.segments[&15].cells.as_ptr();
+        let mut expected = pool.clone();
+        let owners = [1, 1, 2, 1, 17, 17];
+        let grants = owners.map(|owner| expected.allocate(owner).unwrap());
+        {
+            let mut transaction = pool.allocation_transaction();
+            for (owner, expected) in owners.iter().copied().zip(grants) {
+                assert_eq!(transaction.allocate(owner).unwrap(), expected);
+            }
+            assert_eq!(transaction.originals.len(), 3);
+            transaction.commit();
+        }
+        assert_eq!(pool, expected);
+        assert_eq!(pool.segments[&15].cells.as_ptr(), untouched);
+    }
+
+    #[test]
+    fn allocation_transaction_restores_recycled_segment_generation() {
+        let mut pool = SmallSegmentPool::new(geometry(1));
+        let mut references = Vec::new();
+        for _ in 0..512 {
+            let grant = pool.allocate(9).unwrap();
+            pool.mark_written(9, grant.reference).unwrap();
+            pool.mark_durable(9, grant.reference).unwrap();
+            pool.mark_published(9, grant.reference).unwrap();
+            references.push(grant.reference);
+        }
+        for reference in references {
+            pool.retire_cell(reference).unwrap();
+        }
+        pool.begin_sanitize(0).unwrap();
+        pool.finish_sanitize(0).unwrap();
+        let before = pool.clone();
+        {
+            let mut transaction = pool.allocation_transaction();
+            assert_eq!(
+                transaction
+                    .allocate(10)
+                    .unwrap()
+                    .reference
+                    .segment_generation,
+                2
+            );
+        }
+        assert_eq!(pool, before);
     }
 
     #[test]
@@ -915,6 +1357,37 @@ mod tests {
             Err(SmallSegmentError::Quarantined)
         );
         assert_eq!(pool.allocate(21), Err(SmallSegmentError::NoSpace));
+    }
+
+    #[test]
+    fn exact_batch_return_validates_before_retiring_and_preserves_other_grants() {
+        let mut pool = SmallSegmentPool::new(geometry(1));
+        let first = pool.allocate(21).unwrap().reference;
+        let second = pool.allocate(21).unwrap().reference;
+        let third = pool.allocate(21).unwrap().reference;
+        let mut stale = second;
+        stale.cell_generation += 1;
+        assert!(pool.retire_unpublished_batch(21, &[first, stale]).is_err());
+        assert!(pool.retire_unpublished_batch(21, &[first, first]).is_err());
+        assert_eq!(
+            pool.retire_unpublished_batch(22, &[first]),
+            Err(SmallSegmentError::WrongOwner)
+        );
+        // All failed batches leave first live. A successful exact return does
+        // not retire neighboring grants or seal their session's append segment.
+        pool.mark_written(21, first).unwrap();
+        pool.retire_unpublished_batch(21, &[first]).unwrap();
+        assert!(pool.mark_durable(21, first).is_err());
+        pool.mark_written(21, second).unwrap();
+        pool.mark_durable(21, second).unwrap();
+        pool.mark_published(21, second).unwrap();
+        assert_eq!(pool.segment_state(0), Some(SmallSegmentState::ActiveAppend));
+        assert!(pool.retire_unpublished_batch(21, &[third, second]).is_err());
+        pool.mark_written(21, third).unwrap();
+        pool.retire_unpublished_batch(21, &[third]).unwrap();
+        let next = pool.allocate(21).unwrap().reference;
+        assert_ne!(next.cell_index, first.cell_index);
+        assert_ne!(next.cell_index, third.cell_index);
     }
 
     #[test]

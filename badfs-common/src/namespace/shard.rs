@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::NamespaceManifest;
 use crate::metadata::metadata::Metadata;
-use crate::serving_transport::internal::FileId;
+use crate::serving_transport::internal::{FileId, TxId};
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Versioned<T> {
@@ -52,8 +52,28 @@ pub struct InodeUpdate {
     pub after: Option<NamespaceInode>,
 }
 
+/// Durable authority-local truncate decision. This records intent only:
+/// lifecycle replay must finish its payload/layout/EOF tail before admission.
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NamespaceTruncate {
+    pub file: FileId,
+    pub expected_inode_version: u64,
+    pub previous: Option<u64>,
+    pub attributes: crate::lifecycle::LifecycleFileAttributes,
+}
+
+/// Exact decided transaction whose local after-images share this WAL frame.
+/// The authority must validate durable decision evidence before constructing it.
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NamespaceControlPublication {
+    pub transaction: TxId,
+    pub mutation_digest: [u8; 32],
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NamespaceBatch {
+    pub control: Option<NamespaceControlPublication>,
+    pub truncate: Option<NamespaceTruncate>,
     pub dentries: Vec<DentryUpdate>,
     pub inodes: Vec<InodeUpdate>,
 }
@@ -93,6 +113,9 @@ pub struct NamespaceShard {
     next_inode: u64,
     dentries: BTreeMap<NameKey, Versioned<FileId>>,
     inodes: HashMap<FileId, Versioned<NamespaceInode>>,
+    truncates: BTreeMap<u64, NamespaceTruncate>,
+    last_truncate: HashMap<FileId, u64>,
+    applied_controls: HashMap<TxId, [u8; 32]>,
     directory_children: HashSet<NameKey>,
     directory_attributes: HashMap<FileId, DirectoryAttributes>,
 }
@@ -109,6 +132,9 @@ impl NamespaceShard {
             next_inode: 1,
             dentries: BTreeMap::new(),
             inodes: HashMap::new(),
+            truncates: BTreeMap::new(),
+            last_truncate: HashMap::new(),
+            applied_controls: HashMap::new(),
             directory_children: HashSet::new(),
             directory_attributes: HashMap::new(),
         })
@@ -126,6 +152,41 @@ impl NamespaceShard {
     pub fn next_inode(&self) -> u64 {
         self.next_inode
     }
+    pub fn previous_truncate(&self, file: FileId) -> Option<u64> {
+        self.last_truncate.get(&file).copied()
+    }
+
+    pub fn has_truncate_intents(&self) -> bool {
+        !self.truncates.is_empty()
+    }
+
+    /// Preserve every decision in WAL order, including shrink-then-extend.
+    /// Replaying just the latest EOF could resurrect bytes removed by a shrink.
+    /// The caller supplies a lifecycle-durable cursor, never an observed EOF.
+    pub fn truncate_intents_after(&self, durable_cursor: u64) -> Vec<Versioned<NamespaceTruncate>> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        self.truncates
+            .range((Excluded(durable_cursor), Unbounded))
+            .map(|(version, value)| Versioned {
+                version: *version,
+                value: value.clone(),
+            })
+            .collect()
+    }
+
+    /// The next decision globally, not merely the next decision for one file:
+    /// a single lifecycle replay cursor must never skip another file's truncate.
+    pub fn next_truncate_after(&self, cursor: u64) -> Option<Versioned<NamespaceTruncate>> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        self.truncates
+            .range((Excluded(cursor), Unbounded))
+            .next()
+            .map(|(version, value)| Versioned {
+                version: *version,
+                value: value.clone(),
+            })
+    }
+
     pub fn inode_count(&self) -> usize {
         self.inodes.len()
     }
@@ -163,6 +224,21 @@ impl NamespaceShard {
     pub fn lookup(&self, parent: FileId, name: &[u8]) -> io::Result<Option<&Versioned<FileId>>> {
         self.check_owner(parent, name)?;
         Ok(self.dentries.get(&(parent_key(parent), name.to_vec())))
+    }
+
+    /// Name identity and its immutable target kind from one accepted shard cut.
+    /// Ordinary lookup does not pay for the extra kind-index read.
+    pub fn lookup_with_kind(
+        &self,
+        parent: FileId,
+        name: &[u8],
+    ) -> io::Result<Option<(&Versioned<FileId>, bool)>> {
+        self.check_owner(parent, name)?;
+        let key = (parent_key(parent), name.to_vec());
+        Ok(self
+            .dentries
+            .get(&key)
+            .map(|entry| (entry, self.directory_children.contains(&key))))
     }
 
     pub fn inode(&self, file: FileId) -> io::Result<Option<&Versioned<NamespaceInode>>> {
@@ -252,16 +328,72 @@ impl NamespaceShard {
             .collect())
     }
 
+    /// Exact locally applied decision, rebuilt with its after-images on replay.
+    pub fn applied_control(&self, transaction: TxId) -> Option<[u8; 32]> {
+        self.applied_controls.get(&transaction).copied()
+    }
+
+    /// Recovery cross-checks these against the retained durable decision stream.
+    pub fn applied_controls(&self) -> impl Iterator<Item = (TxId, [u8; 32])> + '_ {
+        self.applied_controls
+            .iter()
+            .map(|(tx, digest)| (*tx, *digest))
+    }
+
     /// Validate all preconditions before appending or changing anything. Entry
     /// versions prevent an old operation from overwriting a newer publication.
     /// An absent dentry never implicitly authorizes deletion of its inode.
     pub fn check(&self, batch: &NamespaceBatch) -> io::Result<()> {
-        if batch.dentries.is_empty() && batch.inodes.is_empty() {
+        if let Some(control) = &batch.control {
+            let tx = control.transaction;
+            tx.validate()
+                .map_err(|_| invalid("invalid control transaction"))?;
+            if tx.coordinator_generation != self.manifest.format_generation()
+                || !self
+                    .manifest
+                    .authorities()
+                    .contains(&tx.coordinator_authority)
+                || control.mutation_digest == [0; 32]
+                || self.applied_controls.contains_key(&tx)
+                || batch.truncate.is_some()
+            {
+                return Err(invalid("invalid or repeated control publication"));
+            }
+        }
+        if batch.control.is_none()
+            && batch.truncate.is_none()
+            && batch.dentries.is_empty()
+            && batch.inodes.is_empty()
+        {
             return Err(invalid("empty namespace publication"));
         }
         self.sequence
             .checked_add(1)
             .ok_or_else(|| invalid("namespace sequence exhausted"))?;
+        if let Some(intent) = &batch.truncate {
+            // One decision per frame gives the lifecycle replay cursor an
+            // unambiguous boundary; no namespace after-image implies completion.
+            if !batch.dentries.is_empty() || !batch.inodes.is_empty() {
+                return Err(invalid("truncate decision must have its own frame"));
+            }
+            self.manifest.validate_file_id(intent.file)?;
+            if intent.file.home_authority != self.authority
+                || intent.attributes.size > i64::MAX as u64
+                || intent.previous != self.last_truncate.get(&intent.file).copied()
+            {
+                return Err(invalid("invalid truncate authority, size or predecessor"));
+            }
+            let inode = self
+                .inodes
+                .get(&intent.file)
+                .ok_or_else(|| invalid("truncate inode missing"))?;
+            if inode.version != intent.expected_inode_version
+                || inode.value.metadata.mode & libc::S_IFMT as u32 != libc::S_IFREG as u32
+                || inode.value.symlink_target.is_some()
+            {
+                return Err(invalid("truncate inode version or type mismatch"));
+            }
+        }
         // O(batch size) lookup for target after-images, avoiding a quadratic
         // scan of the inode list for every dentry in a grouped publication.
         let after_inodes: HashMap<_, _> = batch
@@ -346,13 +478,19 @@ impl NamespaceShard {
                         if metadata.get_file_type() != previous.value.metadata.get_file_type() {
                             return Err(invalid("namespace inode type changed"));
                         }
-                        let barrier_changed = inode.parent != previous.value.parent
-                            || metadata.mode != previous.value.metadata.mode
+                        let permission_changed = metadata.mode != previous.value.metadata.mode
                             || metadata.uid != previous.value.metadata.uid
                             || metadata.gid != previous.value.metadata.gid;
-                        if barrier_changed && inode.control_epoch == previous.value.control_epoch {
-                            return Err(invalid("namespace control change requires a new epoch"));
+                        if inode.control_epoch == previous.value.control_epoch
+                            && (permission_changed
+                                || (inode.parent != previous.value.parent
+                                    && batch.control.is_none()))
+                        {
+                            return Err(invalid("permission change requires a new epoch; same-epoch topology requires a control decision"));
                         }
+                        // A directory move changes parent identity, not permissions.
+                        // The owning authority must verify the typed decision before
+                        // appending its control-marked after-images to this journal.
                     } else {
                         if update.file.local_ino < self.next_inode {
                             return Err(invalid("namespace inode identity reuse"));
@@ -422,6 +560,14 @@ impl NamespaceShard {
                     self.inodes.remove(&update.file);
                 }
             }
+        }
+        if let Some(intent) = &batch.truncate {
+            self.truncates.insert(sequence, intent.clone());
+            self.last_truncate.insert(intent.file, sequence);
+        }
+        if let Some(control) = &batch.control {
+            self.applied_controls
+                .insert(control.transaction, control.mutation_digest);
         }
         self.directory_attributes.extend(attributes);
         self.sequence = sequence;

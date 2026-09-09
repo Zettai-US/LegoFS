@@ -53,6 +53,8 @@ fn directory_name(parent: u64, name_bytes: &[u8], child: u64) -> DentryUpdate {
 }
 fn root_batch() -> NamespaceBatch {
     NamespaceBatch {
+        control: None,
+        truncate: None,
         dentries: vec![],
         inodes: vec![inode(1, Some(id(1)))],
     }
@@ -111,6 +113,8 @@ fn directory_move_preserves_all_descendant_keys_and_replays() {
     moved.parent = Some(id(3));
     moved.control_epoch += 1;
     let update = NamespaceBatch {
+        control: None,
+        truncate: None,
         dentries: vec![
             DentryUpdate {
                 after_is_directory: false,
@@ -180,6 +184,8 @@ fn stale_and_duplicate_batches_are_atomic_and_inodes_are_never_reused() {
     });
     state.replay(1, &initial).unwrap();
     let stale = NamespaceBatch {
+        control: None,
+        truncate: None,
         dentries: vec![name(1, b"new", 2), name(1, b"file", 2)],
         inodes: vec![],
     };
@@ -187,6 +193,8 @@ fn stale_and_duplicate_batches_are_atomic_and_inodes_are_never_reused() {
     assert!(state.lookup(id(1), b"new").unwrap().is_none());
     assert_eq!(state.sequence(), 1);
     let duplicate = NamespaceBatch {
+        control: None,
+        truncate: None,
         dentries: vec![name(1, b"new", 2), name(1, b"new", 2)],
         inodes: vec![],
     };
@@ -195,6 +203,8 @@ fn stale_and_duplicate_batches_are_atomic_and_inodes_are_never_reused() {
     assert!(state.replay(3, &duplicate).is_err());
     // Detaching the final name must not implicitly erase an open inode.
     let detach = NamespaceBatch {
+        control: None,
+        truncate: None,
         dentries: vec![DentryUpdate {
             after_is_directory: false,
             modified_at: 1,
@@ -208,6 +218,8 @@ fn stale_and_duplicate_batches_are_atomic_and_inodes_are_never_reused() {
     state.replay(2, &detach).unwrap();
     assert!(state.inode(id(2)).unwrap().is_some());
     let reclaim = NamespaceBatch {
+        control: None,
+        truncate: None,
         dentries: vec![],
         inodes: vec![InodeUpdate {
             file: id(2),
@@ -221,6 +233,8 @@ fn stale_and_duplicate_batches_are_atomic_and_inodes_are_never_reused() {
         .replay(
             4,
             &NamespaceBatch {
+                control: None,
+                truncate: None,
                 dentries: vec![],
                 inodes: vec![inode(2, None)]
             }
@@ -240,6 +254,8 @@ fn independent_shards_partition_a_shared_directory_without_parent_mutation() {
         let owner = manifest.route(id(1), name.as_bytes()).unwrap().authority;
         let shard = &mut shards[owner as usize];
         let update = NamespaceBatch {
+            control: None,
+            truncate: None,
             dentries: vec![DentryUpdate {
                 after_is_directory: false,
                 modified_at: 1,
@@ -298,6 +314,8 @@ fn torn_last_record_recovers_prefix_but_complete_corruption_is_not_repaired() {
     let prefix = std::fs::read(temp.path()).unwrap();
     journal
         .append(&NamespaceBatch {
+            control: None,
+            truncate: None,
             dentries: vec![],
             inodes: vec![inode(2, None)],
         })
@@ -326,6 +344,8 @@ fn torn_last_record_recovers_prefix_but_complete_corruption_is_not_repaired() {
     assert_eq!(
         recovered
             .append(&NamespaceBatch {
+                control: None,
+                truncate: None,
                 dentries: vec![],
                 inodes: vec![inode(2, None)]
             })
@@ -336,7 +356,7 @@ fn torn_last_record_recovers_prefix_but_complete_corruption_is_not_repaired() {
 }
 
 #[test]
-fn permission_and_topology_changes_require_a_new_control_epoch() {
+fn permission_changes_require_epoch_and_parent_changes_require_decision_or_epoch() {
     let mut state = NamespaceShard::new(manifest(), 0).unwrap();
     let mut initial = root_batch();
     initial
@@ -353,6 +373,8 @@ fn permission_and_topology_changes_require_a_new_control_epoch() {
             _ => changed.metadata.mode ^= 0o002,
         }
         let batch = NamespaceBatch {
+            control: None,
+            truncate: None,
             dentries: vec![],
             inodes: vec![InodeUpdate {
                 file: id(2),
@@ -362,6 +384,21 @@ fn permission_and_topology_changes_require_a_new_control_epoch() {
         };
         assert!(state.replay(2, &batch).is_err());
         assert_eq!(state.inode(id(2)).unwrap().unwrap().value, original);
+        let mut decided = batch;
+        decided.control = Some(badfs_common::namespace::NamespaceControlPublication {
+            transaction: badfs_common::serving_transport::internal::TxId {
+                coordinator_authority: 0,
+                coordinator_generation: manifest().format_generation(),
+                sequence: 1,
+            },
+            mutation_digest: [7; 32],
+        });
+        // A control marker does not exempt chmod/chown from epoch checks.
+        if kind == 0 {
+            state.check(&decided).unwrap();
+        } else {
+            assert!(state.check(&decided).is_err());
+        }
     }
 }
 
@@ -379,6 +416,8 @@ fn final_delete_attributes_survive_replay_and_every_torn_tail() {
     let before = std::fs::read(temp.path()).unwrap();
     journal
         .append(&NamespaceBatch {
+            control: None,
+            truncate: None,
             dentries: vec![DentryUpdate {
                 parent: id(1),
                 name: b"last".to_vec(),
@@ -445,6 +484,8 @@ fn malformed_kind_is_atomic_and_replacement_updates_counts_without_inode_scan() 
     shard.replay(1, &initial).unwrap();
     let before = shard.directory_attributes(id(1)).unwrap();
     let mut batch = NamespaceBatch {
+        control: None,
+        truncate: None,
         dentries: vec![DentryUpdate {
             parent: id(1),
             name: b"child".to_vec(),
@@ -477,8 +518,14 @@ fn old_journal_format_is_rejected_without_truncation_or_migration() {
     let journal = NamespaceJournal::create_new(&temp.path(), manifest(), 0).unwrap();
     drop(journal);
     let mut bytes = std::fs::read(temp.path()).unwrap();
-    assert_eq!(&bytes[..8], b"LGNJ0003");
-    for old in [b"LGNJ0001", b"LGNJ0002"] {
+    assert_eq!(&bytes[..8], b"LGNJ0006");
+    for old in [
+        b"LGNJ0001",
+        b"LGNJ0002",
+        b"LGNJ0003",
+        b"LGNJ0004",
+        b"LGNJ0005",
+    ] {
         bytes[..8].copy_from_slice(old);
         bytes.extend_from_slice(b"incomplete old-format tail");
         std::fs::write(temp.path(), &bytes).unwrap();
@@ -499,6 +546,8 @@ fn raw_symlink_target_reopens_exactly_and_cannot_change_under_one_file_id() {
     value.metadata.size = 3;
     journal
         .append(&NamespaceBatch {
+            control: None,
+            truncate: None,
             inodes: vec![link.clone()],
             dentries: vec![name(1, b"link", 2)],
         })
@@ -517,6 +566,8 @@ fn raw_symlink_target_reopens_exactly_and_cannot_change_under_one_file_id() {
         .state()
         .unwrap()
         .check(&NamespaceBatch {
+            control: None,
+            truncate: None,
             inodes: vec![link],
             dentries: vec![]
         })
@@ -536,9 +587,243 @@ fn raw_symlink_target_reopens_exactly_and_cannot_change_under_one_file_id() {
             .state()
             .unwrap()
             .check(&NamespaceBatch {
+                control: None,
+                truncate: None,
                 inodes: vec![update],
                 dentries: vec![]
             })
             .is_err());
     }
+}
+
+#[test]
+fn truncate_decisions_recover_without_publishing_inode_eof() {
+    use badfs_common::{lifecycle::LifecycleFileAttributes, namespace::NamespaceTruncate};
+    let temp = Temp::new();
+    let mut journal = NamespaceJournal::create_new(&temp.path(), manifest(), 0).unwrap();
+    journal.append(&root_batch()).unwrap();
+    journal
+        .append(&NamespaceBatch {
+            inodes: vec![inode(2, None), inode(3, None)],
+            ..Default::default()
+        })
+        .unwrap();
+    let before = journal
+        .state()
+        .unwrap()
+        .inode(id(2))
+        .unwrap()
+        .unwrap()
+        .clone();
+    let mut intent = NamespaceTruncate {
+        file: id(2),
+        expected_inode_version: before.version,
+        previous: None,
+        attributes: LifecycleFileAttributes {
+            size: 17,
+            mtime: 41,
+            ctime: 42,
+        },
+    };
+    let batch = |intent| NamespaceBatch {
+        control: None,
+        truncate: Some(intent),
+        ..Default::default()
+    };
+    journal.append(&batch(intent.clone())).unwrap();
+    assert_eq!(
+        journal.state().unwrap().inode(id(2)).unwrap().unwrap(),
+        &before
+    );
+    let original = std::fs::read(temp.path()).unwrap();
+    assert!(journal.append(&batch(intent.clone())).is_err());
+    assert_eq!(std::fs::read(temp.path()).unwrap(), original);
+    intent.previous = Some(3);
+    intent.expected_inode_version += 1;
+    assert!(journal.append(&batch(intent.clone())).is_err());
+    intent.expected_inode_version -= 1;
+    intent.attributes.size = 0;
+    journal.append(&batch(intent.clone())).unwrap();
+    let mut peer = intent.clone();
+    peer.file = id(3);
+    peer.previous = None;
+    peer.attributes.size = 999;
+    let prefix = std::fs::read(temp.path()).unwrap();
+    journal.append(&batch(peer.clone())).unwrap();
+    let complete = std::fs::read(temp.path()).unwrap();
+    drop(journal);
+    let recovered = NamespaceJournal::open(&temp.path(), manifest(), 0).unwrap();
+    let intents = recovered.state().unwrap().truncate_intents_after(0);
+    assert_eq!(intents.len(), 3);
+    assert_eq!(
+        (intents[0].version, intents[0].value.attributes.size),
+        (3, 17)
+    );
+    assert_eq!((intents[1].version, &intents[1].value), (4, &intent));
+    assert_eq!((intents[2].version, &intents[2].value), (5, &peer));
+    // One global data cursor must encounter the first file's decision before
+    // advancing to the peer file, regardless of which caller asks to apply.
+    let next = recovered.state().unwrap().next_truncate_after(3).unwrap();
+    assert_eq!((next.version, next.value.file), (4, id(2)));
+    let next = recovered.state().unwrap().next_truncate_after(4).unwrap();
+    assert_eq!((next.version, next.value.file), (5, id(3)));
+    assert!(recovered.state().unwrap().next_truncate_after(5).is_none());
+    assert_eq!(
+        recovered.state().unwrap().truncate_intents_after(4).len(),
+        1
+    );
+    assert_eq!(
+        recovered.state().unwrap().inode(id(2)).unwrap().unwrap(),
+        &before
+    );
+    drop(recovered);
+    // A torn final decision is absent, not a partial truncate authorization.
+    for cut in prefix.len()..complete.len() {
+        std::fs::write(temp.path(), &complete[..cut]).unwrap();
+        let reopened = NamespaceJournal::open(&temp.path(), manifest(), 0).unwrap();
+        assert!(reopened
+            .state()
+            .unwrap()
+            .truncate_intents_after(4)
+            .is_empty());
+        assert_eq!(std::fs::read(temp.path()).unwrap(), prefix);
+    }
+    let mut corrupt = complete;
+    *corrupt.last_mut().unwrap() ^= 1;
+    std::fs::write(temp.path(), &corrupt).unwrap();
+    assert!(NamespaceJournal::open(&temp.path(), manifest(), 0).is_err());
+    assert_eq!(std::fs::read(temp.path()).unwrap(), corrupt);
+}
+
+#[test]
+fn control_application_is_atomic_recovered_and_distinct_from_name_absence() {
+    use badfs_common::namespace::NamespaceControlPublication;
+    use badfs_common::serving_transport::internal::TxId;
+    let temp = Temp::new();
+    let mut journal = NamespaceJournal::create_new(&temp.path(), manifest(), 0).unwrap();
+    let mut initial = root_batch();
+    initial.inodes.push(inode(2, None));
+    initial.dentries.push(name(1, b"same-name", 2));
+    journal.append(&initial).unwrap();
+    let control = NamespaceControlPublication {
+        transaction: TxId {
+            coordinator_authority: 0,
+            coordinator_generation: 3,
+            sequence: 9,
+        },
+        mutation_digest: [7; 32],
+    };
+    let mut removing = NamespaceBatch {
+        control: Some(control.clone()),
+        truncate: None,
+        dentries: vec![DentryUpdate {
+            parent: id(1),
+            name: b"same-name".to_vec(),
+            expected_version: Some(99),
+            after: None,
+            after_is_directory: false,
+            modified_at: 42,
+        }],
+        inodes: vec![],
+    };
+    // A rejected after-image cannot leave a transaction application marker.
+    assert!(journal.append(&removing).is_err());
+    assert_eq!(
+        journal
+            .state()
+            .unwrap()
+            .applied_control(control.transaction),
+        None
+    );
+    assert_eq!(
+        journal
+            .state()
+            .unwrap()
+            .lookup(id(1), b"same-name")
+            .unwrap()
+            .unwrap()
+            .value,
+        id(2)
+    );
+    removing.dentries[0].expected_version = Some(1);
+    journal.append(&removing).unwrap();
+    assert_eq!(
+        journal
+            .state()
+            .unwrap()
+            .applied_control(control.transaction),
+        Some([7; 32])
+    );
+    assert!(journal
+        .state()
+        .unwrap()
+        .lookup(id(1), b"same-name")
+        .unwrap()
+        .is_none());
+    journal
+        .append(&NamespaceBatch {
+            control: None,
+            truncate: None,
+            dentries: vec![name(1, b"same-name", 3)],
+            inodes: vec![inode(3, None)],
+        })
+        .unwrap();
+    drop(journal);
+    let mut journal = NamespaceJournal::open(&temp.path(), manifest(), 0).unwrap();
+    assert_eq!(
+        journal
+            .state()
+            .unwrap()
+            .applied_control(control.transaction),
+        Some([7; 32])
+    );
+    assert_eq!(
+        journal
+            .state()
+            .unwrap()
+            .lookup(id(1), b"same-name")
+            .unwrap()
+            .unwrap()
+            .value,
+        id(3)
+    );
+    // Even with a current dentry version, repeated application cannot remove
+    // the new binding. Identity conflicts are not idempotent success.
+    removing.dentries[0].expected_version = Some(3);
+    assert!(journal.append(&removing).is_err());
+    removing.control.as_mut().unwrap().mutation_digest = [8; 32];
+    assert!(journal.append(&removing).is_err());
+    assert_eq!(
+        journal
+            .state()
+            .unwrap()
+            .lookup(id(1), b"same-name")
+            .unwrap()
+            .unwrap()
+            .value,
+        id(3)
+    );
+    let mut marker_only = NamespaceBatch {
+        control: Some(control),
+        ..Default::default()
+    };
+    marker_only.control.as_mut().unwrap().transaction.sequence += 1;
+    let tx = marker_only.control.as_ref().unwrap().transaction;
+    journal.append(&marker_only).unwrap();
+    drop(journal);
+    let journal = NamespaceJournal::open(&temp.path(), manifest(), 0).unwrap();
+    assert_eq!(journal.state().unwrap().applied_control(tx), Some([7; 32]));
+}
+
+#[test]
+fn control_journal_rejects_previous_format_without_repairing_it() {
+    let temp = Temp::new();
+    let mut journal = NamespaceJournal::create_new(&temp.path(), manifest(), 0).unwrap();
+    journal.append(&root_batch()).unwrap();
+    drop(journal);
+    let mut bytes = std::fs::read(temp.path()).unwrap();
+    bytes[..8].copy_from_slice(b"LGNJ0004");
+    std::fs::write(temp.path(), &bytes).unwrap();
+    assert!(NamespaceJournal::open(&temp.path(), manifest(), 0).is_err());
+    assert_eq!(std::fs::read(temp.path()).unwrap(), bytes);
 }

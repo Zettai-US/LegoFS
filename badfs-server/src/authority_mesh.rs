@@ -79,7 +79,7 @@ impl AuthorityMesh {
         format_generation: u32,
         log_stream_generation: u64,
     ) -> Result<Arc<Self>, AuthorityMeshError> {
-        if authority_count < 2
+        if authority_count == 0
             || source >= authority_count
             || authority_count > badfs_common::serving_transport::layout::MAX_AUTHORITY_LANES
             || cluster_generation == 0

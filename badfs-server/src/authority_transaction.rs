@@ -1,8 +1,26 @@
+mod move_draft;
+pub use move_draft::MoveDraftCancellation;
+mod move_framing;
+mod move_reference;
+mod move_release;
+mod move_settlement;
+use move_framing::MoveFragment;
+use move_settlement::MoveSettlement;
+mod decision_proof;
+use decision_proof::DecisionKind;
 mod directory_abort;
 mod directory_barrier;
-use badfs_common::namespace::DirectoryBarrierIntent;
+mod directory_move;
+mod file_link;
+mod file_rename;
+use badfs_common::namespace::{
+    DirectoryBarrierIntent, DirectoryMoveIntent, FileLinkIntent, FileRenameIntent,
+};
 use directory_barrier::directory_barrier_conflicts;
 pub use directory_barrier::RecoveredDirectoryBarrier;
+pub use directory_move::RecoveredDirectoryMove;
+pub use file_link::RecoveredFileLink;
+pub use file_rename::RecoveredFileRename;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -89,17 +107,132 @@ enum DurableTxnRecord {
         intent: DirectoryBarrierIntent,
         coordinator_decision: Option<DurableStreamRef>,
     },
+    FilePrepare {
+        durable_seq: u64,
+        intent: FileLinkIntent,
+        origin_serving_incarnation: u64,
+        marker_offset: u64,
+    },
+    FileCommit {
+        durable_seq: u64,
+        txid: TxId,
+        mutation_digest: [u8; 32],
+        dependencies: Vec<ParticipantPrepareReceipt>,
+        dependency_digest: [u8; 32],
+        coordinator_decision: Option<DurableStreamRef>,
+    },
+    FileAbort {
+        durable_seq: u64,
+        intent: FileLinkIntent,
+        coordinator_decision: Option<DurableStreamRef>,
+    },
+    RenamePrepare {
+        durable_seq: u64,
+        intent: FileRenameIntent,
+        origin_serving_incarnation: u64,
+        marker_offset: u64,
+    },
+    RenameCommit {
+        durable_seq: u64,
+        txid: TxId,
+        mutation_digest: [u8; 32],
+        dependencies: Vec<ParticipantPrepareReceipt>,
+        dependency_digest: [u8; 32],
+        coordinator_decision: Option<DurableStreamRef>,
+    },
+    RenameAbort {
+        durable_seq: u64,
+        intent: FileRenameIntent,
+        coordinator_decision: Option<DurableStreamRef>,
+    },
+    MovePrepare {
+        durable_seq: u64,
+        intent: DirectoryMoveIntent,
+        origin_serving_incarnation: u64,
+        marker_offset: u64,
+    },
+    MoveCommit {
+        durable_seq: u64,
+        txid: TxId,
+        mutation_digest: [u8; 32],
+        dependencies: Vec<ParticipantPrepareReceipt>,
+        dependency_digest: [u8; 32],
+        coordinator_decision: Option<DurableStreamRef>,
+    },
+    MoveAbort {
+        durable_seq: u64,
+        intent: DirectoryMoveIntent,
+        coordinator_decision: Option<DurableStreamRef>,
+    },
+    MoveFragment {
+        durable_seq: u64,
+        fragment: MoveFragment,
+    },
+    MoveDraftAbort {
+        durable_seq: u64,
+        txid: TxId,
+        mutation_digest: [u8; 32],
+        coordinator_decision: Option<DurableStreamRef>,
+    },
+    MoveSettled {
+        durable_seq: u64,
+        settlement: MoveSettlement,
+    },
+    MoveRelease {
+        durable_seq: u64,
+        txid: TxId,
+        mutation_digest: [u8; 32],
+        settlements: Vec<DurableStreamRef>,
+        coordinator_release: Option<DurableStreamRef>,
+    },
 }
 
 impl DurableTxnRecord {
+    fn transaction(&self) -> TxId {
+        match self {
+            Self::MoveSettled { settlement, .. } => settlement.transaction,
+            Self::MoveFragment { fragment, .. } => fragment.transaction,
+            Self::MoveRelease { txid, .. }
+            | Self::MoveDraftAbort { txid, .. }
+            | Self::Prepare { txid, .. }
+            | Self::Commit { txid, .. }
+            | Self::Abort { txid, .. }
+            | Self::DirectoryCommit { txid, .. }
+            | Self::MoveCommit { txid, .. }
+            | Self::RenameCommit { txid, .. }
+            | Self::FileCommit { txid, .. } => *txid,
+            Self::DirectoryPrepare { intent, .. } | Self::DirectoryAbort { intent, .. } => {
+                intent.transaction
+            }
+            Self::FilePrepare { intent, .. } | Self::FileAbort { intent, .. } => intent.transaction,
+            Self::RenamePrepare { intent, .. } | Self::RenameAbort { intent, .. } => {
+                intent.transaction
+            }
+            Self::MovePrepare { intent, .. } | Self::MoveAbort { intent, .. } => intent.transaction,
+        }
+    }
+
     fn durable_seq(&self) -> u64 {
         match self {
-            Self::Prepare { durable_seq, .. }
+            Self::MoveRelease { durable_seq, .. }
+            | Self::MoveSettled { durable_seq, .. }
+            | Self::MoveDraftAbort { durable_seq, .. }
+            | Self::MoveFragment { durable_seq, .. }
+            | Self::Prepare { durable_seq, .. }
             | Self::Commit { durable_seq, .. }
             | Self::Abort { durable_seq, .. }
             | Self::DirectoryPrepare { durable_seq, .. }
             | Self::DirectoryCommit { durable_seq, .. }
-            | Self::DirectoryAbort { durable_seq, .. } => *durable_seq,
+            | Self::DirectoryAbort { durable_seq, .. }
+            | Self::FilePrepare { durable_seq, .. }
+            | Self::FileCommit { durable_seq, .. }
+            | Self::MovePrepare { durable_seq, .. }
+            | Self::MoveCommit { durable_seq, .. }
+            | Self::MoveAbort { durable_seq, .. }
+            | Self::RenamePrepare { durable_seq, .. }
+            | Self::RenameCommit { durable_seq, .. }
+            | Self::RenameAbort { durable_seq, .. }
+            | Self::FileAbort { durable_seq, .. } => *durable_seq,
         }
     }
 }
@@ -107,6 +240,9 @@ impl DurableTxnRecord {
 #[derive(Debug, Clone)]
 struct TxnEntry {
     directory_barrier: Option<DirectoryBarrierIntent>,
+    file_link: Option<FileLinkIntent>,
+    file_rename: Option<FileRenameIntent>,
+    directory_move: Option<DirectoryMoveIntent>,
     mutation_digest: [u8; 32],
     participants: Vec<u32>,
     origin_serving_incarnation: u64,
@@ -130,12 +266,30 @@ pub struct PreparedNamespacePublication {
 
 struct TransactionState {
     directory_aborts: HashMap<TxId, (DirectoryBarrierIntent, u64)>,
+    file_aborts: HashMap<TxId, (FileLinkIntent, u64)>,
+    rename_aborts: HashMap<TxId, (FileRenameIntent, u64)>,
+    move_aborts: HashMap<TxId, (DirectoryMoveIntent, u64)>,
+    move_draft_aborts: HashMap<TxId, ([u8; 32], u64)>,
+    move_settlements: HashMap<TxId, (MoveSettlement, u64)>,
+    move_releases: HashMap<TxId, ([u8; 32], u64)>,
+    pending_topology: Option<TxId>,
+    pending_topology_intent: Option<[u8; 32]>,
     directory_barriers: HashMap<badfs_common::serving_transport::internal::FileId, TxId>,
     durable_prefix: u64,
     next_marker_offset: u64,
     entries: HashMap<TxId, TxnEntry>,
     active_dentries: HashMap<badfs_common::serving_transport::internal::DentryKey, TxId>,
     active_files: HashMap<badfs_common::serving_transport::internal::FileId, TxId>,
+}
+
+impl TransactionState {
+    fn has_typed_abort(&self, tx: TxId) -> bool {
+        self.directory_aborts.contains_key(&tx)
+            || self.file_aborts.contains_key(&tx)
+            || self.rename_aborts.contains_key(&tx)
+            || self.move_aborts.contains_key(&tx)
+            || self.move_draft_aborts.contains_key(&tx)
+    }
 }
 
 pub struct AuthorityTransactionStore {
@@ -148,6 +302,7 @@ pub struct AuthorityTransactionStore {
     journal: CxlDurableJournal,
     participant_journals: BTreeMap<u32, DurableJournalReader>,
     marker_publications: AtomicU64,
+    coordinator_sequence: AtomicU64,
     state: Mutex<TransactionState>,
 }
 
@@ -203,14 +358,19 @@ impl AuthorityTransactionStore {
             .read_records()
             .map_err(map_journal_open_error)?
             .into_iter()
-            .map(|body| {
-                log_codec()
-                    .deserialize(&body)
-                    .map_err(|_| AuthorityTransactionError::NotDurable)
-            })
+            .enumerate()
+            .map(|(index, body)| move_framing::decode(&journal.reader(), index as u64 + 1, &body))
             .collect::<Result<Vec<DurableTxnRecord>, AuthorityTransactionError>>()?;
         let state = TransactionState {
             directory_aborts: HashMap::new(),
+            file_aborts: HashMap::new(),
+            rename_aborts: HashMap::new(),
+            move_aborts: HashMap::new(),
+            move_draft_aborts: HashMap::new(),
+            move_settlements: HashMap::new(),
+            move_releases: HashMap::new(),
+            pending_topology: None,
+            pending_topology_intent: None,
             directory_barriers: HashMap::new(),
             durable_prefix: 0,
             next_marker_offset: 0,
@@ -228,6 +388,7 @@ impl AuthorityTransactionStore {
             journal,
             participant_journals,
             marker_publications: AtomicU64::new(0),
+            coordinator_sequence: AtomicU64::new(0),
             state: Mutex::new(state),
         };
         {
@@ -238,6 +399,125 @@ impl AuthorityTransactionStore {
             for record in records {
                 if record.durable_seq() != state.durable_prefix + 1 {
                     return Err(AuthorityTransactionError::NotDurable);
+                }
+                match &record {
+                    DurableTxnRecord::MoveRelease {
+                        txid,
+                        mutation_digest,
+                        settlements,
+                        coordinator_release,
+                        ..
+                    } => {
+                        result.validate_move_release(
+                            &state,
+                            *txid,
+                            *mutation_digest,
+                            settlements,
+                            *coordinator_release,
+                        )?;
+                    }
+                    DurableTxnRecord::MoveSettled { settlement, .. } => {
+                        result.validate_move_settlement(&state, settlement)?;
+                    }
+                    DurableTxnRecord::MoveDraftAbort {
+                        txid,
+                        mutation_digest,
+                        coordinator_decision,
+                        ..
+                    } => {
+                        result.validate_move_draft_decision(
+                            *txid,
+                            *mutation_digest,
+                            *coordinator_decision,
+                        )?;
+                    }
+
+                    DurableTxnRecord::MoveFragment { fragment, .. } => {
+                        if fragment.transaction.coordinator_generation != result.format_generation
+                            || !result
+                                .participant_journals
+                                .contains_key(&fragment.transaction.coordinator_authority)
+                        {
+                            return Err(AuthorityTransactionError::Invalid);
+                        }
+                    }
+
+                    DurableTxnRecord::FilePrepare { intent, .. } => {
+                        result.validate_file_membership(intent)?
+                    }
+                    DurableTxnRecord::FileAbort {
+                        intent,
+                        coordinator_decision,
+                        ..
+                    } => {
+                        result.validate_file_membership(intent)?;
+                        result.validate_file_abort(intent, *coordinator_decision)?;
+                    }
+                    DurableTxnRecord::FileCommit {
+                        txid,
+                        mutation_digest,
+                        dependency_digest,
+                        coordinator_decision,
+                        ..
+                    } => {
+                        result.validate_file_decision(
+                            *txid,
+                            *mutation_digest,
+                            *dependency_digest,
+                            *coordinator_decision,
+                        )?;
+                    }
+                    DurableTxnRecord::RenamePrepare { intent, .. } => {
+                        result.validate_rename_membership(intent)?
+                    }
+                    DurableTxnRecord::RenameAbort {
+                        intent,
+                        coordinator_decision,
+                        ..
+                    } => {
+                        result.validate_rename_membership(intent)?;
+                        result.validate_rename_abort(intent, *coordinator_decision)?;
+                    }
+                    DurableTxnRecord::RenameCommit {
+                        txid,
+                        mutation_digest,
+                        dependency_digest,
+                        coordinator_decision,
+                        ..
+                    } => {
+                        result.validate_rename_decision(
+                            *txid,
+                            *mutation_digest,
+                            *dependency_digest,
+                            *coordinator_decision,
+                        )?;
+                    }
+                    DurableTxnRecord::MovePrepare { intent, .. } => {
+                        result.validate_move_membership(intent)?
+                    }
+                    DurableTxnRecord::MoveAbort {
+                        intent,
+                        coordinator_decision,
+                        ..
+                    } => {
+                        result.validate_move_membership(intent)?;
+                        result.validate_move_abort(intent, *coordinator_decision)?;
+                    }
+                    DurableTxnRecord::MoveCommit {
+                        txid,
+                        mutation_digest,
+                        dependency_digest,
+                        coordinator_decision,
+                        ..
+                    } => {
+                        result.validate_move_decision(
+                            *txid,
+                            *mutation_digest,
+                            *dependency_digest,
+                            *coordinator_decision,
+                        )?;
+                    }
+                    _ => (),
                 }
                 if let DurableTxnRecord::DirectoryAbort {
                     intent,
@@ -279,6 +559,27 @@ impl AuthorityTransactionStore {
                     dependencies,
                     dependency_digest,
                     ..
+                }
+                | DurableTxnRecord::FileCommit {
+                    txid,
+                    mutation_digest,
+                    dependencies,
+                    dependency_digest,
+                    ..
+                }
+                | DurableTxnRecord::RenameCommit {
+                    txid,
+                    mutation_digest,
+                    dependencies,
+                    dependency_digest,
+                    ..
+                }
+                | DurableTxnRecord::MoveCommit {
+                    txid,
+                    mutation_digest,
+                    dependencies,
+                    dependency_digest,
+                    ..
                 } = &record
                 {
                     let entry = state
@@ -291,6 +592,9 @@ impl AuthorityTransactionStore {
                         &entry.participants,
                         entry.namespace_intent.as_ref(),
                         entry.directory_barrier.as_ref(),
+                        entry.file_link.as_ref(),
+                        entry.file_rename.as_ref(),
+                        entry.directory_move.as_ref(),
                         dependencies,
                     )? != *dependency_digest
                     {
@@ -298,6 +602,7 @@ impl AuthorityTransactionStore {
                     }
                 }
                 apply_record(&mut state, &record)?;
+                result.observe_coordinator_transaction(record.transaction());
                 state.durable_prefix = record.durable_seq();
             }
             if state.durable_prefix != own_prefix.durable_seq {
@@ -306,6 +611,33 @@ impl AuthorityTransactionStore {
         }
         result.rebuild_visible_markers()?;
         Ok(result)
+    }
+
+    /// Allocate only for a coordinator which persists its own PREPARE before
+    /// exposing the identity to peers. Unprepared allocations have no durable
+    /// effects; replay advances beyond every identity in the accepted stream.
+    /// This is not a reservation for client-provided transaction identifiers.
+    pub(crate) fn allocate_coordinator_transaction(
+        &self,
+    ) -> Result<TxId, AuthorityTransactionError> {
+        let prior = self
+            .coordinator_sequence
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                value.checked_add(1)
+            })
+            .map_err(|_| AuthorityTransactionError::Io)?;
+        Ok(TxId {
+            coordinator_authority: self.authority,
+            coordinator_generation: self.format_generation,
+            sequence: prior + 1,
+        })
+    }
+
+    fn observe_coordinator_transaction(&self, tx: TxId) {
+        if tx.coordinator_authority == self.authority {
+            self.coordinator_sequence
+                .fetch_max(tx.sequence, Ordering::AcqRel);
+        }
     }
 
     pub fn durable_prefix(&self) -> u64 {
@@ -480,11 +812,14 @@ impl AuthorityTransactionStore {
             .state
             .lock()
             .map_err(|_| AuthorityTransactionError::Io)?;
-        if state.directory_aborts.contains_key(&txid) {
+        if state.has_typed_abort(txid) {
             return Err(AuthorityTransactionError::Conflict);
         }
         if let Some(entry) = state.entries.get(&txid) {
             if entry.directory_barrier.is_some()
+                || entry.directory_move.is_some()
+                || entry.file_rename.is_some()
+                || entry.file_link.is_some()
                 || entry.mutation_digest != mutation_digest
                 || entry.origin_serving_incarnation != origin_serving_incarnation
                 || entry.participants != participants
@@ -655,7 +990,10 @@ impl AuthorityTransactionStore {
         if entry.mutation_digest != mutation_digest {
             return Err(AuthorityTransactionError::Conflict);
         }
-        if entry.directory_barrier.is_some()
+        if (entry.directory_barrier.is_some()
+            || entry.directory_move.is_some()
+            || entry.file_rename.is_some()
+            || entry.file_link.is_some())
             && self.authority != txid.coordinator_authority
             && coordinator_import.is_none()
         {
@@ -670,6 +1008,9 @@ impl AuthorityTransactionStore {
             &entry.participants,
             entry.namespace_intent.as_ref(),
             entry.directory_barrier.as_ref(),
+            entry.file_link.as_ref(),
+            entry.file_rename.as_ref(),
+            entry.directory_move.as_ref(),
             &dependencies,
         )?;
         if entry.state == TxnMarkerState::COMMITTED {
@@ -678,7 +1019,52 @@ impl AuthorityTransactionStore {
                 .ok_or(AuthorityTransactionError::Conflict);
         }
         let durable_seq = state.durable_prefix + 1;
-        let record = if entry.directory_barrier.is_some() {
+        let record = if entry.directory_move.is_some() {
+            self.validate_move_decision(
+                txid,
+                mutation_digest,
+                dependency_digest,
+                coordinator_import,
+            )?;
+            DurableTxnRecord::MoveCommit {
+                durable_seq,
+                txid,
+                mutation_digest,
+                dependencies,
+                dependency_digest,
+                coordinator_decision: coordinator_import,
+            }
+        } else if entry.file_rename.is_some() {
+            self.validate_rename_decision(
+                txid,
+                mutation_digest,
+                dependency_digest,
+                coordinator_import,
+            )?;
+            DurableTxnRecord::RenameCommit {
+                durable_seq,
+                txid,
+                mutation_digest,
+                dependencies,
+                dependency_digest,
+                coordinator_decision: coordinator_import,
+            }
+        } else if entry.file_link.is_some() {
+            self.validate_file_decision(
+                txid,
+                mutation_digest,
+                dependency_digest,
+                coordinator_import,
+            )?;
+            DurableTxnRecord::FileCommit {
+                durable_seq,
+                txid,
+                mutation_digest,
+                dependencies,
+                dependency_digest,
+                coordinator_decision: coordinator_import,
+            }
+        } else if entry.directory_barrier.is_some() {
             self.validate_directory_decision(
                 txid,
                 mutation_digest,
@@ -830,6 +1216,9 @@ impl AuthorityTransactionStore {
         // A participant cannot choose ABORT after another authority may have
         // durably committed. Directory abort requires a coordinator proof path.
         if entry.directory_barrier.is_some()
+            || entry.directory_move.is_some()
+            || entry.file_rename.is_some()
+            || entry.file_link.is_some()
             || entry.mutation_digest != mutation_digest
             || entry.state == TxnMarkerState::COMMITTED
         {
@@ -886,6 +1275,9 @@ impl AuthorityTransactionStore {
         participants: &[u32],
         namespace_intent: Option<&NamespaceMutationIntent>,
         directory_barrier: Option<&DirectoryBarrierIntent>,
+        file_link: Option<&FileLinkIntent>,
+        file_rename: Option<&FileRenameIntent>,
+        directory_move: Option<&DirectoryMoveIntent>,
         dependencies: &[ParticipantPrepareReceipt],
     ) -> Result<[u8; 32], AuthorityTransactionError> {
         if mutation_digest == [0; 32]
@@ -916,12 +1308,7 @@ impl AuthorityTransactionStore {
             reader
                 .validate_durable_ref(receipt.durable)
                 .map_err(|_| AuthorityTransactionError::DependencyOpen)?;
-            let body = reader
-                .read_record(receipt.durable.durable_seq)
-                .map_err(|_| AuthorityTransactionError::DependencyOpen)?;
-            let record: DurableTxnRecord = log_codec()
-                .deserialize(&body)
-                .map_err(|_| AuthorityTransactionError::DependencyOpen)?;
+            let record = move_framing::read(reader, receipt.durable.durable_seq)?;
             match record {
                 DurableTxnRecord::Prepare {
                     durable_seq,
@@ -933,6 +1320,9 @@ impl AuthorityTransactionStore {
                     namespace_publication,
                     ..
                 } if directory_barrier.is_none()
+                    && file_link.is_none()
+                    && file_rename.is_none()
+                    && directory_move.is_none()
                     && durable_seq == receipt.durable.durable_seq
                     && prepared_txid == txid
                     && prepared_participants == participants
@@ -949,6 +1339,78 @@ impl AuthorityTransactionStore {
                     origin_serving_incarnation,
                     ..
                 } if Some(&intent) == directory_barrier
+                    && directory_move.is_none()
+                    && namespace_intent.is_none()
+                    && durable_seq == receipt.durable.durable_seq
+                    && origin_serving_incarnation == receipt.origin_serving_incarnation
+                    && intent.transaction == txid
+                    && intent
+                        .validate()
+                        .map_err(|_| AuthorityTransactionError::DependencyOpen)?
+                        .authorities()
+                        == participants
+                    && intent
+                        .digest()
+                        .map_err(|_| AuthorityTransactionError::DependencyOpen)?
+                        == mutation_digest
+                    && receipt.publication_digest == [0; 32] => {}
+                DurableTxnRecord::FilePrepare {
+                    durable_seq,
+                    intent,
+                    origin_serving_incarnation,
+                    ..
+                } if Some(&intent) == file_link
+                    && file_rename.is_none()
+                    && directory_move.is_none()
+                    && directory_barrier.is_none()
+                    && namespace_intent.is_none()
+                    && durable_seq == receipt.durable.durable_seq
+                    && origin_serving_incarnation == receipt.origin_serving_incarnation
+                    && intent.transaction == txid
+                    && intent
+                        .participants()
+                        .map_err(|_| AuthorityTransactionError::DependencyOpen)?
+                        .keys()
+                        .copied()
+                        .eq(participants.iter().copied())
+                    && intent
+                        .digest()
+                        .map_err(|_| AuthorityTransactionError::DependencyOpen)?
+                        == mutation_digest
+                    && receipt.publication_digest == [0; 32] => {}
+                DurableTxnRecord::RenamePrepare {
+                    durable_seq,
+                    intent,
+                    origin_serving_incarnation,
+                    ..
+                } if Some(&intent) == file_rename
+                    && directory_move.is_none()
+                    && file_link.is_none()
+                    && directory_barrier.is_none()
+                    && namespace_intent.is_none()
+                    && durable_seq == receipt.durable.durable_seq
+                    && origin_serving_incarnation == receipt.origin_serving_incarnation
+                    && intent.transaction == txid
+                    && intent
+                        .participants()
+                        .map_err(|_| AuthorityTransactionError::DependencyOpen)?
+                        .keys()
+                        .copied()
+                        .eq(participants.iter().copied())
+                    && intent
+                        .digest()
+                        .map_err(|_| AuthorityTransactionError::DependencyOpen)?
+                        == mutation_digest
+                    && receipt.publication_digest == [0; 32] => {}
+                DurableTxnRecord::MovePrepare {
+                    durable_seq,
+                    intent,
+                    origin_serving_incarnation,
+                    ..
+                } if Some(&intent) == directory_move
+                    && file_rename.is_none()
+                    && file_link.is_none()
+                    && directory_barrier.is_none()
                     && namespace_intent.is_none()
                     && durable_seq == receipt.durable.durable_seq
                     && origin_serving_incarnation == receipt.origin_serving_incarnation
@@ -1009,6 +1471,8 @@ impl AuthorityTransactionStore {
         if record.durable_seq() != state.durable_prefix + 1 {
             return Err(AuthorityTransactionError::Conflict);
         }
+        // An uncertain append must also consume the identity in this process.
+        self.observe_coordinator_transaction(record.transaction());
         let body = log_codec()
             .serialize(record)
             .map_err(|_| AuthorityTransactionError::Io)?;
@@ -1133,12 +1597,293 @@ fn apply_record(
     record: &DurableTxnRecord,
 ) -> Result<(), AuthorityTransactionError> {
     match record {
+        DurableTxnRecord::MoveRelease {
+            durable_seq,
+            txid,
+            mutation_digest,
+            ..
+        } => {
+            if state.move_releases.contains_key(txid)
+                || !state
+                    .move_settlements
+                    .get(txid)
+                    .is_some_and(|(settled, _)| settled.digest == *mutation_digest)
+            {
+                return Err(AuthorityTransactionError::Conflict);
+            }
+            if state.pending_topology == Some(*txid) {
+                if state.pending_topology_intent != Some(*mutation_digest) {
+                    return Err(AuthorityTransactionError::Conflict);
+                }
+                state.pending_topology = None;
+                state.pending_topology_intent = None;
+            }
+            state
+                .move_releases
+                .insert(*txid, (*mutation_digest, *durable_seq));
+        }
+        DurableTxnRecord::MoveSettled {
+            durable_seq,
+            settlement,
+        } => {
+            if state.move_settlements.contains_key(&settlement.transaction) {
+                return Err(AuthorityTransactionError::Conflict);
+            }
+            state
+                .move_settlements
+                .insert(settlement.transaction, (settlement.clone(), *durable_seq));
+        }
+        DurableTxnRecord::MoveDraftAbort {
+            durable_seq,
+            txid,
+            mutation_digest,
+            coordinator_decision,
+        } => {
+            move_draft::check(
+                state,
+                *txid,
+                *mutation_digest,
+                coordinator_decision.is_some(),
+            )?;
+            if coordinator_decision.is_none() {
+                // A failed first fragment may leave no draft in the accepted
+                // prefix. Its durable cancellation still retains the slot.
+                move_framing::reserve(state, *txid, *mutation_digest)?;
+            }
+            if let Some(entry) = state.entries.get_mut(txid) {
+                entry.state = TxnMarkerState::ABORTED;
+                entry.latest_seq = *durable_seq;
+            }
+            state
+                .move_draft_aborts
+                .insert(*txid, (*mutation_digest, *durable_seq));
+        }
+
+        DurableTxnRecord::MoveFragment { fragment, .. } => {
+            if state.has_typed_abort(fragment.transaction)
+                || state
+                    .entries
+                    .get(&fragment.transaction)
+                    .is_some_and(|e| e.directory_move.is_none())
+            {
+                return Err(AuthorityTransactionError::Conflict);
+            }
+            move_framing::reserve(state, fragment.transaction, fragment.intent_digest)?;
+        }
+
+        DurableTxnRecord::FileAbort {
+            durable_seq,
+            intent,
+            coordinator_decision,
+        } => {
+            if state.has_typed_abort(intent.transaction) {
+                return Err(AuthorityTransactionError::Conflict);
+            }
+            match state.entries.get_mut(&intent.transaction) {
+                Some(entry) => {
+                    if entry.file_link.as_ref() != Some(intent)
+                        || entry.state != TxnMarkerState::PREPARED
+                    {
+                        return Err(AuthorityTransactionError::Conflict);
+                    }
+                    entry.state = TxnMarkerState::ABORTED;
+                    entry.latest_seq = *durable_seq;
+                }
+                None if coordinator_decision.is_some() => {}
+                None => return Err(AuthorityTransactionError::NotFound),
+            }
+            // An unprepared participant records a tombstone, not a fake PREPARE
+            // or a replacement for another transaction's directory index.
+            state
+                .file_aborts
+                .insert(intent.transaction, (intent.clone(), *durable_seq));
+        }
+
+        DurableTxnRecord::FilePrepare {
+            durable_seq,
+            intent,
+            origin_serving_incarnation,
+            marker_offset,
+        } => {
+            if *origin_serving_incarnation == 0
+                || state.file_aborts.contains_key(&intent.transaction)
+            {
+                return Err(AuthorityTransactionError::Conflict);
+            }
+            let participants = intent
+                .participants()
+                .map_err(|_| AuthorityTransactionError::Invalid)?
+                .keys()
+                .copied()
+                .collect();
+            let ordinary = DurableTxnRecord::Prepare {
+                durable_seq: *durable_seq,
+                txid: intent.transaction,
+                participants,
+                origin_serving_incarnation: *origin_serving_incarnation,
+                mutation_digest: intent
+                    .digest()
+                    .map_err(|_| AuthorityTransactionError::Invalid)?,
+                marker_offset: *marker_offset,
+                namespace_intent: None,
+                coordinator_marker: None,
+                namespace_publication: None,
+            };
+            apply_record(state, &ordinary)?;
+            state
+                .entries
+                .get_mut(&intent.transaction)
+                .ok_or(AuthorityTransactionError::Io)?
+                .file_link = Some(intent.clone());
+        }
+        DurableTxnRecord::RenameAbort {
+            durable_seq,
+            intent,
+            coordinator_decision,
+        } => {
+            if state.has_typed_abort(intent.transaction) {
+                return Err(AuthorityTransactionError::Conflict);
+            }
+            match state.entries.get_mut(&intent.transaction) {
+                Some(entry) => {
+                    if entry.file_rename.as_ref() != Some(intent)
+                        || entry.state != TxnMarkerState::PREPARED
+                    {
+                        return Err(AuthorityTransactionError::Conflict);
+                    }
+                    entry.state = TxnMarkerState::ABORTED;
+                    entry.latest_seq = *durable_seq;
+                }
+                None if coordinator_decision.is_some() => {}
+                None => return Err(AuthorityTransactionError::NotFound),
+            }
+            // An unprepared participant records a tombstone, not a fake PREPARE
+            // or a replacement for another transaction's directory index.
+            state
+                .rename_aborts
+                .insert(intent.transaction, (intent.clone(), *durable_seq));
+        }
+
+        DurableTxnRecord::RenamePrepare {
+            durable_seq,
+            intent,
+            origin_serving_incarnation,
+            marker_offset,
+        } => {
+            if *origin_serving_incarnation == 0
+                || state.rename_aborts.contains_key(&intent.transaction)
+            {
+                return Err(AuthorityTransactionError::Conflict);
+            }
+            let participants = intent
+                .participants()
+                .map_err(|_| AuthorityTransactionError::Invalid)?
+                .keys()
+                .copied()
+                .collect();
+            let ordinary = DurableTxnRecord::Prepare {
+                durable_seq: *durable_seq,
+                txid: intent.transaction,
+                participants,
+                origin_serving_incarnation: *origin_serving_incarnation,
+                mutation_digest: intent
+                    .digest()
+                    .map_err(|_| AuthorityTransactionError::Invalid)?,
+                marker_offset: *marker_offset,
+                namespace_intent: None,
+                coordinator_marker: None,
+                namespace_publication: None,
+            };
+            apply_record(state, &ordinary)?;
+            state
+                .entries
+                .get_mut(&intent.transaction)
+                .ok_or(AuthorityTransactionError::Io)?
+                .file_rename = Some(intent.clone());
+        }
+        DurableTxnRecord::MoveAbort {
+            durable_seq,
+            intent,
+            coordinator_decision,
+        } => {
+            if state.has_typed_abort(intent.transaction) {
+                return Err(AuthorityTransactionError::Conflict);
+            }
+            match state.entries.get_mut(&intent.transaction) {
+                Some(entry) => {
+                    if entry.directory_move.as_ref() != Some(intent)
+                        || entry.state != TxnMarkerState::PREPARED
+                    {
+                        return Err(AuthorityTransactionError::Conflict);
+                    }
+                    entry.state = TxnMarkerState::ABORTED;
+                    entry.latest_seq = *durable_seq;
+                }
+                None if coordinator_decision.is_some() => {}
+                None => return Err(AuthorityTransactionError::NotFound),
+            }
+            // An unprepared participant records a tombstone, not a fake PREPARE
+            // or a replacement for another transaction's directory index.
+            state
+                .move_aborts
+                .insert(intent.transaction, (intent.clone(), *durable_seq));
+        }
+
+        DurableTxnRecord::MovePrepare {
+            durable_seq,
+            intent,
+            origin_serving_incarnation,
+            marker_offset,
+        } => {
+            if *origin_serving_incarnation == 0
+                || state.move_aborts.contains_key(&intent.transaction)
+            {
+                return Err(AuthorityTransactionError::Conflict);
+            }
+            if state
+                .pending_topology
+                .is_some_and(|pending| pending != intent.transaction)
+            {
+                return Err(AuthorityTransactionError::Conflict);
+            }
+            let participants = intent
+                .validate()
+                .map_err(|_| AuthorityTransactionError::Invalid)?
+                .authorities()
+                .to_vec();
+            let ordinary = DurableTxnRecord::Prepare {
+                durable_seq: *durable_seq,
+                txid: intent.transaction,
+                participants,
+                origin_serving_incarnation: *origin_serving_incarnation,
+                mutation_digest: intent
+                    .digest()
+                    .map_err(|_| AuthorityTransactionError::Invalid)?,
+                marker_offset: *marker_offset,
+                namespace_intent: None,
+                coordinator_marker: None,
+                namespace_publication: None,
+            };
+            apply_record(state, &ordinary)?;
+            move_framing::reserve(
+                state,
+                intent.transaction,
+                intent
+                    .digest()
+                    .map_err(|_| AuthorityTransactionError::Invalid)?,
+            )?;
+            state
+                .entries
+                .get_mut(&intent.transaction)
+                .ok_or(AuthorityTransactionError::Io)?
+                .directory_move = Some(intent.clone());
+        }
         DurableTxnRecord::DirectoryAbort {
             durable_seq,
             intent,
             coordinator_decision,
         } => {
-            if state.directory_aborts.contains_key(&intent.transaction) {
+            if state.has_typed_abort(intent.transaction) {
                 return Err(AuthorityTransactionError::Conflict);
             }
             match state.entries.get_mut(&intent.transaction) {
@@ -1171,7 +1916,9 @@ fn apply_record(
                 .validate()
                 .map_err(|_| AuthorityTransactionError::Invalid)?;
             if *origin_serving_incarnation == 0
-                || state.directory_aborts.contains_key(&intent.transaction)
+                || (state.directory_aborts.contains_key(&intent.transaction)
+                    || state.file_aborts.contains_key(&intent.transaction)
+                    || state.rename_aborts.contains_key(&intent.transaction))
                 || directory_barrier_conflicts(state, intent)
             {
                 return Err(AuthorityTransactionError::Conflict);
@@ -1210,7 +1957,7 @@ fn apply_record(
             coordinator_marker,
             namespace_publication,
         } => {
-            if state.entries.contains_key(txid) || state.directory_aborts.contains_key(txid) {
+            if state.entries.contains_key(txid) || state.has_typed_abort(*txid) {
                 return Err(AuthorityTransactionError::Conflict);
             }
             if let Some(intent) = namespace_intent {
@@ -1223,6 +1970,9 @@ fn apply_record(
                 *txid,
                 TxnEntry {
                     directory_barrier: None,
+                    file_link: None,
+                    file_rename: None,
+                    directory_move: None,
                     mutation_digest: *mutation_digest,
                     participants: participants.clone(),
                     origin_serving_incarnation: *origin_serving_incarnation,
@@ -1250,6 +2000,27 @@ fn apply_record(
             mutation_digest,
             dependency_digest,
             ..
+        }
+        | DurableTxnRecord::FileCommit {
+            durable_seq,
+            txid,
+            mutation_digest,
+            dependency_digest,
+            ..
+        }
+        | DurableTxnRecord::RenameCommit {
+            durable_seq,
+            txid,
+            mutation_digest,
+            dependency_digest,
+            ..
+        }
+        | DurableTxnRecord::MoveCommit {
+            durable_seq,
+            txid,
+            mutation_digest,
+            dependency_digest,
+            ..
         } => {
             let entry = state
                 .entries
@@ -1257,6 +2028,12 @@ fn apply_record(
                 .ok_or(AuthorityTransactionError::NotFound)?;
             if entry.directory_barrier.is_some()
                 != matches!(record, DurableTxnRecord::DirectoryCommit { .. })
+                || entry.directory_move.is_some()
+                    != matches!(record, DurableTxnRecord::MoveCommit { .. })
+                || entry.file_rename.is_some()
+                    != matches!(record, DurableTxnRecord::RenameCommit { .. })
+                || entry.file_link.is_some()
+                    != matches!(record, DurableTxnRecord::FileCommit { .. })
             {
                 return Err(AuthorityTransactionError::Invalid);
             }
@@ -1290,6 +2067,9 @@ fn apply_record(
                     .get_mut(txid)
                     .ok_or(AuthorityTransactionError::NotFound)?;
                 if entry.directory_barrier.is_some()
+                    || entry.directory_move.is_some()
+                    || entry.file_rename.is_some()
+                    || entry.file_link.is_some()
                     || entry.mutation_digest != *mutation_digest
                     || entry.state != TxnMarkerState::PREPARED
                 {
@@ -1561,6 +2341,59 @@ mod tests {
             destination_file: None,
             rename_flags: 1,
         }
+    }
+
+    #[test]
+    fn coordinator_ids_are_unique_and_recover_past_durable_prepare() {
+        let fixture = Fixture::new("coordinator-id");
+        let store = Arc::new(fixture.open());
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let store = store.clone();
+                std::thread::spawn(move || {
+                    (0..64)
+                        .map(|_| store.allocate_coordinator_transaction().unwrap())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut ids: Vec<_> = workers
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap())
+            .collect();
+        ids.sort_by_key(|tx| tx.sequence);
+        assert_eq!(ids.len(), 512);
+        for (index, tx) in ids.iter().enumerate() {
+            assert_eq!(
+                (
+                    tx.coordinator_authority,
+                    tx.coordinator_generation,
+                    tx.sequence
+                ),
+                (1, 3, index as u64 + 1)
+            );
+        }
+        let last = *ids.last().unwrap();
+        store.prepare(last, 1, vec![1, 2], 17, [7; 32]).unwrap();
+        drop(store);
+        let store = fixture.open();
+        assert_eq!(
+            store.allocate_coordinator_transaction().unwrap().sequence,
+            513
+        );
+        let explicit = TxId {
+            sequence: 1000,
+            ..last
+        };
+        store.prepare(explicit, 1, vec![1, 2], 17, [8; 32]).unwrap();
+        assert_eq!(
+            store.allocate_coordinator_transaction().unwrap().sequence,
+            1001
+        );
+        store
+            .coordinator_sequence
+            .store(u64::MAX, Ordering::Release);
+        assert!(store.allocate_coordinator_transaction().is_err());
     }
 
     #[test]
@@ -2021,6 +2854,7 @@ mod tests {
             local_ino: 1,
         };
         let before = DirectoryView {
+            removed: false,
             handle: DirectoryHandle::new(&manifest, file, 1).unwrap(),
             mode: libc::S_IFDIR | 0o755,
             uid: 100,
@@ -2032,6 +2866,9 @@ mod tests {
             ..before.clone()
         };
         DirectoryBarrierIntent {
+            format_version: 3,
+            removal: None,
+            require_empty: false,
             manifest: manifest.encode(),
             transaction: TxId {
                 coordinator_generation: 3,
@@ -2119,6 +2956,17 @@ mod tests {
         assert_eq!(coordinator.durable_prefix(), 1);
         coordinator.commit(tx, digest, receipts).unwrap();
         let evidence = coordinator.directory_commit_evidence(tx).unwrap();
+        assert!(peer
+            .read_typed_decision(DecisionKind::Directory, tx, digest, evidence)
+            .is_ok());
+        assert!(
+            matches!(
+                peer.read_typed_decision(DecisionKind::FileLink, tx, digest, evidence),
+                Err(AuthorityTransactionError::NotDurable)
+            ),
+            "matching TxId and digest cannot substitute a different typed decision"
+        );
+
         drop(coordinator);
         drop(peer);
         let coordinator = fixture.open_incarnation(18).unwrap();
@@ -2217,6 +3065,30 @@ mod tests {
     fn directory_intent_binds_permissions_membership_and_epoch() {
         let intent = barrier_intent();
         let digest = intent.digest().unwrap();
+        let mut changed = intent.clone();
+        changed.require_empty = true;
+        assert_ne!(changed.digest().unwrap(), digest);
+        changed.format_version = 1;
+        assert!(changed.validate().is_err());
+        let legacy = log_codec()
+            .serialize(&(
+                &intent.manifest,
+                intent.transaction,
+                &intent.before,
+                &intent.after,
+                intent.changed_at,
+            ))
+            .unwrap();
+        assert!(log_codec()
+            .deserialize::<DirectoryBarrierIntent>(&legacy)
+            .is_err());
+        let roundtrip = log_codec().serialize(&intent).unwrap();
+        assert_eq!(
+            log_codec()
+                .deserialize::<DirectoryBarrierIntent>(&roundtrip)
+                .unwrap(),
+            intent
+        );
         let mut changed = intent.clone();
         changed.after.uid += 1;
         assert_ne!(changed.digest().unwrap(), digest);

@@ -1445,7 +1445,38 @@ impl CxlDirectMetadataStore {
     /// serving incarnation, so a preempted publisher cannot hide it from
     /// unrelated readers. Odd words are reserved for initialization/disable.
     pub fn publish_batch(&self, mutations: &[DirectMetadataMutation]) -> io::Result<()> {
-        if mutations.is_empty() {
+        self.publish_batch_inner(mutations, &[], &mut |_| Ok(None))
+    }
+
+    /// Read data-owned attributes while holding the existing publication lock.
+    /// Refreshes use current namespace fields, never a caller's stale inode.
+    /// The callback must not acquire namespace/OFD/publication locks; lifecycle
+    /// writers must release their state lock before entering this method.
+    pub fn publish_namespace_batch_with_data(
+        &self,
+        mutations: &[DirectMetadataMutation],
+        refresh: &[FileId],
+        mut attributes: impl FnMut(
+            FileId,
+        )
+            -> io::Result<Option<crate::lifecycle::LifecycleFileAttributes>>,
+    ) -> io::Result<()> {
+        if self.namespace_manifest.is_none() {
+            return Err(invalid("namespace data publication requires identity mode"));
+        }
+        self.publish_batch_inner(mutations, refresh, &mut attributes)
+    }
+
+    fn publish_batch_inner(
+        &self,
+        mutations: &[DirectMetadataMutation],
+        refresh: &[FileId],
+        attributes: &mut dyn FnMut(
+            FileId,
+        )
+            -> io::Result<Option<crate::lifecycle::LifecycleFileAttributes>>,
+    ) -> io::Result<()> {
+        if mutations.is_empty() && refresh.is_empty() {
             return Ok(());
         }
         let mut state = self
@@ -1462,6 +1493,20 @@ impl CxlDirectMetadataStore {
             .filter(|sequence| sequence & 1 == 0)
             .ok_or_else(|| invalid("direct metadata sequence exhausted"))?;
 
+        let refreshed = refresh
+            .iter()
+            .map(|file| {
+                let metadata = state
+                    .inode_metadata
+                    .get(file)
+                    .ok_or_else(|| invalid("namespace data refresh requires a published inode"))?;
+                Ok(DirectMetadataMutation::Inode {
+                    file: *file,
+                    metadata: metadata.clone(),
+                    layout_root: state.layout_roots.get(file).copied().unwrap_or(0),
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
         let mut planned_dentries = HashMap::<DentryKey, DentryAllocation>::new();
         let mut reserved_slots = HashMap::<u64, DentryKey>::new();
         let mut published_inodes = HashSet::<FileId>::new();
@@ -1473,7 +1518,7 @@ impl CxlDirectMetadataStore {
         let mut planned_empty_layout_roots = HashMap::<(u64, u64), u64>::new();
         let mut next_layout_offset = state.next_layout_offset;
         let mut conditional_layout_writes = 0u64;
-        for mutation in mutations {
+        for mutation in refreshed.iter().chain(mutations) {
             match mutation {
                 DirectMetadataMutation::Dentry { key, target } => {
                     key.validate()
@@ -1566,6 +1611,18 @@ impl CxlDirectMetadataStore {
                     metadata,
                     layout_root,
                 } => {
+                    let mut metadata = metadata.clone();
+                    if metadata.mode & libc::S_IFMT as u32 == libc::S_IFREG as u32 {
+                        if let Some(data) = attributes(*file)? {
+                            if data.size > i64::MAX as u64 {
+                                return Err(invalid("namespace data size exceeds off_t"));
+                            }
+                            metadata.size = usize::try_from(data.size)
+                                .map_err(|_| invalid("namespace data size exceeds usize"))?;
+                            metadata.mtime = data.mtime;
+                            metadata.ctime = metadata.ctime.max(data.ctime);
+                        }
+                    }
                     if let Some(manifest) = &self.namespace_manifest {
                         manifest.validate_file_id(*file)?;
                         if metadata.home_generation != manifest.format_generation() {
@@ -1592,13 +1649,13 @@ impl CxlDirectMetadataStore {
                     let record = DirectInodeRecord {
                         file_id: *file,
                         version: even,
-                        metadata: DirectStatMetadata::from_metadata(metadata)?,
+                        metadata: DirectStatMetadata::from_metadata(&metadata)?,
                         file_version_ref: offset + 64,
                         layout_root: *layout_root,
                     };
                     inode_writes.push((offset, record.encode_le()?));
                     published_inodes.insert(*file);
-                    planned_inode_metadata.insert(*file, metadata.clone());
+                    planned_inode_metadata.insert(*file, metadata);
                     planned_layout_roots.insert(*file, *layout_root);
                 }
                 DirectMetadataMutation::InodeWithLayout {

@@ -2,8 +2,14 @@
 mod bootstrap;
 #[path = "directory_mesh/client_lanes.rs"]
 mod client_lanes;
+#[path = "directory_mesh/directory_moves.rs"]
+mod directory_moves;
+#[path = "directory_mesh/file_links.rs"]
+mod file_links;
 #[path = "directory_mesh/reconnect.rs"]
 mod reconnect;
+#[path = "directory_mesh/renames.rs"]
+mod renames;
 
 use badfs_common::serving_transport::{
     direct_metadata::CxlDirectMetadataStore,
@@ -44,6 +50,10 @@ struct Fixture {
 }
 impl Fixture {
     async fn new(count: u32) -> Self {
+        Self::with_split_directory(count, false).await
+    }
+
+    async fn with_split_directory(count: u32, split: bool) -> Self {
         let directory = std::env::temp_dir().join(format!(
             "legofs-directory-mesh-{}-{}",
             std::process::id(),
@@ -154,6 +164,8 @@ impl Fixture {
                 metadata.home_generation = 3;
                 namespace
                     .append(&NamespaceBatch {
+                        control: None,
+                        truncate: None,
                         dentries: vec![],
                         inodes: vec![InodeUpdate {
                             file: manifest.root(),
@@ -167,6 +179,46 @@ impl Fixture {
                         }],
                     })
                     .unwrap();
+            }
+            if split {
+                assert!(count >= 2);
+                let mut file = manifest.root();
+                file.local_ino = 2;
+                if id == 0 {
+                    let mut metadata = Metadata::new_dir(0o755, 300, 300, 1);
+                    metadata.ino = file.local_ino;
+                    metadata.home_authority = Some(0);
+                    metadata.home_generation = 3;
+                    namespace
+                        .append(&NamespaceBatch {
+                            inodes: vec![InodeUpdate {
+                                file,
+                                expected_version: None,
+                                after: Some(NamespaceInode {
+                                    symlink_target: None,
+                                    metadata,
+                                    parent: Some(manifest.root()),
+                                    control_epoch: 1,
+                                }),
+                            }],
+                            ..Default::default()
+                        })
+                        .unwrap();
+                } else if id == 1 {
+                    namespace
+                        .append(&NamespaceBatch {
+                            dentries: vec![badfs_common::namespace::DentryUpdate {
+                                parent: manifest.root(),
+                                name: split_directory_name(&manifest),
+                                expected_version: None,
+                                after: Some(file),
+                                after_is_directory: true,
+                                modified_at: 1,
+                            }],
+                            ..Default::default()
+                        })
+                        .unwrap();
+                }
             }
             let service = Arc::new(
                 NamespaceAuthority::from_journal(
@@ -268,6 +320,9 @@ impl Fixture {
         .unwrap();
         after.mode = libc::S_IFDIR | 0o700;
         DirectoryBarrierIntent {
+            format_version: 3,
+            removal: None,
+            require_empty: false,
             manifest: self.manifest.encode(),
             transaction: TxId {
                 coordinator_authority: 0,
@@ -612,4 +667,610 @@ async fn permission_barrier_freezes_uncached_members_and_rejects_delayed_resolve
         ));
     }
     fixture.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn conflicting_transaction_cannot_freeze_an_unrelated_directory() {
+    for count in [2, 4] {
+        let fixture = Fixture::new(count).await;
+        let intent = fixture.intent();
+        let peer = &fixture.services[1];
+        let receipt = peer.prepare_directory_barrier(0, intent.clone()).unwrap();
+        let mut other = intent.clone();
+        let mut file = fixture.manifest.root();
+        file.local_ino += 100;
+        other.before.handle = DirectoryHandle::new(&fixture.manifest, file, 1).unwrap();
+        other.after.handle = DirectoryHandle::new(&fixture.manifest, file, 2).unwrap();
+        peer.install_directory_from_home(0, other.before.clone())
+            .unwrap();
+        let prefix = fixture.stores[1].durable_prefix();
+        assert!(peer.prepare_directory_barrier(0, other.clone()).is_err());
+        assert_eq!(fixture.stores[1].durable_prefix(), prefix);
+        // Rejected identity reuse must not poison unrelated directory admission.
+        peer.install_directory_from_home(0, other.before.clone())
+            .unwrap();
+        // The original accepted prepare must remain frozen and retain its proof.
+        assert!(peer
+            .install_directory_from_home(0, intent.before.clone())
+            .is_err());
+        assert_eq!(peer.prepare_directory_barrier(0, intent).unwrap(), receipt);
+        other.transaction.sequence += 1;
+        peer.prepare_directory_barrier(0, other.clone()).unwrap();
+        assert!(peer.install_directory_from_home(0, other.before).is_err());
+        fixture.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn empty_barrier_requires_every_shard_and_abort_preserves_children() {
+    use badfs_common::{cred::Cred, error::Error, namespace::NamespaceOp};
+    for count in [2, 4] {
+        let fixture = Fixture::new(count).await;
+        let home = &fixture.services[0];
+        let mesh = &fixture.meshes[0];
+        home.distribute_directory_view(fixture.manifest.root(), mesh)
+            .await
+            .unwrap();
+        let mut intent = fixture.intent();
+        intent.require_empty = true;
+        let owner = count - 1;
+        let name = (0..1000)
+            .map(|n| format!("child-{n}").into_bytes())
+            .find(|name| {
+                fixture
+                    .manifest
+                    .route(fixture.manifest.root(), name)
+                    .unwrap()
+                    .authority
+                    == owner
+            })
+            .unwrap();
+        let cred = Cred {
+            uid: 0,
+            gid: 0,
+            groups: vec![],
+        };
+        fixture.services[owner as usize]
+            .execute(NamespaceOp::CreateFile {
+                directory: intent.before.handle.clone(),
+                name: name.clone(),
+                cred: cred.clone(),
+                mode: 0o600,
+            })
+            .unwrap();
+        assert!(matches!(
+            home.advance_directory_barrier(intent.clone(), mesh).await,
+            Err(Error::Errno(libc::ENOTEMPTY))
+        ));
+        assert!(
+            !fixture.stores[0]
+                .directory_barrier(intent.transaction)
+                .unwrap()
+                .committed
+        );
+        assert!(fixture.stores[owner as usize]
+            .directory_barrier(intent.transaction)
+            .is_err());
+        // The nonempty shard supplied no proof and was not frozen. Earlier
+        // participants remain frozen until an explicit durable abort arrives.
+        fixture.services[owner as usize]
+            .install_directory_from_home(0, intent.before.clone())
+            .unwrap();
+        assert!(home
+            .install_directory_from_home(0, intent.before.clone())
+            .is_err());
+        let blocked_name = (0..1000)
+            .map(|n| format!("blocked-{n}").into_bytes())
+            .find(|name| {
+                fixture
+                    .manifest
+                    .route(fixture.manifest.root(), name)
+                    .unwrap()
+                    .authority
+                    == 0
+            })
+            .unwrap();
+        assert!(matches!(
+            home.execute(NamespaceOp::CreateFile {
+                directory: intent.before.handle.clone(),
+                name: blocked_name,
+                cred: cred.clone(),
+                mode: 0o600,
+            }),
+            Err(Error::Errno(libc::EBUSY))
+        ));
+        home.cancel_directory_barrier(intent.transaction, mesh)
+            .await
+            .unwrap();
+        fixture.services[owner as usize]
+            .execute(NamespaceOp::UnlinkFile {
+                directory: intent.before.handle.clone(),
+                name,
+                cred,
+            })
+            .unwrap();
+        intent.transaction.sequence += 1;
+        home.advance_directory_barrier(intent.clone(), mesh)
+            .await
+            .unwrap();
+        for store in &fixture.stores {
+            let progress = store.directory_barrier(intent.transaction).unwrap();
+            assert!(progress.committed && progress.intent.require_empty);
+        }
+        fixture.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn directory_removal_reserves_only_its_name_and_replay_preserves_recreation() {
+    use badfs_common::{
+        cred::Cred,
+        error::Error,
+        namespace::{DirectoryRemoval, NamespaceOp, NamespaceReply},
+    };
+    for count in [1, 2, 4] {
+        let fixture = Fixture::new(count).await;
+        let home = &fixture.services[0];
+        let mesh = &fixture.meshes[0];
+        let root = fixture.manifest.root();
+        home.distribute_directory_view(root, mesh).await.unwrap();
+        let parent = home.directory_view(root).unwrap().handle;
+        let names: Vec<_> = (0..1000)
+            .map(|n| format!("remove-{n}").into_bytes())
+            .filter(|name| fixture.manifest.route(root, name).unwrap().authority == 0)
+            .take(2)
+            .collect();
+        let NamespaceReply::Entry { file, .. } = home
+            .execute(NamespaceOp::CreateDirectory {
+                directory: parent.clone(),
+                name: names[0].clone(),
+                cred: Cred::root(),
+                mode: 0o755,
+            })
+            .unwrap()
+        else {
+            panic!("directory identity")
+        };
+        home.distribute_directory_view(file, mesh).await.unwrap();
+        let NamespaceReply::DirectoryPage(page) = home
+            .execute(NamespaceOp::ReadDirectoryPage {
+                directory: parent.clone(),
+                cred: Cred::root(),
+                cursor: None,
+                limit: 128,
+            })
+            .unwrap()
+        else {
+            panic!("parent page")
+        };
+        let version = page
+            .entries
+            .iter()
+            .find(|entry| entry.name == names[0])
+            .unwrap()
+            .version;
+        let before = home.directory_view(file).unwrap();
+        let mut after = before.clone();
+        after.handle =
+            DirectoryHandle::new(&fixture.manifest, file, before.handle.control_epoch() + 1)
+                .unwrap();
+        after.removed = true;
+        let intent = DirectoryBarrierIntent {
+            format_version: 3,
+            require_empty: true,
+            removal: Some(DirectoryRemoval {
+                parent: parent.clone(),
+                name: names[0].clone(),
+                expected_version: version,
+                cred: Cred::root(),
+            }),
+            manifest: fixture.manifest.encode(),
+            transaction: TxId {
+                coordinator_authority: 0,
+                coordinator_generation: 3,
+                sequence: 10,
+            },
+            before,
+            after,
+            changed_at: 42,
+        };
+        home.prepare_directory_barrier(0, intent.clone()).unwrap();
+        let lookup = || NamespaceOp::Lookup {
+            directory: parent.clone(),
+            name: names[0].clone(),
+            cred: Cred::root(),
+        };
+        assert!(matches!(
+            home.execute(lookup()),
+            Err(Error::Errno(libc::EBUSY))
+        ));
+        let mut parent_barrier = fixture.intent();
+        parent_barrier.transaction.sequence = 11;
+        assert!(matches!(
+            home.prepare_directory_barrier(0, parent_barrier),
+            Err(Error::Errno(libc::EBUSY))
+        ));
+        home.execute(NamespaceOp::CreateFile {
+            directory: parent.clone(),
+            name: names[1].clone(),
+            cred: Cred::root(),
+            mode: 0o600,
+        })
+        .unwrap();
+        home.advance_directory_barrier(intent.clone(), mesh)
+            .await
+            .unwrap();
+        assert!(matches!(home.execute(lookup()), Err(Error::NotFound)));
+        let NamespaceReply::Inode(inode) = home.execute(NamespaceOp::ReadInode { file }).unwrap()
+        else {
+            panic!("retained inode")
+        };
+        assert_eq!(inode.metadata.nlink, 0);
+        assert_eq!(inode.control_epoch, intent.after.handle.control_epoch());
+        for (id, peer) in fixture.services.iter().enumerate() {
+            assert!(peer
+                .install_directory_from_home(0, intent.before.clone())
+                .is_err());
+            let child = (0..1000)
+                .map(|n| format!("late-{n}").into_bytes())
+                .find(|name| fixture.manifest.route(file, name).unwrap().authority == id as u32)
+                .unwrap();
+            assert!(matches!(
+                peer.execute(NamespaceOp::CreateFile {
+                    directory: intent.after.handle.clone(),
+                    name: child,
+                    cred: Cred::root(),
+                    mode: 0o600,
+                }),
+                Err(Error::NotFound)
+            ));
+        }
+        let NamespaceReply::Entry {
+            file: replacement, ..
+        } = home
+            .execute(NamespaceOp::CreateDirectory {
+                directory: parent.clone(),
+                name: names[0].clone(),
+                cred: Cred::root(),
+                mode: 0o755,
+            })
+            .unwrap()
+        else {
+            panic!("replacement identity")
+        };
+        assert_ne!(replacement, file);
+        home.resume_directory_barriers(mesh).await.unwrap();
+        let NamespaceReply::Entry { file: found, .. } = home.execute(lookup()).unwrap() else {
+            panic!("replacement lookup")
+        };
+        assert_eq!(found, replacement);
+        fixture.close().await;
+    }
+}
+
+fn split_directory_name(manifest: &NamespaceManifest) -> Vec<u8> {
+    (0..1000)
+        .map(|n| format!("split-{n}").into_bytes())
+        .find(|name| manifest.route(manifest.root(), name).unwrap().authority == 1)
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn split_directory_removal_checks_owner_version_and_aborts_exact_reservations() {
+    use badfs_common::{
+        cred::Cred,
+        error::Error,
+        namespace::{DirectoryRemoval, NamespaceOp, NamespaceReply},
+    };
+    for count in [2, 4] {
+        // Seed a valid split ownership state in the accepted namespace journals;
+        // the operation under test is removal, not creation/migration of that state.
+        let fixture = Fixture::with_split_directory(count, true).await;
+        let home = &fixture.services[0];
+        let owner = &fixture.services[1];
+        let mesh = &fixture.meshes[0];
+        let root = fixture.manifest.root();
+        let mut file = root;
+        file.local_ino = 2;
+        home.distribute_directory_view(root, mesh).await.unwrap();
+        home.distribute_directory_view(file, mesh).await.unwrap();
+        let parent = home.directory_view(root).unwrap().handle;
+        let name = split_directory_name(&fixture.manifest);
+        let before = home.directory_view(file).unwrap();
+        let mut after = before.clone();
+        after.handle = DirectoryHandle::new(&fixture.manifest, file, 2).unwrap();
+        after.removed = true;
+        let mut intent = DirectoryBarrierIntent {
+            format_version: 3,
+            require_empty: true,
+            removal: Some(DirectoryRemoval {
+                parent: parent.clone(),
+                name: name.clone(),
+                expected_version: 1,
+                cred: Cred::root(),
+            }),
+            manifest: fixture.manifest.encode(),
+            transaction: TxId {
+                coordinator_authority: 0,
+                coordinator_generation: 3,
+                sequence: 10,
+            },
+            before,
+            after,
+            changed_at: 42,
+        };
+        let lookup = || NamespaceOp::Lookup {
+            directory: parent.clone(),
+            name: name.clone(),
+            cred: Cred::root(),
+        };
+        let mut stale = intent.clone();
+        stale.removal.as_mut().unwrap().expected_version += 1;
+        let prefix = fixture.stores[1].durable_prefix();
+        assert!(matches!(
+            owner.prepare_directory_barrier(0, stale),
+            Err(Error::Errno(libc::ESTALE))
+        ));
+        assert_eq!(fixture.stores[1].durable_prefix(), prefix);
+        assert!(
+            matches!(owner.execute(lookup()), Ok(NamespaceReply::Entry { file: found, .. }) if found == file)
+        );
+        assert!(home
+            .prepare_directory_removal(0, file, intent.removal.clone().unwrap())
+            .is_err());
+        intent = home
+            .prepare_directory_removal(1, file, intent.removal.clone().unwrap())
+            .unwrap();
+        assert!(fixture.stores[0]
+            .directory_barrier(intent.transaction)
+            .is_ok());
+        owner.prepare_directory_barrier(0, intent.clone()).unwrap();
+        assert!(matches!(
+            owner.execute(lookup()),
+            Err(Error::Errno(libc::EBUSY))
+        ));
+        home.cancel_directory_barrier(intent.transaction, mesh)
+            .await
+            .unwrap();
+        assert!(
+            matches!(owner.execute(lookup()), Ok(NamespaceReply::Entry { file: found, .. }) if found == file)
+        );
+        let previous = intent.transaction;
+        let child_owner = count - 1;
+        let child = (0..1000)
+            .map(|n| format!("busy-{n}").into_bytes())
+            .find(|name| fixture.manifest.route(file, name).unwrap().authority == child_owner)
+            .unwrap();
+        fixture.services[child_owner as usize]
+            .execute(NamespaceOp::CreateFile {
+                directory: intent.before.handle.clone(),
+                name: child.clone(),
+                cred: Cred::root(),
+                mode: 0o600,
+            })
+            .unwrap();
+        let request = AuthorityInternalOp::DirectoryRemove {
+            file,
+            removal: intent.removal.clone().unwrap(),
+        };
+        let reply =
+            tokio::time::timeout(Duration::from_secs(10), fixture.meshes[1].call(0, &request))
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(matches!(
+            reply,
+            AuthorityInternalResponse::Removed(Err(Error::Errno(libc::ENOTEMPTY)))
+        ));
+        // A definite refusal completes durable abort before the caller sees it.
+        assert!(
+            matches!(owner.execute(lookup()), Ok(NamespaceReply::Entry { file: found, .. }) if found == file)
+        );
+        fixture.services[child_owner as usize]
+            .execute(NamespaceOp::UnlinkFile {
+                directory: intent.before.handle.clone(),
+                name: child,
+                cred: Cred::root(),
+            })
+            .unwrap();
+        let reply =
+            tokio::time::timeout(Duration::from_secs(10), fixture.meshes[1].call(0, &request))
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(matches!(reply, AuthorityInternalResponse::Removed(Ok(found)) if found == file));
+        let applied = fixture.stores[0]
+            .directory_barriers()
+            .unwrap()
+            .into_iter()
+            .find(|barrier| barrier.intent.before.handle.file() == file)
+            .unwrap();
+        assert!(applied.committed && applied.intent.transaction.sequence > previous.sequence);
+        assert!(matches!(owner.execute(lookup()), Err(Error::NotFound)));
+        let NamespaceReply::Inode(inode) = home.execute(NamespaceOp::ReadInode { file }).unwrap()
+        else {
+            panic!("home inode")
+        };
+        assert_eq!(inode.metadata.nlink, 0);
+        let NamespaceReply::Entry {
+            file: replacement, ..
+        } = owner
+            .execute(NamespaceOp::CreateDirectory {
+                directory: parent.clone(),
+                name: name.clone(),
+                cred: Cred::root(),
+                mode: 0o755,
+            })
+            .unwrap()
+        else {
+            panic!("replacement")
+        };
+        assert_eq!(replacement.home_authority, 1);
+        home.resume_directory_barriers(mesh).await.unwrap();
+        assert!(
+            matches!(owner.execute(lookup()), Ok(NamespaceReply::Entry { file: found, .. }) if found == replacement)
+        );
+        fixture.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelled_remove_request_finishes_when_peer_progress_returns() {
+    use badfs_common::{
+        cred::Cred,
+        error::Error,
+        namespace::{DirectoryRemoval, NamespaceOp},
+    };
+    let mut fixture = Fixture::with_split_directory(2, true).await;
+    let home = fixture.services[0].clone();
+    let root = fixture.manifest.root();
+    let mut file = root;
+    file.local_ino = 2;
+    home.distribute_directory_view(root, &fixture.meshes[0])
+        .await
+        .unwrap();
+    home.distribute_directory_view(file, &fixture.meshes[0])
+        .await
+        .unwrap();
+    let parent = home.directory_view(root).unwrap().handle;
+    let name = split_directory_name(&fixture.manifest);
+    let worker = fixture.workers.pop().unwrap();
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+    let caller = fixture.meshes[1].clone();
+    let request = AuthorityInternalOp::DirectoryRemove {
+        file,
+        removal: DirectoryRemoval {
+            parent: parent.clone(),
+            name: name.clone(),
+            expected_version: 1,
+            cred: Cred::root(),
+        },
+    };
+    let before = fixture.meshes[0].counters().0;
+    let waiting = tokio::spawn(async move { caller.call(0, &request).await });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let prepared = fixture.stores[0].directory_barriers().unwrap();
+            if prepared
+                .iter()
+                .any(|barrier| barrier.intent.before.handle.file() == file && !barrier.committed)
+                && fixture.meshes[0].counters().0 > before
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(fixture.stores[1].directory_barriers().unwrap().is_empty());
+    waiting.abort();
+    assert!(waiting.await.unwrap_err().is_cancelled());
+    fixture
+        .workers
+        .push(fixture._authorities[1].spawn_progress());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if matches!(
+                fixture.services[1].execute(NamespaceOp::Lookup {
+                    directory: parent.clone(),
+                    name: name.clone(),
+                    cred: Cred::root(),
+                }),
+                Err(Error::NotFound)
+            ) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    // The next operation drains the abandoned response by its exact identity.
+    let reply = fixture.meshes[1]
+        .call(0, &AuthorityInternalOp::DirectoryResolve { file })
+        .await
+        .unwrap();
+    assert!(matches!(reply, AuthorityInternalResponse::DirectoryView(Ok(view)) if view.removed));
+    assert!(fixture.stores[0]
+        .directory_barriers()
+        .unwrap()
+        .iter()
+        .any(|barrier| barrier.committed && barrier.intent.before.handle.file() == file));
+    fixture.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn split_sticky_directory_refusal_releases_all_prepares() {
+    use badfs_common::{cred::Cred, error::Error, namespace::DirectoryRemoval};
+    for count in [2, 4] {
+        for allowed_uid in [100, 300] {
+            let fixture = Fixture::with_split_directory(count, true).await;
+            let home = &fixture.services[0];
+            let mesh = &fixture.meshes[0];
+            let root = fixture.manifest.root();
+            let mut file = root;
+            file.local_ino = 2;
+            home.distribute_directory_view(root, mesh).await.unwrap();
+            home.distribute_directory_view(file, mesh).await.unwrap();
+            let target = home.directory_view(file).unwrap();
+            assert_eq!(target.uid, 300);
+            let mut permission = fixture.intent();
+            permission.after.mode = libc::S_IFDIR | 0o1777;
+            home.advance_directory_barrier(permission.clone(), mesh)
+                .await
+                .unwrap();
+            let mut removal = DirectoryRemoval {
+                parent: permission.after.handle,
+                name: split_directory_name(&fixture.manifest),
+                expected_version: 1,
+                cred: Cred {
+                    uid: 200,
+                    gid: 200,
+                    groups: vec![],
+                },
+            };
+            let reply = fixture.meshes[1]
+                .call(
+                    0,
+                    &AuthorityInternalOp::DirectoryRemove {
+                        file,
+                        removal: removal.clone(),
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                reply,
+                AuthorityInternalResponse::Removed(Err(Error::Errno(libc::EPERM)))
+            ));
+            let rejected = fixture.stores[0]
+                .directory_barriers()
+                .unwrap()
+                .into_iter()
+                .find(|barrier| barrier.intent.before.handle.file() == file)
+                .unwrap();
+            assert!(rejected.aborted && !rejected.committed);
+            for service in &fixture.services {
+                service
+                    .install_directory_from_home(0, target.clone())
+                    .unwrap();
+            }
+            // Sticky directories permit either parent owner or target owner.
+            removal.cred = Cred {
+                uid: allowed_uid,
+                gid: allowed_uid,
+                groups: vec![],
+            };
+            let reply = fixture.meshes[1]
+                .call(0, &AuthorityInternalOp::DirectoryRemove { file, removal })
+                .await
+                .unwrap();
+            assert!(
+                matches!(reply, AuthorityInternalResponse::Removed(Ok(found)) if found == file)
+            );
+            fixture.close().await;
+        }
+    }
 }

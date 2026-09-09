@@ -535,6 +535,11 @@ impl DirectWriteRingProducer {
             .mapping
             .load_u64(cursor_offset, Ordering::Acquire)
             .map_err(|_| DirectMutationError::Malformed)?;
+        // Reclaimed records already have authority completion evidence. Their
+        // proof cells may have been reused, so they cannot be scanned to catch
+        // P up after a run of authority-completed writes. Start at the captured
+        // reclaim cut; never skip an outstanding proof at or beyond that cut.
+        cursor = cursor.max(reclaim);
         while cursor < visible {
             let bytes = self
                 .mapping
@@ -576,6 +581,21 @@ impl DirectWriteRingProducer {
         publication: DirectWriteRingPublication,
     ) -> Result<Option<DirectWriteDisposition>, DirectMutationError> {
         self.validate_publication(publication)?;
+        let authority_completed = || {
+            self.mapping
+                .load_u64(
+                    self.lane.authority_control_offset + DURABLE_CURSOR_OFFSET,
+                    Ordering::Acquire,
+                )
+                .map(|durable| durable > publication.record_sequence)
+                .map_err(|_| DirectMutationError::Malformed)
+        };
+        // Authority completion permits slot reuse independently of when the
+        // host worker dequeues its receipt. D is the completion certificate;
+        // a recycled disposition cell no longer describes this publication.
+        if authority_completed()? {
+            return Ok(Some(DirectWriteDisposition::ProofNotRequired));
+        }
         let applied = self
             .mapping
             .load_u64(
@@ -586,7 +606,7 @@ impl DirectWriteRingProducer {
         if applied <= publication.record_sequence {
             return Ok(None);
         }
-        let bytes = self
+        let disposition = self
             .mapping
             .read(
                 self.lane
@@ -594,11 +614,16 @@ impl DirectWriteRingProducer {
                     .map_err(|_| DirectMutationError::Malformed)?,
                 DIRECT_WRITE_PROOF_BYTES,
             )
-            .map_err(|_| DirectMutationError::Malformed)?;
-        Ok(Some(DirectWriteDisposition::decode_le(
-            &bytes,
-            publication.record_sequence,
-        )?))
+            .map_err(|_| DirectMutationError::Malformed)
+            .and_then(|bytes| {
+                DirectWriteDisposition::decode_le(&bytes, publication.record_sequence)
+            });
+        // D may have advanced and the producer reused this cell during the
+        // read. Recheck the real completion cut before interpreting its bytes.
+        if authority_completed()? {
+            return Ok(Some(DirectWriteDisposition::ProofNotRequired));
+        }
+        disposition.map(Some)
     }
 }
 
@@ -791,10 +816,13 @@ impl DirectWriteRingConsumer {
                 Ordering::Acquire,
             )
             .map_err(|_| DirectMutationError::Malformed)?;
-        let end = applied.min(proofs);
-        if end < durable {
+        if applied < durable {
             return Err(DirectMutationError::InvalidTransition);
         }
+        // Authority-completed records do not require a producer proof. D can
+        // therefore lead P until the producer next publishes a required proof.
+        // An empty proof prefix is not a contradictory completion state.
+        let end = applied.min(proofs).max(durable);
         let mut result = Vec::with_capacity(limit.min((end - durable) as usize));
         while durable < end && result.len() < limit {
             let bytes = self
@@ -806,6 +834,15 @@ impl DirectWriteRingConsumer {
                     DIRECT_WRITE_PROOF_BYTES,
                 )
                 .map_err(|_| DirectMutationError::Malformed)?;
+            // P covers both real proofs and authority-completed dispositions.
+            // Return the real-proof prefix before this boundary; the consumer
+            // advances D across the disposition only after applying that prefix.
+            if matches!(
+                DirectWriteDisposition::decode_le(&bytes, durable),
+                Ok(DirectWriteDisposition::ProofNotRequired)
+            ) {
+                break;
+            }
             let proof = DirectWriteProofCell::decode_le(&bytes)?;
             if proof.record_sequence != durable {
                 return Err(DirectMutationError::InvalidIdentity);
@@ -1097,7 +1134,8 @@ mod tests {
                     slot_generation: 5,
                 }
             );
-            let disposition = if sequence % 3 == 0 {
+            let disposition = if sequence <= u64::from(DIRECT_WRITE_RING_DEPTH) || sequence % 3 == 0
+            {
                 DirectWriteDisposition::ProofNotRequired
             } else {
                 DirectWriteDisposition::WriterProofRequired
@@ -1110,11 +1148,25 @@ mod tests {
                 producer.write_disposition_at(publication).unwrap(),
                 Some(disposition)
             );
+            if sequence == 0 {
+                let offset = producer.lane.proof_offset(sequence).unwrap();
+                mapping
+                    .write(offset, &disposition.encode_le(sequence + 1))
+                    .unwrap();
+                // A alone cannot excuse an invalid identity in the cell.
+                assert!(producer.write_disposition_at(publication).is_err());
+                mapping
+                    .write(offset, &disposition.encode_le(sequence))
+                    .unwrap();
+            }
             match disposition {
                 DirectWriteDisposition::ProofNotRequired => {
                     assert_eq!(consumer.advance_authority_durable().unwrap(), sequence + 1);
+                    assert!(consumer.proof_prefix(1).unwrap().is_empty());
                 }
                 DirectWriteDisposition::WriterProofRequired => {
+                    assert_eq!(consumer.durable_cursor().unwrap(), sequence);
+                    assert!(consumer.proof_prefix(1).unwrap().is_empty());
                     producer
                         .publish_proof(DirectWriteProofCell {
                             record_sequence: sequence,
@@ -1127,11 +1179,97 @@ mod tests {
                     consumer.mark_durable(sequence, sequence + 1).unwrap();
                 }
             }
+            if sequence == u64::from(DIRECT_WRITE_RING_DEPTH) {
+                // A delayed host worker can still own the receipt for sequence
+                // zero after authority-completed writes have reused its cell.
+                // Real D already covers it; the recycled cell is not evidence
+                // that the original publication failed or still needs a proof.
+                assert_eq!(
+                    producer
+                        .write_disposition_at(DirectWriteRingPublication {
+                            lane_id: publication.lane_id,
+                            lane_generation: publication.lane_generation,
+                            record_sequence: 0,
+                        })
+                        .unwrap(),
+                    Some(DirectWriteDisposition::ProofNotRequired),
+                );
+                assert!(producer
+                    .write_disposition_at(DirectWriteRingPublication {
+                        lane_id: publication.lane_id,
+                        lane_generation: publication.lane_generation + 1,
+                        record_sequence: 0,
+                    })
+                    .is_err());
+            }
         }
         assert_eq!(
             consumer.durable_cursor().unwrap(),
             u64::from(DIRECT_WRITE_RING_DEPTH) * 2 + 3
         );
+        // A producer proof prefix may include an authority-completed record
+        // behind a writer-required record. Consume that boundary in order.
+        let base = consumer.durable_cursor().unwrap();
+        for index in 0..3 {
+            let sequence = base + index;
+            producer
+                .publish(
+                    pin(5),
+                    0,
+                    0,
+                    grant(sequence),
+                    LogicalRange {
+                        start: 0,
+                        length: 4096,
+                    },
+                    LifecycleDirtySpan {
+                        offset: 0,
+                        length: 4096,
+                    },
+                    4096,
+                    false,
+                    false,
+                )
+                .unwrap();
+            consumer
+                .mark_applied(
+                    sequence,
+                    sequence + 1,
+                    if index == 1 {
+                        DirectWriteDisposition::ProofNotRequired
+                    } else {
+                        DirectWriteDisposition::WriterProofRequired
+                    },
+                )
+                .unwrap();
+        }
+        producer
+            .publish_proof(DirectWriteProofCell {
+                record_sequence: base,
+                provider_generation: 7,
+                completion_sequence: base + 1,
+                evidence_digest: [3; 32],
+            })
+            .unwrap();
+        let prefix = consumer.proof_prefix(32).unwrap();
+        assert_eq!(prefix.len(), 1);
+        assert_eq!(prefix[0].record_sequence, base);
+        consumer.mark_durable(base, base + 1).unwrap();
+        assert_eq!(consumer.advance_authority_durable().unwrap(), base + 2);
+        assert!(consumer.proof_prefix(32).unwrap().is_empty());
+        producer
+            .publish_proof(DirectWriteProofCell {
+                record_sequence: base + 2,
+                provider_generation: 7,
+                completion_sequence: base + 3,
+                evidence_digest: [3; 32],
+            })
+            .unwrap();
+        assert_eq!(
+            consumer.proof_prefix(32).unwrap()[0].record_sequence,
+            base + 2
+        );
+        consumer.mark_durable(base + 2, base + 3).unwrap();
         drop(consumer);
         drop(producer);
         drop(mapping);

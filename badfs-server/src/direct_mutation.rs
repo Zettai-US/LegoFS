@@ -377,6 +377,7 @@ pub struct DirectMutationCoordinator {
     next_lease_generation: AtomicU64,
     next_grace_sequence: AtomicU64,
     state: Mutex<DirectMutationCoordinatorState>,
+    membership_changed: tokio::sync::Notify,
     lease_attempts: AtomicU64,
     lease_grants: AtomicU64,
     locality_fallbacks: AtomicU64,
@@ -715,6 +716,7 @@ impl DirectMutationCoordinator {
             next_lease_generation: AtomicU64::new(seed),
             next_grace_sequence: AtomicU64::new(seed),
             state: Mutex::new(DirectMutationCoordinatorState::default()),
+            membership_changed: tokio::sync::Notify::new(),
             lease_attempts: AtomicU64::new(0),
             lease_grants: AtomicU64::new(0),
             locality_fallbacks: AtomicU64::new(0),
@@ -811,6 +813,16 @@ impl DirectMutationCoordinator {
             self.conflict_fallbacks.fetch_add(1, Ordering::Relaxed);
             return Ok(None);
         }
+        if state.by_parent.get(&parent).is_some_and(|membership| {
+            membership.retirement_in_progress
+                || membership.read_barrier_in_progress
+                || membership.mutation_barrier_in_progress
+        }) {
+            // A concurrent authority operation owns a finite membership
+            // transition. It is neither invalid state nor failed locality.
+            // Reserve no arena/inode while the original SQE awaits that owner.
+            return Err(DirectMutationError::MembershipChanging);
+        }
         let mutation_lane_id = std::iter::once(requester.lane_id)
             .chain(0..self.geometry.lane_count)
             .find(|lane_id| {
@@ -868,6 +880,18 @@ impl DirectMutationCoordinator {
         }))
     }
 
+    fn directory_membership_changing(&self, parent: FileId) -> Result<bool, DirectMutationError> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| DirectMutationError::InvalidTransition)?;
+        Ok(state.by_parent.get(&parent).is_some_and(|membership| {
+            membership.retirement_in_progress
+                || membership.read_barrier_in_progress
+                || membership.mutation_barrier_in_progress
+        }))
+    }
+
     pub fn cancel_directory_grant(
         &self,
         claim: &DirectMutationGrantClaim,
@@ -898,6 +922,7 @@ impl DirectMutationCoordinator {
         if membership.active_lanes.is_empty() && membership.pending_lanes.is_empty() {
             state.by_parent.remove(&claim.parent);
         }
+        self.membership_changed.notify_waiters();
         Ok(())
     }
 
@@ -1029,6 +1054,7 @@ impl DirectMutationCoordinator {
             },
         );
         self.lease_grants.fetch_add(1, Ordering::Relaxed);
+        self.membership_changed.notify_waiters();
         Ok(lease)
     }
 
@@ -1253,50 +1279,59 @@ impl DirectMutationCoordinator {
         &self,
         parent: FileId,
     ) -> Result<Option<DirectMutationReadConflictClaim>, DirectMutationError> {
-        let lease = {
-            let mut state = self
-                .state
-                .lock()
-                .map_err(|_| DirectMutationError::InvalidTransition)?;
-            let Some(membership) = state.by_parent.get_mut(&parent) else {
-                return Ok(None);
-            };
-            if membership.retirement_in_progress
-                || membership.read_barrier_in_progress
-                || membership.mutation_barrier_in_progress
-            {
-                return Err(DirectMutationError::MembershipChanging);
-            }
-            if !membership.pending_lanes.is_empty() || membership.active_lanes.is_empty() {
-                return Err(DirectMutationError::MembershipChanging);
-            }
-            let lane_id = *membership
-                .active_lanes
-                .iter()
-                .min()
-                .ok_or(DirectMutationError::InvalidTransition)?;
-            membership.read_barrier_in_progress = true;
-            state
-                .by_lane
-                .get(&lane_id)
-                .map(|active| active.lease)
-                .ok_or(DirectMutationError::InvalidTransition)?
+        self.begin_catalog_conflict(parent, false)
+    }
+
+    fn begin_catalog_conflict(
+        &self,
+        parent: FileId,
+        mutation: bool,
+    ) -> Result<Option<DirectMutationReadConflictClaim>, DirectMutationError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| DirectMutationError::InvalidTransition)?;
+        let Some(membership) = state.by_parent.get(&parent) else {
+            return Ok(None);
         };
-        match self.catalog.begin_retire_lease(lease) {
-            Ok(catalog) => Ok(Some(DirectMutationReadConflictClaim {
-                parent,
-                catalog,
-                reader_lanes: self.reader_registry.capture()?,
-            })),
-            Err(error) => {
-                if let Ok(mut state) = self.state.lock() {
-                    if let Some(membership) = state.by_parent.get_mut(&parent) {
-                        membership.read_barrier_in_progress = false;
-                    }
-                }
-                Err(error)
-            }
+        if membership.retirement_in_progress
+            || membership.read_barrier_in_progress
+            || membership.mutation_barrier_in_progress
+            || !membership.pending_lanes.is_empty()
+            || membership.active_lanes.is_empty()
+        {
+            return Err(DirectMutationError::MembershipChanging);
         }
+        let lane_id = *membership
+            .active_lanes
+            .iter()
+            .min()
+            .ok_or(DirectMutationError::InvalidTransition)?;
+        let lease = state
+            .by_lane
+            .get(&lane_id)
+            .map(|active| active.lease)
+            .ok_or(DirectMutationError::InvalidTransition)?;
+        // Admission is synchronous and bounded. Keep membership locked until
+        // the catalog claim exists, so a rejected collision changes no state.
+        // Setting/clearing a provisional flag and notifying on failure wakes
+        // our own pre-registered waiter forever while the real owner is odd.
+        let catalog = self.catalog.begin_retire_lease(lease)?;
+        let membership = state
+            .by_parent
+            .get_mut(&parent)
+            .expect("checked membership");
+        if mutation {
+            membership.mutation_barrier_in_progress = true;
+        } else {
+            membership.read_barrier_in_progress = true;
+        }
+        drop(state);
+        Ok(Some(DirectMutationReadConflictClaim {
+            parent,
+            catalog,
+            reader_lanes: self.reader_registry.capture()?,
+        }))
     }
 
     fn read_conflict_tickets_idle(
@@ -1326,6 +1361,7 @@ impl DirectMutationCoordinator {
             return Err(DirectMutationError::InvalidTransition);
         }
         membership.read_barrier_in_progress = false;
+        self.membership_changed.notify_waiters();
         Ok(())
     }
 
@@ -1333,50 +1369,7 @@ impl DirectMutationCoordinator {
         &self,
         parent: FileId,
     ) -> Result<Option<DirectMutationReadConflictClaim>, DirectMutationError> {
-        let lease = {
-            let mut state = self
-                .state
-                .lock()
-                .map_err(|_| DirectMutationError::InvalidTransition)?;
-            let Some(membership) = state.by_parent.get_mut(&parent) else {
-                return Ok(None);
-            };
-            if membership.retirement_in_progress
-                || membership.read_barrier_in_progress
-                || membership.mutation_barrier_in_progress
-            {
-                return Err(DirectMutationError::MembershipChanging);
-            }
-            if !membership.pending_lanes.is_empty() || membership.active_lanes.is_empty() {
-                return Err(DirectMutationError::MembershipChanging);
-            }
-            let lane_id = *membership
-                .active_lanes
-                .iter()
-                .min()
-                .ok_or(DirectMutationError::InvalidTransition)?;
-            membership.mutation_barrier_in_progress = true;
-            state
-                .by_lane
-                .get(&lane_id)
-                .map(|active| active.lease)
-                .ok_or(DirectMutationError::InvalidTransition)?
-        };
-        match self.catalog.begin_retire_lease(lease) {
-            Ok(catalog) => Ok(Some(DirectMutationReadConflictClaim {
-                parent,
-                catalog,
-                reader_lanes: self.reader_registry.capture()?,
-            })),
-            Err(error) => {
-                if let Ok(mut state) = self.state.lock() {
-                    if let Some(membership) = state.by_parent.get_mut(&parent) {
-                        membership.mutation_barrier_in_progress = false;
-                    }
-                }
-                Err(error)
-            }
-        }
+        self.begin_catalog_conflict(parent, true)
     }
 
     fn mutation_conflict_can_revoke(
@@ -1448,6 +1441,7 @@ impl DirectMutationCoordinator {
             return Err(DirectMutationError::InvalidTransition);
         }
         membership.mutation_barrier_in_progress = false;
+        self.membership_changed.notify_waiters();
         Ok(())
     }
 
@@ -1485,6 +1479,7 @@ impl DirectMutationCoordinator {
             active.revoked = true;
         }
         state.by_parent.remove(&claim.parent);
+        self.membership_changed.notify_waiters();
         Ok(())
     }
 
@@ -1548,6 +1543,38 @@ impl DirectMutationCoordinator {
         self.unapplied_batch(lane_id, false, DIRECT_MUTATION_APPLY_BATCH)
     }
 
+    // Cursor-only scheduling hint. The typed resolver still revalidates the
+    // entire selected prefix while the caller owns this physical lane.
+    fn background_scan_limit(
+        &self,
+        lane_id: u32,
+        remaining: usize,
+    ) -> Result<usize, DirectMutationError> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| DirectMutationError::InvalidTransition)?;
+        let active = state
+            .by_lane
+            .get(&lane_id)
+            .ok_or(DirectMutationError::InvalidIdentity)?;
+        let visible = active.reader.cursor_snapshot()?.visible;
+        let pending = visible
+            .checked_sub(active.next_apply)
+            .ok_or(DirectMutationError::InvalidTransition)?;
+        Ok(pending.min(remaining as u64) as usize)
+    }
+
+    fn background_unapplied_batch(
+        &self,
+        lane_id: u32,
+        limit: usize,
+    ) -> Result<Vec<DirectMutationApplyRecord>, DirectMutationError> {
+        // A scheduling quota must not redefine the create-only readiness
+        // threshold. Only a terminal or a full published batch enables it.
+        self.unapplied_batch_with_threshold(lane_id, true, limit, DIRECT_MUTATION_APPLY_BATCH)
+    }
+
     fn visible_cut(&self, lane_id: u32) -> Result<u64, DirectMutationError> {
         let state = self
             .state
@@ -1590,6 +1617,16 @@ impl DirectMutationCoordinator {
         lane_id: u32,
         require_terminal: bool,
         limit: usize,
+    ) -> Result<Vec<DirectMutationApplyRecord>, DirectMutationError> {
+        self.unapplied_batch_with_threshold(lane_id, require_terminal, limit, limit)
+    }
+
+    fn unapplied_batch_with_threshold(
+        &self,
+        lane_id: u32,
+        require_terminal: bool,
+        limit: usize,
+        create_only_threshold: usize,
     ) -> Result<Vec<DirectMutationApplyRecord>, DirectMutationError> {
         let state = self
             .state
@@ -1664,7 +1701,10 @@ impl DirectMutationCoordinator {
         }
         // A full create-only batch must progress: its terminal records may
         // lie beyond the bound. A short open suffix can await close/sync.
-        if require_terminal && !has_terminal && records.len() < limit {
+        if require_terminal
+            && !has_terminal
+            && snapshot.visible - active.next_apply < create_only_threshold as u64
+        {
             return Ok(Vec::new());
         }
         self.records_observed
@@ -2079,6 +2119,7 @@ impl DirectMutationCoordinator {
                     return Err(DirectMutationError::InvalidTransition);
                 }
                 membership.retirement_in_progress = false;
+                self.membership_changed.notify_waiters();
                 if matches!(
                     error,
                     DirectMutationError::MembershipChanging
@@ -2221,6 +2262,7 @@ impl DirectMutationCoordinator {
             return Err(DirectMutationError::InvalidTransition);
         }
         membership.retirement_in_progress = false;
+        self.membership_changed.notify_waiters();
         Ok(())
     }
 
@@ -2262,6 +2304,7 @@ impl DirectMutationCoordinator {
             return Err(DirectMutationError::InvalidTransition);
         }
         membership.retirement_in_progress = false;
+        self.membership_changed.notify_waiters();
         if membership.active_lanes.is_empty() && membership.pending_lanes.is_empty() {
             state.by_parent.remove(&parent);
         }
@@ -2326,6 +2369,7 @@ impl DirectMutationCoordinator {
             return Err(DirectMutationError::InvalidTransition);
         }
         membership.retirement_in_progress = false;
+        self.membership_changed.notify_waiters();
         if membership.active_lanes.is_empty() && membership.pending_lanes.is_empty() {
             state.by_parent.remove(&parent);
         }
@@ -2437,6 +2481,8 @@ pub struct DirectMutationService {
     apply_cohort: tokio::sync::Mutex<()>,
     apply_wakeup: tokio::sync::Notify,
     background_lane_cursor: AtomicU64,
+    // Scheduling hint only; never a cached record or reuse authority.
+    background_full_lane: AtomicU64,
     rollover_progress_epoch: AtomicU64,
     rollover_progress: tokio::sync::Notify,
     apply_failed: AtomicBool,
@@ -2462,6 +2508,7 @@ impl DirectMutationService {
             apply_cohort: tokio::sync::Mutex::new(()),
             apply_wakeup: tokio::sync::Notify::new(),
             background_lane_cursor: AtomicU64::new(0),
+            background_full_lane: AtomicU64::new(u64::MAX),
             rollover_progress_epoch: AtomicU64::new(0),
             rollover_progress: tokio::sync::Notify::new(),
             apply_failed: AtomicBool::new(false),
@@ -2488,6 +2535,7 @@ impl DirectMutationService {
             apply_cohort: tokio::sync::Mutex::new(()),
             apply_wakeup: tokio::sync::Notify::new(),
             background_lane_cursor: AtomicU64::new(0),
+            background_full_lane: AtomicU64::new(u64::MAX),
             rollover_progress_epoch: AtomicU64::new(0),
             rollover_progress: tokio::sync::Notify::new(),
             apply_failed: AtomicBool::new(false),
@@ -2511,6 +2559,7 @@ impl DirectMutationService {
             apply_cohort: tokio::sync::Mutex::new(()),
             apply_wakeup: tokio::sync::Notify::new(),
             background_lane_cursor: AtomicU64::new(0),
+            background_full_lane: AtomicU64::new(u64::MAX),
             rollover_progress_epoch: AtomicU64::new(0),
             rollover_progress: tokio::sync::Notify::new(),
             apply_failed: AtomicBool::new(false),
@@ -2705,6 +2754,10 @@ impl DirectMutationService {
                         drop(allocation);
                         break claim;
                     }
+                    Err(DirectMutationError::MembershipChanging) => {
+                        drop(allocation);
+                        self.wait_for_parent_admission(parent).await?;
+                    }
                     Ok(None)
                         if self
                             .coordinator
@@ -2811,6 +2864,7 @@ impl DirectMutationService {
             // pending_lanes already excludes conflicting barriers. Pin the
             // CQ-to-publication handoff before promoting the claim to active.
             self.coordinator.increment_requester_handoff(lane.lane_id)?;
+            let observed_epoch = self.rollover_progress_epoch.load(Ordering::Acquire);
             let grant = self
                 .coordinator
                 .finish_directory_grant(claim, inode_start, inode_count);
@@ -2818,13 +2872,16 @@ impl DirectMutationService {
                 self.coordinator.decrement_requester_handoff(lane.lane_id)?;
             }
             match grant {
-                Ok(lease) => return Ok(DirectMutationGrantOutcome::Granted(lease)),
+                Ok(lease) => {
+                    self.signal_rollover_progress();
+                    return Ok(DirectMutationGrantOutcome::Granted(lease));
+                }
                 Err(DirectMutationError::MembershipChanging) => {
                     // The bounded catalog probe crossed another directory's odd
                     // publication. The claim was canceled before publishing any
                     // lane state. Keep this SQE resident and allocate again after
                     // a state-progress observation instead of returning Retry.
-                    self.wait_for_protocol_progress().await?;
+                    self.wait_for_protocol_progress(observed_epoch).await?;
                     continue 'grant_attempt;
                 }
                 Err(error) => {
@@ -2853,7 +2910,16 @@ impl DirectMutationService {
         if self.coordinator.lane_is_revoked(exhausted.lane_id)? {
             return Ok(true);
         }
-        self.retire_lane_for_reassignment(exhausted.lane_id).await
+        // A busy lane mutex is not an A/D transition. In particular, an idle
+        // background scan releases it without advancing rollover_progress.
+        // Subscribe to the mutex's own wakeup, then revalidate the generation;
+        // parking on the protocol epoch here can lose the only wakeup forever.
+        let lock = self.lane_apply_lock(exhausted.lane_id);
+        let _lane = lock.lock().await;
+        if self.coordinator.lease_for_lane(exhausted.lane_id) != Some(exhausted) {
+            return Err(DirectMutationError::InvalidIdentity);
+        }
+        self.retire_lane_with_apply_lock(exhausted.lane_id)
     }
 
     fn signal_rollover_progress(&self) {
@@ -2861,11 +2927,30 @@ impl DirectMutationService {
         self.rollover_progress.notify_waiters();
     }
 
-    async fn wait_for_protocol_progress(&self) -> Result<(), DirectMutationError> {
+    async fn wait_for_parent_admission(&self, parent: FileId) -> Result<(), DirectMutationError> {
+        let notified = self.rollover_progress.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if self.apply_failed.load(Ordering::Acquire) {
             return Err(DirectMutationError::InvalidTransition);
         }
-        let observed_epoch = self.rollover_progress_epoch.load(Ordering::Acquire);
+        // New participants have no lease to recheck. Observe the actual parent
+        // barrier only after enabling notification, closing the check/park gap.
+        if !self.coordinator.directory_membership_changing(parent)? {
+            return Ok(());
+        }
+        self.apply_wakeup.notify_one();
+        notified.await;
+        Ok(())
+    }
+
+    async fn wait_for_protocol_progress(
+        &self,
+        observed_epoch: u64,
+    ) -> Result<(), DirectMutationError> {
+        if self.apply_failed.load(Ordering::Acquire) {
+            return Err(DirectMutationError::InvalidTransition);
+        }
         let notified = self.rollover_progress.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
@@ -2963,7 +3048,13 @@ impl DirectMutationService {
             return Err(DirectMutationError::InvalidTransition);
         }
         for candidate in self.coordinator.idle_reassignment_candidates(requester)? {
-            match self.retire_lane_for_reassignment(candidate).await {
+            // This is an admitted capacity request, not a background probe.
+            // The candidate already has real dependency closure. An idle
+            // apply scan may release its mutex without changing any cursor;
+            // await that release and revalidate retirement under the lock.
+            let lock = self.lane_apply_lock(candidate);
+            let _lane = lock.lock().await;
+            match self.retire_lane_with_apply_lock(candidate) {
                 Ok(true) if self.coordinator.lease_for_lane(candidate).is_none() => {
                     return Ok(Some(candidate));
                 }
@@ -2999,6 +3090,16 @@ impl DirectMutationService {
         &self,
         lane_id: u32,
     ) -> Result<bool, DirectMutationError> {
+        let lock = self.lane_apply_lock(lane_id);
+        let Ok(_lane) = lock.try_lock() else {
+            self.apply_wakeup.notify_one();
+            return Ok(false);
+        };
+        self.retire_lane_with_apply_lock(lane_id)
+    }
+
+    /// Caller owns this physical lane's apply mutex throughout retirement.
+    fn retire_lane_with_apply_lock(&self, lane_id: u32) -> Result<bool, DirectMutationError> {
         let total_started = Instant::now();
         let fail = |stage: &str, error: DirectMutationError| {
             eprintln!(
@@ -3020,14 +3121,8 @@ impl DirectMutationService {
         {
             return Ok(true);
         }
-        let lock = self.lane_apply_lock(lane_id);
-        let Ok(_lane) = lock.try_lock() else {
-            self.apply_wakeup.notify_one();
-            return Ok(false);
-        };
-        // A serving command never joins a lane-capacity apply cohort. The
-        // authority worker owns A progress; return the CQ promptly so other
-        // commands (including persistence handoffs) can make progress.
+        // The authority worker owns A progress. Do not force apply, proof
+        // submission, or durable completion from the capacity request.
         let apply_started = Instant::now();
         self.apply_wakeup.notify_one();
         if !self
@@ -3113,6 +3208,7 @@ impl DirectMutationService {
             self.coordinator
                 .abort_lane_retirement(lane_id, claim)
                 .map_err(|error| fail("abort-reader-grace", error))?;
+            self.signal_rollover_progress();
             return Ok(false);
         }
 
@@ -3131,6 +3227,7 @@ impl DirectMutationService {
             self.coordinator
                 .abort_lane_retirement(lane_id, claim)
                 .map_err(|error| fail("abort-revalidate", error))?;
+            self.signal_rollover_progress();
             return Ok(false);
         }
         let mode = if self
@@ -3151,6 +3248,7 @@ impl DirectMutationService {
                 self.coordinator
                     .abort_lane_retirement(lane_id, claim)
                     .map_err(|error| fail("abort-proof-pending", error))?;
+                self.signal_rollover_progress();
                 return Ok(false);
             }
             "fresh-lane"
@@ -3166,6 +3264,7 @@ impl DirectMutationService {
             grace_started.elapsed().as_nanos(),
             total_started.elapsed().as_nanos(),
         );
+        self.signal_rollover_progress();
         Ok(true)
     }
 
@@ -3404,13 +3503,13 @@ impl DirectMutationService {
             return Err(DirectMutationError::InvalidTransition);
         }
         self.apply_ready_batch(records).await.map_err(|error| {
-            self.apply_failed.store(true, Ordering::Release);
+            self.mark_apply_failed();
             error
         })?;
         let marked = Instant::now();
         for record in records {
             self.mark_record_applied(record).map_err(|error| {
-                self.apply_failed.store(true, Ordering::Release);
+                self.mark_apply_failed();
                 log::error!(
                     "BADFS_DIRECT_MUTATION_MARK_FAILED kind={} lane={} sequence={} error={}",
                     record.kind(),
@@ -3582,22 +3681,21 @@ impl DirectMutationService {
         Ok(applied)
     }
 
-    /// Capture ready ordered prefixes from multiple lanes under one global
-    /// bound. Every available lane receives a first-pass quota before spare
-    /// capacity returns to the rotated head, so a busy lane cannot exclude a
-    /// continuously ready peer from the authority cohort.
+    /// Divide the global decode budget before resolving linked objects.
+    /// A minimum pair serves ordinary Create/terminal lifetimes together.
+    /// A truncated create-only prefix gets one full-prefix reservation next
+    /// round; this preserves progress without changing its readiness rule.
     async fn progress_background_round(&self) -> Result<usize, DirectMutationError> {
         let mut lanes = self.coordinator.publication_lane_ids();
         lanes.sort_unstable();
         if lanes.is_empty() {
             return Ok(0);
         }
-        let rotation =
-            self.background_lane_cursor.fetch_add(1, Ordering::Relaxed) as usize % lanes.len();
+        let lane_count = lanes.len();
+        let rotation = self.background_lane_cursor.load(Ordering::Relaxed) as usize % lane_count;
         lanes.rotate_left(rotation);
-        let first_quota = (DIRECT_MUTATION_APPLY_BATCH / lanes.len()).max(1);
         let mut captured = Vec::new();
-        for lane_id in lanes {
+        for (index, lane_id) in lanes.into_iter().enumerate() {
             let lock = self.lane_apply_lock(lane_id);
             let Ok(guard) = lock.try_lock_owned() else {
                 continue;
@@ -3605,69 +3703,95 @@ impl DirectMutationService {
             if self.coordinator.lease_for_lane(lane_id).is_none() {
                 continue;
             }
-            let scanned = Instant::now();
-            let records = match self.coordinator.ready_unapplied_batch(lane_id) {
-                Ok(records) => records,
-                Err(DirectMutationError::SnapshotChanging) => {
-                    // Validation has not changed authority state. Discard the
-                    // entire tentative batch and revisit this lane fairly.
-                    static RETRIES: AtomicU64 = AtomicU64::new(0);
-                    let retries = RETRIES.fetch_add(1, Ordering::Relaxed) + 1;
-                    if retries.is_power_of_two() {
-                        eprintln!(
-                            "BADFS_DIRECT_MUTATION_SNAPSHOT_RETRY lane={} occurrence={} elapsed_ns={}",
-                            lane_id,
-                            retries,
-                            scanned.elapsed().as_nanos()
-                        );
-                    }
-                    continue;
-                }
-                Err(error) => {
-                    eprintln!(
-                        "BADFS_DIRECT_MUTATION_WORKER_FAILED stage=scan lane={} elapsed_ns={} error={}",
-                        lane_id,
-                        scanned.elapsed().as_nanos(),
-                        error
-                    );
-                    return Err(error);
-                }
-            };
-            captured.push((
-                lane_id,
-                guard,
-                records,
-                scanned.elapsed().as_nanos(),
-                0usize,
-            ));
+            let pending = self
+                .coordinator
+                .background_scan_limit(lane_id, DIRECT_MUTATION_APPLY_BATCH)?;
+            captured.push((lane_id, guard, 0u128, pending, 0usize, index));
         }
-
         let mut remaining = DIRECT_MUTATION_APPLY_BATCH;
-        for (_, _, records, _, take) in &mut captured {
-            *take = records.len().min(first_quota).min(remaining);
-            remaining -= *take;
+        let full_lane = self.background_full_lane.swap(u64::MAX, Ordering::Relaxed);
+        if let Some(entry) = captured
+            .iter_mut()
+            .find(|entry| u64::from(entry.0) == full_lane)
+        {
+            entry.4 = entry.3.min(remaining);
+            remaining -= entry.4;
         }
-        for (_, _, records, _, take) in &mut captured {
+        let mut sharing = Vec::new();
+        for (index, entry) in captured.iter_mut().enumerate() {
             if remaining == 0 {
                 break;
             }
-            let extra = records.len().saturating_sub(*take).min(remaining);
-            *take += extra;
-            remaining -= extra;
+            if entry.3 == 0 || entry.4 != 0 {
+                continue;
+            }
+            entry.4 = entry.3.min(2).min(remaining);
+            remaining -= entry.4;
+            sharing.push(index);
         }
-        let records = captured
-            .iter()
-            .flat_map(|(_, _, records, _, take)| records.iter().take(*take).cloned())
-            .collect::<Vec<_>>();
-        let scan_ns = captured
-            .iter()
-            .map(|(_, _, _, scan_ns, _)| *scan_ns)
-            .max()
-            .unwrap_or(0);
+        while remaining != 0 {
+            let before = remaining;
+            for index in &sharing {
+                let entry = &mut captured[*index];
+                if entry.4 < entry.3 {
+                    entry.4 += 1;
+                    remaining -= 1;
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+            }
+            if remaining == before {
+                break;
+            }
+        }
+        let mut records = Vec::new();
+        let mut scan_ns = 0u128;
+        for (lane_id, _, elapsed, pending, limit, index) in &mut captured {
+            if *limit == 0 {
+                continue;
+            }
+            self.background_lane_cursor.store(
+                ((rotation + *index + 1) % lane_count) as u64,
+                Ordering::Relaxed,
+            );
+            let scanned = Instant::now();
+            match self
+                .coordinator
+                .background_unapplied_batch(*lane_id, *limit)
+            {
+                Ok(batch) => {
+                    if batch.is_empty() && *limit < *pending {
+                        // At most one bounded hint. A reused lane is harmless:
+                        // the next round rereads its current identity/cursors.
+                        let _ = self.background_full_lane.compare_exchange(
+                            u64::MAX,
+                            u64::from(*lane_id),
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                        );
+                    }
+                    records.extend(batch);
+                }
+                Err(DirectMutationError::SnapshotChanging) => {
+                    static RETRIES: AtomicU64 = AtomicU64::new(0);
+                    let retries = RETRIES.fetch_add(1, Ordering::Relaxed) + 1;
+                    if retries.is_power_of_two() {
+                        eprintln!("BADFS_DIRECT_MUTATION_SNAPSHOT_RETRY lane={} occurrence={} elapsed_ns={}", lane_id, retries, scanned.elapsed().as_nanos());
+                    }
+                }
+                Err(error) => {
+                    eprintln!("BADFS_DIRECT_MUTATION_WORKER_FAILED stage=scan lane={} elapsed_ns={} error={}", lane_id, scanned.elapsed().as_nanos(), error);
+                    return Err(error);
+                }
+            }
+            *elapsed = scanned.elapsed().as_nanos();
+            scan_ns += *elapsed;
+        }
         let mut progressed = self.apply_and_mark(&records, scan_ns).await?;
 
         let mut proof_budget = DIRECT_MUTATION_APPLY_BATCH;
-        for (lane_id, _, _, _, _) in &captured {
+        for (lane_id, _, _, _, _, _) in &captured {
             if proof_budget == 0 {
                 break;
             }
@@ -3677,7 +3801,7 @@ impl DirectMutationService {
         }
 
         let mut durable_budget = DIRECT_MUTATION_APPLY_BATCH;
-        for (lane_id, _, _, scan_ns, _) in &captured {
+        for (lane_id, _, scan_ns, _, _, _) in &captured {
             if durable_budget == 0 {
                 break;
             }
@@ -3765,6 +3889,38 @@ impl DirectMutationService {
         }
     }
 
+    async fn begin_membership_conflict(
+        &self,
+        parent: FileId,
+        mutation: bool,
+    ) -> Result<Option<DirectMutationReadConflictClaim>, DirectMutationError> {
+        loop {
+            let changed = self.coordinator.membership_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.apply_failed.load(Ordering::Acquire) {
+                return Err(DirectMutationError::InvalidTransition);
+            }
+            let claim = if mutation {
+                self.coordinator.begin_mutation_conflict(parent)
+            } else {
+                self.coordinator.begin_read_conflict(parent)
+            };
+            match claim {
+                Err(DirectMutationError::MembershipChanging) => {
+                    changed.await;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn mark_apply_failed(&self) {
+        self.apply_failed.store(true, Ordering::Release);
+        self.coordinator.membership_changed.notify_waiters();
+        self.signal_rollover_progress();
+    }
+
     async fn begin_read_barrier_for_parents(
         &self,
         mut parents: Vec<FileId>,
@@ -3779,15 +3935,7 @@ impl DirectMutationService {
         parents.dedup();
         let mut claims = Vec::with_capacity(parents.len());
         for parent in parents {
-            let claim = loop {
-                match self.coordinator.begin_read_conflict(parent) {
-                    Ok(claim) => break claim,
-                    Err(DirectMutationError::MembershipChanging) => {
-                        tokio::task::yield_now().await;
-                    }
-                    Err(error) => return Err(error),
-                }
-            };
+            let claim = self.begin_membership_conflict(parent, false).await?;
             let Some(claim) = claim else {
                 continue;
             };
@@ -3872,15 +4020,7 @@ impl DirectMutationService {
         parents.dedup();
         let mut claims = Vec::with_capacity(parents.len());
         for parent in parents {
-            let claim = loop {
-                match self.coordinator.begin_mutation_conflict(parent) {
-                    Ok(claim) => break claim,
-                    Err(DirectMutationError::MembershipChanging) => {
-                        tokio::task::yield_now().await;
-                    }
-                    Err(error) => return Err(error),
-                }
-            };
+            let claim = self.begin_membership_conflict(parent, true).await?;
             let Some(claim) = claim else {
                 continue;
             };
@@ -4363,7 +4503,7 @@ impl DirectMutationService {
                         progressed = count != 0;
                     }
                     Err(error) => {
-                        service.apply_failed.store(true, Ordering::Release);
+                        service.mark_apply_failed();
                         log::error!(
                             "BADFS_DIRECT_MUTATION_DRAIN_FAILED stage=batch-apply error={}",
                             error
@@ -4489,6 +4629,18 @@ mod tests {
         owner: u64,
         ofd_id: u64,
     ) -> u64 {
+        publish_open_file_with_txid(writer, lease, file, name, owner, ofd_id, 1)
+    }
+
+    fn publish_open_file_with_txid(
+        writer: &DirectMutationWriter,
+        lease: DirectMutationLease,
+        file: FileId,
+        name: &[u8],
+        owner: u64,
+        ofd_id: u64,
+        txid: u64,
+    ) -> u64 {
         let dentry = DentryKey::new(lease.parent, name).unwrap();
         let guard = writer.lock_create(&dentry).unwrap();
         let prepared = writer
@@ -4510,7 +4662,7 @@ mod tests {
                 TxId {
                     coordinator_authority: 0,
                     coordinator_generation: 10,
-                    sequence: 1,
+                    sequence: txid,
                 },
                 owner,
                 ofd_id,
@@ -4736,7 +4888,10 @@ mod tests {
             .unwrap()
             .unwrap();
         let peer = coordinator.finish_directory_grant(peer, 200, 16).unwrap();
-        let closing = coordinator.catalog.begin_retire_lease(first_lease).unwrap();
+        let closing = coordinator
+            .begin_read_conflict(first_lease.parent)
+            .unwrap()
+            .unwrap();
         let lane = coordinator.geometry.lane(pending_lane).unwrap();
         let roots_before = mapping.read(lane.lane.offset + 4096, 4096).unwrap();
         assert_eq!(
@@ -4758,6 +4913,34 @@ mod tests {
                 vec![peer.lane_id]
             );
         }
+        // A catalog collision is unchanged external state, not a release.
+        // Register before attempting admission, exactly as the async waiter does.
+        // A self-notification here makes that waiter retry within one poll and
+        // prevents the owner of the odd catalog entry from being scheduled.
+        for mutation in [false, true] {
+            let changed = coordinator.membership_changed.notified();
+            let mut changed = std::pin::pin!(changed);
+            changed.as_mut().enable();
+            let result = if mutation {
+                coordinator.begin_mutation_conflict(second)
+            } else {
+                coordinator.begin_read_conflict(second)
+            };
+            assert!(matches!(
+                result,
+                Err(DirectMutationError::MembershipChanging)
+            ));
+            let waker = futures::task::noop_waker();
+            let mut context = std::task::Context::from_waker(&waker);
+            assert!(
+                std::future::Future::poll(changed.as_mut(), &mut context).is_pending(),
+                "rejected catalog admission must not notify its own membership waiter"
+            );
+            let state = coordinator.state.lock().unwrap();
+            let membership = &state.by_parent[&second];
+            assert!(!membership.read_barrier_in_progress);
+            assert!(!membership.mutation_barrier_in_progress);
+        }
         // The same colliding close may reject a capacity rollover before it
         // acquires a catalog claim. This is a live owner, not a corrupt lease.
         assert!(coordinator
@@ -4766,7 +4949,13 @@ mod tests {
             .is_none());
         assert!(!coordinator.state.lock().unwrap().by_parent[&second].retirement_in_progress);
         assert_eq!(coordinator.lease_for_lane(peer.lane_id), Some(peer));
-        coordinator.catalog.abort_retire_lease(closing).unwrap();
+        let released = coordinator.membership_changed.notified();
+        let mut released = std::pin::pin!(released);
+        released.as_mut().enable();
+        coordinator.finish_read_conflict(closing).unwrap();
+        let waker = futures::task::noop_waker();
+        let mut context = std::task::Context::from_waker(&waker);
+        assert!(std::future::Future::poll(released.as_mut(), &mut context).is_ready());
         let retirement = coordinator
             .begin_lane_retirement(peer.lane_id)
             .unwrap()
@@ -5302,6 +5491,106 @@ mod tests {
         assert_eq!(after.1, before.1 + 2);
         assert_eq!(after.2, before.2 + 1);
 
+        // Backlogged lanes must not each decode32 and discard the excess.
+        // The next round must start after the lane that consumed the budget.
+        for (writer, lease, owner) in [(&writer0, lease0, 7), (&writer1, lease1, 8)] {
+            for index in 0..20u64 {
+                publish_empty_file_lifetime(
+                    writer,
+                    lease,
+                    FileId {
+                        home_authority: 0,
+                        home_generation: 10,
+                        local_ino: lease.inode_start + index + 1,
+                    },
+                    format!("budget-{owner}-{index}").as_bytes(),
+                    2 * index + 3,
+                    2 * index + 4,
+                    owner,
+                    100 + index,
+                );
+            }
+        }
+        let observed = coordinator.records_observed.load(Ordering::Relaxed);
+        service.progress_background_round().await.unwrap();
+        assert_eq!(
+            coordinator.records_observed.load(Ordering::Relaxed) - observed,
+            32
+        );
+        assert!(writer0.publication_applied(17).unwrap());
+        assert!(writer1.publication_applied(17).unwrap());
+        assert!(!writer0.publication_applied(33).unwrap());
+        assert!(!writer1.publication_applied(33).unwrap());
+        service.progress_background_round().await.unwrap();
+        assert_eq!(
+            coordinator.records_observed.load(Ordering::Relaxed) - observed,
+            64
+        );
+        assert!(writer0.publication_applied(33).unwrap());
+        assert!(writer1.publication_applied(33).unwrap());
+        service.progress_background_round().await.unwrap(); // finish both8-record tails
+        let first = coordinator.visible_cut(lease0.lane_id).unwrap();
+        for index in 0..17u64 {
+            publish_open_file_with_txid(
+                &writer0,
+                lease0,
+                FileId {
+                    home_authority: 0,
+                    home_generation: 10,
+                    local_ino: lease0.inode_start + 22 + index,
+                },
+                format!("prefix-{index}").as_bytes(),
+                7,
+                300 + index,
+                1000 + index,
+            );
+        }
+        publish_empty_file_lifetime(
+            &writer0,
+            lease0,
+            FileId {
+                home_authority: 0,
+                home_generation: 10,
+                local_ino: lease0.inode_start + 39,
+            },
+            b"prefix-terminal",
+            1100,
+            1101,
+            7,
+            399,
+        );
+        for index in 0..20u64 {
+            publish_empty_file_lifetime(
+                &writer1,
+                lease1,
+                FileId {
+                    home_authority: 0,
+                    home_generation: 10,
+                    local_ino: lease1.inode_start + 22 + index,
+                },
+                format!("peer-{index}").as_bytes(),
+                1200 + 2 * index,
+                1201 + 2 * index,
+                8,
+                400 + index,
+            );
+        }
+        service.background_lane_cursor.store(0, Ordering::Relaxed);
+        service.progress_background_round().await.unwrap();
+        assert!(
+            !writer0.publication_applied(first).unwrap(),
+            "short quota must not publish a create-only prefix"
+        );
+        assert_eq!(
+            service.background_full_lane.load(Ordering::Relaxed),
+            u64::from(lease0.lane_id)
+        );
+        service.progress_background_round().await.unwrap();
+        assert!(
+            writer0.publication_applied(first + 18).unwrap(),
+            "the next full reservation must reach the terminal beyond the fair quota"
+        );
+
         drop(writer0);
         drop(writer1);
         drop(service);
@@ -5446,13 +5735,37 @@ mod tests {
             mutation_lane_count as usize,
             "only dependency-closed generations with publication history are reclaimable"
         );
-        let reclaimed = service
-            .try_grant_directory(
-                requester,
-                Cred::root(),
-                format!("/directory-{mutation_lane_count}/file"),
-            )
+        // An idle apply scan may own each mutex without changing any cursor.
+        // Pool exhaustion must await that mutex release, not escape as a
+        // capacity fallback that requires another client command.
+        let mut idle_scans = Vec::new();
+        for lease in &leases {
+            idle_scans.push(service.lane_apply_lock(lease.lane_id).lock_owned().await);
+        }
+        let attempts = coordinator.counters().lease_attempts;
+        let mut grant = Box::pin(service.try_grant_directory(
+            requester,
+            Cred::root(),
+            format!("/directory-{mutation_lane_count}/file"),
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                assert!(
+                    futures::poll!(grant.as_mut()).is_pending(),
+                    "an idle apply mutex must not become a client-visible capacity fallback"
+                );
+                if coordinator.counters().lease_attempts > attempts {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(idle_scans);
+        let reclaimed = tokio::time::timeout(std::time::Duration::from_secs(5), grant)
             .await
+            .expect("mutex release must wake the original capacity request")
             .expect("the capacity request must reclaim an explicitly idle lane");
         service.accept_grant_handoff_for_test(requester).unwrap();
         assert_eq!(reclaimed.lane_id, leases[0].lane_id);
@@ -5465,6 +5778,228 @@ mod tests {
         drop(service);
         drop(coordinator);
         drop(mapping);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn membership_barrier_waits_park_until_real_release() {
+        let root = std::env::temp_dir().join(format!(
+            "legofs-membership-wait-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let region_path = root.join("region");
+        let layout =
+            ServingRegionLayout::new(0, 128 * 1024 * 1024, 4, DEFAULT_LANE_DEPTH, 4096).unwrap();
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&region_path)
+            .unwrap();
+        file.set_len(layout.region_length).unwrap();
+        drop(file);
+        let mapping = Arc::new(
+            FabricRegionMapping::open(
+                &region_path,
+                0,
+                layout.region_length,
+                FabricMapAccess::ReadWrite,
+            )
+            .unwrap(),
+        );
+        let gate = CxlServingGate::initialize_genesis(Arc::clone(&mapping), layout, 0, 10, 1, 1, 1)
+            .unwrap();
+        let closed = gate.current().unwrap();
+        gate.transition(closed, ServingGateState::Serving, 1)
+            .unwrap();
+
+        let mut config = ServerConfig::memory_for_test();
+        config.data_dir = Some(root.join("metadata"));
+        config.wal_enabled = true;
+        config.lifecycle_blob = true;
+        config.lifecycle_direct_final = true;
+        config.lifecycle_device = Some(root.join("lifecycle.pool").display().to_string());
+        config.lifecycle_max_extents = 128;
+        config.cxl_map_alignment = 4096;
+        config.lifecycle_pool_size =
+            CxlPoolGeometry::new_aligned(1, config.lifecycle_max_extents, config.cxl_map_alignment)
+                .unwrap()
+                .required_bytes as u64;
+        let server = BadfsServer::new(&config);
+        let coordinator = DirectMutationCoordinator::open(mapping, layout, 0, 10).unwrap();
+        let service = DirectMutationService::new_command_free(Arc::clone(&coordinator), server);
+        let requester = DirectMutationLaneIdentity {
+            lane_id: 0,
+            session_generation: 11,
+            lane_generation: 13,
+        };
+        let lease = service
+            .try_grant_directory(requester, Cred::root(), "/first".to_owned())
+            .await
+            .unwrap();
+        service.accept_grant_handoff_for_test(requester).unwrap();
+        struct WakeCount(AtomicU64);
+        impl std::task::Wake for WakeCount {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        for mutation in [false, true] {
+            let held = service.begin_read_barrier(&["/first"], &[]).await.unwrap();
+            let wake_count = Arc::new(WakeCount(AtomicU64::new(0)));
+            let waker = std::task::Waker::from(Arc::clone(&wake_count));
+            let mut context = std::task::Context::from_waker(&waker);
+            let waiting = async {
+                if mutation {
+                    let barrier = service
+                        .begin_transient_mutation_barrier(&["/first"], &[])
+                        .await?;
+                    service.abort_clean_mutation_barrier(barrier)?;
+                } else {
+                    let barrier = service.begin_read_barrier(&["/first"], &[]).await?;
+                    service.finish_read_barrier(barrier)?;
+                }
+                Ok::<(), DirectMutationError>(())
+            };
+            tokio::pin!(waiting);
+            for _ in 0..16 {
+                assert!(std::future::Future::poll(waiting.as_mut(), &mut context).is_pending());
+                assert_eq!(
+                    wake_count.0.load(Ordering::Relaxed),
+                    0,
+                    "unchanged membership must not self-wake and consume execution polls"
+                );
+            }
+            tokio::task::yield_now().await;
+            assert_eq!(
+                wake_count.0.load(Ordering::Relaxed),
+                0,
+                "waiter must remain parked after a scheduler turn"
+            );
+            service.finish_read_barrier(held).unwrap();
+            assert!(
+                wake_count.0.load(Ordering::Relaxed) > 0,
+                "real membership release alone must wake the waiter"
+            );
+            tokio::time::timeout(std::time::Duration::from_secs(2), waiting)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        // Pending grant completion AND cancellation are real enabling events.
+        // Test coordinator notifications directly, without background polling.
+        for cancel in [true, false] {
+            let parent = FileId {
+                local_ino: if cancel { 700 } else { 701 },
+                ..lease.parent
+            };
+            let grant = coordinator
+                .begin_directory_grant(requester, parent, "/pending".to_owned(), Cred::root(), true)
+                .unwrap()
+                .unwrap();
+            let waiting = service.begin_membership_conflict(parent, false);
+            tokio::pin!(waiting);
+            assert!(futures::poll!(waiting.as_mut()).is_pending());
+            if cancel {
+                coordinator.cancel_directory_grant(&grant).unwrap();
+                assert!(
+                    tokio::time::timeout(std::time::Duration::from_secs(2), waiting)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .is_none()
+                );
+            } else {
+                coordinator.finish_directory_grant(grant, 1000, 16).unwrap();
+                let read = tokio::time::timeout(std::time::Duration::from_secs(2), waiting)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                coordinator.finish_read_conflict(read).unwrap();
+                for retire in [false, true] {
+                    let held = coordinator
+                        .begin_mutation_conflict(parent)
+                        .unwrap()
+                        .unwrap();
+                    let waiting = service.begin_membership_conflict(parent, false);
+                    tokio::pin!(waiting);
+                    assert!(futures::poll!(waiting.as_mut()).is_pending());
+                    if retire {
+                        coordinator.finish_mutation_conflict(held).unwrap();
+                    } else {
+                        coordinator.abort_mutation_conflict(held).unwrap();
+                    }
+                    let claim = tokio::time::timeout(std::time::Duration::from_secs(2), waiting)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    if retire {
+                        assert!(claim.is_none());
+                    } else {
+                        coordinator.finish_read_conflict(claim.unwrap()).unwrap();
+                    }
+                }
+            }
+        }
+        for retire in [false, true] {
+            let held = coordinator
+                .begin_lane_retirement(lease.lane_id)
+                .unwrap()
+                .unwrap();
+            let waiting = service.begin_membership_conflict(lease.parent, false);
+            tokio::pin!(waiting);
+            assert!(futures::poll!(waiting.as_mut()).is_pending());
+            if retire {
+                coordinator
+                    .finish_lane_retirement(lease.lane_id, held)
+                    .unwrap();
+            } else {
+                coordinator
+                    .abort_lane_retirement(lease.lane_id, held)
+                    .unwrap();
+            }
+            let claim = tokio::time::timeout(std::time::Duration::from_secs(2), waiting)
+                .await
+                .unwrap()
+                .unwrap();
+            if retire {
+                assert!(claim.is_none());
+            } else {
+                coordinator.finish_read_conflict(claim.unwrap()).unwrap();
+            }
+        }
+        let parent = FileId {
+            local_ino: 702,
+            ..lease.parent
+        };
+        let grant = coordinator
+            .begin_directory_grant(requester, parent, "/failure".to_owned(), Cred::root(), true)
+            .unwrap()
+            .unwrap();
+        {
+            let waiting = service.begin_membership_conflict(parent, false);
+            tokio::pin!(waiting);
+            assert!(futures::poll!(waiting.as_mut()).is_pending());
+            service.mark_apply_failed();
+            assert!(matches!(
+                tokio::time::timeout(std::time::Duration::from_secs(2), waiting)
+                    .await
+                    .unwrap(),
+                Err(DirectMutationError::InvalidTransition)
+            ));
+        }
+        coordinator.cancel_directory_grant(&grant).unwrap();
+        drop(service);
+        drop(coordinator);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -5678,6 +6213,139 @@ mod tests {
         drop(writer);
         drop(service);
         drop(coordinator);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn capacity_rollover_wakes_on_idle_lane_mutex_release() {
+        let root = std::env::temp_dir().join(format!(
+            "legofs-direct-mutation-service-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let region_path = root.join("region");
+        let layout =
+            ServingRegionLayout::new(0, 128 * 1024 * 1024, 4, DEFAULT_LANE_DEPTH, 4096).unwrap();
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&region_path)
+            .unwrap();
+        file.set_len(layout.region_length).unwrap();
+        drop(file);
+        let mapping = Arc::new(
+            FabricRegionMapping::open(
+                &region_path,
+                0,
+                layout.region_length,
+                FabricMapAccess::ReadWrite,
+            )
+            .unwrap(),
+        );
+        let gate = CxlServingGate::initialize_genesis(Arc::clone(&mapping), layout, 0, 10, 1, 1, 1)
+            .unwrap();
+        let closed = gate.current().unwrap();
+        gate.transition(closed, ServingGateState::Serving, 1)
+            .unwrap();
+
+        let mut config = ServerConfig::memory_for_test();
+        config.data_dir = Some(root.join("metadata"));
+        config.wal_enabled = true;
+        config.lifecycle_blob = true;
+        config.lifecycle_direct_final = true;
+        config.lifecycle_device = Some(root.join("lifecycle.pool").display().to_string());
+        config.lifecycle_max_extents = 128;
+        config.cxl_map_alignment = 4096;
+        config.lifecycle_pool_size =
+            CxlPoolGeometry::new_aligned(1, config.lifecycle_max_extents, config.cxl_map_alignment)
+                .unwrap()
+                .required_bytes as u64;
+        let server = BadfsServer::new(&config);
+        let coordinator = DirectMutationCoordinator::open(mapping, layout, 0, 10).unwrap();
+        let service = DirectMutationService::new_command_free(Arc::clone(&coordinator), server);
+        let requester = DirectMutationLaneIdentity {
+            lane_id: 0,
+            session_generation: 11,
+            lane_generation: 13,
+        };
+        let lease = service
+            .try_grant_directory(requester, Cred::root(), "/first".to_owned())
+            .await
+            .unwrap();
+        service.accept_grant_handoff_for_test(requester).unwrap();
+        let before_publication = service.rollover_progress_epoch.load(Ordering::Acquire);
+        service.signal_rollover_progress();
+        {
+            let wait = service.wait_for_protocol_progress(before_publication);
+            tokio::pin!(wait);
+            assert!(
+                matches!(
+                    futures::poll!(wait.as_mut()),
+                    std::task::Poll::Ready(Ok(()))
+                ),
+                "progress between failed publication and park must not be lost"
+            );
+        }
+        let peer = DirectMutationLaneIdentity {
+            lane_id: 1,
+            session_generation: 17,
+            lane_generation: 19,
+        };
+        let barrier = service.begin_read_barrier(&["/first"], &[]).await.unwrap();
+        let attempts = coordinator.counters().lease_attempts;
+        {
+            let joining =
+                service.try_grant_directory_for_open(peer, Cred::root(), "/peer".to_owned(), None);
+            tokio::pin!(joining);
+            let mut admission_observed = false;
+            for _ in 0..100_000 {
+                assert!(futures::poll!(joining.as_mut()).is_pending(),
+                    "a new participant must wait for the existing barrier, not fall back to client retry");
+                if coordinator.counters().lease_attempts > attempts {
+                    admission_observed = true;
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                admission_observed,
+                "drive the actual admission, not just the preliminary metadata await"
+            );
+            service.finish_read_barrier(barrier).unwrap();
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), joining.as_mut())
+                .await
+                .expect("barrier completion must wake the original request")
+                .unwrap();
+            assert!(matches!(outcome, DirectMutationGrantOutcome::Granted(_)));
+        }
+        service.accept_grant_handoff_for_test(peer).unwrap();
+        let lock = service.lane_apply_lock(lease.lane_id);
+        let held = lock.lock().await;
+        let epoch = service.rollover_progress_epoch.load(Ordering::Acquire);
+        {
+            let rollover = service.complete_capacity_rollover(lease);
+            tokio::pin!(rollover);
+            assert!(futures::poll!(rollover.as_mut()).is_pending());
+            // Simulate a no-op background scan: only mutex release, no records
+            // applied and no protocol-progress notification or timer advance.
+            drop(held);
+            assert_eq!(
+                service.rollover_progress_epoch.load(Ordering::Acquire),
+                epoch
+            );
+            assert!(
+                matches!(
+                    futures::poll!(rollover.as_mut()),
+                    std::task::Poll::Ready(Ok(()))
+                ),
+                "idle lane release must wake the original capacity request"
+            );
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -5968,6 +6636,10 @@ mod tests {
         // A read conflict on /alpha closes only its parent membership, but
         // must capture both producer lanes admitted into that parent. The
         // barrier stays odd until the authoritative read completes.
+        for lane in coordinator.publication_lane_ids() {
+            assert!(coordinator.background_unapplied_batch(lane, 1).unwrap().is_empty(),
+                "a one-record scheduling quota must retain the full create-only readiness threshold");
+        }
         let background = service.spawn_background();
         tokio::task::yield_now().await;
         assert!(
@@ -6484,7 +7156,8 @@ mod tests {
             drop(held_rollover_lock);
             let mut completed = None;
             for _ in 0..100_000 {
-                service.signal_rollover_progress();
+                // Mutex release is the only transition. An idle worker has
+                // no A/D change and must not need a synthetic notification.
                 if let std::task::Poll::Ready(result) = futures::poll!(rollover.as_mut()) {
                     completed = Some(result.unwrap());
                     break;

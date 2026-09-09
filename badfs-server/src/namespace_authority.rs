@@ -7,7 +7,22 @@
 mod coordinator;
 mod create;
 mod directory_barrier;
+mod directory_move;
+mod file_coordinator;
+mod file_decision;
+mod file_link;
+mod move_coordinator;
+mod move_request;
+mod ofd;
+mod read_snapshot;
+mod removal;
+mod rename;
+mod rename_request;
+mod reservations;
 mod resolve;
+mod truncate;
+mod unlink;
+mod write;
 use crate::authority_transaction::AuthorityTransactionStore;
 
 use std::collections::HashMap;
@@ -47,10 +62,12 @@ struct DirectoryAdmission {
 }
 
 struct State {
+    directory_move: Option<directory_move::MoveReservation>,
     transactions: Option<Arc<AuthorityTransactionStore>>,
     journal: NamespaceJournal,
-    data: Option<crate::namespace_data::NamespaceData>,
     directories: HashMap<FileId, DirectoryAdmission>,
+    name_reservations: HashMap<FileId, HashMap<Vec<u8>, TxId>>,
+    inode_reservations: HashMap<FileId, TxId>,
     failed: bool,
 }
 
@@ -61,6 +78,13 @@ pub struct NamespaceAuthority {
     publisher: Arc<CxlDirectMetadataStore>,
     gate: CxlServingGate,
     state: Mutex<State>,
+    data: std::sync::OnceLock<Arc<crate::namespace_data::NamespaceData>>,
+    ofds: Mutex<ofd::OpenFiles>,
+    read_index: Option<Mutex<badfs_common::namespace::NamespaceReadIndexArena>>,
+    truncate_order: Mutex<()>,
+    topology_order: tokio::sync::Mutex<()>,
+    #[cfg(test)]
+    truncate_probe: Mutex<Option<truncate::TruncateProbe>>,
     directory_installed: tokio::sync::Notify,
     mesh: std::sync::OnceLock<Arc<crate::authority_mesh::AuthorityMesh>>,
     directory_resolution: [tokio::sync::Mutex<()>; 256],
@@ -71,14 +95,35 @@ impl NamespaceAuthority {
     /// any client lane is admitted. The serving gate selects fresh construction
     /// or the exact authorized clean recovery path.
     pub fn from_journal(
-        mut journal: NamespaceJournal,
+        journal: NamespaceJournal,
         mapping: Arc<badfs_common::fabric_mapping::FabricRegionMapping>,
         layout: badfs_common::serving_transport::layout::ServingRegionLayout,
         incarnation: u64,
     ) -> Result<Self> {
+        Self::from_journal_with_data(journal, mapping, layout, incarnation, None)
+    }
+
+    pub(crate) fn from_journal_with_data(
+        mut journal: NamespaceJournal,
+        mapping: Arc<badfs_common::fabric_mapping::FabricRegionMapping>,
+        layout: badfs_common::serving_transport::layout::ServingRegionLayout,
+        incarnation: u64,
+        data: Option<crate::namespace_data::NamespaceData>,
+    ) -> Result<Self> {
         let shard = journal.state().map_err(|_| Error::Io)?;
+        // Ordered lifecycle tail replay must be attached before these records
+        // can authorize Serving. Never ignore an unexecuted truncate decision.
+        if shard.has_truncate_intents() && data.is_none() {
+            return Err(Error::NotSupported);
+        }
         let manifest = shard.manifest().clone();
         let authority = shard.authority();
+        if data
+            .as_ref()
+            .is_some_and(|data| !data.storage.matches_namespace(&manifest, authority))
+        {
+            return Err(Error::Invalid);
+        }
         let gate = CxlServingGate::open(
             mapping.clone(),
             layout,
@@ -90,6 +135,20 @@ impl NamespaceAuthority {
         if incarnation == 0 || current.serving_incarnation != incarnation {
             return Err(Error::Invalid);
         }
+        if let Some(data) = &data {
+            data.storage.validate_replay_journal(&journal)?;
+        }
+        // The identity namespace owns this subregion; legacy layout publishers
+        // are never attached to this authority. Recovery has fenced old lanes.
+        let read_index = if data.is_some() {
+            Some(badfs_common::namespace::NamespaceReadIndexArena::new(
+                mapping.clone(),
+                layout.metadata_layout_offset,
+                layout.metadata_layout_length,
+            )?)
+        } else {
+            None
+        };
         let publisher = match current.state {
             ServingGateState::AdmissionClosed => CxlDirectMetadataStore::initialize_namespace(
                 mapping,
@@ -98,25 +157,59 @@ impl NamespaceAuthority {
                 incarnation,
                 manifest,
             ),
-            ServingGateState::Recovering => CxlDirectMetadataStore::open_namespace_successor(
-                mapping,
-                layout,
-                authority,
-                manifest,
-                &mut journal,
-            ),
+            ServingGateState::Recovering => {
+                CxlDirectMetadataStore::open_namespace_successor_with_replay(
+                    mapping,
+                    layout,
+                    authority,
+                    manifest,
+                    &mut journal,
+                    |journal| {
+                        if let Some(data) = &data {
+                            data.storage
+                                .replay_truncates_before_serving(journal)
+                                .map_err(|error| {
+                                    std::io::Error::other(format!(
+                                        "namespace data replay: {error:?}"
+                                    ))
+                                })?;
+                        }
+                        Ok(())
+                    },
+                )
+            }
             _ => return Err(Error::Invalid),
         }
         .map_err(|_| Error::Io)?;
-        Self::new(journal, publisher, incarnation)
+        if current.state == ServingGateState::AdmissionClosed {
+            if let Some(data) = &data {
+                data.storage.replay_truncates_before_serving(&journal)?;
+            }
+        }
+        Self::new_replayed(journal, publisher, incarnation, data, read_index)
     }
 
     pub fn new(
         journal: NamespaceJournal,
-        mut publisher: CxlDirectMetadataStore,
+        publisher: CxlDirectMetadataStore,
         incarnation: u64,
     ) -> Result<Self> {
+        Self::new_replayed(journal, publisher, incarnation, None, None)
+    }
+
+    fn new_replayed(
+        journal: NamespaceJournal,
+        mut publisher: CxlDirectMetadataStore,
+        incarnation: u64,
+        data: Option<crate::namespace_data::NamespaceData>,
+        read_index: Option<badfs_common::namespace::NamespaceReadIndexArena>,
+    ) -> Result<Self> {
         let shard = journal.state().map_err(|_| Error::Io)?;
+        // Ordered lifecycle tail replay must be attached before these records
+        // can authorize Serving. Never ignore an unexecuted truncate decision.
+        if shard.has_truncate_intents() && data.is_none() {
+            return Err(Error::NotSupported);
+        }
         if incarnation == 0
             || publisher.namespace_identity() != Some((shard.manifest(), shard.authority()))
         {
@@ -132,7 +225,20 @@ impl NamespaceAuthority {
         {
             return Err(Error::Invalid);
         }
-        publisher.rebuild_namespace(shard).map_err(|_| Error::Io)?;
+        publisher
+            .rebuild_namespace_with_data(shard, |file| {
+                data.as_ref().map_or(Ok(None), |data| {
+                    data.storage
+                        .file_info(file)
+                        .map(|info| info.attributes)
+                        .map_err(|error| {
+                            std::io::Error::other(format!(
+                                "namespace recovered attributes: {error:?}"
+                            ))
+                        })
+                })
+            })
+            .map_err(|_| Error::Io)?;
         if gate.current().map_err(|_| Error::Io)? != before {
             publisher.disable().map_err(|_| Error::Io)?;
             return Err(Error::Invalid);
@@ -146,29 +252,25 @@ impl NamespaceAuthority {
             directory_installed: tokio::sync::Notify::new(),
             mesh: std::sync::OnceLock::new(),
             directory_resolution: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
+            data: data
+                .map(|data| std::sync::OnceLock::from(Arc::new(data)))
+                .unwrap_or_default(),
+            ofds: Mutex::new(ofd::OpenFiles::default()),
+            read_index: read_index.map(Mutex::new),
+            truncate_order: Mutex::new(()),
+            topology_order: tokio::sync::Mutex::new(()),
+            #[cfg(test)]
+            truncate_probe: Mutex::new(None),
             state: Mutex::new(State {
+                directory_move: None,
                 transactions: None,
                 journal,
-                data: None,
                 directories: HashMap::new(),
+                name_reservations: HashMap::new(),
+                inode_reservations: HashMap::new(),
                 failed: false,
             }),
         })
-    }
-
-    pub(crate) fn attach_data(&self, data: crate::namespace_data::NamespaceData) -> Result<()> {
-        let mut state = self.state()?;
-        if !data
-            .storage
-            .matches_namespace(&self.manifest, self.authority)
-            || state.data.is_some()
-            || self.gate.current().map_err(|_| Error::Io)?.state
-                != ServingGateState::AdmissionClosed
-        {
-            return Err(Error::Invalid);
-        }
-        state.data = Some(data);
-        Ok(())
     }
 
     /// Local data-state inspection. Filesystem access still requires OFD and
@@ -177,10 +279,8 @@ impl NamespaceAuthority {
         &self,
         file: FileId,
     ) -> Result<badfs_common::lifecycle::LifecycleFileInfo> {
-        let state = self.state()?;
-        state
-            .data
-            .as_ref()
+        self.data
+            .get()
             .ok_or(Error::Invalid)?
             .storage
             .file_info(file)
@@ -217,6 +317,11 @@ impl NamespaceAuthority {
 
     fn state(&self) -> Result<std::sync::MutexGuard<'_, State>> {
         let state = self.state.lock().map_err(|_| Error::Io)?;
+        self.validate_state(&state)?;
+        Ok(state)
+    }
+
+    fn validate_state(&self, state: &State) -> Result<()> {
         if self
             .gate
             .current()
@@ -230,7 +335,7 @@ impl NamespaceAuthority {
             return Err(Error::Io);
         }
         state.journal.state().map_err(|_| Error::Io)?;
-        Ok(state)
+        Ok(())
     }
 
     pub fn directory_view(&self, file: FileId) -> Result<DirectoryView> {
@@ -269,6 +374,7 @@ impl NamespaceAuthority {
             return Err(Error::NotDir);
         }
         Ok(DirectoryView {
+            removed: inode.value.metadata.nlink == 0,
             handle: DirectoryHandle::new(&self.manifest, file, inode.value.control_epoch)
                 .map_err(|_| Error::Invalid)?,
             mode: inode.value.metadata.mode,
@@ -407,6 +513,8 @@ impl NamespaceAuthority {
                 .map_err(|_| Error::Io)?
                 .as_secs() as i64;
             let batch = NamespaceBatch {
+                control: None,
+                truncate: None,
                 dentries: vec![],
                 inodes: vec![InodeUpdate {
                     file: view.handle.file(),
@@ -443,6 +551,13 @@ impl NamespaceAuthority {
         {
             return Err(Error::Invalid);
         }
+        if state
+            .name_reservations
+            .get(&directory.file())
+            .is_some_and(|names| names.contains_key(name))
+        {
+            return Err(Error::Errno(libc::EBUSY));
+        }
         self.admit_directory(state, directory, cred, mutation)
     }
 
@@ -478,6 +593,9 @@ impl NamespaceAuthority {
         if current.frozen.is_some() {
             return Err(Error::Errno(libc::EBUSY));
         }
+        if current.view.removed && want != 0 {
+            return Err(Error::NotFound);
+        }
         if !cred.check_access(
             current.view.mode,
             current.view.uid,
@@ -490,11 +608,12 @@ impl NamespaceAuthority {
     }
 
     fn commit(&self, state: &mut State, batch: &NamespaceBatch) -> Result<()> {
+        Self::check_reserved_batch(state, batch)?;
         // An uncertain WAL/publish result must not be reported as an abort or
         // followed by more requests. Recovery decides the accepted prefix.
         state.failed = true;
         state.journal.append(batch).map_err(|_| Error::Io)?;
-        if let Some(data) = &state.data {
+        if let Some(data) = self.data.get() {
             for update in &batch.inodes {
                 if update.expected_version.is_none()
                     && update.after.as_ref().is_some_and(|inode| {
@@ -529,7 +648,7 @@ impl NamespaceAuthority {
                     .map_or(DirectDentryTarget::Tombstone, DirectDentryTarget::Present),
             });
         }
-        if self.publisher.publish_batch(&publications).is_err() {
+        if self.publish_data_attributes(&publications, &[]).is_err() {
             let _ = self.publisher.disable();
             return Err(Error::Io);
         }
@@ -537,8 +656,89 @@ impl NamespaceAuthority {
         Ok(())
     }
 
+    fn publish_data_attributes(
+        &self,
+        publications: &[DirectMetadataMutation],
+        refresh: &[FileId],
+    ) -> Result<()> {
+        self.publisher
+            .publish_namespace_batch_with_data(publications, refresh, |file| {
+                self.data.get().map_or(Ok(None), |data| {
+                    data.storage
+                        .file_info(file)
+                        .map(|info| info.attributes)
+                        .map_err(|error| {
+                            std::io::Error::other(format!("namespace live attributes: {error:?}"))
+                        })
+                })
+            })
+            .map_err(|_| Error::Io)
+    }
+
+    fn project_data_attributes(
+        &self,
+        file: FileId,
+        mut inode: NamespaceInode,
+    ) -> Result<NamespaceInode> {
+        if inode.metadata.mode & libc::S_IFMT as u32 == libc::S_IFREG as u32 {
+            if let Some(data) = self.data.get() {
+                if let Some(attributes) = data.storage.file_info(file)?.attributes {
+                    Self::merge_data_attributes(&mut inode, attributes)?;
+                }
+            }
+        }
+        Ok(inode)
+    }
+
+    fn merge_data_attributes(
+        inode: &mut NamespaceInode,
+        attributes: badfs_common::lifecycle::LifecycleFileAttributes,
+    ) -> Result<()> {
+        inode.metadata.size = usize::try_from(attributes.size).map_err(|_| Error::Io)?;
+        inode.metadata.mtime = attributes.mtime;
+        inode.metadata.ctime = inode.metadata.ctime.max(attributes.ctime);
+        Ok(())
+    }
+
+    fn try_project_data_attributes(
+        &self,
+        file: FileId,
+        mut inode: NamespaceInode,
+    ) -> Result<Option<NamespaceInode>> {
+        if inode.metadata.mode & libc::S_IFMT as u32 == libc::S_IFREG as u32 {
+            if let Some(data) = self.data.get() {
+                let Some(info) = data.storage.try_file_info(file)? else {
+                    return Ok(None);
+                };
+                if let Some(attributes) = info.attributes {
+                    Self::merge_data_attributes(&mut inode, attributes)?;
+                }
+            }
+        }
+        Ok(Some(inode))
+    }
+
     pub fn execute(&self, operation: NamespaceOp) -> Result<NamespaceReply> {
         self.execute_locked(self.state()?, operation)
+    }
+
+    pub fn filesystem_stats(&self) -> Result<badfs_common::rpc::StatFs> {
+        if self.gate.current().map_err(|_| Error::Io)?.state != ServingGateState::Serving {
+            return Err(Error::Errno(libc::EHOSTDOWN));
+        }
+        let data = self.data.get().ok_or(Error::NotSupported)?;
+        let (capacity, allocated) = data.storage.data_space_usage();
+        let free = (capacity - allocated) / 4096;
+        Ok(badfs_common::rpc::StatFs {
+            blocks: capacity / 4096,
+            bfree: free,
+            bavail: free,
+            // The namespace has no fixed inode-slot pool to advertise.
+            files: 0,
+            ffree: 0,
+            block_size: 4096,
+            max_name_len: 255,
+        })
     }
 
     fn execute_locked(
@@ -554,6 +754,25 @@ impl NamespaceAuthority {
             .map_err(|_| Error::Io)?
             .as_secs() as i64;
         match operation {
+            NamespaceOp::SyncFilesystem => Err(Error::NotSupported),
+            NamespaceOp::RenameFile { .. }
+            | NamespaceOp::LinkFile { .. }
+            | NamespaceOp::CreateOpenFile { .. }
+            | NamespaceOp::OpenFile { .. }
+            | NamespaceOp::CloseFile { .. }
+            | NamespaceOp::AcquireFileRead { .. }
+            | NamespaceOp::ReleaseFileRead { .. }
+            | NamespaceOp::AcquireByteRead { .. }
+            | NamespaceOp::AcquireReads { .. }
+            | NamespaceOp::ReleaseReads { .. }
+            | NamespaceOp::AcquireWriteArena { .. }
+            | NamespaceOp::CommitWrites { .. }
+            | NamespaceOp::ReleaseWriteArena { .. }
+            | NamespaceOp::SubmitWriteReceipts { .. }
+            | NamespaceOp::TruncateFile { .. }
+            | NamespaceOp::SyncFile { .. }
+            | NamespaceOp::SelectWriteGeometry { .. }
+            | NamespaceOp::ReadFileInfo { .. } => Err(Error::NotSupported),
             NamespaceOp::ReadDirectoryPage {
                 directory,
                 cred,
@@ -614,8 +833,17 @@ impl NamespaceAuthority {
                         .collect(),
                 }))
             }
-            NamespaceOp::ReadDirectoryAttributes { directory, cred } => {
-                self.admit_directory(&state, &directory, &cred, false)?;
+            NamespaceOp::ReadDirectoryAttributes {
+                directory,
+                cred,
+                require_search,
+            } => {
+                self.admit_directory_access(
+                    &state,
+                    &directory,
+                    &cred,
+                    if require_search { libc::X_OK } else { 0 },
+                )?;
                 let shard = state.journal.state().map_err(|_| Error::Io)?;
                 let attributes = shard
                     .directory_attributes(directory.file())
@@ -640,6 +868,7 @@ impl NamespaceAuthority {
                 })
             }
             NamespaceOp::ReadInode { file } => {
+                Self::admit_inode(&state, file)?;
                 let inode = state
                     .journal
                     .state()
@@ -647,7 +876,9 @@ impl NamespaceAuthority {
                     .inode(file)
                     .map_err(|_| Error::Invalid)?
                     .ok_or(Error::NotFound)?;
-                Ok(NamespaceReply::Inode(inode.value.clone()))
+                Ok(NamespaceReply::Inode(
+                    self.project_data_attributes(file, inode.value.clone())?,
+                ))
             }
             NamespaceOp::Lookup {
                 directory,
@@ -665,7 +896,8 @@ impl NamespaceAuthority {
                     shard
                         .inode(file)
                         .map_err(|_| Error::Io)?
-                        .map(|i| i.value.clone())
+                        .map(|i| self.project_data_attributes(file, i.value.clone()))
+                        .transpose()?
                 } else {
                     None
                 };
@@ -739,55 +971,18 @@ impl NamespaceAuthority {
                 };
                 Ok(NamespaceReply::Entry { file, inode })
             }
+            NamespaceOp::RemoveDirectory { .. } => Err(Error::NotSupported),
             NamespaceOp::UnlinkFile {
                 directory,
                 name,
                 cred,
             } => {
-                let view = self.admit(&state, &directory, &name, &cred, true)?;
-                let shard = state.journal.state().map_err(|_| Error::Io)?;
-                let entry = shard
-                    .lookup(directory.file(), &name)
-                    .map_err(|_| Error::Invalid)?
-                    .ok_or(Error::NotFound)?;
-                let file = entry.value;
-                if file.home_authority != self.authority {
-                    return Err(Error::NotSupported);
-                }
-                let existing = shard.inode(file).map_err(|_| Error::Io)?.ok_or(Error::Io)?;
-                if existing.value.metadata.is_dir() {
-                    return Err(Error::IsDir);
-                }
-                if view.mode & libc::S_ISVTX != 0
-                    && !cred.is_root()
-                    && cred.uid != view.uid
-                    && cred.uid != existing.value.metadata.uid
-                {
-                    return Err(Error::Errno(libc::EPERM));
-                }
-                let mut inode = existing.value.clone();
-                inode.metadata.nlink = inode.metadata.nlink.checked_sub(1).ok_or(Error::Io)?;
-                inode.metadata.ctime = now;
-                let batch = NamespaceBatch {
-                    dentries: vec![DentryUpdate {
-                        after_is_directory: false,
-                        modified_at: now,
-                        parent: directory.file(),
-                        name,
-                        expected_version: Some(entry.version),
-                        after: None,
-                    }],
-                    inodes: vec![InodeUpdate {
-                        file,
-                        expected_version: Some(existing.version),
-                        after: Some(inode),
-                    }],
-                };
-                self.commit(&mut state, &batch)?;
-                // Final unlink retains the inode. OFD/data reclamation requires
-                // its own proof and is never inferred from nlink reaching zero.
-                Ok(NamespaceReply::Removed { file })
+                let captured = self.capture_unlink(&state, directory, name, cred)?;
+                self.unlink_local(&mut state, captured)
             }
         }
     }
 }
+
+#[cfg(test)]
+mod recovery;

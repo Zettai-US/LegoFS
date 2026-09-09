@@ -9867,11 +9867,20 @@ impl BadfsService for BadfsServer {
         let owner = self.lifecycle_connection_owner()?;
         let registration = self.require_lifecycle_direct_read(owner)?;
         let region_id = registration.selected_region.ok_or(Error::Invalid)?;
-        let grant = self
-            .run_lifecycle_blocking(move |lifecycle| {
-                lifecycle.acquire_read(owner, file_id, range, region_id)
-            })
-            .await?;
+        let grant =
+            match self
+                .data
+                .lifecycle()?
+                .try_acquire_reads(owner, file_id, &[range], region_id)?
+            {
+                Some(mut grants) => grants.pop().flatten().ok_or(Error::NotFound)?,
+                None => {
+                    self.run_lifecycle_blocking(move |lifecycle| {
+                        lifecycle.acquire_read(owner, file_id, range, region_id)
+                    })
+                    .await?
+                }
+            };
         if grant.lease.owner != owner
             || grant.lease.file_id != file_id
             || grant.lease.range != range
@@ -9899,11 +9908,19 @@ impl BadfsService for BadfsServer {
         let registration = self.require_lifecycle_direct_read(owner)?;
         let region_id = registration.selected_region.ok_or(Error::Invalid)?;
         let requested_ranges = ranges.clone();
-        let grants = self
-            .run_lifecycle_blocking(move |lifecycle| {
-                lifecycle.acquire_reads(owner, file_id, &ranges, region_id)
-            })
-            .await?;
+        let grants = match self
+            .data
+            .lifecycle()?
+            .try_acquire_reads(owner, file_id, &ranges, region_id)?
+        {
+            Some(grants) => grants,
+            None => {
+                self.run_lifecycle_blocking(move |lifecycle| {
+                    lifecycle.acquire_reads(owner, file_id, &ranges, region_id)
+                })
+                .await?
+            }
+        };
         if grants.len() != requested_ranges.len() {
             return Err(Error::Io);
         }
@@ -9969,9 +9986,19 @@ impl BadfsService for BadfsServer {
         completed: bool,
     ) -> RPCResult<LifecycleReadRelease> {
         self.require_lifecycle_direct_read(lease.owner)?;
-        let release = self
-            .run_lifecycle_blocking(move |lifecycle| lifecycle.release_read(lease, completed))
-            .await?;
+        let release = match self
+            .data
+            .lifecycle()?
+            .try_release_reads(&[lease], completed)?
+        {
+            Some(mut releases) => releases.pop().ok_or(Error::Io)?,
+            None => {
+                self.run_lifecycle_blocking(move |lifecycle| {
+                    lifecycle.release_read(lease, completed)
+                })
+                .await?
+            }
+        };
         if release.first_release && release.completed {
             self.data.fabric_counters.record_data(
                 FabricDataPath::TrustedDirect,
@@ -9993,9 +10020,19 @@ impl BadfsService for BadfsServer {
             return Err(Error::Invalid);
         }
         self.require_lifecycle_direct_read(owner)?;
-        let releases = self
-            .run_lifecycle_blocking(move |lifecycle| lifecycle.release_reads(&leases, completed))
-            .await?;
+        let releases = match self
+            .data
+            .lifecycle()?
+            .try_release_reads(&leases, completed)?
+        {
+            Some(releases) => releases,
+            None => {
+                self.run_lifecycle_blocking(move |lifecycle| {
+                    lifecycle.release_reads(&leases, completed)
+                })
+                .await?
+            }
+        };
         for release in &releases {
             if release.first_release && release.completed {
                 self.data.fabric_counters.record_data(

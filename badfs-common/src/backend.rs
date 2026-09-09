@@ -158,6 +158,20 @@ pub struct BackendPublicationMapping {
     pub descriptor_offset: u64,
 }
 
+/// Physical identity already authorized under the lifecycle state lock.
+#[derive(Debug, Clone, Copy)]
+pub enum BackendReadLocation {
+    Window { window_id: u64, block_index: usize },
+    SmallCell(SmallCellRef),
+}
+
+/// Validated data/control mappings after coherent publication has been armed.
+pub struct BackendArmedRead {
+    pub data: BackendDirectMapping,
+    pub data_offset: u32,
+    pub publication: BackendPublicationMapping,
+}
+
 impl CxlPoolGeometry {
     pub fn new(window_size_blocks: usize, max_windows: usize) -> std::io::Result<Self> {
         if window_size_blocks == 0 || max_windows == 0 {
@@ -700,6 +714,19 @@ fn align_up_checked(value: usize, alignment: usize) -> std::io::Result<usize> {
 /// Byte-storage interface for a server-owned pool. Lifecycle coordination is
 /// responsible for deciding whether an exact backend range may be mapped.
 pub trait BlockBackend: Send + Sync {
+    /// Arm one exact published read without waiting for a mutex or spinning.
+    /// None leaves descriptors unchanged; the caller uses its storage worker.
+    /// Success must validate both mappings before publishing and must perform
+    /// no persistence I/O. The caller serializes lifecycle writers and installs
+    /// the read lease before releasing its lifecycle/registry locks.
+    fn try_arm_read(
+        &self,
+        _location: BackendReadLocation,
+        _descriptor: LifecyclePublicationDescriptor,
+    ) -> Result<Option<BackendArmedRead>, Error> {
+        Ok(None)
+    }
+
     /// Backend-local path used to open storage and inspect its geometry. It is
     /// neither a fabric identity nor a pathname that may be sent to a client.
     fn device_path(&self) -> Option<&str> {
@@ -2728,6 +2755,18 @@ impl CxlDaxBackend {
                 Err(_) => std::hint::spin_loop(),
             }
         };
+        // SAFETY: this writer owns the odd sequence at this mapped slot.
+        unsafe { Self::finish_publication_write(words, even, descriptor) };
+        Ok(())
+    }
+
+    /// Caller owns the odd sequence and keeps the mapped backend alive.
+    unsafe fn finish_publication_write(
+        words: *mut AtomicU64,
+        even: u64,
+        descriptor: LifecyclePublicationDescriptor,
+    ) {
+        let sequence = unsafe { &*words };
         let packed = u64::from(descriptor.range_length)
             | if descriptor.published {
                 CXL_PUBLICATION_PUBLISHED_BIT
@@ -2744,7 +2783,6 @@ impl CxlDaxBackend {
             (&*words.add(7)).store(descriptor.extent_id, Ordering::Relaxed);
         }
         sequence.store(even.wrapping_add(2), Ordering::Release);
-        Ok(())
     }
 
     /// Startup-only invalidation. This deliberately takes over an odd
@@ -2803,6 +2841,13 @@ impl CxlDaxBackend {
             return Ok(slot);
         }
         if state.next_descriptor_slot >= self.geometry.descriptor_count {
+            eprintln!(
+                "BADFS_CXL_ALLOCATION_EXHAUSTED resource=general-descriptors limit={} next={} free_pages={} total_pages={}",
+                self.geometry.descriptor_count,
+                state.next_descriptor_slot,
+                state.allocator.free_pages(),
+                self.geometry.data_bytes / CXL_EXTENT_PAGE_SIZE,
+            );
             return Err(Error::NoSpace);
         }
         let slot = state.next_descriptor_slot;
@@ -3370,6 +3415,15 @@ impl CxlDaxBackend {
             {
                 Ok(start_page) => start_page,
                 Err(error) => {
+                    eprintln!(
+                        "BADFS_CXL_ALLOCATION_FAILED resource=batch-pages requested_pages={} free_pages={} total_pages={} next_descriptor={} descriptor_limit={} error={:?}",
+                        page_count,
+                        state.allocator.free_pages(),
+                        self.geometry.data_bytes / CXL_EXTENT_PAGE_SIZE,
+                        state.next_descriptor_slot,
+                        self.geometry.descriptor_count,
+                        error,
+                    );
                     failure = Some(error);
                     break;
                 }
@@ -3578,6 +3632,125 @@ fn map_extent_allocation_error(error: ExtentAllocError) -> Error {
 }
 
 impl BlockBackend for CxlDaxBackend {
+    fn try_arm_read(
+        &self,
+        location: BackendReadLocation,
+        descriptor: LifecyclePublicationDescriptor,
+    ) -> Result<Option<BackendArmedRead>, Error> {
+        self.ensure_healthy()?;
+        if !has_coherent_publication(self.geometry.layout_version) {
+            return Ok(None);
+        }
+        // Keep allocator identity stable through publication. Packed-cell
+        // geometry is immutable and its lifetime is protected by lifecycle.
+        let state = if matches!(location, BackendReadLocation::Window { .. }) {
+            match self.state.try_lock() {
+                Ok(state) => Some(state),
+                Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+                Err(std::sync::TryLockError::Poisoned(_)) => return Err(Error::Io),
+            }
+        } else {
+            None
+        };
+        let (data, data_offset, slot) = match location {
+            BackendReadLocation::Window {
+                window_id,
+                block_index,
+            } => {
+                let extent =
+                    Self::extent_for(state.as_ref().ok_or(Error::Io)?, window_id, block_index)
+                        .ok_or(Error::NotFound)?;
+                let publication_extent =
+                    Self::extent_for(state.as_ref().ok_or(Error::Io)?, descriptor.extent_id, 0)
+                        .ok_or(Error::NotFound)?;
+                (
+                    BackendDirectMapping {
+                        offset: self.data_page_offset(extent.start_page) as u64,
+                        length: extent
+                            .page_count
+                            .checked_mul(CXL_EXTENT_PAGE_SIZE)
+                            .ok_or(Error::Io)? as u64,
+                    },
+                    0,
+                    self.general_publication_slot(publication_extent.descriptor_slot)
+                        .ok_or(Error::Io)?,
+                )
+            }
+            BackendReadLocation::SmallCell(reference) => (
+                self.packed_small_segment_mapping(reference)
+                    .ok_or(Error::NotSupported)?,
+                reference
+                    .cell_index
+                    .checked_mul(SMALL_CELL_BYTES as u32)
+                    .ok_or(Error::Invalid)?,
+                self.small_publication_slot(reference)
+                    .ok_or(Error::NotSupported)?,
+            ),
+        };
+        let descriptor_offset = self.publication_descriptor_offset(slot).ok_or(Error::Io)?;
+        let control = BackendDirectMapping {
+            offset: self.pool_offset as u64,
+            length: self.geometry.header_bytes as u64,
+        };
+        let alignment = self.geometry.map_alignment as u64;
+        for mapping in [data, control] {
+            if alignment == 0
+                || mapping.length == 0
+                || !mapping.offset.is_multiple_of(alignment)
+                || !mapping.length.is_multiple_of(alignment)
+                || mapping
+                    .offset
+                    .checked_add(mapping.length)
+                    .filter(|end| *end <= self.map_len as u64)
+                    .is_none()
+            {
+                return Err(Error::Io);
+            }
+        }
+        if descriptor.range_length == 0
+            || u64::from(data_offset)
+                .checked_add(u64::from(descriptor.range_length))
+                .filter(|end| *end <= data.length)
+                .is_none()
+            || (descriptor_offset as u64) < control.offset
+            || (descriptor_offset as u64)
+                .checked_add(CXL_PUBLICATION_DESCRIPTOR_BYTES as u64)
+                .filter(|end| *end <= control.offset + control.length)
+                .is_none()
+        {
+            return Err(Error::Io);
+        }
+        let words = unsafe { self.map_ptr.add(descriptor_offset) }.cast::<AtomicU64>();
+        if !(words as usize).is_multiple_of(std::mem::align_of::<AtomicU64>()) {
+            return Err(Error::Io);
+        }
+        let sequence = unsafe { &*words };
+        let even = sequence.load(Ordering::Acquire);
+        if even & 1 != 0
+            || sequence
+                .compare_exchange(
+                    even,
+                    even.wrapping_add(1),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+        {
+            return Ok(None);
+        }
+        // All fallible work precedes ownership of the sequence. Same stores
+        // and release publication as the ordinary path, with exactly one CAS.
+        unsafe { Self::finish_publication_write(words, even, descriptor) };
+        Ok(Some(BackendArmedRead {
+            data,
+            data_offset,
+            publication: BackendPublicationMapping {
+                mapping: control,
+                descriptor_offset: descriptor_offset as u64,
+            },
+        }))
+    }
+
     fn device_path(&self) -> Option<&str> {
         Some(&self.device_path)
     }
@@ -5772,6 +5945,47 @@ mod tests {
             expected
         );
 
+        let location = BackendReadLocation::Window {
+            window_id: 7,
+            block_index: 0,
+        };
+        let before = backend.persist_stats().barriers;
+        {
+            let _state = backend.state.lock().unwrap();
+            assert!(backend.try_arm_read(location, expected).unwrap().is_none());
+        }
+        assert_eq!(
+            mapping
+                .read_lifecycle_publication_descriptor(publication.descriptor_offset)
+                .unwrap(),
+            expected
+        );
+        let next = LifecyclePublicationDescriptor {
+            layout_epoch: 14,
+            ..expected
+        };
+        let armed = backend.try_arm_read(location, next).unwrap().unwrap();
+        assert_eq!(armed.data, backend.direct_mapping(7, 0).unwrap());
+        assert_eq!(armed.publication, publication);
+        assert_eq!(
+            mapping
+                .read_lifecycle_publication_descriptor(publication.descriptor_offset)
+                .unwrap(),
+            next
+        );
+        let invalid = LifecyclePublicationDescriptor {
+            range_length: u32::MAX,
+            ..next
+        };
+        assert!(backend.try_arm_read(location, invalid).is_err());
+        assert_eq!(
+            mapping
+                .read_lifecycle_publication_descriptor(publication.descriptor_offset)
+                .unwrap(),
+            next
+        );
+        assert_eq!(backend.persist_stats().barriers, before);
+
         // Model a server dying after it marks the record writer-active.
         let sequence = unsafe {
             &*(backend
@@ -5781,6 +5995,8 @@ mod tests {
         };
         let current = sequence.load(Ordering::Acquire);
         sequence.store(current | 1, Ordering::Release);
+        assert!(backend.try_arm_read(location, expected).unwrap().is_none());
+        assert_eq!(sequence.load(Ordering::Acquire), current | 1);
         backend.reset_lifecycle_publications().unwrap();
         let reset = mapping
             .read_lifecycle_publication_descriptor(publication.descriptor_offset)

@@ -94,23 +94,30 @@ const PERSISTENCE_HANDOFF_EMPTY_PROBE_STRIDE: u64 = 8;
 /// returning Pending retains its lane/request and all semantic ownership, but
 /// gives other lanes the execution credit needed to satisfy its dependency.
 /// Reacquire before every continuation, including a wake racing this poll.
-async fn with_execution_budget<F: Future>(
+fn with_execution_budget<F: Future>(
     budget: Arc<tokio::sync::Semaphore>,
     future: F,
-) -> F::Output {
+) -> impl Future<Output = F::Output> {
+    // Box before constructing the wrapper future. Doing this inside an async
+    // fn leaves the whole unpolled dispatcher in its initial state, which then
+    // enlarges every enclosing spawned task and its allocation/move cost.
     let mut future = Box::pin(future);
-    let mut acquire = Box::pin(Arc::clone(&budget).acquire_owned());
-    futures::future::poll_fn(|context| {
-        let permit = match acquire.as_mut().poll(context) {
-            std::task::Poll::Ready(permit) => permit.expect("authority execution budget closed"),
-            std::task::Poll::Pending => return std::task::Poll::Pending,
-        };
-        let result = future.as_mut().poll(context);
-        drop(permit);
-        acquire.set(Arc::clone(&budget).acquire_owned());
-        result
-    })
-    .await
+    async move {
+        let mut acquire = Box::pin(Arc::clone(&budget).acquire_owned());
+        futures::future::poll_fn(|context| {
+            let permit = match acquire.as_mut().poll(context) {
+                std::task::Poll::Ready(permit) => {
+                    permit.expect("authority execution budget closed")
+                }
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+            };
+            let result = future.as_mut().poll(context);
+            drop(permit);
+            acquire.set(Arc::clone(&budget).acquire_owned());
+            result
+        })
+        .await
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
@@ -223,6 +230,7 @@ impl LaneDispatcher {
         context: ObservationContext,
         opcode: u16,
         body: &[u8],
+        recovery_only: bool,
     ) -> Result<Vec<u8>, ()> {
         match self {
             Self::ClientFs(dispatcher) => dispatcher
@@ -230,7 +238,14 @@ impl LaneDispatcher {
                 .await
                 .map_err(|_| ()),
             Self::AuthorityInternal(dispatcher) => {
-                dispatcher.dispatch(opcode, body).await.map_err(|_| ())
+                if recovery_only {
+                    dispatcher
+                        .dispatch_recovery(opcode, body)
+                        .await
+                        .map_err(|_| ())
+                } else {
+                    dispatcher.dispatch(opcode, body).await.map_err(|_| ())
+                }
             }
             Self::RecoveryControl(dispatcher) => {
                 dispatcher.dispatch(opcode, body).await.map_err(|_| ())
@@ -877,7 +892,16 @@ impl CxlServingAuthority {
             return Err(CxlAuthorityError::AdmissionClosed);
         }
         let observer = observer.for_workload_endpoint(lane_id);
-        let dispatcher = CxlFsDispatcher::new_namespace(namespace, observer.clone());
+        let dispatcher = CxlFsDispatcher::new_namespace_for_lane(
+            namespace,
+            observer.clone(),
+            self.authority_id,
+            crate::direct_mutation::DirectMutationLaneIdentity {
+                lane_id,
+                session_generation,
+                lane_generation,
+            },
+        );
         self.register_active_lane(
             lane_id,
             ServingLaneRole::CLIENT_FS,
@@ -1630,8 +1654,12 @@ impl CxlServingAuthority {
             // parked futures cannot exclude the commands that wake them.
             let mut made_progress = false;
             for active in lanes {
+                let gate_state = self.local_gate_state.load(Ordering::Acquire);
+                let recovery_only = active.lane.lane_role() == ServingLaneRole::AUTHORITY_INTERNAL
+                    && gate_state == ServingGateState::Recovering as u64;
                 if active.lane.lane_role() != ServingLaneRole::RECOVERY_CONTROL
-                    && !self.serving_admission_open()
+                    && !recovery_only
+                    && gate_state != ServingGateState::Serving as u64
                 {
                     continue;
                 }
@@ -1770,6 +1798,7 @@ impl CxlServingAuthority {
                                     context,
                                     pending.sqe.opcode,
                                     &pending.body,
+                                    recovery_only,
                                 ),
                             )
                             .await;
@@ -2227,6 +2256,38 @@ mod tests {
     use crate::ServerConfig;
 
     use super::*;
+
+    #[tokio::test]
+    async fn execution_budget_frame_does_not_embed_large_request_state() {
+        let payload = std::hint::black_box([0u8; 64 * 1024]);
+        let body = async move {
+            std::future::pending::<()>().await;
+            std::hint::black_box(payload);
+        };
+        let body_bytes = std::mem::size_of_val(&body);
+        let wrapped = with_execution_budget(Arc::new(tokio::sync::Semaphore::new(1)), body);
+        let frame_bytes = std::mem::size_of_val(&wrapped);
+        eprintln!("execution budget: body_bytes={body_bytes} frame_bytes={frame_bytes}");
+        assert!(body_bytes >= 64 * 1024);
+        assert!(
+            frame_bytes <= 512,
+            "request state must not travel inside each task frame"
+        );
+        let (path, authority, clients) = progress_fixture(1);
+        {
+            let active = Arc::clone(&authority.lanes.read().unwrap()[0]);
+            let context = ObserverHandle::off().begin_root(RootSyscallFamily::Other);
+            let dispatch = active.dispatcher.dispatch(context, 0, &[], false);
+            let dispatch_bytes = std::mem::size_of_val(&dispatch);
+            let wrapped = with_execution_budget(Arc::clone(&authority.dispatch_permits), dispatch);
+            let frame_bytes = std::mem::size_of_val(&wrapped);
+            eprintln!("actual dispatcher: body_bytes={dispatch_bytes} frame_bytes={frame_bytes}");
+            assert!(frame_bytes <= 512);
+        }
+        drop(clients);
+        drop(authority);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[tokio::test]
     async fn parked_backend_does_not_exclude_its_dependency() {

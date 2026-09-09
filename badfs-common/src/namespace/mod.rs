@@ -4,20 +4,38 @@
 //! In particular, changing a manifest never migrates existing objects.
 
 mod barrier;
-pub use barrier::{DirectoryBarrierIntent, DirectoryView};
+pub use barrier::{DirectoryBarrierIntent, DirectoryRemoval, DirectoryView};
+mod directory_move;
+pub use directory_move::{
+    DirectoryMoveInode, DirectoryMoveIntent, DirectoryMoveReplacement, DirectoryMoveRequest,
+    DirectoryTopologyEdge,
+};
 mod enumeration;
+mod file_link;
+mod file_rename;
+pub use file_rename::{FileRenameIntent, FileRenameRoles, RenameInode, RenameReplacement};
 mod handle;
 pub use enumeration::{
     NamespaceDirectoryCursor, NamespaceDirectoryEntry, NamespaceDirectoryPage,
     NAMESPACE_DIRECTORY_PAGE_LIMIT,
 };
+pub use file_link::{FileLinkIntent, FileLinkKind, FileLinkName, FileLinkRoles};
 mod journal;
 mod lifecycle_storage;
 pub use lifecycle_storage::{NamespaceLifecyclePrepared, NamespaceLifecycleStorage};
 mod manifest;
+mod ofd;
 mod operations;
+mod read_snapshot;
+pub use ofd::{NamespaceOpenAccess, NamespaceOpenFile, NamespaceSession};
+pub use read_snapshot::{
+    NamespaceFileReadGrant, NamespaceReadIndex, NamespaceReadIndexAllocation,
+    NamespaceReadIndexArena, NamespaceReadIndexEntry, NAMESPACE_FILE_READ_MAX_RANGES,
+};
 mod shard;
-pub use operations::{NamespaceOp, NamespaceReply};
+mod write;
+pub use operations::{NamespaceOp, NamespaceReply, NAMESPACE_READ_BATCH_MAX};
+pub use write::{NamespaceWrite, NamespaceWriteOutcome, NamespaceWriteTicket};
 
 pub use handle::DirectoryHandle;
 pub use journal::NamespaceJournal;
@@ -43,6 +61,6 @@ pub fn validate_legacy_namespace_directory(directory: &std::path::Path) -> std::
 }
 pub use manifest::{NamespaceManifest, NamespaceRoute, NAMESPACE_BUCKETS};
 pub use shard::{
-    DentryUpdate, DirectoryAttributes, InodeUpdate, NamespaceBatch, NamespaceInode, NamespaceShard,
-    Versioned,
+    DentryUpdate, DirectoryAttributes, InodeUpdate, NamespaceBatch, NamespaceControlPublication,
+    NamespaceInode, NamespaceShard, NamespaceTruncate, Versioned,
 };

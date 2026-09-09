@@ -23,12 +23,34 @@ impl CxlDirectMetadataStore {
         manifest: NamespaceManifest,
         journal: &mut NamespaceJournal,
     ) -> io::Result<Self> {
+        Self::open_namespace_successor_with_replay(
+            mapping,
+            layout,
+            authority_id,
+            manifest,
+            journal,
+            |_| Ok(()),
+        )
+    }
+
+    /// Run data replay only after exact clean-successor admission and durable
+    /// rebuild-prefix acceptance, but before touching runtime metadata records.
+    /// Replay must be restartable; failure leaves the gate Recovering.
+    pub fn open_namespace_successor_with_replay(
+        mapping: Arc<FabricRegionMapping>,
+        layout: ServingRegionLayout,
+        authority_id: u32,
+        manifest: NamespaceManifest,
+        journal: &mut NamespaceJournal,
+        replay: impl FnOnce(&NamespaceJournal) -> io::Result<()>,
+    ) -> io::Result<Self> {
         Self::open_namespace_successor_inner(
             mapping,
             layout,
             authority_id,
             manifest,
             journal,
+            replay,
             |_| Ok(()),
         )
     }
@@ -39,6 +61,7 @@ impl CxlDirectMetadataStore {
         authority_id: u32,
         manifest: NamespaceManifest,
         journal: &mut NamespaceJournal,
+        replay: impl FnOnce(&NamespaceJournal) -> io::Result<()>,
         mut progress: impl FnMut(RecoveryStage) -> io::Result<()>,
     ) -> io::Result<Self> {
         let shard = journal.state()?;
@@ -96,11 +119,12 @@ impl CxlDirectMetadataStore {
             Ok(previous) => previous,
             // A torn very first intent cannot have authorized a reset. Repair
             // only when the old, complete runtime root is still untouched.
-            Err(_)
-                if visible.is_some_and(|r| {
-                    r.state == DirectMetadataRootState::Ready
-                        && r.segment_generation < current.serving_incarnation
-                }) =>
+            Err(error)
+                if error.kind() != io::ErrorKind::Unsupported
+                    && visible.is_some_and(|r| {
+                        r.state == DirectMetadataRootState::Ready
+                            && r.segment_generation < current.serving_incarnation
+                    }) =>
             {
                 None
             }
@@ -116,6 +140,14 @@ impl CxlDirectMetadataStore {
                 "namespace rebuild intent belongs to another identity",
             ));
         }
+        if let Some(saved) = previous {
+            if journal.prefix_digest(saved.wal_sequence)? != saved.wal_digest {
+                return Err(invalid(
+                    "namespace WAL differs from the recorded rebuild prefix",
+                ));
+            }
+        }
+        let wal_digest = journal.prefix_digest(wal_sequence)?;
         let generation = previous.map_or(Ok(1), |r| {
             r.generation
                 .checked_add(1)
@@ -208,12 +240,23 @@ impl CxlDirectMetadataStore {
             intent::RebuildIntent {
                 generation,
                 wal_sequence,
+                wal_digest,
                 gate: current,
                 old,
                 next: root,
             },
         )?;
         progress(RecoveryStage::IntentPersisted)?;
+        replay(journal)?;
+        if gate
+            .current()
+            .map_err(|_| invalid("namespace successor gate changed"))?
+            != current
+        {
+            return Err(invalid(
+                "namespace successor gate changed during data replay",
+            ));
+        }
         mapping
             .compare_exchange_u64(
                 layout.metadata_anchor_offset + ROOT_SEQUENCE_RELATIVE,

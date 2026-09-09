@@ -24,7 +24,7 @@ use crate::rpc::{
 use crate::serving_transport::internal::FileId;
 use crate::serving_transport::layout::{REQUEST_CELL_BYTES, RESPONSE_CELL_BYTES};
 
-pub const FS_OP_CODEC_VERSION: u16 = 33;
+pub const FS_OP_CODEC_VERSION: u16 = 51;
 /// Leave space for the enum/result envelope and snapshot identity.
 pub const DIRECTORY_PAGE_BYTES: usize = RESPONSE_CELL_BYTES - 128;
 
@@ -133,6 +133,26 @@ pub mod opcode {
     pub const NAMESPACE_CREATE_DIRECTORY: u16 = 76;
     pub const NAMESPACE_TRAVERSE_DIRECTORY: u16 = 77;
     pub const NAMESPACE_CREATE_SYMLINK: u16 = 78;
+    pub const NAMESPACE_OPEN_FILE: u16 = 79;
+    pub const NAMESPACE_CLOSE_FILE: u16 = 80;
+    pub const NAMESPACE_ACQUIRE_READS: u16 = 81;
+    pub const NAMESPACE_RELEASE_READS: u16 = 82;
+    pub const NAMESPACE_ACQUIRE_WRITE_ARENA: u16 = 83;
+    pub const NAMESPACE_COMMIT_WRITES: u16 = 84;
+    pub const NAMESPACE_RELEASE_WRITE_ARENA: u16 = 85;
+    pub const NAMESPACE_FILE_INFO: u16 = 86;
+    pub const NAMESPACE_WRITE_RECEIPTS: u16 = 87;
+    pub const NAMESPACE_SYNC_FILE: u16 = 88;
+    pub const NAMESPACE_SELECT_WRITE_GEOMETRY: u16 = 89;
+    pub const NAMESPACE_TRUNCATE_FILE: u16 = 90;
+    pub const NAMESPACE_CREATE_OPEN_FILE: u16 = 91;
+    pub const NAMESPACE_REMOVE_DIRECTORY: u16 = 92;
+    pub const NAMESPACE_LINK_FILE: u16 = 93;
+    pub const NAMESPACE_RENAME_FILE: u16 = 94;
+    pub const NAMESPACE_SYNC_FILESYSTEM: u16 = 95;
+    pub const NAMESPACE_ACQUIRE_BYTE_READ: u16 = 96;
+    pub const NAMESPACE_ACQUIRE_FILE_READ: u16 = 97;
+    pub const NAMESPACE_RELEASE_FILE_READ: u16 = 98;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -582,6 +602,47 @@ impl FsOp {
             }
             Self::ReadDirentsPage { .. } => opcode::READ_DIRENTS_PAGE,
             Self::Namespace(op) => match op {
+                crate::namespace::NamespaceOp::AcquireFileRead { .. } => {
+                    opcode::NAMESPACE_ACQUIRE_FILE_READ
+                }
+                crate::namespace::NamespaceOp::ReleaseFileRead { .. } => {
+                    opcode::NAMESPACE_RELEASE_FILE_READ
+                }
+                crate::namespace::NamespaceOp::AcquireByteRead { .. } => {
+                    opcode::NAMESPACE_ACQUIRE_BYTE_READ
+                }
+                crate::namespace::NamespaceOp::SyncFilesystem => opcode::NAMESPACE_SYNC_FILESYSTEM,
+                crate::namespace::NamespaceOp::AcquireWriteArena { .. } => {
+                    opcode::NAMESPACE_ACQUIRE_WRITE_ARENA
+                }
+                crate::namespace::NamespaceOp::CommitWrites { .. } => {
+                    opcode::NAMESPACE_COMMIT_WRITES
+                }
+                crate::namespace::NamespaceOp::ReleaseWriteArena { .. } => {
+                    opcode::NAMESPACE_RELEASE_WRITE_ARENA
+                }
+                crate::namespace::NamespaceOp::TruncateFile { .. } => {
+                    opcode::NAMESPACE_TRUNCATE_FILE
+                }
+                crate::namespace::NamespaceOp::SyncFile { .. } => opcode::NAMESPACE_SYNC_FILE,
+                crate::namespace::NamespaceOp::SelectWriteGeometry { .. } => {
+                    opcode::NAMESPACE_SELECT_WRITE_GEOMETRY
+                }
+                crate::namespace::NamespaceOp::ReadFileInfo { .. } => opcode::NAMESPACE_FILE_INFO,
+                crate::namespace::NamespaceOp::SubmitWriteReceipts { .. } => {
+                    opcode::NAMESPACE_WRITE_RECEIPTS
+                }
+                crate::namespace::NamespaceOp::AcquireReads { .. } => {
+                    opcode::NAMESPACE_ACQUIRE_READS
+                }
+                crate::namespace::NamespaceOp::ReleaseReads { .. } => {
+                    opcode::NAMESPACE_RELEASE_READS
+                }
+                crate::namespace::NamespaceOp::OpenFile { .. } => opcode::NAMESPACE_OPEN_FILE,
+                crate::namespace::NamespaceOp::CreateOpenFile { .. } => {
+                    opcode::NAMESPACE_CREATE_OPEN_FILE
+                }
+                crate::namespace::NamespaceOp::CloseFile { .. } => opcode::NAMESPACE_CLOSE_FILE,
                 crate::namespace::NamespaceOp::Lookup { .. } => opcode::NAMESPACE_LOOKUP,
                 crate::namespace::NamespaceOp::TraverseDirectory { .. } => {
                     opcode::NAMESPACE_TRAVERSE_DIRECTORY
@@ -593,7 +654,12 @@ impl FsOp {
                     opcode::NAMESPACE_CREATE_DIRECTORY
                 }
                 crate::namespace::NamespaceOp::CreateFile { .. } => opcode::NAMESPACE_CREATE_FILE,
+                crate::namespace::NamespaceOp::LinkFile { .. } => opcode::NAMESPACE_LINK_FILE,
+                crate::namespace::NamespaceOp::RenameFile { .. } => opcode::NAMESPACE_RENAME_FILE,
                 crate::namespace::NamespaceOp::UnlinkFile { .. } => opcode::NAMESPACE_UNLINK_FILE,
+                crate::namespace::NamespaceOp::RemoveDirectory { .. } => {
+                    opcode::NAMESPACE_REMOVE_DIRECTORY
+                }
                 crate::namespace::NamespaceOp::ReadInode { .. } => opcode::NAMESPACE_READ_INODE,
                 crate::namespace::NamespaceOp::ReadDirectoryPage { .. } => {
                     opcode::NAMESPACE_DIRECTORY_PAGE
@@ -618,14 +684,16 @@ pub const fn semantic_family_for_opcode(opcode: u16) -> Option<SemanticOperation
     use SemanticOperationFamily as Family;
 
     Some(match opcode {
-        opcode::NAMESPACE_CREATE_FILE
+        opcode::NAMESPACE_LINK_FILE
+        | opcode::NAMESPACE_CREATE_FILE
         | opcode::NAMESPACE_CREATE_DIRECTORY
         | opcode::NAMESPACE_CREATE_SYMLINK
         | opcode::CREATE_METADATA
         | opcode::LINK
         | opcode::SYMLINK
         | opcode::OPEN_OR_CREATE_LIFECYCLE_PATH => Family::Create,
-        opcode::NAMESPACE_LOOKUP
+        opcode::NAMESPACE_FILE_INFO
+        | opcode::NAMESPACE_LOOKUP
         | opcode::NAMESPACE_TRAVERSE_DIRECTORY
         | opcode::NAMESPACE_READ_INODE
         | opcode::NAMESPACE_DIRECTORY_ATTRIBUTES
@@ -644,9 +712,14 @@ pub const fn semantic_family_for_opcode(opcode: u16) -> Option<SemanticOperation
         | opcode::LOCK_PROBE
         | opcode::LIFECYCLE_VALIDATE_READ
         | opcode::LOCK_PROBE_BY_INODE => Family::Stat,
-        opcode::UPDATE_METADATA_SIZE
+        opcode::NAMESPACE_WRITE_RECEIPTS
+        | opcode::NAMESPACE_ACQUIRE_WRITE_ARENA
+        | opcode::NAMESPACE_COMMIT_WRITES
+        | opcode::NAMESPACE_RELEASE_WRITE_ARENA
+        | opcode::UPDATE_METADATA_SIZE
         | opcode::UPDATE_METADATA_SIZE_BY_INODE
         | opcode::TRUNCATE
+        | opcode::NAMESPACE_TRUNCATE_FILE
         | opcode::TRUNCATE_BY_INODE
         | opcode::LIFECYCLE_ENSURE_FILE
         | opcode::LIFECYCLE_GRANT_OPERATION_IDS
@@ -663,18 +736,27 @@ pub const fn semantic_family_for_opcode(opcode: u16) -> Option<SemanticOperation
         | opcode::LIFECYCLE_FINISH_DIRECT_WRITE
         | opcode::LIFECYCLE_COMMIT
         | opcode::LIFECYCLE_PUBLISH => Family::Write,
-        opcode::NAMESPACE_UNLINK_FILE
+        opcode::NAMESPACE_REMOVE_DIRECTORY
+        | opcode::NAMESPACE_UNLINK_FILE
         | opcode::REMOVE_METADATA
         | opcode::LIFECYCLE_UNLINK_DATA_SHARD => Family::Unlink,
-        opcode::RENAME => Family::Rename,
-        opcode::FSYNC
+        opcode::RENAME | opcode::NAMESPACE_RENAME_FILE => Family::Rename,
+        opcode::NAMESPACE_SELECT_WRITE_GEOMETRY
+        | opcode::NAMESPACE_SYNC_FILE
+        | opcode::NAMESPACE_SYNC_FILESYSTEM
+        | opcode::FSYNC
         | opcode::LIFECYCLE_PERSIST
         | opcode::LIFECYCLE_WAIT_DURABLE
         | opcode::LIFECYCLE_PAYLOAD_PERSIST_RECEIPT => Family::Fsync,
         opcode::READ_DIRENTS | opcode::READ_DIRENTS_PAGE | opcode::NAMESPACE_DIRECTORY_PAGE => {
             Family::Readdir
         }
-        opcode::LIFECYCLE_READ
+        opcode::NAMESPACE_ACQUIRE_FILE_READ
+        | opcode::NAMESPACE_RELEASE_FILE_READ
+        | opcode::NAMESPACE_ACQUIRE_BYTE_READ
+        | opcode::NAMESPACE_ACQUIRE_READS
+        | opcode::NAMESPACE_RELEASE_READS
+        | opcode::LIFECYCLE_READ
         | opcode::LIFECYCLE_ACQUIRE_READ
         | opcode::LIFECYCLE_ACQUIRE_READS
         | opcode::LIFECYCLE_ACQUIRE_READ_SNAPSHOT
@@ -682,10 +764,13 @@ pub const fn semantic_family_for_opcode(opcode: u16) -> Option<SemanticOperation
         | opcode::LIFECYCLE_RELEASE_READS
         | opcode::LIFECYCLE_RELEASE_READ_SNAPSHOT
         | opcode::READLINK => Family::Read,
-        opcode::OPEN_PATH | opcode::OPEN_LIFECYCLE_PATH | opcode::MATERIALIZE_DIRECT_OFD_PIN => {
-            Family::Open
-        }
-        opcode::CLOSE_PATH
+        opcode::NAMESPACE_CREATE_OPEN_FILE
+        | opcode::NAMESPACE_OPEN_FILE
+        | opcode::OPEN_PATH
+        | opcode::OPEN_LIFECYCLE_PATH
+        | opcode::MATERIALIZE_DIRECT_OFD_PIN => Family::Open,
+        opcode::NAMESPACE_CLOSE_FILE
+        | opcode::CLOSE_PATH
         | opcode::CLOSE_LIFECYCLE_PATH
         | opcode::CLOSE_LIFECYCLE_PATHS
         | opcode::RELEASE_OWNER => Family::Close,
@@ -802,6 +887,30 @@ pub fn fixed_request_commit_prefix_len(
     fits
 }
 
+/// Namespace source tickets and dirty vectors share the same fixed request
+/// cell as other serving commands. The semantic128-item bound is not a byte
+/// budget; split at the largest encodable prefix, just like direct writes.
+pub fn fixed_namespace_commit_prefix_len(
+    handle: crate::namespace::NamespaceOpenFile,
+    writes: &[crate::namespace::NamespaceWrite],
+) -> usize {
+    let mut fits = 0usize;
+    let mut does_not_fit = writes.len().min(128) + 1;
+    while fits + 1 < does_not_fit {
+        let count = fits + (does_not_fit - fits) / 2;
+        let op = FsOp::Namespace(crate::namespace::NamespaceOp::CommitWrites {
+            handle,
+            writes: writes[..count].to_vec(),
+        });
+        if encode_op(&op).is_ok() {
+            fits = count;
+        } else {
+            does_not_fit = count;
+        }
+    }
+    fits
+}
+
 /// Largest clean-close prefix that fits one fixed CXL request cell. The
 /// semantic batch cap bounds authority work; this helper also accounts for a
 /// snapshot's variable mapped-range vector.
@@ -875,7 +984,7 @@ mod tests {
 
     #[test]
     fn every_serving_opcode_has_one_observation_semantic_family() {
-        for value in opcode::CREATE_METADATA..=opcode::NAMESPACE_CREATE_SYMLINK {
+        for value in opcode::CREATE_METADATA..=opcode::NAMESPACE_RELEASE_FILE_READ {
             assert!(
                 semantic_family_for_opcode(value).is_some(),
                 "opcode {} lacks an observation semantic family",
@@ -1372,6 +1481,56 @@ mod tests {
             FIXED_READ_CONTROL_MAX_ITEMS
         ])))
         .is_ok());
+
+        let byte_plan = crate::lifecycle::LifecycleByteReadPlan {
+            offset: 0,
+            length: crate::namespace::NAMESPACE_READ_BATCH_MAX as u64 * u64::from(range.length),
+            range_length: range.length,
+            grants: vec![Some(grant); crate::namespace::NAMESPACE_READ_BATCH_MAX],
+        };
+        let encoded = encode_response(&FsResponse::NamespaceResult(Ok(
+            crate::namespace::NamespaceReply::ByteReadPlan(byte_plan.clone()),
+        )))
+        .unwrap();
+        match decode_response(&encoded).unwrap() {
+            FsResponse::NamespaceResult(Ok(crate::namespace::NamespaceReply::ByteReadPlan(
+                decoded,
+            ))) => assert_eq!(decoded, byte_plan),
+            _ => panic!("wrong byte-read response"),
+        }
+        let handle = crate::namespace::NamespaceOpenFile {
+            file: crate::serving_transport::internal::FileId {
+                home_authority: 0,
+                local_ino: 4,
+                home_generation: 1,
+            },
+            serving_incarnation: 1,
+            session: crate::namespace::NamespaceSession {
+                lane_id: 0,
+                session_generation: 1,
+                lane_generation: 1,
+            },
+            ofd_id: 2,
+            access: crate::namespace::NamespaceOpenAccess::Read,
+        };
+        assert!(encode_op(&FsOp::Namespace(
+            crate::namespace::NamespaceOp::ReleaseReads {
+                handle,
+                leases: vec![lease; crate::namespace::NAMESPACE_READ_BATCH_MAX],
+                completed: true,
+            }
+        ))
+        .is_ok());
+        assert_eq!(
+            encode_op(&FsOp::Namespace(
+                crate::namespace::NamespaceOp::ReleaseReads {
+                    handle,
+                    leases: vec![lease; 128],
+                    completed: true,
+                }
+            )),
+            Err(CodecError::TooLarge)
+        );
 
         let release = LifecycleReadRelease {
             lease,

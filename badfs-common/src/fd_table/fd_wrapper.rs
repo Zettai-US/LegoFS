@@ -13,6 +13,7 @@ pub trait FileDescriptorWrapper {
     fn clone(&self) -> Self;
     fn access_ref<T>(&self, access: impl FnMut(&SomethingOpen) -> T) -> T;
     fn access_mut<T>(&self, access: impl FnMut(&mut SomethingOpen) -> T) -> T;
+    fn lifetime(&self) -> Arc<super::lifetime::OfdLifetime>;
     fn add_fd_ref(&self);
     /// Drop one numeric-FD reference and return true for the final alias of
     /// this open file description.
@@ -22,6 +23,7 @@ pub trait FileDescriptorWrapper {
 pub struct RwLockRefCellFileDescriptorWrapper {
     data: Arc<RwLock<SomethingOpen>>,
     fd_refs: Arc<AtomicUsize>,
+    lifetime: Arc<super::lifetime::OfdLifetime>,
 }
 
 impl FileDescriptorWrapper for RwLockRefCellFileDescriptorWrapper {
@@ -29,6 +31,7 @@ impl FileDescriptorWrapper for RwLockRefCellFileDescriptorWrapper {
         return RwLockRefCellFileDescriptorWrapper {
             data: Arc::new(RwLock::new(file)),
             fd_refs: Arc::new(AtomicUsize::new(1)),
+            lifetime: Arc::default(),
         };
     }
 
@@ -36,6 +39,7 @@ impl FileDescriptorWrapper for RwLockRefCellFileDescriptorWrapper {
         RwLockRefCellFileDescriptorWrapper {
             data: self.data.clone(),
             fd_refs: self.fd_refs.clone(),
+            lifetime: self.lifetime.clone(),
         }
     }
 
@@ -47,6 +51,10 @@ impl FileDescriptorWrapper for RwLockRefCellFileDescriptorWrapper {
     fn access_mut<T>(&self, mut access: impl FnMut(&mut SomethingOpen) -> T) -> T {
         let mut data = self.data.write().unwrap();
         access(&mut *data)
+    }
+
+    fn lifetime(&self) -> Arc<super::lifetime::OfdLifetime> {
+        self.lifetime.clone()
     }
 
     fn add_fd_ref(&self) {
@@ -74,18 +82,47 @@ pub trait FileDescriptorManager {
 
 pub struct HashMapFileDescriptorManager<FileDescriptorWrapper> {
     next_fd: std::sync::atomic::AtomicI64,
-    map: RwLock<HashMap<c_long, FileDescriptorWrapper>>,
+    // Descriptor flags belong to the numeric FD, not the shared OFD.
+    map: RwLock<HashMap<c_long, (FileDescriptorWrapper, i32)>>,
 }
 
 impl<T> HashMapFileDescriptorManager<T>
 where
     T: FileDescriptorWrapper,
 {
-    pub fn dup2(&self, old_fd: c_long, new_fd: c_long) {
-        let file = self.get(old_fd).unwrap().clone();
+    pub fn descriptor_flags(&self, fd: c_long) -> Result<i32, crate::error::Error> {
+        self.map
+            .read()
+            .unwrap()
+            .get(&fd)
+            .map(|(_, flags)| *flags)
+            .ok_or(crate::error::Error::Errno(libc::EBADF))
+    }
+
+    pub fn set_descriptor_flags(&self, fd: c_long, flags: i32) -> Result<(), crate::error::Error> {
+        let mut map = self.map.write().unwrap();
+        let entry = map
+            .get_mut(&fd)
+            .ok_or(crate::error::Error::Errno(libc::EBADF))?;
+        entry.1 = flags & libc::FD_CLOEXEC;
+        Ok(())
+    }
+
+    pub fn dup2(&self, old_fd: c_long, new_fd: c_long) -> Result<(), crate::error::Error> {
+        // Keep lookup, alias admission and insertion atomic with final removal.
+        // A cloned wrapper alone is not a live numeric-FD reference.
+        let mut map = self.map.write().unwrap();
+        let file = map
+            .get(&old_fd)
+            .ok_or(crate::error::Error::Errno(libc::EBADF))?
+            .0
+            .clone();
+        if map.contains_key(&new_fd) {
+            return Err(crate::error::Error::NotSupported);
+        }
         file.add_fd_ref();
-        let replaced = self.map.write().unwrap().insert(new_fd, file);
-        assert!(replaced.is_none(), "dup2 target must be vacant");
+        map.insert(new_fd, (file, 0));
+        Ok(())
     }
 
     fn allocate_fd(&self) -> c_long {
@@ -98,7 +135,7 @@ where
             .read()
             .unwrap()
             .values()
-            .map(FileDescriptorWrapper::clone)
+            .map(|(file, _)| file.clone())
             .collect();
         for descriptor in descriptors {
             descriptor.access_mut(|open| open.rewrite_path_after_rename(from, to, exchange));
@@ -111,7 +148,7 @@ where
             .read()
             .unwrap()
             .values()
-            .map(FileDescriptorWrapper::clone)
+            .map(|(file, _)| file.clone())
             .collect();
         for descriptor in descriptors {
             descriptor.access_mut(|open| {
@@ -138,14 +175,19 @@ where
 
     fn add(&self, file: SomethingOpen) -> c_long {
         let fd = self.allocate_fd();
-        self.map.write().unwrap().insert(fd, T::new(file));
+        let flags = if file.flags() & libc::O_CLOEXEC != 0 {
+            libc::FD_CLOEXEC
+        } else {
+            0
+        };
+        self.map.write().unwrap().insert(fd, (T::new(file), flags));
         fd
     }
 
     fn get(&self, fd: c_long) -> Option<Self::FileDescriptor> {
         match self.map.read().unwrap().get(&fd) {
             None => None,
-            Some(fd) => Some(fd.clone()),
+            Some((file, _)) => Some(file.clone()),
         }
     }
 
@@ -154,7 +196,7 @@ where
     }
 
     fn remove(&self, fd: c_long) -> Option<(Self::FileDescriptor, bool)> {
-        self.map.write().unwrap().remove(&fd).map(|file| {
+        self.map.write().unwrap().remove(&fd).map(|(file, _)| {
             let last = file.remove_fd_ref();
             (file, last)
         })
@@ -162,8 +204,10 @@ where
 
     fn dup(&self, fd: c_long) -> c_long {
         let new_fd = self.allocate_fd();
-        self.dup2(fd, new_fd);
-        new_fd
+        match self.dup2(fd, new_fd) {
+            Ok(()) => new_fd,
+            Err(_) => -(libc::EBADF as c_long),
+        }
     }
     // fn dup2(&self, oldfd: i64, newfd: i64) {
     //     let file = self.map.read().unwrap().get(&oldfd).unwrap().clone();

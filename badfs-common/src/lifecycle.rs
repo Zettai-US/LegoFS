@@ -6,8 +6,9 @@
 //! generation under a read lease; no whole-pool mapping is returned.
 
 use crate::backend::{
-    atomic_write, fsync_file, BackendCoherentRange, BackendDirectMapping, BackendSmallRange,
-    BlockBackend, LifecyclePublicationDescriptor, CXL_PUBLICATION_DESCRIPTOR_BYTES,
+    atomic_write, fsync_file, BackendCoherentRange, BackendDirectMapping, BackendReadLocation,
+    BackendSmallRange, BlockBackend, LifecyclePublicationDescriptor,
+    CXL_PUBLICATION_DESCRIPTOR_BYTES,
 };
 use crate::data::data::BLOCK_SIZE;
 use crate::error::Error;
@@ -34,6 +35,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Instant;
 
+mod arena_index;
+use arena_index::ArenaReuseIndex;
 mod pending_payloads;
 use pending_payloads::PendingPayloads;
 
@@ -769,6 +772,48 @@ pub struct LifecycleReadGrant {
     pub publication: Option<LifecyclePublicationGrant>,
 }
 
+/// EOF-clipped byte range and leases selected under one lifecycle state cut.
+/// A zero granularity with nonzero length denotes an entirely sparse range.
+#[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
+pub struct LifecycleByteReadPlan {
+    pub offset: u64,
+    pub length: u64,
+    pub range_length: u32,
+    pub grants: Vec<Option<LifecycleReadGrant>>,
+}
+
+impl LifecycleByteReadPlan {
+    /// Validate bounded reply geometry before a client adopts any leases.
+    /// Session, file, owner and region identity remain the caller's checks.
+    pub fn matches_request(&self, offset: u64, length: u64, max_ranges: usize) -> bool {
+        if self.offset != offset || self.length > length || offset.checked_add(length).is_none() {
+            return false;
+        }
+        if self.length == 0 || self.range_length == 0 {
+            return self.grants.is_empty();
+        }
+        if !lifecycle_direct_semantic_range_length_valid(self.range_length) {
+            return false;
+        }
+        let granularity = u64::from(self.range_length);
+        let within = offset % granularity;
+        let Some(covered) = within.checked_add(self.length) else {
+            return false;
+        };
+        let count = covered.div_ceil(granularity);
+        if count > max_ranges as u64 || count != self.grants.len() as u64 {
+            return false;
+        }
+        self.grants.iter().enumerate().all(|(index, grant)| {
+            grant.is_none_or(|grant| {
+                grant.lease.range.start == offset - within + index as u64 * granularity
+                    && grant.lease.range.length == self.range_length
+                    && grant.data_length == self.range_length
+            })
+        })
+    }
+}
+
 /// One immutable layout entry carried by a file read snapshot. The entry has
 /// no independent server lease: every generation in the vector is protected
 /// by the enclosing snapshot lease until the client unmaps and releases it.
@@ -1172,6 +1217,7 @@ pub struct LifecycleAudit {
     pub startup_small_runtime_segments: u64,
     pub startup_small_runtime_cells: u64,
     pub active_read_leases: usize,
+    pub read_release_inline_calls: u64,
     pub direct_mapped_extents: usize,
     /// Lifecycle payload bytes traversed solely to compute a checksum.
     pub payload_checksum_bytes: u64,
@@ -3671,11 +3717,17 @@ pub struct LifecycleStore {
     max_extents: Option<usize>,
     direct_grants: Mutex<BTreeMap<(u64, u64, u64, u64, u64), LifecycleDirectGrantRecord>>,
     small_segment_pool: Mutex<Option<SmallSegmentPool>>,
+    /// Derived runtime free-list acceleration. Lock only while holding state;
+    /// never serialize or clone this index into a durable cut or staged state.
+    reusable_arena: Mutex<ArenaReuseIndex>,
     startup_small_runtime_segments: u64,
     startup_small_runtime_cells: u64,
     read_leases: Mutex<ReadLeaseRegistry>,
     next_read_lease_id: std::sync::atomic::AtomicU64,
+    read_release_inline_calls: AtomicU64,
     destructive_files: Mutex<BTreeSet<u64>>,
+    #[cfg(test)]
+    pub(crate) fail_truncate_after_layout: std::sync::atomic::AtomicBool,
     state_path: PathBuf,
     state_log: Mutex<LifecycleStateLog>,
     state: Mutex<LifecycleDurableState>,
@@ -3806,6 +3858,7 @@ struct ReadLeaseRegistry {
     released: BTreeMap<u64, ReleasedReadLease>,
     active_snapshots: BTreeMap<u64, ActiveReadSnapshot>,
     released_snapshots: BTreeMap<u64, ReleasedReadSnapshot>,
+    released_snapshot_range_count: usize,
     /// A missing or failed unmap acknowledgement poisons only that physical
     /// generation. Later successful readers must not accidentally turn an
     /// uncertain old mapping into a reuse proof.
@@ -3939,6 +3992,77 @@ impl DirectFileLayoutResolver for LifecycleStore {
 }
 
 impl LifecycleStore {
+    fn arena_reuse_class(backend: &dyn BlockBackend, extent_id: u64) -> Option<usize> {
+        let length = backend.block_len(extent_id, 0);
+        let mapping = backend.direct_mapping(extent_id, 0)?;
+        (length != 0 && mapping.length >= length as u64).then_some(length)
+    }
+
+    fn add_reusable_locked(
+        &self,
+        state: &mut LifecycleDurableState,
+        extent_id: u64,
+    ) -> Result<(), Error> {
+        let extent = state.extents.get(&extent_id).ok_or(Error::Io)?;
+        if extent.state != ExtentLifecycleState::Free || !extent.fenced {
+            return Err(Error::Io);
+        }
+        let class = match extent.physical {
+            LifecyclePhysicalRef::LegacyWindow { .. } => {
+                Self::arena_reuse_class(self.backend.as_ref(), extent_id)
+            }
+            LifecyclePhysicalRef::SmallCell(_) => None,
+        };
+        let mut index = self.reusable_arena.lock().map_err(|_| Error::Io)?;
+        state.reusable.insert(extent_id);
+        index.update(extent_id, class);
+        Ok(())
+    }
+
+    fn remove_reusable_locked(
+        &self,
+        state: &mut LifecycleDurableState,
+        extent_id: u64,
+    ) -> Result<(), Error> {
+        let mut index = self.reusable_arena.lock().map_err(|_| Error::Io)?;
+        state.reusable.remove(&extent_id);
+        index.remove(extent_id);
+        Ok(())
+    }
+
+    fn reusable_arena_candidates(
+        &self,
+        state: &LifecycleDurableState,
+        count: u32,
+        slot_length: u32,
+    ) -> Result<Vec<u64>, Error> {
+        let selected = self
+            .reusable_arena
+            .lock()
+            .map_err(|_| Error::Io)?
+            .candidates(slot_length as usize, count as usize);
+        for &id in &selected {
+            if !state.reusable.contains(&id)
+                || !state.extents.get(&id).is_some_and(|extent| {
+                    extent.state == ExtentLifecycleState::Free
+                        && extent.fenced
+                        && matches!(extent.physical, LifecyclePhysicalRef::LegacyWindow { .. })
+                })
+                || Self::arena_reuse_class(self.backend.as_ref(), id) != Some(slot_length as usize)
+            {
+                return Err(Error::Io);
+            }
+        }
+        Ok(selected)
+    }
+
+    /// Backend allocation counters, not logical file sizes. Retained extents
+    /// remain allocated until their physical retirement is complete.
+    pub fn data_space_usage(&self) -> (u64, u64) {
+        let capacity = self.backend.data_capacity_bytes();
+        (capacity, self.backend.allocated_bytes().min(capacity))
+    }
+
     /// Server construction sets this before wrapping the store in `Arc` and
     /// before opening serving admission. Direct unit fixtures retain the
     /// receipt owner so existing receipt-specific tests remain explicit.
@@ -3996,7 +4120,7 @@ impl LifecycleStore {
         }
         let free = ExtentRecord::free(retired.generation, retired.lease_epoch, retired.physical);
         state.extents.insert(extent_id, free.clone());
-        state.reusable.insert(extent_id);
+        self.add_reusable_locked(state, extent_id)?;
         Ok(Some((extent_id, retired, free)))
     }
 
@@ -4389,16 +4513,29 @@ impl LifecycleStore {
         state_log.clear_after_checkpoint(recovered_epoch)?;
 
         let recovered_metadata_lsn = state.metadata_lsn;
+        let mut reusable_arena = ArenaReuseIndex::default();
+        for &id in &state.reusable {
+            if matches!(
+                state.extents.get(&id).map(|extent| extent.physical),
+                Some(LifecyclePhysicalRef::LegacyWindow { .. })
+            ) {
+                reusable_arena.update(id, Self::arena_reuse_class(backend.as_ref(), id));
+            }
+        }
         let store = Self {
             backend,
             max_extents,
             direct_grants: Mutex::new(BTreeMap::new()),
             small_segment_pool: Mutex::new(small_segment_pool),
+            reusable_arena: Mutex::new(reusable_arena),
             startup_small_runtime_segments,
             startup_small_runtime_cells,
             read_leases: Mutex::new(ReadLeaseRegistry::default()),
             next_read_lease_id: std::sync::atomic::AtomicU64::new(1),
+            read_release_inline_calls: AtomicU64::new(0),
             destructive_files: Mutex::new(BTreeSet::new()),
+            #[cfg(test)]
+            fail_truncate_after_layout: std::sync::atomic::AtomicBool::new(false),
             state_path,
             state_log: Mutex::new(state_log),
             completed_layout_epoch: AtomicU64::new(state.layout_epoch),
@@ -4665,6 +4802,97 @@ impl LifecycleStore {
         .map(|inserted| inserted != 0)
     }
 
+    /// Export an exact pending dependency for an already authorized operation.
+    /// Callers bind authority/session and OFD ownership; clients cannot choose
+    /// mapping geometry, generation or persistence ranges for this ticket.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pending_host_persist_ticket(
+        &self,
+        authority_id: u32,
+        session_generation: u64,
+        writer_domain_id: u64,
+        file_id: u64,
+        publication_identity: PayloadPublicationIdentity,
+        op_id: u64,
+    ) -> Result<PayloadPersistTicket, Error> {
+        if !self.healthy.load(Ordering::Acquire) {
+            return Err(Error::Io);
+        }
+        publication_identity.validate()?;
+        if session_generation == 0 || writer_domain_id == 0 || file_id == 0 || op_id == 0 {
+            return Err(Error::Invalid);
+        }
+        let pending = self.pending_payloads.lock().map_err(|_| Error::Io)?;
+        let dependency = pending
+            .find_proof(
+                writer_domain_id,
+                PayloadPersistDependencyId {
+                    file_id,
+                    publication_identity,
+                    op_id,
+                },
+            )
+            .ok_or(Error::Invalid)?;
+        let ticket = PayloadPersistTicket {
+            authority_id,
+            region_id: dependency.region_id,
+            allocation_generation: dependency.allocation_generation,
+            writer_domain_id: dependency.writer_domain_id,
+            writer_session_generation: session_generation,
+            file_id: dependency.file_id,
+            publication_identity: dependency.publication_identity,
+            op_id: dependency.op_id,
+            extent_id: dependency.extent_id,
+            extent_generation: dependency.extent_generation,
+            mapping_offset: dependency.mapping_offset,
+            mapping_length: dependency.mapping_length,
+            data_offset: dependency.data_offset,
+            data_length: dependency.data_length,
+            range_count: dependency.range_count,
+            range_bytes: dependency.range_bytes,
+            range_set_digest: dependency.range_set_digest,
+        };
+        ticket.validate()?;
+        Ok(ticket)
+    }
+
+    /// Admit a proof batch only for exact live dependencies. A self-consistent
+    /// digest over different geometry is not evidence for the issued write.
+    /// Lock order is pending dependencies -> receipt ledger, never reversed.
+    pub fn record_pending_host_persist_receipts(
+        &self,
+        authority_id: u32,
+        session_generation: u64,
+        writer_domain_id: u64,
+        receipts: &[HostPersistReceipt],
+    ) -> Result<usize, Error> {
+        if !self.healthy.load(Ordering::Acquire) {
+            return Err(Error::Io);
+        }
+        if writer_domain_id == 0
+            || receipts.is_empty()
+            || receipts.len() > HOST_PERSIST_RECEIPT_BATCH_MAX
+        {
+            return Err(Error::Invalid);
+        }
+        let pending = self.pending_payloads.lock().map_err(|_| Error::Io)?;
+        for receipt in receipts {
+            if receipt.ticket.writer_domain_id != writer_domain_id
+                || !pending
+                    .find_proof(
+                        writer_domain_id,
+                        PayloadPersistDependencyId::from(receipt.ticket),
+                    )
+                    .is_some_and(|dependency| dependency.matches(*receipt))
+            {
+                return Err(Error::Invalid);
+            }
+        }
+        // Keep dependencies pinned until the complete cohort is installed;
+        // completion cannot remove them and then leave orphan ledger entries.
+        self.record_host_persist_receipts(authority_id, session_generation, receipts)
+    }
+
     /// Reconstruct and validate the full writer receipt named by one compact
     /// direct-mutation proof.  The shared proof intentionally carries only
     /// producer-owned completion fields; every allocation, placement, dirty
@@ -4699,51 +4927,21 @@ impl LifecycleStore {
         {
             return Err(Error::Invalid);
         }
-        let dependency = {
-            let pending = self.pending_payloads.lock().map_err(|_| Error::Io)?;
-            let found = pending
-                .find_proof(
-                    writer_domain_id,
-                    PayloadPersistDependencyId {
-                        file_id,
-                        publication_identity,
-                        op_id,
-                    },
-                )
-                .cloned();
-            if found.is_none() {
-                eprintln!(
-                    "LEGOFS_DIRECT_PROOF_REJECT stage=dependency authority={} session={} writer={} file={} publication={:?} op={} pending={}",
-                    expected_authority_id,
-                    expected_session_generation,
-                    writer_domain_id,
-                    file_id,
-                    publication_identity,
-                    op_id,
-                    pending.len(),
-                );
-            }
-            found.ok_or(Error::Invalid)?
-        };
-        let ticket = PayloadPersistTicket {
-            authority_id: expected_authority_id,
-            region_id: dependency.region_id,
-            allocation_generation: dependency.allocation_generation,
-            writer_domain_id: dependency.writer_domain_id,
-            writer_session_generation: expected_session_generation,
-            file_id: dependency.file_id,
-            publication_identity: dependency.publication_identity,
-            op_id: dependency.op_id,
-            extent_id: dependency.extent_id,
-            extent_generation: dependency.extent_generation,
-            mapping_offset: dependency.mapping_offset,
-            mapping_length: dependency.mapping_length,
-            data_offset: dependency.data_offset,
-            data_length: dependency.data_length,
-            range_count: dependency.range_count,
-            range_bytes: dependency.range_bytes,
-            range_set_digest: dependency.range_set_digest,
-        };
+        let ticket = self.pending_host_persist_ticket(
+            expected_authority_id,
+            expected_session_generation,
+            writer_domain_id,
+            file_id,
+            publication_identity,
+            op_id,
+        ).map_err(|error| {
+            eprintln!(
+                "LEGOFS_DIRECT_PROOF_REJECT stage=dependency authority={} session={} writer={} file={} publication={:?} op={}",
+                expected_authority_id, expected_session_generation, writer_domain_id,
+                file_id, publication_identity, op_id,
+            );
+            error
+        })?;
         let mut receipt =
             HostPersistReceipt::new(ticket, provider_generation, completion_sequence)?;
         if receipt.evidence_digest != evidence_digest {
@@ -4833,7 +5031,10 @@ impl LifecycleStore {
         }
 
         let mut ledger = self.host_persist_receipts.lock().map_err(|_| Error::Io)?;
-        let mut candidate = ledger.clone();
+        // Stage only this batch. Consult the unchanged ledger as a read-through
+        // base, then publish both indexes after all entries validate. Cloning
+        // the ledger makes every receipt O(all outstanding receipts).
+        let mut candidate = HostPersistReceiptLedger::default();
         let mut inserted = 0usize;
         let mut duplicates = 0usize;
         for &receipt in receipts {
@@ -4843,7 +5044,11 @@ impl LifecycleStore {
                 receipt.ticket.writer_session_generation,
                 receipt.completion_sequence,
             );
-            if let Some(existing) = candidate.by_dependency.get(&dependency) {
+            if let Some(existing) = candidate
+                .by_dependency
+                .get(&dependency)
+                .or_else(|| ledger.by_dependency.get(&dependency))
+            {
                 if *existing == receipt {
                     duplicates = duplicates.saturating_add(1);
                     continue;
@@ -4865,7 +5070,11 @@ impl LifecycleStore {
                     .fetch_add(receipts.len() as u64, Ordering::Relaxed);
                 return Err(Error::Invalid);
             }
-            if let Some(existing_dependency) = candidate.by_sequence.get(&sequence) {
+            if let Some(existing_dependency) = candidate
+                .by_sequence
+                .get(&sequence)
+                .or_else(|| ledger.by_sequence.get(&sequence))
+            {
                 eprintln!(
                     "LEGOFS_HOST_RECEIPT_REJECT stage=sequence_conflict authority={} session_generation={} writer_domain={} file={} sequence={} op={} extent={} extent_generation={} existing_dependency={:?}",
                     expected_authority_id,
@@ -4886,7 +5095,8 @@ impl LifecycleStore {
             candidate.by_dependency.insert(dependency, receipt);
             inserted = inserted.saturating_add(1);
         }
-        *ledger = candidate;
+        ledger.by_sequence.extend(candidate.by_sequence);
+        ledger.by_dependency.extend(candidate.by_dependency);
         self.host_persist_receipts_accepted
             .fetch_add(inserted as u64, Ordering::Relaxed);
         self.host_persist_receipts_duplicate
@@ -5550,9 +5760,8 @@ impl LifecycleStore {
         extent_ids: &[u64],
         segment_ids: &[u64],
     ) -> Result<(), Error> {
-        if extent_ids.is_empty() && segment_ids.is_empty() {
-            return Err(Error::Invalid);
-        }
+        // Empty grant sets reserve allocator watermarks only. In particular,
+        // operation-ID refill must not join an unrelated missing writer proof.
         target.next_extent_id = Some(
             target
                 .next_extent_id
@@ -5640,10 +5849,12 @@ impl LifecycleStore {
         segment_ids: &[u64],
     ) -> Result<LifecycleWriteSet, Error> {
         let mut write_set = LifecycleWriteSet::default();
-        if let Some(version) = runtime.files.dirty.get(&LIFECYCLE_DIRECT_ARENA_FILE_ID) {
-            write_set
-                .files
-                .insert(LIFECYCLE_DIRECT_ARENA_FILE_ID, *version);
+        if !extent_ids.is_empty() {
+            if let Some(version) = runtime.files.dirty.get(&LIFECYCLE_DIRECT_ARENA_FILE_ID) {
+                write_set
+                    .files
+                    .insert(LIFECYCLE_DIRECT_ARENA_FILE_ID, *version);
+            }
         }
         for extent_id in extent_ids {
             let extent = runtime.extents.get(extent_id).ok_or(Error::Io)?;
@@ -5686,6 +5897,20 @@ impl LifecycleStore {
         extent_ids: &[u64],
         segment_ids: &[u64],
     ) -> Result<(), Error> {
+        let write_set = Self::arena_grant_write_set(runtime, extent_ids, segment_ids)?;
+        self.persist_independent_recovery_delta_locked(write_set, |delta| {
+            Self::overlay_arena_grant_recovery_delta(delta, runtime, extent_ids, segment_ids)
+        })
+    }
+
+    /// Caller holds state and supplies only proven dependency-independent
+    /// recovery changes. Overlay the same changes into any older captured cut
+    /// so its later append cannot resurrect returned leases or old watermarks.
+    fn persist_independent_recovery_delta_locked(
+        &self,
+        write_set: LifecycleWriteSet,
+        overlay: impl Fn(&mut LifecycleStateDelta) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         if !self.healthy.load(Ordering::Acquire) {
             return Err(Error::Io);
         }
@@ -5696,23 +5921,8 @@ impl LifecycleStore {
             .map_err(|_| Error::Io)?;
         let delta_started = Instant::now();
         let mut durable_delta = LifecycleStateDelta::default();
-        Self::overlay_arena_grant_recovery_delta(
-            &mut durable_delta,
-            runtime,
-            extent_ids,
-            segment_ids,
-        )?;
+        overlay(&mut durable_delta)?;
         let delta_ns = u64::try_from(delta_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        let write_set = Self::arena_grant_write_set(runtime, extent_ids, segment_ids)?;
-        let mut updated_pending = pending.clone();
-        if let Some(pending) = &mut updated_pending {
-            Self::overlay_arena_grant_recovery_delta(
-                &mut pending.cut.delta,
-                runtime,
-                extent_ids,
-                segment_ids,
-            )?;
-        }
         let result = (|| {
             let lock_started = Instant::now();
             let mut log = self.state_log.lock().map_err(|_| Error::Io)?;
@@ -5740,7 +5950,15 @@ impl LifecycleStore {
             self.healthy.store(false, Ordering::Release);
         }
         result?;
-        *pending = updated_pending;
+        // The caller still holds state; the already validated overlay reads
+        // the same immutable records. Change only its exact keys, not a clone
+        // of every captured operation and pending payload dependency.
+        if let Some(pending) = pending.as_mut() {
+            if let Err(error) = overlay(&mut pending.cut.delta) {
+                self.healthy.store(false, Ordering::Release);
+                return Err(error);
+            }
+        }
         Ok(())
     }
 
@@ -5975,6 +6193,13 @@ impl LifecycleStore {
             .unwrap_or(0)
     }
 
+    pub fn checked_layout_epoch(&self) -> Result<u64, Error> {
+        if !self.healthy.load(Ordering::Acquire) {
+            return Err(Error::Io);
+        }
+        Ok(self.state.lock().map_err(|_| Error::Io)?.layout_epoch)
+    }
+
     pub fn layout_epoch(&self) -> u64 {
         self.state
             .lock()
@@ -5987,6 +6212,36 @@ impl LifecycleStore {
         owner: u64,
         count: u32,
     ) -> Result<LifecycleOperationIdGrant, Error> {
+        self.grant_operation_ids_with_barrier(owner, count, true)
+    }
+
+    /// Persist only the allocator reservation, preserving an older pending
+    /// cut's watermark without closing unrelated visible payload dependencies.
+    pub fn grant_operation_ids_independent(
+        &self,
+        owner: u64,
+        count: u32,
+    ) -> Result<LifecycleOperationIdGrant, Error> {
+        if owner == 0 || count == 0 || count > MAX_OPERATION_ID_GRANT {
+            return Err(Error::Invalid);
+        }
+        let mut state = self.lock_state()?;
+        let first = state.next_operation_id.max(1);
+        state.next_operation_id = first.checked_add(u64::from(count)).ok_or(Error::NoSpace)?;
+        self.persist_dependency_independent_arena_grant_locked(&state, &[], &[])?;
+        Ok(LifecycleOperationIdGrant {
+            owner,
+            first,
+            count,
+        })
+    }
+
+    fn grant_operation_ids_with_barrier(
+        &self,
+        owner: u64,
+        count: u32,
+        durable_success: bool,
+    ) -> Result<LifecycleOperationIdGrant, Error> {
         if owner == 0 || count == 0 || count > MAX_OPERATION_ID_GRANT {
             return Err(Error::Invalid);
         }
@@ -5994,12 +6249,45 @@ impl LifecycleStore {
         let first = state.next_operation_id.max(1);
         let next = first.checked_add(u64::from(count)).ok_or(Error::NoSpace)?;
         state.next_operation_id = next;
-        self.persist_locked(&mut state)?;
+        self.persist_locked_with_barrier(&mut state, durable_success)?;
         Ok(LifecycleOperationIdGrant {
             owner,
             first,
             count,
         })
+    }
+
+    /// Establish first-write geometry under the file's lifecycle authority.
+    /// An empty file has no candidate/payload dependency, so its exact record
+    /// can be persisted independently of unrelated files' outstanding receipts.
+    /// Existing geometry wins; callers must stage using the returned length.
+    pub fn select_file_range_length(&self, file_id: u64, preferred: u32) -> Result<u32, Error> {
+        if file_id == 0
+            || file_id == LIFECYCLE_DIRECT_ARENA_FILE_ID
+            || !lifecycle_direct_semantic_range_length_valid(preferred)
+        {
+            return Err(Error::Invalid);
+        }
+        let mut state = self.lock_state()?;
+        let file = state.files.get(&file_id).ok_or(Error::NotFound)?;
+        if !file.exists {
+            return Err(Error::NotFound);
+        }
+        if file.range_length != 0 {
+            return Ok(file.range_length);
+        }
+        let file = state.files.get_mut(&file_id).ok_or(Error::Io)?;
+        file.range_length = preferred;
+        let selected = file.clone();
+        let mut write_set = LifecycleWriteSet::default();
+        write_set
+            .files
+            .insert(file_id, *state.files.dirty.get(&file_id).ok_or(Error::Io)?);
+        self.persist_independent_recovery_delta_locked(write_set, |delta| {
+            delta.files.insert(file_id, Some(selected.clone()));
+            Ok(())
+        })?;
+        Ok(preferred)
     }
 
     pub fn range_generation(&self, file_id: u64, range: LogicalRange) -> Result<u64, Error> {
@@ -6123,6 +6411,29 @@ impl LifecycleStore {
         })
     }
 
+    /// Observe accepted file state without waiting or running retirement work.
+    /// The caller must leave maintenance to the normal lifecycle progress path.
+    /// None means contention, not an absent file or a stale metadata cache.
+    pub fn try_file_info(&self, file_id: u64) -> Result<Option<LifecycleFileInfo>, Error> {
+        let state = match self.state.try_lock() {
+            Ok(state) => state,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::sync::TryLockError::Poisoned(_)) => return Err(Error::Io),
+        };
+        if !self.healthy.load(Ordering::Acquire) {
+            return Err(Error::Io);
+        }
+        let file = state.files.get(&file_id).ok_or(Error::NotFound)?;
+        Ok(Some(LifecycleFileInfo {
+            file_id,
+            name: file.name.clone(),
+            exists: file.exists,
+            namespace_epoch: state.namespace_epoch,
+            range_length: file.range_length,
+            attributes: file.attributes,
+        }))
+    }
+
     pub fn files_are_namespace_only(&self, file_ids: &[u64]) -> Result<bool, Error> {
         let state = self.lock_state()?;
         for file_id in file_ids {
@@ -6242,6 +6553,7 @@ impl LifecycleStore {
             startup_small_runtime_segments: self.startup_small_runtime_segments,
             startup_small_runtime_cells: self.startup_small_runtime_cells,
             active_read_leases,
+            read_release_inline_calls: self.read_release_inline_calls.load(Ordering::Relaxed),
             direct_mapped_extents: state
                 .extents
                 .values()
@@ -7564,6 +7876,14 @@ impl LifecycleStore {
         self.backend
             .reserve_block(extent_id, 0, 0, request.range.length as usize)?;
         if reusing {
+            // The backend may enlarge a retained free allocation before the
+            // reserve record (or an injected EIO). Keep its derived size class
+            // current even when no new lifecycle lease is issued.
+            let class = Self::arena_reuse_class(self.backend.as_ref(), extent_id);
+            self.reusable_arena
+                .lock()
+                .map_err(|_| Error::Io)?
+                .update(extent_id, class);
             // Auto-recycled backend slots deliberately retain their physical
             // allocation. Clear the complete new semantic range before any
             // direct grant or Blob update can observe it. Durability is not
@@ -7602,7 +7922,7 @@ impl LifecycleStore {
             checksum: 0,
             physical: LifecyclePhysicalRef::legacy(extent_id),
         };
-        state.reusable.remove(&extent_id);
+        self.remove_reusable_locked(&mut state, extent_id)?;
         if extent_id == state.next_extent_id {
             state.next_extent_id = state.next_extent_id.checked_add(1).ok_or(Error::NoSpace)?;
         }
@@ -8112,25 +8432,7 @@ impl LifecycleStore {
         // pool size-classed by the authoritative backend length.  This also
         // avoids descriptor rewrites and over-sanitizing a larger extent on
         // the arena refill fast path.
-        let mut reusable_extents = state
-            .reusable
-            .iter()
-            .filter_map(|extent_id| {
-                let logical_length = self.backend.block_len(*extent_id, 0);
-                if logical_length != slot_length as usize {
-                    return None;
-                }
-                self.backend
-                    .direct_mapping(*extent_id, 0)
-                    .filter(|mapping| mapping.length >= u64::from(slot_length))
-                    .map(|_| *extent_id)
-            })
-            .collect::<Vec<_>>();
-        reusable_extents.sort_unstable();
-        let mut extent_ids = reusable_extents
-            .into_iter()
-            .take(count as usize)
-            .collect::<Vec<_>>();
+        let mut extent_ids = self.reusable_arena_candidates(&state, count, slot_length)?;
         let fresh_count = count as usize - extent_ids.len();
         if matches!(
             self.max_extents,
@@ -8141,6 +8443,39 @@ impl LifecycleStore {
                     .saturating_add(fresh_count)
                     > max_extents
         ) {
+            // Diagnose admission exhaustion from the already-held state cut.
+            // This walk runs only on failure, never on successful refill.
+            let mut classes = BTreeMap::<String, usize>::new();
+            for extent in state.extents.values() {
+                if !matches!(extent.physical, LifecyclePhysicalRef::LegacyWindow { .. }) {
+                    continue;
+                }
+                let key = format!(
+                    "{:?}/bytes={}/mapped={}/lease={}/published={}",
+                    extent.state,
+                    extent.range.length,
+                    extent.direct_mapped,
+                    extent.live_lease,
+                    extent.published,
+                );
+                *classes.entry(key).or_default() += 1;
+            }
+            let pending = self.deferred_retirements.lock().map_err(|_| Error::Io)?;
+            eprintln!(
+                "BADFS_LIFECYCLE_EXTENT_CENSUS classes={:?} retirement_pending={} retirement_front_epoch={:?} completed_layout_epoch={} visible_layout_epoch={} backend_allocated_bytes={} backend_capacity_bytes={}",
+                classes, pending.ordered.len(), pending.ordered.front().map(|entry| entry.layout_epoch),
+                self.completed_layout_epoch.load(Ordering::Acquire), state.layout_epoch,
+                self.backend.allocated_bytes(), self.backend.data_capacity_bytes(),
+            );
+            eprintln!(
+                "BADFS_LIFECYCLE_ALLOCATION_EXHAUSTED resource=general-extents limit={:?} retained={} reusable={} requested_slots={} fresh_slots={} slot_bytes={}",
+                self.max_extents,
+                state.extents.legacy_window_count(),
+                state.reusable.len(),
+                count,
+                fresh_count,
+                slot_length,
+            );
             return Err(Error::NoSpace);
         }
         let mut next_extent_id = state.next_extent_id.max(1);
@@ -8336,6 +8671,14 @@ impl LifecycleStore {
         let grant_install_started = Instant::now();
         let mut direct_grants = self.direct_grants.lock().map_err(|_| Error::Io)?;
         apply_patch(&mut state);
+        // Do not mutate the runtime index when applying a debug/staged patch.
+        // Only the accepted live transition removes these retained allocations.
+        {
+            let mut index = self.reusable_arena.lock().map_err(|_| Error::Io)?;
+            for (extent_id, _, _, _, _) in &traces {
+                index.remove(*extent_id);
+            }
+        }
         {
             for &(lease, placement) in &placements {
                 direct_grants.insert(
@@ -8458,7 +8801,10 @@ impl LifecycleStore {
         let mut pool_guard = self.small_segment_pool.lock().map_err(|_| Error::Io)?;
         let lock_wait_ns = lock_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         let clone_started = Instant::now();
-        let mut staged_pool = pool_guard.as_ref().ok_or(Error::NotSupported)?.clone();
+        let mut staged_pool = pool_guard
+            .as_mut()
+            .ok_or(Error::NotSupported)?
+            .allocation_transaction();
         let state_clone_ns = clone_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         let allocator_barriers_before = self.backend.persist_stats().allocator_barriers;
 
@@ -8473,6 +8819,7 @@ impl LifecycleStore {
 
         let allocation_started = Instant::now();
         let mut claims = BTreeSet::new();
+        let mut segment_updates = BTreeMap::new();
         let mut touched_segments = BTreeSet::new();
         let mut grants = Vec::with_capacity(count as usize);
         let mut placements = Vec::with_capacity(count as usize);
@@ -8524,7 +8871,7 @@ impl LifecycleStore {
                 {
                     return Err(Error::Io);
                 }
-                state.small_segments.insert(
+                segment_updates.insert(
                     claim.segment_id,
                     DurableSmallSegmentRecord {
                         generation: claim.segment_generation,
@@ -8547,7 +8894,17 @@ impl LifecycleStore {
         }
         for segment_id in touched_segments {
             let runtime_state = staged_pool.segment_state(segment_id).ok_or(Error::Io)?;
-            let durable = state.small_segments.get_mut(&segment_id).ok_or(Error::Io)?;
+            if !segment_updates.contains_key(&segment_id) {
+                segment_updates.insert(
+                    segment_id,
+                    state
+                        .small_segments
+                        .get(&segment_id)
+                        .cloned()
+                        .ok_or(Error::Io)?,
+                );
+            }
+            let durable = segment_updates.get_mut(&segment_id).ok_or(Error::Io)?;
             if durable.owner != owner {
                 return Err(Error::Io);
             }
@@ -8559,10 +8916,13 @@ impl LifecycleStore {
             .min(u64::MAX as u128) as u64;
 
         // Cut completion also advances packed payload states. Do not hold
-        // this lock while waiting for durability_cut, or install a stale
-        // clone after a cut has completed. State remains locked, so no new
+        // this lock while waiting for durability_cut. Commit only the touched
+        // segments after every allocation validates. State remains locked, so no new
         // allocation/mapping can escape before grant persistence succeeds.
-        *pool_guard = Some(staged_pool);
+        staged_pool.commit();
+        for (segment_id, durable) in segment_updates {
+            state.small_segments.insert(segment_id, durable);
+        }
         drop(pool_guard);
         let persist_started = Instant::now();
         if !claims.is_empty() {
@@ -9980,7 +10340,7 @@ impl LifecycleStore {
                     .extents
                     .insert(source.actual_lease.extent_id, free.clone());
                 if matches!(free.physical, LifecyclePhysicalRef::LegacyWindow { .. }) {
-                    state.reusable.insert(source.actual_lease.extent_id);
+                    self.add_reusable_locked(&mut state, source.actual_lease.extent_id)?;
                 }
                 merged_sources.push((
                     items[index].request.clone(),
@@ -10580,12 +10940,33 @@ impl LifecycleStore {
     }
 
     /// Gracefully return arena slots that the client never published. The
-    /// client attests that no writable mapping remains; acquiring the full
-    /// range supplies the coherence fence before the slots become reusable.
+    /// client attests that no writable mapping remains; acquiring each granted
+    /// range supplies the coherence fence. Dense slots return to the free list;
+    /// packed cells retire under their durable segment claim and still require
+    /// segment sanitization before physical reuse.
     pub fn release_direct_write_arena(
         &self,
         owner: u64,
         leases: &[LifecycleLease],
+    ) -> Result<usize, Error> {
+        self.release_direct_write_arena_with_recovery(owner, leases, false)
+    }
+
+    /// Return only exact unused grants, without joining unrelated visible
+    /// writes. The caller attests that all supplied mappings are gone.
+    pub fn release_direct_write_arena_independent(
+        &self,
+        owner: u64,
+        leases: &[LifecycleLease],
+    ) -> Result<usize, Error> {
+        self.release_direct_write_arena_with_recovery(owner, leases, true)
+    }
+
+    fn release_direct_write_arena_with_recovery(
+        &self,
+        owner: u64,
+        leases: &[LifecycleLease],
+        independent: bool,
     ) -> Result<usize, Error> {
         if owner == 0 || leases.len() > LIFECYCLE_DIRECT_ARENA_MAX_SLOTS as usize {
             return Err(Error::Invalid);
@@ -10595,9 +10976,52 @@ impl LifecycleStore {
         }
         let mut state = self.lock_state()?;
         let mut validated = Vec::with_capacity(leases.len());
+        let mut packed = Vec::new();
+        let mut seen = HashSet::new();
         for lease in leases {
-            if lease.owner != owner || lease.file_id != LIFECYCLE_DIRECT_ARENA_FILE_ID {
+            if lease.owner != owner
+                || lease.file_id != LIFECYCLE_DIRECT_ARENA_FILE_ID
+                || !seen.insert(lease.op_id)
+            {
                 return Err(Error::Invalid);
+            }
+            let record = self
+                .direct_grants
+                .lock()
+                .map_err(|_| Error::Io)?
+                .get(&Self::direct_grant_key(*lease))
+                .copied();
+            if let Some(record) = record {
+                if let LifecyclePhysicalRef::SmallCell(reference) = record.placement.physical {
+                    let segment = state
+                        .small_segments
+                        .get(&reference.segment_id)
+                        .ok_or(Error::Invalid)?;
+                    if record.lease != *lease
+                        || state.operations.contains_key(&lease.op_id)
+                        || lease.lease_epoch != state.server_epoch
+                        || lease.extent_generation != reference.cell_generation
+                        || lease.range.length != record.placement.data_length
+                        || Some(lease.range.start)
+                            != lease
+                                .op_id
+                                .checked_mul(u64::from(LIFECYCLE_DIRECT_ARENA_MAX_SLOT_BYTES))
+                        || segment.owner != owner
+                        || segment.generation != reference.segment_generation
+                        || !matches!(
+                            segment.state,
+                            SmallSegmentState::ActiveAppend | SmallSegmentState::SealedLive
+                        )
+                        || record
+                            .placement
+                            .validate(self.backend.map_alignment(), self.backend.device_size())
+                            .is_err()
+                    {
+                        return Err(Error::Invalid);
+                    }
+                    packed.push((record, reference));
+                    continue;
+                }
             }
             let operation = state
                 .operations
@@ -10628,18 +11052,89 @@ impl LifecycleStore {
             self.acquire_direct_dirty_ranges(&ownership_ranges)?;
         }
 
+        if !packed.is_empty() {
+            let ranges = packed
+                .iter()
+                .map(|(record, reference)| BackendSmallRange {
+                    reference: *reference,
+                    offset: 0,
+                    length: record.placement.data_length as usize,
+                })
+                .collect::<Vec<_>>();
+            self.backend.acquire_packed_small_ranges(&ranges)?;
+            self.coherent_acquire_ops
+                .fetch_add(ranges.len() as u64, Ordering::Relaxed);
+            self.coherent_acquire_bytes.fetch_add(
+                ranges.iter().map(|range| range.length as u64).sum(),
+                Ordering::Relaxed,
+            );
+            self.small_segment_pool
+                .lock()
+                .map_err(|_| Error::Io)?
+                .as_mut()
+                .ok_or(Error::Io)?
+                .retire_unpublished_batch(
+                    owner,
+                    &packed
+                        .iter()
+                        .map(|(_, reference)| *reference)
+                        .collect::<Vec<_>>(),
+                )
+                .map_err(|_| Error::Invalid)?;
+        }
+
         let mut transitions = Vec::with_capacity(validated.len());
         for (lease, old) in validated {
             let free = ExtentRecord::free(old.generation, old.lease_epoch, old.physical);
             state.extents.insert(lease.extent_id, free.clone());
-            state.reusable.insert(lease.extent_id);
+            self.add_reusable_locked(&mut state, lease.extent_id)?;
             let result = state.operations.get_mut(&lease.op_id).ok_or(Error::Io)?;
             result.status = LifecycleOperationStatus::Success;
+            if independent {
+                // Returning an unpublished arena has no data publication epoch.
+                // Its prepare-time V may still be outside the durable prefix;
+                // do not falsely certify that unrelated epoch as durable.
+                result.layout_epoch = 0;
+            }
             result.error.clear();
             self.forget_direct_grant(lease)?;
             transitions.push((lease.extent_id, old, free));
         }
-        self.persist_locked(&mut state)?;
+        if !transitions.is_empty() {
+            if independent {
+                let mut write_set = LifecycleWriteSet::default();
+                for (id, old, _) in &transitions {
+                    write_set
+                        .extents
+                        .insert(*id, *state.extents.dirty.get(id).ok_or(Error::Io)?);
+                    write_set.operations.insert(
+                        old.op_id,
+                        *state.operations.dirty.get(&old.op_id).ok_or(Error::Io)?,
+                    );
+                    write_set
+                        .reusable
+                        .insert(*id, *state.reusable.dirty.get(id).ok_or(Error::Io)?);
+                }
+                self.persist_independent_recovery_delta_locked(write_set, |delta| {
+                    for (id, old, free) in &transitions {
+                        delta.extents.insert(*id, Some(free.clone()));
+                        delta.operations.insert(
+                            old.op_id,
+                            Some(state.operations.get(&old.op_id).ok_or(Error::Io)?.clone()),
+                        );
+                        delta.reusable.insert(*id, true);
+                    }
+                    Ok(())
+                })?;
+            } else {
+                self.persist_locked(&mut state)?;
+            }
+        }
+        // Runtime-only cells retain their durable segment claim. Retirement
+        // is not sanitization or permission to reuse the physical segment.
+        for (record, _) in packed {
+            self.forget_direct_grant(record.lease)?;
+        }
         drop(state);
         for (extent_id, old, free) in transitions {
             self.emit_transition(
@@ -10927,7 +11422,7 @@ impl LifecycleStore {
         for (lease, old) in validated {
             let free = ExtentRecord::free(old.generation, old.lease_epoch, old.physical);
             state.extents.insert(lease.extent_id, free.clone());
-            state.reusable.insert(lease.extent_id);
+            self.add_reusable_locked(&mut state, lease.extent_id)?;
             let operation = state.operations.get_mut(&lease.op_id).ok_or(Error::Io)?;
             operation.status = LifecycleOperationStatus::Success;
             operation.error.clear();
@@ -10982,6 +11477,11 @@ impl LifecycleStore {
         registry
             .released_snapshots
             .retain(|_, released| released.lease.owner != owner);
+        registry.released_snapshot_range_count = registry
+            .released_snapshots
+            .values()
+            .map(|released| released.generations.len() + released.mapped_ranges.len())
+            .sum();
         drop(registry);
         drop(state);
 
@@ -11312,6 +11812,16 @@ impl LifecycleStore {
         dirty_offset: u32,
         data: &[u8],
     ) -> Result<LifecycleOperationResult, Error> {
+        self.write_blob_atomic_with_barrier(request, dirty_offset, data, true)
+    }
+
+    fn write_blob_atomic_with_barrier(
+        &self,
+        request: LifecycleReserveRequest,
+        dirty_offset: u32,
+        data: &[u8],
+        durable_success: bool,
+    ) -> Result<LifecycleOperationResult, Error> {
         if request.failpoint.is_some() || data.is_empty() {
             return Err(Error::Invalid);
         }
@@ -11336,7 +11846,7 @@ impl LifecycleStore {
         if result.status.is_terminal() {
             return Ok(result);
         }
-        self.publish(lease, None)
+        self.publish_with_barrier(lease, None, durable_success)
     }
 
     pub fn persist(
@@ -11571,6 +12081,15 @@ impl LifecycleStore {
         lease: LifecycleLease,
         failpoint: Option<LifecycleFailpointSpec>,
     ) -> Result<LifecycleOperationResult, Error> {
+        self.publish_with_barrier(lease, failpoint, true)
+    }
+
+    fn publish_with_barrier(
+        &self,
+        lease: LifecycleLease,
+        failpoint: Option<LifecycleFailpointSpec>,
+        durable_success: bool,
+    ) -> Result<LifecycleOperationResult, Error> {
         let mut state = self.lock_state()?;
         let operation = state
             .operations
@@ -11626,7 +12145,7 @@ impl LifecycleStore {
             result.status = LifecycleOperationStatus::Eio;
             result.error = "publish_without_persist".to_owned();
             let result = result.clone();
-            self.persist_locked(&mut state)?;
+            self.persist_locked_with_barrier(&mut state, durable_success)?;
             self.forget_direct_grant(lease)?;
             drop(state);
             self.emit_transition(
@@ -11668,7 +12187,13 @@ impl LifecycleStore {
             retired_new.owner = 0;
             retired_new.fenced = false;
             state.extents.insert(*retired_id, retired_new);
-            if !revoke_in_flight {
+            if !durable_success {
+                self.defer_retirement_locked(DeferredRetirement {
+                    layout_epoch: state.layout_epoch.checked_add(1).ok_or(Error::NoSpace)?,
+                    extent_id: *retired_id,
+                    generation: retired_old.generation,
+                })?;
+            } else if !revoke_in_flight {
                 recycled = self.auto_recycle_unmapped_locked(&mut state, *retired_id)?;
             }
         }
@@ -11699,7 +12224,7 @@ impl LifecycleStore {
         result.layout_epoch = publish_epoch;
         result.error.clear();
         let result = result.clone();
-        self.persist_locked(&mut state)?;
+        self.persist_locked_with_barrier(&mut state, durable_success)?;
         // Durable authority is established first. A new generation is armed
         // lazily by its first read grant; only an old extent that was actually
         // mapped can have cached readers and therefore needs invalidation
@@ -11941,7 +12466,76 @@ impl LifecycleStore {
                 return Err(Error::Invalid);
             }
         }
-        let mut state = self.lock_state()?;
+        let state = self.lock_state()?;
+        self.acquire_reads_locked(owner, file_id, ranges, region_id, state)
+    }
+
+    /// Plan at most `max_ranges` from an application byte read and acquire its
+    /// immutable generations before releasing the EOF/layout state lock.
+    pub fn acquire_byte_read(
+        &self,
+        owner: u64,
+        file_id: u64,
+        offset: u64,
+        requested_length: u64,
+        max_ranges: usize,
+        region_id: FabricRegionId,
+    ) -> Result<LifecycleByteReadPlan, Error> {
+        if owner == 0 || max_ranges == 0 || max_ranges > LIFECYCLE_READ_BATCH_MAX {
+            return Err(Error::Invalid);
+        }
+        offset.checked_add(requested_length).ok_or(Error::Invalid)?;
+        let state = self.lock_state()?;
+        let file = state
+            .files
+            .get(&file_id)
+            .filter(|file| file.exists)
+            .ok_or(Error::NotFound)?;
+        let size = file
+            .attributes
+            .map(|attributes| attributes.size)
+            .unwrap_or(0);
+        let range_length = file.range_length;
+        let mut length = requested_length.min(size.saturating_sub(offset));
+        if length == 0 || range_length == 0 {
+            return Ok(LifecycleByteReadPlan {
+                offset,
+                length,
+                range_length,
+                grants: Vec::new(),
+            });
+        }
+        let granularity = u64::from(range_length);
+        let within = offset % granularity;
+        let capacity = granularity
+            .checked_mul(max_ranges as u64)
+            .and_then(|bytes| bytes.checked_sub(within))
+            .ok_or(Error::Invalid)?;
+        length = length.min(capacity);
+        let end = offset.checked_add(length).ok_or(Error::Invalid)?;
+        let mut position = offset - within;
+        let mut ranges = Vec::with_capacity(max_ranges);
+        while position < end {
+            ranges.push(LogicalRange::new(position, range_length)?);
+            position = position.checked_add(granularity).ok_or(Error::Invalid)?;
+        }
+        let grants = self.acquire_reads_locked(owner, file_id, &ranges, region_id, state)?;
+        Ok(LifecycleByteReadPlan {
+            offset,
+            length,
+            range_length,
+            grants,
+        })
+    }
+
+    fn acquire_reads_locked(
+        &self,
+        owner: u64,
+        file_id: u64,
+        ranges: &[LogicalRange],
+        region_id: FabricRegionId,
+        mut state: MutexGuard<'_, LifecycleDurableState>,
+    ) -> Result<Vec<Option<LifecycleReadGrant>>, Error> {
         if !state
             .files
             .get(&file_id)
@@ -12081,6 +12675,149 @@ impl LifecycleStore {
         Ok(grants)
     }
 
+    /// Single-range read hot path. Larger batches and tracing retain the
+    /// ordinary worker implementation. None installs no lease and changes no
+    /// lifecycle/publication state (a reserved lease ID may be skipped).
+    pub fn try_acquire_reads(
+        &self,
+        owner: u64,
+        file_id: u64,
+        ranges: &[LogicalRange],
+        region_id: FabricRegionId,
+    ) -> Result<Option<Vec<Option<LifecycleReadGrant>>>, Error> {
+        if owner == 0 || ranges.is_empty() || ranges.len() > LIFECYCLE_READ_BATCH_MAX {
+            return Err(Error::Invalid);
+        }
+        if ranges.len() != 1 || self.trace.enabled() {
+            return Ok(None);
+        }
+        let range = ranges[0];
+        range.validate()?;
+        if !self.healthy.load(Ordering::Acquire) {
+            return Err(Error::Io);
+        }
+        let mut state = match self.state.try_lock() {
+            Ok(state) => state,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::sync::TryLockError::Poisoned(_)) => return Err(Error::Io),
+        };
+        let mut registry = match self.read_leases.try_lock() {
+            Ok(registry) => registry,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::sync::TryLockError::Poisoned(_)) => return Err(Error::Io),
+        };
+        if !state.files.get(&file_id).is_some_and(|file| file.exists) {
+            return Err(Error::NotFound);
+        }
+        let Some(layout) = state.layouts.get(&(file_id, range)).cloned() else {
+            return Ok(Some(vec![None]));
+        };
+        let old = state.extents.get(&layout.extent_id).ok_or(Error::Io)?;
+        if old.state != ExtentLifecycleState::Published
+            || !old.committed
+            || !old.persisted
+            || !old.published
+            || old.generation != layout.generation
+        {
+            return Err(Error::Io);
+        }
+        let checksum = old.checksum;
+        let descriptor = Self::publication_descriptor_locked(&state, layout.extent_id)?;
+        let location = match layout.physical {
+            LifecyclePhysicalRef::LegacyWindow {
+                window_id,
+                block_index,
+            } => BackendReadLocation::Window {
+                window_id,
+                block_index: block_index as usize,
+            },
+            LifecyclePhysicalRef::SmallCell(reference) => BackendReadLocation::SmallCell(reference),
+        };
+        // Reserve before descriptor mutation. IDs are unique across the normal
+        // path too; a busy backend may consume an ID but never creates a lease.
+        let read_lease_id = self
+            .next_read_lease_id
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                current
+                    .checked_add(1)
+                    .filter(|next| current != 0 && *next != 0)
+            })
+            .map_err(|_| Error::NoSpace)?;
+        if registry.active.contains_key(&read_lease_id) {
+            return Err(Error::Io);
+        }
+        let Some(armed) = self.backend.try_arm_read(location, descriptor)? else {
+            return Ok(None);
+        };
+        let lease = LifecycleReadLease {
+            read_lease_id,
+            owner,
+            server_epoch: state.server_epoch,
+            file_id,
+            range,
+            extent_id: layout.extent_id,
+            extent_generation: layout.generation,
+            layout_epoch: layout.layout_epoch,
+        };
+        let mut extent = state
+            .extents
+            .get(&layout.extent_id)
+            .expect("validated extent under lock")
+            .clone();
+        if !extent.direct_mapped {
+            extent.direct_mapped = true;
+            state.extents.insert(layout.extent_id, extent);
+        }
+        registry.insert_active(lease)?;
+        Ok(Some(vec![Some(LifecycleReadGrant {
+            lease,
+            region_id,
+            mapping_offset: armed.data.offset,
+            mapping_length: armed.data.length,
+            data_length: range.length,
+            data_offset: armed.data_offset,
+            physical: layout.physical,
+            checksum,
+            publication: Some(LifecyclePublicationGrant {
+                mapping_offset: armed.publication.mapping.offset,
+                mapping_length: armed.publication.mapping.length,
+                descriptor_offset: armed.publication.descriptor_offset,
+            }),
+        })]))
+    }
+
+    /// Collect at most one overflow entry, in logical-range order. Both
+    /// snapshot callers hold the lifecycle lock: their work must depend on
+    /// this file's bounded view, never the size of unrelated namespaces or an
+    /// oversized target file. The extra entry preserves fail-closed rejection.
+    fn bounded_file_layouts(
+        state: &LifecycleDurableState,
+        file_id: u64,
+        maximum: usize,
+    ) -> Vec<(LogicalRange, LayoutRecord)> {
+        state
+            .layouts
+            .range((
+                Bound::Included((
+                    file_id,
+                    LogicalRange {
+                        start: 0,
+                        length: 0,
+                    },
+                )),
+                Bound::Included((
+                    file_id,
+                    LogicalRange {
+                        start: u64::MAX,
+                        length: u32::MAX,
+                    },
+                )),
+            ))
+            .take(maximum.saturating_add(1))
+            .map(|((_, range), layout)| (*range, layout.clone()))
+            .collect()
+    }
+
     /// Reconstruct one immutable runtime layout directly from the durable
     /// current state. Every exposed generation receives the same conservative
     /// mapping guard used by server-issued snapshots; the command-free pilot
@@ -12112,29 +12849,7 @@ impl LifecycleStore {
             return Ok(None);
         }
 
-        // `layouts` is ordered by `(file_id, logical_range)`. Keep snapshot
-        // acquisition proportional to this file's ranges: an open must not
-        // scan every layout in a large namespace before it can read one file.
-        let layouts = state
-            .layouts
-            .range((
-                Bound::Included((
-                    file_id,
-                    LogicalRange {
-                        start: 0,
-                        length: 0,
-                    },
-                )),
-                Bound::Included((
-                    file_id,
-                    LogicalRange {
-                        start: u64::MAX,
-                        length: u32::MAX,
-                    },
-                )),
-            ))
-            .map(|((_, range), layout)| (*range, layout.clone()))
-            .collect::<Vec<_>>();
+        let layouts = Self::bounded_file_layouts(&state, file_id, DIRECT_FILE_LAYOUT_MAX_RANGES);
         if layouts.len() > DIRECT_FILE_LAYOUT_MAX_RANGES {
             return Ok(None);
         }
@@ -12228,6 +12943,23 @@ impl LifecycleStore {
         file_id: u64,
         region_id: FabricRegionId,
     ) -> Result<LifecycleReadSnapshotGrant, Error> {
+        self.acquire_read_snapshot_bounded(
+            owner,
+            file_id,
+            region_id,
+            LIFECYCLE_READ_SNAPSHOT_MAX_RANGES,
+        )
+    }
+
+    /// Namespace shared indexes carry their entries outside the fixed SQ/CQ
+    /// response. The caller supplies its bounded index capacity explicitly.
+    pub(crate) fn acquire_read_snapshot_bounded(
+        &self,
+        owner: u64,
+        file_id: u64,
+        region_id: FabricRegionId,
+        maximum: usize,
+    ) -> Result<LifecycleReadSnapshotGrant, Error> {
         if owner == 0 || file_id == 0 {
             return Err(Error::Invalid);
         }
@@ -12240,14 +12972,8 @@ impl LifecycleStore {
         {
             return Err(Error::NotFound);
         }
-        let layouts = state
-            .layouts
-            .iter()
-            .filter_map(|((candidate, range), layout)| {
-                (*candidate == file_id).then_some((*range, layout.clone()))
-            })
-            .collect::<Vec<_>>();
-        if layouts.len() > LIFECYCLE_READ_SNAPSHOT_MAX_RANGES {
+        let layouts = Self::bounded_file_layouts(&state, file_id, maximum);
+        if layouts.len() > maximum {
             return Err(Error::NotSupported);
         }
 
@@ -12375,10 +13101,25 @@ impl LifecycleStore {
         mapped_ranges: &[LogicalRange],
         completed: bool,
     ) -> Result<LifecycleReadSnapshotRelease, Error> {
+        self.release_read_snapshot_bounded(
+            lease,
+            mapped_ranges,
+            completed,
+            LIFECYCLE_READ_SNAPSHOT_MAX_RANGES,
+        )
+    }
+
+    pub(crate) fn release_read_snapshot_bounded(
+        &self,
+        lease: LifecycleReadSnapshotLease,
+        mapped_ranges: &[LogicalRange],
+        completed: bool,
+        maximum: usize,
+    ) -> Result<LifecycleReadSnapshotRelease, Error> {
         if lease.read_snapshot_id == 0 || lease.owner == 0 || lease.file_id == 0 {
             return Err(Error::Invalid);
         }
-        if mapped_ranges.len() > LIFECYCLE_READ_SNAPSHOT_MAX_RANGES {
+        if mapped_ranges.len() > maximum {
             return Err(Error::Invalid);
         }
         let mapped_range_count = mapped_ranges.len();
@@ -12425,11 +13166,21 @@ impl LifecycleStore {
             return Err(Error::Invalid);
         }
         let snapshot = registry.remove_snapshot(lease)?;
-        if registry.released_snapshots.len() >= MAX_READ_RELEASE_TOMBSTONES {
-            if let Some(oldest) = registry.released_snapshots.keys().next().copied() {
-                registry.released_snapshots.remove(&oldest);
-            }
+        // File indexes may capture far more than the legacy 64 entries.
+        // Bound replay evidence by retained range count as well as token count.
+        let retained = snapshot.generations.len() + mapped_ranges.len();
+        const MAX_SNAPSHOT_TOMBSTONE_RANGES: usize =
+            4 * crate::namespace::NAMESPACE_FILE_READ_MAX_RANGES;
+        while registry.released_snapshots.len() >= MAX_READ_RELEASE_TOMBSTONES
+            || registry.released_snapshot_range_count + retained > MAX_SNAPSHOT_TOMBSTONE_RANGES
+        {
+            let Some((_, oldest)) = registry.released_snapshots.pop_first() else {
+                break;
+            };
+            registry.released_snapshot_range_count -=
+                oldest.generations.len() + oldest.mapped_ranges.len();
         }
+        registry.released_snapshot_range_count += retained;
         registry.released_snapshots.insert(
             lease.read_snapshot_id,
             ReleasedReadSnapshot {
@@ -12529,6 +13280,61 @@ impl LifecycleStore {
         releases.pop().ok_or(Error::Io)
     }
 
+    fn validate_read_release_batch(leases: &[LifecycleReadLease]) -> Result<(), Error> {
+        if leases.is_empty() || leases.len() > LIFECYCLE_READ_RELEASE_MAX {
+            return Err(Error::Invalid);
+        }
+        let mut lease_ids = BTreeSet::new();
+        if leases.iter().any(|lease| {
+            lease.read_lease_id == 0 || lease.owner == 0 || !lease_ids.insert(lease.read_lease_id)
+        }) {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+
+    /// Complete a bounded release without parking a storage-worker command.
+    /// None means no mutation occurred and the caller must use release_reads.
+    /// Published extents cannot enter reclamation, and tracing must be off so
+    /// the shared transition cannot perform I/O or acquire any further locks.
+    /// Unrelated dirty-set cleanup and retirement reaping remain on the normal
+    /// lifecycle path; neither is a prerequisite for unmapping a live extent.
+    pub fn try_release_reads(
+        &self,
+        leases: &[LifecycleReadLease],
+        completed: bool,
+    ) -> Result<Option<Vec<LifecycleReadRelease>>, Error> {
+        Self::validate_read_release_batch(leases)?;
+        if self.trace.enabled() {
+            return Ok(None);
+        }
+        if !self.healthy.load(Ordering::Acquire) {
+            return Err(Error::Io);
+        }
+        let state = match self.state.try_lock() {
+            Ok(state) => state,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::sync::TryLockError::Poisoned(_)) => return Err(Error::Io),
+        };
+        let registry = match self.read_leases.try_lock() {
+            Ok(registry) => registry,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::sync::TryLockError::Poisoned(_)) => return Err(Error::Io),
+        };
+        if leases.iter().any(|lease| {
+            !state
+                .extents
+                .get(&lease.extent_id)
+                .is_some_and(|extent| extent.state == ExtentLifecycleState::Published)
+        }) {
+            return Ok(None);
+        }
+        let releases = self.release_reads_locked(leases, completed, state, registry)?;
+        self.read_release_inline_calls
+            .fetch_add(1, Ordering::Relaxed);
+        Ok(Some(releases))
+    }
+
     /// Release several already-unmapped read leases with one control-plane
     /// operation. The registry transition is all-or-nothing: every lease is
     /// validated before any active entry is removed. This keeps physical
@@ -12542,17 +13348,19 @@ impl LifecycleStore {
         leases: &[LifecycleReadLease],
         completed: bool,
     ) -> Result<Vec<LifecycleReadRelease>, Error> {
-        if leases.is_empty() || leases.len() > LIFECYCLE_READ_RELEASE_MAX {
-            return Err(Error::Invalid);
-        }
-        let mut lease_ids = BTreeSet::new();
-        if leases.iter().any(|lease| {
-            lease.read_lease_id == 0 || lease.owner == 0 || !lease_ids.insert(lease.read_lease_id)
-        }) {
-            return Err(Error::Invalid);
-        }
-        let mut state = self.lock_state()?;
-        let mut registry = self.read_leases.lock().map_err(|_| Error::Io)?;
+        Self::validate_read_release_batch(leases)?;
+        let state = self.lock_state()?;
+        let registry = self.read_leases.lock().map_err(|_| Error::Io)?;
+        self.release_reads_locked(leases, completed, state, registry)
+    }
+
+    fn release_reads_locked(
+        &self,
+        leases: &[LifecycleReadLease],
+        completed: bool,
+        mut state: MutexGuard<'_, LifecycleDurableState>,
+        mut registry: MutexGuard<'_, ReadLeaseRegistry>,
+    ) -> Result<Vec<LifecycleReadRelease>, Error> {
         let mut extents = Vec::with_capacity(leases.len());
         let mut active_releases = Vec::with_capacity(leases.len());
         for lease in leases {
@@ -12843,6 +13651,11 @@ impl LifecycleStore {
         read_leases
             .released_snapshots
             .retain(|_, released| released.lease.owner != owner);
+        read_leases.released_snapshot_range_count = read_leases
+            .released_snapshots
+            .values()
+            .map(|released| released.generations.len() + released.mapped_ranges.len())
+            .sum();
         drop(read_leases);
         self.forget_owner_direct_grants(owner)?;
         drop(state);
@@ -12883,7 +13696,12 @@ impl LifecycleStore {
         Ok(())
     }
 
-    fn quarantine_file_candidates(&self, file_id: u64, reason: &str) -> Result<(), Error> {
+    fn quarantine_file_candidates(
+        &self,
+        file_id: u64,
+        reason: &str,
+        durable_state: bool,
+    ) -> Result<(), Error> {
         let mut state = self.lock_state()?;
         if !state
             .files
@@ -12916,7 +13734,7 @@ impl LifecycleStore {
             events.push((extent_id, old, new));
         }
         if !events.is_empty() {
-            self.persist_locked(&mut state)?;
+            self.persist_locked_with_barrier(&mut state, durable_state)?;
         }
         drop(state);
         for (extent_id, old, new) in events {
@@ -12934,7 +13752,12 @@ impl LifecycleStore {
         Ok(())
     }
 
-    fn retire_layouts_at_or_after(&self, file_id: u64, start: u64) -> Result<(), Error> {
+    fn retire_layouts_at_or_after(
+        &self,
+        file_id: u64,
+        start: u64,
+        durable_state: bool,
+    ) -> Result<(), Error> {
         let mut state = self.lock_state()?;
         let layout_keys: Vec<(u64, LogicalRange)> = state
             .layouts
@@ -12957,11 +13780,18 @@ impl LifecycleStore {
             new.owner = 0;
             new.fenced = false;
             state.extents.insert(layout.extent_id, new.clone());
+            if !durable_state {
+                self.defer_retirement_locked(DeferredRetirement {
+                    layout_epoch: state.layout_epoch.checked_add(1).ok_or(Error::NoSpace)?,
+                    extent_id: layout.extent_id,
+                    generation: old.generation,
+                })?;
+            }
             events.push((layout.extent_id, old, new));
         }
         if !events.is_empty() {
             state.layout_epoch = state.layout_epoch.saturating_add(1);
-            self.persist_locked(&mut state)?;
+            self.persist_locked_with_barrier(&mut state, durable_state)?;
             for (extent_id, _, _) in &events {
                 self.sync_publication_locked(&state, *extent_id)?;
             }
@@ -12982,7 +13812,12 @@ impl LifecycleStore {
         Ok(())
     }
 
-    fn truncate_file_inner(&self, file_id: u64, new_size: u64) -> Result<(), Error> {
+    fn truncate_file_inner(
+        &self,
+        file_id: u64,
+        new_size: u64,
+        durable_state: bool,
+    ) -> Result<(), Error> {
         let range_length = {
             let state = self.lock_state()?;
             let established = state
@@ -12996,7 +13831,7 @@ impl LifecycleStore {
                 established
             }
         };
-        self.quarantine_file_candidates(file_id, "truncate_in_progress")?;
+        self.quarantine_file_candidates(file_id, "truncate_in_progress", durable_state)?;
         let block_size = u64::from(range_length);
         let tail_offset = new_size % block_size;
         if tail_offset != 0 {
@@ -13007,18 +13842,28 @@ impl LifecycleStore {
                 let mut data = self.read(file_id, range)?.data;
                 if data[tail_offset as usize..].iter().any(|byte| *byte != 0) {
                     data[tail_offset as usize..].fill(0);
-                    let operation_id = self.grant_operation_ids(LIFECYCLE_RECOVERY_OWNER, 1)?.first;
-                    let result = self.write_blob(
-                        LifecycleReserveRequest {
-                            op_id: operation_id,
-                            owner: LIFECYCLE_RECOVERY_OWNER,
-                            file_id,
-                            range,
-                            precondition: LifecycleWritePrecondition::RangeGeneration(generation),
-                            failpoint: None,
-                        },
-                        &data,
-                    )?;
+                    let operation_id = self
+                        .grant_operation_ids_with_barrier(
+                            LIFECYCLE_RECOVERY_OWNER,
+                            1,
+                            durable_state,
+                        )?
+                        .first;
+                    let request = LifecycleReserveRequest {
+                        op_id: operation_id,
+                        owner: LIFECYCLE_RECOVERY_OWNER,
+                        file_id,
+                        range,
+                        precondition: LifecycleWritePrecondition::RangeGeneration(generation),
+                        failpoint: None,
+                    };
+                    let result = if durable_state {
+                        self.write_blob(request, &data)?
+                    } else {
+                        // The authority persists the copied tail bytes now;
+                        // only the metadata/state cut remains WAL-backed.
+                        self.write_blob_atomic_with_barrier(request, 0, &data, false)?
+                    };
                     if result.status != LifecycleOperationStatus::Success {
                         return Err(Error::Io);
                     }
@@ -13032,7 +13877,7 @@ impl LifecycleStore {
                 .checked_add(block_size - tail_offset)
                 .ok_or(Error::Invalid)?
         };
-        self.retire_layouts_at_or_after(file_id, first_removed_range)?;
+        self.retire_layouts_at_or_after(file_id, first_removed_range, durable_state)?;
         self.emit_anchor(
             0,
             file_id,
@@ -13050,7 +13895,7 @@ impl LifecycleStore {
 
     pub fn truncate_file(&self, file_id: u64, new_size: u64) -> Result<(), Error> {
         self.begin_destructive_transition(file_id)?;
-        let result = self.truncate_file_inner(file_id, new_size);
+        let result = self.truncate_file_inner(file_id, new_size, true);
         let finish = self.finish_destructive_transition(file_id);
         match (result, finish) {
             (Err(error), _) => Err(error),
@@ -13084,7 +13929,14 @@ impl LifecycleStore {
         }
         self.begin_destructive_transition(file_id)?;
         let result = (|| {
-            self.truncate_file_inner(file_id, attributes.size)?;
+            self.truncate_file_inner(file_id, attributes.size, durable_tail)?;
+            #[cfg(test)]
+            if self
+                .fail_truncate_after_layout
+                .swap(false, Ordering::Relaxed)
+            {
+                return Err(Error::Io);
+            }
             let mut state = self.lock_state()?;
             let file = state.files.get_mut(&file_id).ok_or(Error::NotFound)?;
             if !file.exists {
@@ -13103,10 +13955,11 @@ impl LifecycleStore {
     }
 
     /// Runtime V-before-D tail after an already durable namespace WAL record.
-    /// Actual quarantine, tail-zeroing and layout retirement still use their
-    /// existing persistence barriers. Only the final attributes+replay cursor
-    /// defer to a real cut or idempotent WAL replay; they cannot join an idle
-    /// unrelated writer's future receipt. Checkpoint must call
+    /// Quarantine, layout retirement and the final attributes+replay cursor
+    /// defer their state frames to a real cut or idempotent WAL replay. Copied
+    /// tail payload is persisted before publication; retired physical storage
+    /// remains protected until real D covers its retirement. No substep may
+    /// join an unrelated writer's future receipt. Checkpoint must call
     /// `persist_metadata_tail` before discarding the corresponding WAL.
     pub fn truncate_file_at_metadata_lsn_deferred(
         &self,
@@ -13133,6 +13986,10 @@ impl LifecycleStore {
             self.persist_locked(&mut state)?;
         }
         Ok(state.metadata_lsn)
+    }
+
+    pub fn checked_metadata_lsn(&self) -> Result<u64, Error> {
+        Ok(self.lock_state()?.metadata_lsn)
     }
 
     pub fn metadata_lsn(&self) -> u64 {
@@ -13899,7 +14756,7 @@ impl LifecycleStore {
         self.backend.release_checked(extent_id)?;
         let new = ExtentRecord::free(old.generation, old.lease_epoch, old.physical);
         state.extents.insert(extent_id, new.clone());
-        state.reusable.insert(extent_id);
+        self.add_reusable_locked(&mut state, extent_id)?;
         self.persist_locked(&mut state)?;
         drop(state);
         self.emit_transition(
@@ -14071,6 +14928,46 @@ mod tests {
         ));
         // Atomic rejection left no prefix of the failed batch installed.
         assert!(store.record_host_persist_receipt(3, 13, second).unwrap());
+        // Check collisions against both existing state and this batch, with
+        // a valid new receipt first so rejection must roll back staged work.
+        let third_ticket = PayloadPersistTicket {
+            file_id: 19,
+            op_id: 25,
+            extent_id: 32,
+            ..second_ticket
+        };
+        let third = HostPersistReceipt::new(third_ticket, 37, 43).unwrap();
+        let reused_sequence = HostPersistReceipt::new(third_ticket, 37, 42).unwrap();
+        let fourth_ticket = PayloadPersistTicket {
+            file_id: 20,
+            op_id: 26,
+            extent_id: 33,
+            ..third_ticket
+        };
+        let fourth = HostPersistReceipt::new(fourth_ticket, 37, 43).unwrap();
+        for batch in [
+            &[third, conflict][..],
+            &[third, reused_sequence][..],
+            &[fourth, reused_sequence][..],
+            &[third, fourth][..],
+        ] {
+            assert!(matches!(
+                store.record_host_persist_receipts(3, 13, batch),
+                Err(Error::Invalid)
+            ));
+            let ledger = store.host_persist_receipts.lock().unwrap();
+            assert_eq!(ledger.by_dependency.len(), 2);
+            assert_eq!(ledger.by_sequence.len(), 2);
+        }
+        assert_eq!(
+            store
+                .record_host_persist_receipts(3, 13, &[receipt, third, third, second])
+                .unwrap(),
+            1
+        );
+        let ledger = store.host_persist_receipts.lock().unwrap();
+        assert_eq!(ledger.by_dependency.len(), 3);
+        assert_eq!(ledger.by_sequence.len(), 3);
     }
 
     #[test]
@@ -15632,6 +16529,284 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn bounded_snapshot_layouts_exclude_neighbors_and_keep_overflow_evidence() {
+        let mut state = LifecycleDurableState::default();
+        for file in [1, 2, u64::MAX] {
+            for index in 0..70 {
+                state.layouts.insert(
+                    (file, LogicalRange::new(index * 4, 4).unwrap()),
+                    LayoutRecord {
+                        extent_id: index + 1,
+                        generation: file,
+                        layout_epoch: 1,
+                        physical: LifecyclePhysicalRef::legacy(index + 1),
+                    },
+                );
+            }
+        }
+        for file in [1, 2, u64::MAX] {
+            let layouts = LifecycleStore::bounded_file_layouts(&state, file, 64);
+            assert_eq!(layouts.len(), 65, "retain exactly one overflow witness");
+            assert!(layouts
+                .iter()
+                .enumerate()
+                .all(|(i, (range, record))| range.start == i as u64 * 4
+                    && record.extent_id == i as u64 + 1
+                    && record.generation == file));
+            let complete = LifecycleStore::bounded_file_layouts(&state, file, 70);
+            assert_eq!(complete.len(), 70);
+        }
+        assert!(LifecycleStore::bounded_file_layouts(&state, 3, 64).is_empty());
+    }
+
+    #[test]
+    #[ignore = "local snapshot selection performance diagnostic"]
+    fn benchmark_bounded_snapshot_layout_selection() {
+        let mut state = LifecycleDurableState::default();
+        for file in 1..=200_000 {
+            state.layouts.insert(
+                (file, LogicalRange::new(0, 4).unwrap()),
+                LayoutRecord {
+                    extent_id: file,
+                    generation: 1,
+                    layout_epoch: 1,
+                    physical: LifecyclePhysicalRef::legacy(file),
+                },
+            );
+        }
+        let start = Instant::now();
+        for _ in 0..100 {
+            let legacy = state
+                .layouts
+                .iter()
+                .filter_map(|((file, range), layout)| {
+                    (*file == 100_000).then_some((*range, layout.clone()))
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(std::hint::black_box(legacy).len(), 1);
+        }
+        let legacy_ns = start.elapsed().as_nanos();
+        let start = Instant::now();
+        for _ in 0..100 {
+            assert_eq!(
+                std::hint::black_box(LifecycleStore::bounded_file_layouts(&state, 100_000, 64))
+                    .len(),
+                1
+            );
+        }
+        eprintln!("SNAPSHOT_SELECTION_BENCH unrelated_files=199999 queries=100 legacy_ns={} bounded_ns={}",
+            legacy_ns, start.elapsed().as_nanos());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn oversized_read_snapshot_rejects_without_leases_or_publication_changes() {
+        let fixture = Fixture::new("oversized-read-snapshot");
+        let (store, _) = fixture.open_coherent_aligned(
+            "oversized-read-snapshot",
+            LIFECYCLE_READ_SNAPSHOT_MAX_RANGES + 1,
+            4096,
+        );
+        store.ensure_file(1, "/file").unwrap();
+        for index in 0..=LIFECYCLE_READ_SNAPSHOT_MAX_RANGES {
+            publish_value(
+                &store,
+                index as u64 + 1,
+                11,
+                LogicalRange::new(index as u64 * 4, 4).unwrap(),
+                b"data",
+            );
+        }
+        let before = store.audit().unwrap();
+        assert!(matches!(
+            store.acquire_read_snapshot(101, 1, FabricRegionId::from_u128(0x5a50)),
+            Err(Error::NotSupported)
+        ));
+        let after = store.audit().unwrap();
+        assert_eq!(after.active_read_leases, before.active_read_leases);
+        assert_eq!(after.direct_mapped_extents, before.direct_mapped_extents);
+        assert_eq!(after.state_log_barriers, before.state_log_barriers);
+        // The namespace index can pin this same complete file without changing
+        // the legacy wire limit. Its release closes every captured generation.
+        let grant = store
+            .acquire_read_snapshot_bounded(
+                102,
+                1,
+                FabricRegionId::from_u128(0x5a50),
+                crate::namespace::NAMESPACE_FILE_READ_MAX_RANGES,
+            )
+            .unwrap();
+        assert_eq!(grant.entries.len(), LIFECYCLE_READ_SNAPSHOT_MAX_RANGES + 1);
+        let ranges = grant
+            .entries
+            .iter()
+            .map(|entry| entry.range)
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            store.release_read_snapshot(grant.lease, &ranges, true),
+            Err(Error::Invalid)
+        ));
+        store
+            .release_read_snapshot_bounded(
+                grant.lease,
+                &ranges,
+                true,
+                crate::namespace::NAMESPACE_FILE_READ_MAX_RANGES,
+            )
+            .unwrap();
+        assert_eq!(
+            store.audit().unwrap().active_read_leases,
+            before.active_read_leases
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn byte_read_plan_bounds_unaligned_ranges_and_preserves_generations() {
+        let fixture = Fixture::new("byte-read-plan");
+        let (store, pool) = fixture.open_coherent("byte-read-plan");
+        let region = FabricRegionId::from_u128(0x5a4f);
+        store.ensure_file(1, "/file").unwrap();
+        let first_range = LogicalRange::new(0, 4).unwrap();
+        let first = publish_value(&store, 1, 11, first_range, b"old!");
+        publish_value(&store, 2, 12, LogicalRange::new(8, 4).unwrap(), b"tail");
+        store
+            .update_file_attributes_at_metadata_lsn(
+                1,
+                LifecycleFileAttributes {
+                    size: 11,
+                    mtime: 1,
+                    ctime: 1,
+                },
+                1,
+            )
+            .unwrap();
+
+        let plan = store.acquire_byte_read(101, 1, 1, 100, 2, region).unwrap();
+        assert_eq!((plan.offset, plan.length, plan.range_length), (1, 7, 4));
+        assert_eq!(plan.grants.len(), 2);
+        assert!(
+            plan.grants[1].is_none(),
+            "sparse middle range is zero filled"
+        );
+        let old = plan.grants[0].unwrap();
+        assert_eq!(old.lease.extent_id, first.extent_id);
+        let mapping = FabricRegionMapping::open(
+            &pool,
+            old.mapping_offset,
+            old.mapping_length,
+            FabricMapAccess::ReadOnly,
+        )
+        .unwrap();
+        publish_value(&store, 3, 22, first_range, b"new!");
+        assert_eq!(
+            mapping
+                .read(old.mapping_offset + u64::from(old.data_offset), 4)
+                .unwrap(),
+            b"old!"
+        );
+        mapping.unmap().unwrap();
+        store.release_reads(&[old.lease], true).unwrap();
+
+        let tail = store.acquire_byte_read(101, 1, 8, 100, 2, region).unwrap();
+        assert_eq!(tail.length, 3, "plan clips its final extent to EOF");
+        assert_eq!(tail.grants.len(), 1);
+        store
+            .release_reads(&[tail.grants[0].unwrap().lease], false)
+            .unwrap();
+        let eof = store.acquire_byte_read(101, 1, 11, 100, 2, region).unwrap();
+        assert_eq!(eof.length, 0);
+        assert!(eof.grants.is_empty());
+        assert_eq!(store.audit().unwrap().active_read_leases, 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn byte_read_plan_handles_empty_sparse_and_invalid_requests() {
+        let fixture = Fixture::new("byte-read-plan-sparse");
+        let (store, _pool) = fixture.open_coherent("byte-read-plan-sparse");
+        let region = FabricRegionId::from_u128(0x5a4f);
+        store.ensure_file(1, "/file").unwrap();
+        assert_eq!(
+            store
+                .acquire_byte_read(1, 1, 0, 100, 2, region)
+                .unwrap()
+                .length,
+            0
+        );
+        store
+            .truncate_file_at_metadata_lsn(
+                1,
+                LifecycleFileAttributes {
+                    size: 100,
+                    mtime: 1,
+                    ctime: 1,
+                },
+                1,
+            )
+            .unwrap();
+        let sparse = store.acquire_byte_read(1, 1, 3, 200, 2, region).unwrap();
+        assert_eq!((sparse.length, sparse.range_length), (97, 0));
+        assert!(sparse.grants.is_empty());
+        assert!(sparse.matches_request(3, 200, 2));
+        store.select_file_range_length(1, 4096).unwrap();
+        let selected = store.acquire_byte_read(1, 1, 3, 200, 2, region).unwrap();
+        assert_eq!((selected.length, selected.range_length), (97, 4096));
+        assert_eq!(selected.grants, vec![None]);
+        assert!(selected.matches_request(3, 200, 2));
+        assert!(!selected.matches_request(3, 200, 0));
+        assert!(!selected.matches_request(4, 200, 2));
+        assert!(!selected.matches_request(3, 96, 2));
+        let mut malformed = selected.clone();
+        malformed.grants.clear();
+        assert!(!malformed.matches_request(3, 200, 2));
+        for (owner, offset, length, count) in [
+            (0, 0, 1, 1),
+            (1, 0, 1, 0),
+            (1, 0, 1, LIFECYCLE_READ_BATCH_MAX + 1),
+            (1, u64::MAX, 1, 1),
+        ] {
+            assert!(matches!(
+                store.acquire_byte_read(owner, 1, offset, length, count, region),
+                Err(Error::Invalid)
+            ));
+        }
+        assert!(matches!(
+            store.acquire_byte_read(1, 99, 0, 1, 1, region),
+            Err(Error::NotFound)
+        ));
+        assert_eq!(store.audit().unwrap().active_read_leases, 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn try_file_info_observes_current_state_without_waiting() {
+        let fixture = Fixture::new("try-file-info");
+        let (store, _pool) = fixture.open_coherent("try-file-info");
+        store.ensure_file(1, "/file").unwrap();
+        let held = store.state.lock().unwrap();
+        assert!(store.try_file_info(1).unwrap().is_none());
+        drop(held);
+        store
+            .update_file_attributes_at_metadata_lsn(
+                1,
+                LifecycleFileAttributes {
+                    size: 73,
+                    mtime: 2,
+                    ctime: 3,
+                },
+                1,
+            )
+            .unwrap();
+        let info = store.try_file_info(1).unwrap().unwrap();
+        assert!(info.exists);
+        assert_eq!(info.attributes.unwrap().size, 73);
+        assert!(matches!(store.try_file_info(99), Err(Error::NotFound)));
+        store.healthy.store(false, Ordering::Release);
+        assert!(matches!(store.try_file_info(1), Err(Error::Io)));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn file_read_snapshot_uses_one_lifetime_and_preserves_replaced_generation() {
@@ -15703,6 +16878,46 @@ mod tests {
         let audit = store.audit().unwrap();
         assert_eq!(audit.active_read_leases, 0);
         assert_eq!(audit.reusable_extents, 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn file_read_snapshot_negative_completion_cannot_be_overruled_by_other_readers() {
+        let fixture = Fixture::new("snapshot-negative-proof");
+        let (store, _) = fixture.open_coherent("snapshot-negative-proof");
+        let range = LogicalRange::new(0, 4).unwrap();
+        let region = FabricRegionId::from_u128(0x5a51);
+        store.ensure_file(1, "/file").unwrap();
+        let old = publish_value(&store, 1, 11, range, b"old!");
+        let uncertain = store.acquire_read_snapshot(101, 1, region).unwrap();
+        let confirmed = store.acquire_read_snapshot(102, 1, region).unwrap();
+        publish_value(&store, 2, 22, range, b"new!");
+        store
+            .release_read_snapshot(uncertain.lease, &[range], false)
+            .unwrap();
+        store
+            .release_read_snapshot(confirmed.lease, &[range], true)
+            .unwrap();
+        assert!(store
+            .read_leases
+            .lock()
+            .unwrap()
+            .unsafe_generations
+            .contains(&(old.extent_id, old.extent_generation)));
+        assert!(
+            store
+                .lock_state()
+                .unwrap()
+                .extents
+                .get(&old.extent_id)
+                .unwrap()
+                .direct_mapped
+        );
+        assert_eq!(store.audit().unwrap().reusable_extents, 0);
+        assert!(matches!(
+            store.release_read_snapshot(uncertain.lease, &[range], true),
+            Err(Error::Invalid)
+        ));
     }
 
     #[cfg(target_os = "linux")]
@@ -15866,6 +17081,42 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn packed_arena_partial_no_space_preserves_remaining_cells_and_durable_state() {
+        let fixture = Fixture::new("packed-arena-atomic-capacity");
+        let (store, _pool) = fixture.open_packed("packed-arena-atomic-capacity", 1);
+        let region = FabricRegionId::from_u128(0x7701);
+        for _ in 0..7 {
+            store
+                .acquire_direct_write_arena(22, 64, LIFECYCLE_DIRECT_ARENA_SLOT_BYTES, region)
+                .unwrap();
+        }
+        store
+            .acquire_direct_write_arena(22, 63, LIFECYCLE_DIRECT_ARENA_SLOT_BYTES, region)
+            .unwrap();
+        let before_pool = store.small_segment_pool.lock().unwrap().clone();
+        let before_segments = store.state.lock().unwrap().small_segments.clone();
+        let before_grants = store.direct_grants.lock().unwrap().len();
+        assert!(matches!(
+            store.acquire_direct_write_arena(22, 2, LIFECYCLE_DIRECT_ARENA_SLOT_BYTES, region),
+            Err(Error::NoSpace)
+        ));
+        assert_eq!(*store.small_segment_pool.lock().unwrap(), before_pool);
+        assert_eq!(store.state.lock().unwrap().small_segments, before_segments);
+        assert_eq!(store.direct_grants.lock().unwrap().len(), before_grants);
+        let grant = store
+            .acquire_direct_write_arena(22, 1, LIFECYCLE_DIRECT_ARENA_SLOT_BYTES, region)
+            .unwrap();
+        assert!(matches!(
+            grant[0].physical,
+            LifecyclePhysicalRef::SmallCell(SmallCellRef {
+                cell_index: 511,
+                ..
+            })
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn packed_arena_amortizes_one_claim_over_512_cells_and_keeps_large_legacy() {
         let fixture = Fixture::new("packed-arena-claims");
         let (store, _pool) = fixture.open_packed("packed-arena-claims", 2);
@@ -15995,6 +17246,85 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn exact_arena_return_handles_mixed_grants_without_retiring_session() {
+        let fixture = Fixture::new("exact-mixed-arena-return");
+        let (store, _pool) = fixture.open_packed("exact-mixed-arena-return", 2);
+        let owner = 22;
+        let region = FabricRegionId::from_u128(0x7705);
+        let packed = store
+            .acquire_direct_write_arena(owner, 3, LIFECYCLE_DIRECT_ARENA_SLOT_BYTES, region)
+            .unwrap();
+        let legacy = store
+            .acquire_direct_write_arena(owner, 1, 2 * LIFECYCLE_DIRECT_ARENA_SLOT_BYTES, region)
+            .unwrap();
+        let mut forged = legacy[0].lease;
+        forged.extent_generation += 1;
+        assert!(store
+            .release_direct_write_arena(owner, &[packed[0].lease, forged])
+            .is_err());
+        assert!(store
+            .release_direct_write_arena(owner, &[packed[0].lease, packed[0].lease])
+            .is_err());
+        let before = store.audit().unwrap();
+        assert_eq!(
+            store
+                .release_direct_write_arena(owner, &[packed[0].lease])
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store.audit().unwrap().state_log_barriers,
+            before.state_log_barriers
+        );
+        assert!(store
+            .direct_grant_placement(packed[0].lease)
+            .unwrap()
+            .is_none());
+        assert!(store
+            .direct_grant_placement(packed[1].lease)
+            .unwrap()
+            .is_some());
+        assert!(store
+            .direct_grant_placement(legacy[0].lease)
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            store
+                .release_direct_write_arena(owner, &[packed[1].lease, legacy[0].lease])
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            store.audit().unwrap().state_log_barriers,
+            before.state_log_barriers + 1
+        );
+        assert!(store
+            .direct_grant_placement(packed[2].lease)
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            store
+                .small_segment_pool
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .segment_state(0),
+            Some(SmallSegmentState::ActiveAppend)
+        );
+        assert_eq!(
+            store
+                .release_direct_write_arena(owner, &[packed[2].lease])
+                .unwrap(),
+            1
+        );
+        assert!(store
+            .release_direct_write_arena(owner, &[packed[2].lease])
+            .is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn compact_owner_release_resolves_packed_runtime_and_legacy_durable_grants() {
         let fixture = Fixture::new("packed-compact-owner-release");
         let region = FabricRegionId::from_u128(0x7704);
@@ -16094,7 +17424,7 @@ mod tests {
         let mut expected = vec![0u8; range.length as usize];
         expected[..payload.len()].copy_from_slice(&payload);
         {
-            let (store, pool) = fixture.open_packed("packed-cell-commit-first", 2);
+            let (mut store, pool) = fixture.open_packed("packed-cell-commit-first", 2);
             let startup = store.audit().unwrap();
             assert_eq!(startup.backend_fresh_format_scan_bytes, 0);
             assert_eq!(startup.backend_publication_slots_reset, 0);
@@ -16136,7 +17466,13 @@ mod tests {
             );
             assert_eq!(audit.small_cell_allocator_persist_barriers, 0);
             assert_eq!(store.read(1, range).unwrap().data, expected);
-            let read = store.acquire_read(44, 1, range, region).unwrap();
+            store.trace.enabled = false;
+            let read = store
+                .try_acquire_reads(44, 1, &[range], region)
+                .unwrap()
+                .unwrap()[0]
+                .unwrap();
+            store.trace.enabled = true;
             assert_eq!(read.data_offset, grant.data_offset);
             assert_eq!(read.physical, grant.physical);
         }
@@ -16471,6 +17807,68 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn independent_arena_grant_does_not_join_an_open_payload_cut() {
+        exercise_independent_grant_refill(true, false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn independent_id_reservation_survives_restart_without_payload_receipt() {
+        exercise_independent_grant_refill(false, false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn independent_arena_return_survives_old_cut_completion() {
+        exercise_independent_grant_refill(true, true);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn independent_arena_return_survives_restart_without_receipt() {
+        exercise_independent_grant_refill(false, true);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn concurrent_first_writers_select_one_recoverable_geometry() {
+        let fixture = Fixture::new("concurrent-file-geometry");
+        let (store, _) = fixture.open_direct_bounded("concurrent-file-geometry", 4);
+        store.ensure_file(1, "/geometry").unwrap();
+        let store = std::sync::Arc::new(store);
+        let start = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let before = store.audit().unwrap().state_log_barriers;
+        let workers: Vec<_> = [4096, 47008]
+            .iter()
+            .copied()
+            .map(|preferred| {
+                let store = store.clone();
+                let start = start.clone();
+                std::thread::spawn(move || {
+                    start.wait();
+                    store.select_file_range_length(1, preferred).unwrap()
+                })
+            })
+            .collect();
+        start.wait();
+        let choices: Vec<_> = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect();
+        assert_eq!(choices[0], choices[1]);
+        assert!([4096, 47008].contains(&choices[0]));
+        assert_eq!(store.audit().unwrap().state_log_barriers, before + 1);
+        assert!(store.select_file_range_length(1, 0).is_err());
+        assert!(store.select_file_range_length(77, 4096).is_err());
+        drop(store);
+        let (recovered, _) = fixture.open_direct_bounded("concurrent-file-geometry-recovered", 4);
+        assert_eq!(
+            recovered.select_file_range_length(1, 65536).unwrap(),
+            choices[0]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn exercise_independent_grant_refill(close_payload: bool, return_arena: bool) {
         let fixture = Fixture::new("independent-arena-grant-cut");
         let (store, pool) = fixture.open_direct_bounded("independent-arena-grant-cut", 4);
         let range = LogicalRange::new(0, BLOCK_SIZE as u32).unwrap();
@@ -16507,6 +17905,11 @@ mod tests {
             .unwrap()
             .remove(0);
         assert_eq!(store.persist_ready_deferred_state(41).unwrap(), None);
+        // A separately WAL-authorized empty identity can select its geometry
+        // while the first file's payload proof is still missing.
+        store
+            .ensure_files_deferred(&[(2, "/geometry".to_owned())])
+            .unwrap();
         let before_grant = store.audit().unwrap();
         assert_eq!(before_grant.pending_payload_dependencies, 1);
 
@@ -16517,17 +17920,33 @@ mod tests {
         std::thread::spawn(move || {
             let acquired =
                 store.acquire_direct_write_arena_independent(33, 1, range.length, region);
-            complete.send((store, acquired)).unwrap();
+            let ids = store.grant_operation_ids_independent(33, 65536);
+            assert_eq!(store.select_file_range_length(2, 47008).unwrap(), 47008);
+            assert_eq!(store.select_file_range_length(2, 4096).unwrap(), 47008);
+            if return_arena {
+                let lease = acquired.as_ref().unwrap()[0].lease;
+                assert_eq!(
+                    store
+                        .release_direct_write_arena_independent(33, &[lease])
+                        .unwrap(),
+                    1
+                );
+                assert!(store
+                    .release_direct_write_arena_independent(33, &[lease])
+                    .is_err());
+            }
+            complete.send((store, acquired, ids)).unwrap();
         });
-        let (store, acquired) = result
+        let (store, acquired, ids) = result
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("arena grant joined an open payload durability cut");
         let second = acquired.unwrap()[0];
+        let ids = ids.unwrap();
         let after_grant = store.audit().unwrap();
         assert_eq!(after_grant.pending_payload_dependencies, 1);
         assert_eq!(
             after_grant.state_log_barriers,
-            before_grant.state_log_barriers + 1
+            before_grant.state_log_barriers + 3 + u64::from(return_arena)
         );
 
         let persist_ranges = [(first.data_offset, range.length)];
@@ -16559,24 +17978,124 @@ mod tests {
             1,
         )
         .unwrap();
-        assert!(store.record_host_persist_receipt(0, 13, receipt).unwrap());
-        assert_eq!(store.persist_ready_deferred_state(42).unwrap(), Some(41));
-        assert_eq!(store.audit().unwrap().pending_payload_dependencies, 0);
+        let publication = PayloadPublicationIdentity::LayoutEpoch(published.layout_epoch);
+        let issued = store
+            .pending_host_persist_ticket(
+                0,
+                13,
+                first.lease.owner,
+                published.file_id,
+                publication,
+                published.op_id,
+            )
+            .unwrap();
+        assert_eq!(issued, receipt.ticket);
+        assert!(store
+            .pending_host_persist_ticket(
+                0,
+                13,
+                first.lease.owner + 1,
+                published.file_id,
+                publication,
+                published.op_id
+            )
+            .is_err());
+        assert!(store
+            .pending_host_persist_ticket(
+                0,
+                13,
+                first.lease.owner,
+                published.file_id + 1,
+                publication,
+                published.op_id
+            )
+            .is_err());
+        assert!(store
+            .pending_host_persist_ticket(
+                0,
+                13,
+                first.lease.owner,
+                published.file_id,
+                PayloadPublicationIdentity::LayoutEpoch(published.layout_epoch + 1),
+                published.op_id
+            )
+            .is_err());
+        let mut changed = issued;
+        changed.mapping_offset += 4096;
+        let forged = HostPersistReceipt::new(changed, 17, 2).unwrap();
+        assert!(store
+            .record_pending_host_persist_receipts(0, 13, first.lease.owner, &[receipt, forged])
+            .is_err());
+        assert!(store
+            .host_persist_receipts
+            .lock()
+            .unwrap()
+            .by_dependency
+            .is_empty());
+        assert!(store
+            .record_pending_host_persist_receipts(1, 13, first.lease.owner, &[receipt])
+            .is_err());
+        assert!(store
+            .record_pending_host_persist_receipts(0, 14, first.lease.owner, &[receipt])
+            .is_err());
+        assert!(store
+            .host_persist_receipts
+            .lock()
+            .unwrap()
+            .by_dependency
+            .is_empty());
+        if close_payload {
+            assert_eq!(
+                store
+                    .record_pending_host_persist_receipts(0, 13, first.lease.owner, &[receipt])
+                    .unwrap(),
+                1
+            );
+            assert_eq!(
+                store
+                    .record_pending_host_persist_receipts(0, 13, first.lease.owner, &[receipt])
+                    .unwrap(),
+                0
+            );
+            assert_eq!(store.persist_ready_deferred_state(42).unwrap(), Some(41));
+            assert_eq!(store.audit().unwrap().pending_payload_dependencies, 0);
+            assert!(store
+                .record_pending_host_persist_receipts(0, 13, first.lease.owner, &[receipt])
+                .is_err());
+            assert!(store
+                .host_persist_receipts
+                .lock()
+                .unwrap()
+                .by_dependency
+                .is_empty());
+        }
         drop(store);
 
         let (recovered, _) =
             fixture.open_direct_bounded("independent-arena-grant-cut-recovered", 4);
-        assert_eq!(
-            &recovered.read(1, range).unwrap().data[..payload.len()],
-            payload
-        );
+        assert_eq!(recovered.file_info(2).unwrap().range_length, 47008);
+        assert_eq!(recovered.select_file_range_length(2, 65536).unwrap(), 47008);
+        let next = recovered.grant_operation_ids_independent(33, 1).unwrap();
+        assert!(next.first >= ids.first + u64::from(ids.count));
+        if close_payload {
+            assert_eq!(
+                &recovered.read(1, range).unwrap().data[..payload.len()],
+                payload
+            );
+        } else {
+            assert!(recovered.read(1, range).is_err());
+        }
         assert_eq!(
             recovered
                 .audit()
                 .unwrap()
                 .extent_states
                 .get(&second.lease.extent_id),
-            Some(&ExtentLifecycleState::Quarantined)
+            Some(&if return_arena {
+                ExtentLifecycleState::Free
+            } else {
+                ExtentLifecycleState::Quarantined
+            })
         );
     }
 
@@ -16711,6 +18230,17 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn wal_truncate_tail_does_not_join_an_unrelated_writer_receipt() {
+        exercise_wal_truncate_unrelated_receipt(0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wal_partial_truncate_does_not_join_an_unrelated_writer_receipt() {
+        exercise_wal_truncate_unrelated_receipt(17);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn exercise_wal_truncate_unrelated_receipt(new_size: u64) {
         let fixture = Fixture::new("wal-truncate-unrelated-receipt");
         let (store, pool_path) = fixture.open_coherent("wal-truncate-unrelated-receipt");
         let store = Arc::new(store);
@@ -16720,6 +18250,34 @@ mod tests {
                 10,
             )
             .unwrap();
+        let target_range = LogicalRange::new(0, 4096).unwrap();
+        let target_op = store.grant_operation_ids(44, 1).unwrap().first;
+        let target = store
+            .write_blob(
+                LifecycleReserveRequest {
+                    op_id: target_op,
+                    owner: 44,
+                    file_id: 2,
+                    range: target_range,
+                    precondition: LifecycleWritePrecondition::CurrentRange,
+                    failpoint: None,
+                },
+                &[0x5a; 4096],
+            )
+            .unwrap();
+        assert_eq!(target.status, LifecycleOperationStatus::Success);
+        let candidate_op = store.grant_operation_ids(44, 1).unwrap().first;
+        let candidate = store
+            .reserve(LifecycleReserveRequest {
+                op_id: candidate_op,
+                owner: 44,
+                file_id: 2,
+                range: LogicalRange::new(4096, 4096).unwrap(),
+                precondition: LifecycleWritePrecondition::CurrentRange,
+                failpoint: None,
+            })
+            .unwrap();
+        assert_eq!(candidate.status, LifecycleOperationStatus::Pending);
         let range = LogicalRange::new(0, LIFECYCLE_DIRECT_ARENA_SLOT_BYTES).unwrap();
         let grant = store
             .acquire_direct_write_arena(22, 1, range.length, FabricRegionId::from_u128(0x77d6))
@@ -16783,7 +18341,7 @@ mod tests {
         .unwrap();
         let before = store.audit().unwrap();
         let attributes = LifecycleFileAttributes {
-            size: 0,
+            size: new_size,
             mtime: 201,
             ctime: 202,
         };
@@ -16800,13 +18358,37 @@ mod tests {
                 .unwrap()
                 .unwrap();
             worker.join().unwrap();
-            panic!("WAL-backed empty truncate joined an unrelated peer's missing receipt");
+            panic!("WAL-backed nonempty truncate joined an unrelated peer's missing receipt");
         }
         early.unwrap().unwrap();
         worker.join().unwrap();
         let after = store.audit().unwrap();
         assert_eq!(after.state_log_barriers, before.state_log_barriers);
+        assert_eq!(after.reusable_extents, before.reusable_extents);
+        assert_eq!(
+            after.extent_states.get(&target.extent_id),
+            Some(&ExtentLifecycleState::Retired)
+        );
+        assert!(store
+            .deferred_retirements
+            .lock()
+            .unwrap()
+            .generations
+            .contains(&(target.extent_id, target.extent_generation)));
         assert_eq!(after.metadata_lsn, 20);
+        assert_eq!(
+            after.extent_states.get(&candidate.extent_id),
+            Some(&ExtentLifecycleState::Quarantined)
+        );
+        if new_size == 0 {
+            assert!(matches!(store.read(2, target_range), Err(Error::NotFound)));
+        } else {
+            let contents = store.read(2, target_range).unwrap().data;
+            assert!(contents[..new_size as usize]
+                .iter()
+                .all(|byte| *byte == 0x5a));
+            assert!(contents[new_size as usize..].iter().all(|byte| *byte == 0));
+        }
         assert_eq!(
             store
                 .state
@@ -16830,15 +18412,15 @@ mod tests {
         );
         assert_eq!(store.persist_ready_deferred_state(1).unwrap(), None);
         store.record_host_persist_receipt(0, 13, receipt).unwrap();
-        assert_eq!(store.persist_ready_deferred_state(1).unwrap(), Some(1));
+        assert!(store.persist_ready_deferred_state(1).unwrap().is_some());
     }
 
     #[test]
     fn wal_truncate_tail_recovers_by_replay_or_piggyback_without_mixed_attributes() {
-        for piggyback in [false, true] {
+        for (piggyback, new_size) in [(false, 0), (true, 0), (false, 17), (true, 17)] {
             let fixture = Fixture::new("wal-truncate-tail-recovery");
             let attributes = LifecycleFileAttributes {
-                size: 0,
+                size: new_size,
                 mtime: 201,
                 ctime: 202,
             };
@@ -16847,6 +18429,21 @@ mod tests {
                 store
                     .ensure_file_at_metadata_lsn(2, "/result.csv", 10)
                     .unwrap();
+                let op_id = store.grant_operation_ids(44, 1).unwrap().first;
+                let written = store
+                    .write_blob(
+                        LifecycleReserveRequest {
+                            op_id,
+                            owner: 44,
+                            file_id: 2,
+                            range: LogicalRange::new(0, 4096).unwrap(),
+                            precondition: LifecycleWritePrecondition::CurrentRange,
+                            failpoint: None,
+                        },
+                        &[0x5a; 4096],
+                    )
+                    .unwrap();
+                assert_eq!(written.status, LifecycleOperationStatus::Success);
                 let before = store.audit().unwrap();
                 store
                     .truncate_file_at_metadata_lsn_deferred(2, attributes, 20)
@@ -16880,6 +18477,16 @@ mod tests {
                 Some(attributes)
             );
             assert_eq!(recovered.metadata_lsn(), 20);
+            let range = LogicalRange::new(0, 4096).unwrap();
+            if new_size == 0 {
+                assert!(matches!(recovered.read(2, range), Err(Error::NotFound)));
+            } else {
+                let contents = recovered.read(2, range).unwrap().data;
+                assert!(contents[..new_size as usize]
+                    .iter()
+                    .all(|byte| *byte == 0x5a));
+                assert!(contents[new_size as usize..].iter().all(|byte| *byte == 0));
+            }
         }
     }
 
@@ -17964,12 +19571,174 @@ mod tests {
             .release_direct_write_arena(owner, &[large.lease])
             .unwrap();
 
+        let hard = store
+            .acquire_direct_write_arena(owner, 1, 65536, region)
+            .unwrap()[0];
+        assert_ne!(hard.lease.extent_id, small.lease.extent_id);
+        assert_ne!(hard.lease.extent_id, large.lease.extent_id);
+        store
+            .release_direct_write_arena(owner, &[hard.lease])
+            .unwrap();
+        let hard_again = store
+            .acquire_direct_write_arena(owner, 1, 65536, region)
+            .unwrap()[0];
+        assert_eq!(hard_again.lease.extent_id, hard.lease.extent_id);
+
         let small_again = store
             .acquire_direct_write_arena(owner, 1, 4 * 1024, region)
             .unwrap()
             .pop()
             .unwrap();
         assert_eq!(small_again.lease.extent_id, small.lease.extent_id);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn arena_reuse_index_tracks_other_reservations_and_recovery() {
+        let fixture = Fixture::new("arena-reuse-derived-index");
+        let (store, _) = fixture.open_direct("arena-reuse-derived-index");
+        let region = FabricRegionId::from_u128(0x330b);
+        store.ensure_file(1, "/indexed").unwrap();
+        let small = store
+            .acquire_direct_write_arena(11, 1, 4096, region)
+            .unwrap()[0];
+        store
+            .release_direct_write_arena(11, &[small.lease])
+            .unwrap();
+        let medium = store
+            .acquire_direct_write_arena(12, 1, 65536, region)
+            .unwrap()[0];
+        store
+            .release_direct_write_arena(12, &[medium.lease])
+            .unwrap();
+        {
+            let state = store.lock_state().unwrap();
+            assert_eq!(
+                store.reusable_arena_candidates(&state, 64, 4096).unwrap(),
+                vec![small.lease.extent_id]
+            );
+            assert_eq!(
+                store.reusable_arena_candidates(&state, 64, 65536).unwrap(),
+                vec![medium.lease.extent_id]
+            );
+        }
+        let reserved = store
+            .reserve(LifecycleReserveRequest {
+                op_id: 9000,
+                owner: 13,
+                file_id: 1,
+                range: LogicalRange::new(0, 4096).unwrap(),
+                precondition: LifecycleWritePrecondition::CurrentRange,
+                failpoint: None,
+            })
+            .unwrap();
+        assert_eq!(reserved.extent_id, small.lease.extent_id);
+        {
+            let state = store.lock_state().unwrap();
+            assert!(store
+                .reusable_arena_candidates(&state, 64, 4096)
+                .unwrap()
+                .is_empty());
+            assert_eq!(
+                store.reusable_arena_candidates(&state, 64, 65536).unwrap(),
+                vec![medium.lease.extent_id]
+            );
+        }
+        drop(store);
+        let (recovered, _) = fixture.open_direct("arena-reuse-derived-index-recovery");
+        let state = recovered.lock_state().unwrap();
+        for length in [4096, 65536] {
+            let expected = state
+                .reusable
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    LifecycleStore::arena_reuse_class(recovered.backend.as_ref(), id)
+                        == Some(length as usize)
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                recovered
+                    .reusable_arena_candidates(&state, 64, length)
+                    .unwrap(),
+                expected
+            );
+        }
+        assert!(!state.reusable.contains(&reserved.extent_id));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn arena_reuse_index_follows_backend_resize_before_failed_reserve() {
+        let fixture = Fixture::new("arena-reuse-failed-resize");
+        let (store, _) =
+            fixture.open_coherent_aligned("arena-reuse-failed-resize", 4, 2 * 1024 * 1024);
+        let region = FabricRegionId::from_u128(0x330d);
+        store.ensure_file(1, "/resized").unwrap();
+        let small = store
+            .acquire_direct_write_arena(11, 1, 4096, region)
+            .unwrap()[0];
+        store
+            .release_direct_write_arena(11, &[small.lease])
+            .unwrap();
+        let failed = store.reserve(LifecycleReserveRequest {
+            op_id: 9001,
+            owner: 12,
+            file_id: 1,
+            range: LogicalRange::new(0, 65536).unwrap(),
+            precondition: LifecycleWritePrecondition::CurrentRange,
+            failpoint: Some(LifecycleFailpointSpec::eio(
+                LifecycleFailpoint::AfterAllocateBeforeReserveRecord,
+                7,
+            )),
+        });
+        assert!(matches!(failed, Err(Error::Io)));
+        {
+            let state = store.lock_state().unwrap();
+            assert!(store
+                .reusable_arena_candidates(&state, 64, 4096)
+                .unwrap()
+                .is_empty());
+            assert_eq!(
+                store.reusable_arena_candidates(&state, 64, 65536).unwrap(),
+                vec![small.lease.extent_id]
+            );
+        }
+        let resized = store
+            .acquire_direct_write_arena(13, 1, 65536, region)
+            .unwrap()[0];
+        assert_eq!(resized.lease.extent_id, small.lease.extent_id);
+        assert!(resized.lease.extent_generation > small.lease.extent_generation);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn arena_reuse_index_rejects_wrong_size_without_issuing_a_grant() {
+        let fixture = Fixture::new("arena-reuse-index-mismatch");
+        let (store, _) = fixture.open_direct("arena-reuse-index-mismatch");
+        let region = FabricRegionId::from_u128(0x330c);
+        let grant = store
+            .acquire_direct_write_arena(11, 1, 4096, region)
+            .unwrap()[0];
+        store
+            .release_direct_write_arena(11, &[grant.lease])
+            .unwrap();
+        let before = store.audit().unwrap();
+        {
+            let _state = store.lock_state().unwrap();
+            store
+                .reusable_arena
+                .lock()
+                .unwrap()
+                .update(grant.lease.extent_id, Some(65536));
+        }
+        assert!(matches!(
+            store.acquire_direct_write_arena(12, 1, 65536, region),
+            Err(Error::Io)
+        ));
+        let after = store.audit().unwrap();
+        assert_eq!(after.pending_arena_slots, before.pending_arena_slots);
+        assert_eq!(after.state_log_barriers, before.state_log_barriers);
     }
 
     #[cfg(target_os = "linux")]
@@ -19022,6 +20791,215 @@ mod tests {
             audit.state_log_barriers, before_release_barriers,
             "read acquire/release must not add a durability barrier"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn published_read_acquire_try_path_arms_first_reader_and_preserves_retirement() {
+        use crate::fabric_mapping::{FabricMapAccess, FabricRegionMapping};
+        let fixture = Fixture::new("read-acquire-inline");
+        let (mut store, pool) = fixture.open_coherent("read-acquire-inline");
+        store.trace.enabled = false;
+        let range = LogicalRange::new(0, 4).unwrap();
+        let region = FabricRegionId::from_u128(0xf00d);
+        store.ensure_file(1, "/file").unwrap();
+        publish_value(&store, 1, 11, range, b"old!");
+        {
+            let state = store.state.lock().unwrap();
+            assert!(store
+                .try_acquire_reads(101, 1, &[range], region)
+                .unwrap()
+                .is_none());
+            assert!(state.extents.values().all(|extent| !extent.direct_mapped));
+        }
+        {
+            let registry = store.read_leases.lock().unwrap();
+            assert!(store
+                .try_acquire_reads(101, 1, &[range], region)
+                .unwrap()
+                .is_none());
+            assert!(registry.active.is_empty());
+        }
+        assert!(store
+            .try_acquire_reads(101, 1, &[range, range], region)
+            .unwrap()
+            .is_none());
+        assert!(matches!(
+            store.acquire_reads(101, 1, &[range, range], region),
+            Err(Error::Invalid)
+        ));
+        assert!(store.read_leases.lock().unwrap().active.is_empty());
+        let hole = LogicalRange::new(4096, 4).unwrap();
+        assert_eq!(
+            store.try_acquire_reads(101, 1, &[hole], region).unwrap(),
+            Some(vec![None])
+        );
+        let barriers = store.audit().unwrap().state_log_barriers;
+        let first = {
+            let _dirty = store.completed_write_sets.lock().unwrap();
+            let _retired = store.deferred_retirements.lock().unwrap();
+            store
+                .try_acquire_reads(101, 1, &[range], region)
+                .unwrap()
+                .unwrap()[0]
+                .unwrap()
+        };
+        assert_eq!(store.audit().unwrap().state_log_barriers, barriers);
+        assert_eq!(store.audit().unwrap().active_read_leases, 1);
+        let publication = first.publication.unwrap();
+        let control = FabricRegionMapping::open_aligned(
+            &pool,
+            publication.mapping_offset,
+            publication.mapping_length,
+            FabricMapAccess::ReadOnly,
+            4096,
+        )
+        .unwrap();
+        let descriptor = control
+            .read_lifecycle_publication_descriptor(publication.descriptor_offset)
+            .unwrap();
+        assert!(descriptor.published);
+        assert_eq!(descriptor.extent_generation, first.lease.extent_generation);
+        assert_eq!(descriptor.extent_id, first.lease.extent_id);
+        let mut ordinary = store.acquire_read(101, 1, range, region).unwrap();
+        let ordinary_lease = ordinary.lease;
+        ordinary.lease.read_lease_id = first.lease.read_lease_id;
+        assert_eq!(ordinary, first);
+        store.release_read(ordinary_lease, true).unwrap();
+        publish_value(&store, 2, 22, range, b"new!");
+        assert!(store
+            .try_release_reads(&[first.lease], true)
+            .unwrap()
+            .is_none());
+        assert!(store
+            .read_leases
+            .lock()
+            .unwrap()
+            .active
+            .contains_key(&first.lease.read_lease_id));
+        let next = store
+            .try_acquire_reads(101, 1, &[range], region)
+            .unwrap()
+            .unwrap()[0]
+            .unwrap();
+        assert_ne!(first.lease.extent_id, next.lease.extent_id);
+        store.release_read(first.lease, true).unwrap();
+        store.release_read(next.lease, false).unwrap();
+        assert_eq!(store.audit().unwrap().active_read_leases, 0);
+        assert_eq!(
+            store.audit().unwrap().direct_mapped_extents,
+            1,
+            "lost release stays guarded"
+        );
+        store.trace.enabled = true;
+        assert!(store
+            .try_acquire_reads(101, 1, &[range], region)
+            .unwrap()
+            .is_none());
+        let fallback_fixture = Fixture::new("read-acquire-unsupported");
+        let (mut fallback, _) = fallback_fixture.open_direct("read-acquire-unsupported");
+        fallback.trace.enabled = false;
+        fallback.ensure_file(1, "/file").unwrap();
+        publish_value(&fallback, 1, 11, range, b"data");
+        assert!(fallback
+            .try_acquire_reads(101, 1, &[range], region)
+            .unwrap()
+            .is_none());
+        assert_eq!(fallback.audit().unwrap().active_read_leases, 0);
+        assert_eq!(fallback.audit().unwrap().direct_mapped_extents, 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn published_read_release_try_path_never_waits_or_partially_releases() {
+        let fixture = Fixture::new("read-release-inline");
+        let (mut store, _pool) = fixture.open_direct("read-release-inline");
+        store.trace.enabled = false;
+        let range = LogicalRange::new(0, 4).unwrap();
+        let region = FabricRegionId::from_u128(0xf00d);
+        store.ensure_file(1, "/file").unwrap();
+        publish_value(&store, 1, 11, range, b"data");
+        let first = store.acquire_read(101, 1, range, region).unwrap().lease;
+        let second = store.acquire_read(102, 1, range, region).unwrap().lease;
+        {
+            let _state = store.state.lock().unwrap();
+            assert!(store.try_release_reads(&[first], true).unwrap().is_none());
+        }
+        {
+            let registry = store.read_leases.lock().unwrap();
+            assert!(store.try_release_reads(&[first], true).unwrap().is_none());
+            assert_eq!(registry.active.len(), 2);
+        }
+        let mut forged = second;
+        forged.owner += 1;
+        assert!(matches!(
+            store.try_release_reads(&[first, forged], true),
+            Err(Error::Invalid)
+        ));
+        assert_eq!(store.read_leases.lock().unwrap().active.len(), 2);
+        assert!(matches!(
+            store.try_release_reads(&[first, first], true),
+            Err(Error::Invalid)
+        ));
+        // Unrelated housekeeping locks must not enter a published unmap's
+        // hot path, and no storage/persistence barrier may be introduced.
+        let barriers = store.audit().unwrap().state_log_barriers;
+        {
+            let _dirty = store.completed_write_sets.lock().unwrap();
+            let _retired = store.deferred_retirements.lock().unwrap();
+            let released = store
+                .try_release_reads(&[first, second], true)
+                .unwrap()
+                .unwrap();
+            assert!(released.iter().all(|release| release.first_release));
+        }
+        assert!(store
+            .try_release_reads(&[first], true)
+            .unwrap()
+            .unwrap()
+            .iter()
+            .all(|release| !release.first_release));
+        assert!(matches!(
+            store.try_release_reads(&[first], false),
+            Err(Error::Invalid)
+        ));
+        let audit = store.audit().unwrap();
+        assert_eq!(audit.active_read_leases, 0);
+        assert_eq!(audit.direct_mapped_extents, 0);
+        assert_eq!(audit.state_log_barriers, barriers);
+        assert_eq!(audit.read_release_inline_calls, 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn read_release_try_path_preserves_incomplete_guard_and_defers_retirement() {
+        let fixture = Fixture::new("read-release-inline-retirement");
+        let (mut store, _pool) = fixture.open_direct("read-release-inline-retirement");
+        store.trace.enabled = false;
+        let range = LogicalRange::new(0, 4).unwrap();
+        let region = FabricRegionId::from_u128(0xf00d);
+        store.ensure_file(1, "/file").unwrap();
+        publish_value(&store, 1, 11, range, b"old!");
+        let first = store.acquire_read(101, 1, range, region).unwrap().lease;
+        let second = store.acquire_read(102, 1, range, region).unwrap().lease;
+        assert!(store.try_release_reads(&[first], false).unwrap().unwrap()[0].first_release);
+        assert!(store.try_release_reads(&[second], true).unwrap().unwrap()[0].first_release);
+        assert_eq!(store.audit().unwrap().direct_mapped_extents, 1);
+        let old = store.acquire_read(103, 1, range, region).unwrap().lease;
+        publish_value(&store, 2, 22, range, b"new!");
+        assert!(store.try_release_reads(&[old], true).unwrap().is_none());
+        assert!(store
+            .read_leases
+            .lock()
+            .unwrap()
+            .active
+            .contains_key(&old.read_lease_id));
+        store.release_read(old, true).unwrap();
+        assert_eq!(store.audit().unwrap().reusable_extents, 0);
+        let current = store.acquire_read(104, 1, range, region).unwrap().lease;
+        store.trace.enabled = true;
+        assert!(store.try_release_reads(&[current], true).unwrap().is_none());
+        store.release_read(current, true).unwrap();
     }
 
     #[cfg(target_os = "linux")]

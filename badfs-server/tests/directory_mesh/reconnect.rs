@@ -119,7 +119,22 @@ async fn a_live_source_reconnects_only_to_its_authorized_clean_successor() {
         decode_response(&response.response).unwrap(),
         FsResponse::Unit(Ok(()))
     ));
-    assert_eq!(old.retire_clean_client_lanes().unwrap(), (1, 0));
+    // CQ publication precedes release of the dispatcher's busy guard. Observe
+    // exact retirement, not an assumed synchronous server tail after CQ receipt.
+    let retired = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut retired = 0;
+        loop {
+            let (completed, remaining) = old.retire_clean_client_lanes().unwrap();
+            retired += completed;
+            if remaining == 0 {
+                break retired;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(retired, 1);
     let closed = old.close_serving_admission().unwrap();
     assert!(old.clean_quiescence().unwrap().is_clean());
     let records = CxlCleanRestartStore::open(mapping.clone(), layout, 1, 3).unwrap();

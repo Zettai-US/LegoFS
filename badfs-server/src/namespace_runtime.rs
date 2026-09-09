@@ -3,7 +3,7 @@
 use crate::{
     authority_mesh::{lane_generation, serving_incarnation, AuthorityMesh},
     authority_transaction::AuthorityTransactionStore,
-    cxl_serving::CxlServingAuthority,
+    cxl_serving::{AuthorityIdleWaitMode, CxlServingAuthority},
     internal_dispatcher::AuthorityInternalDispatcher,
     namespace_authority::NamespaceAuthority,
     namespace_bootstrap::NamespaceRegistrar,
@@ -124,6 +124,14 @@ impl NamespaceRuntime {
         config: NamespaceGenesisConfig,
         observer: ObserverHandle,
     ) -> io::Result<Self> {
+        Self::open_genesis_with_wait_mode(config, observer, AuthorityIdleWaitMode::default()).await
+    }
+
+    pub async fn open_genesis_with_wait_mode(
+        config: NamespaceGenesisConfig,
+        observer: ObserverHandle,
+        wait_mode: AuthorityIdleWaitMode,
+    ) -> io::Result<Self> {
         let (manifest, journal, layout) = config.prepare()?;
         let format = manifest.format_generation();
         let id = config.authority;
@@ -186,7 +194,9 @@ impl NamespaceRuntime {
             .authority
             .publish_genesis_serving()
             .map_err(startup)?;
-        runtime.tasks.push(runtime.authority.spawn_progress());
+        runtime
+            .tasks
+            .push(runtime.authority.spawn_progress_with_wait_mode(wait_mode));
         if let Some(mesh) = runtime.mesh.clone() {
             runtime.tasks.extend(mesh.spawn_connectors());
             if id == manifest.root().home_authority {
@@ -229,12 +239,15 @@ impl NamespaceRuntime {
         let incarnation = serving_incarnation(config.cluster_generation, id);
         let data = data.map(|data| data.open()).transpose()?;
         let namespace = Arc::new(
-            NamespaceAuthority::from_journal(journal, mapping.clone(), layout, incarnation)
-                .map_err(startup)?,
+            NamespaceAuthority::from_journal_with_data(
+                journal,
+                mapping.clone(),
+                layout,
+                incarnation,
+                data,
+            )
+            .map_err(startup)?,
         );
-        if let Some(data) = data {
-            namespace.attach_data(data).map_err(startup)?;
-        }
         let txn = CxlDurableJournal::open(
             mapping.clone(),
             layout.txn_journal_offset,
@@ -244,24 +257,20 @@ impl NamespaceRuntime {
             config.log_stream_generation,
         )
         .map_err(startup)?;
-        let mesh = if config.authority_count > 1 {
-            Some(
-                AuthorityMesh::map(
-                    &config.device,
-                    id,
-                    config.authority_count,
-                    config.region_size,
-                    config.max_clients,
-                    config.alignment,
-                    config.cluster_generation,
-                    format,
-                    config.log_stream_generation,
-                )
-                .map_err(startup)?,
+        let mesh = Some(
+            AuthorityMesh::map(
+                &config.device,
+                id,
+                config.authority_count,
+                config.region_size,
+                config.max_clients,
+                config.alignment,
+                config.cluster_generation,
+                format,
+                config.log_stream_generation,
             )
-        } else {
-            None
-        };
+            .map_err(startup)?,
+        );
         let mut readers = match &mesh {
             Some(mesh) => mesh
                 .durable_journal_readers(format, config.log_stream_generation)

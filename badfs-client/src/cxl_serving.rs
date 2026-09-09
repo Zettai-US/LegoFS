@@ -1,4 +1,5 @@
 mod namespace_bootstrap;
+mod namespace_io;
 
 use std::collections::{BTreeMap, HashMap};
 use std::convert::TryFrom;
@@ -151,6 +152,9 @@ pub struct CxlServingEvidence {
     pub bootstrap_tcp_connections: u64,
     pub bootstrap_tcp_exchanges: u64,
     pub bootstrap_tcp_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub namespace_read_mapping_pool: Option<badfs_common::fabric_mapping::FabricReadMappingStats>,
+    pub namespace_file_reads: namespace_io::NamespaceFileReadStats,
     pub sqe_submitted: u64,
     pub cqe_consumed: u64,
     pub shared_sequences: LaneSequenceSnapshot,
@@ -410,7 +414,10 @@ impl ServingClient {
             Self::Cxl(client) => client
                 .begin_persistence_handoff()
                 .map(ServingPersistenceHandoff::Cxl)
-                .map_err(|_| ServingCallError::Cxl),
+                .map_err(|error| {
+                    eprintln!("BADFS_PERSIST_HANDOFF_ERROR error={error:?}");
+                    ServingCallError::Cxl
+                }),
             Self::Legacy(_) => Err(ServingCallError::Unsupported),
         }
     }
@@ -765,7 +772,15 @@ impl ServingClient {
         match self {
             Self::Cxl(client) => client
                 .direct_write_disposition(receipt)
-                .map_err(|_| ServingCallError::Cxl),
+                .map_err(|error| {
+                    eprintln!(
+                        "BADFS_WRITE_DISPOSITION_ERROR file={} completion_sequence={} publication={:?} error={error:?}",
+                        receipt.ticket.file_id,
+                        receipt.completion_sequence,
+                        receipt.ticket.publication_identity,
+                    );
+                    ServingCallError::Cxl
+                }),
             Self::Legacy(_) => Ok(Some(DirectWriteDisposition::WriterProofRequired)),
         }
     }
@@ -1171,92 +1186,109 @@ impl ServingClient {
                 .map_err(|_| ServingCallError::Legacy),
             Self::Cxl(client) => {
                 let _direct_mutation_command = client.enter_direct_mutation_command().await;
-                let response_path = path.clone();
-                let response = match client
-                    .call(FsOp::RemoveMetadata {
-                        cred,
-                        path,
-                        exhausted_direct_mutation,
-                    })
-                    .await
-                {
-                    Ok(response) => response,
-                    Err(error) => {
-                        eprintln!(
-                            "BADFS_REMOVE_METADATA_FAILED stage=cxl-call path={:?} error={:?}",
-                            response_path, error
-                        );
-                        return Err(ServingCallError::Cxl);
-                    }
-                };
-                match response {
-                    FsResponse::Unit(result) => Ok(result),
-                    FsResponse::UnitWithDirectMutationLease(response) => {
-                        if response.direct_metadata_hint.is_some()
-                            || response.direct_mutation_lease.is_none()
-                        {
+                let response_path = path;
+                let mut exhausted_direct_mutation = exhausted_direct_mutation;
+                loop {
+                    let response = match client
+                        .call(FsOp::RemoveMetadata {
+                            cred: cred.clone(),
+                            path: response_path.clone(),
+                            exhausted_direct_mutation,
+                        })
+                        .await
+                    {
+                        Ok(response) => response,
+                        Err(error) => {
                             eprintln!(
+                                "BADFS_REMOVE_METADATA_FAILED stage=cxl-call path={:?} error={:?}",
+                                response_path, error
+                            );
+                            return Err(ServingCallError::Cxl);
+                        }
+                    };
+                    return match response {
+                        FsResponse::Unit(result) => Ok(result),
+                        FsResponse::UnitWithDirectMutationLease(response) => {
+                            if response.direct_metadata_hint.is_some()
+                                || response.direct_mutation_lease.is_none()
+                            {
+                                eprintln!(
                                 "BADFS_REMOVE_METADATA_FAILED stage=response-contract path={:?} retry={} hint={} lease={}",
                                 response_path,
                                 response.direct_mutation_retry,
                                 response.direct_metadata_hint.is_some(),
                                 response.direct_mutation_lease.is_some(),
                             );
-                            return Err(ServingCallError::UnexpectedResponse);
-                        }
-                        if response.direct_mutation_retry {
-                            if response.result.is_err() {
                                 return Err(ServingCallError::UnexpectedResponse);
                             }
-                            if let Err(error) = client.install_direct_mutation_lease(
-                                &response_path,
-                                response.direct_mutation_lease,
-                            ) {
-                                eprintln!(
+                            if response.direct_mutation_retry {
+                                // Capacity is fixed for this generation. A capacity
+                                // continuation must finish at the authority, never
+                                // redirect us to another local publication attempt.
+                                if let Some(signal) = exhausted_direct_mutation {
+                                    eprintln!(
+                                        "BADFS_REMOVE_METADATA_FAILED stage=capacity-redirect path={:?} exhausted={:?}",
+                                        response_path, signal
+                                    );
+                                    return Err(ServingCallError::UnexpectedResponse);
+                                }
+                                if response.result.is_err() {
+                                    return Err(ServingCallError::UnexpectedResponse);
+                                }
+                                if let Err(error) = client.install_direct_mutation_lease(
+                                    &response_path,
+                                    response.direct_mutation_lease,
+                                ) {
+                                    eprintln!(
                                     "BADFS_REMOVE_METADATA_FAILED stage=install-redirect-lease path={:?} error={:?}",
                                     response_path, error
                                 );
-                                return Err(ServingCallError::Cxl);
-                            }
-                            return match client
-                                .direct_unlink_after_grant(&response_path, owner)
-                                .await
-                                .map_err(|_| ServingCallError::Cxl)?
-                            {
-                                DirectUnlinkOutcome::Removed => Ok(Ok(())),
-                                DirectUnlinkOutcome::NotFound => {
-                                    Ok(Err(badfs_common::error::Error::NotFound))
+                                    return Err(ServingCallError::Cxl);
                                 }
-                                outcome => {
-                                    eprintln!(
+                                return match client
+                                    .direct_unlink_after_grant(&response_path, owner)
+                                    .await
+                                    .map_err(|_| ServingCallError::Cxl)?
+                                {
+                                    DirectUnlinkOutcome::Removed => Ok(Ok(())),
+                                    DirectUnlinkOutcome::NotFound => {
+                                        Ok(Err(badfs_common::error::Error::NotFound))
+                                    }
+                                    DirectUnlinkOutcome::RecordCapacityExhausted(signal) => {
+                                        exhausted_direct_mutation = Some(signal);
+                                        continue;
+                                    }
+                                    outcome => {
+                                        eprintln!(
                                         "BADFS_REMOVE_METADATA_FAILED stage=redirect-unlink path={:?} outcome={:?}",
                                         response_path, outcome
                                     );
-                                    Err(ServingCallError::Cxl)
-                                }
-                            };
-                        }
-                        if response.result.is_ok() {
-                            if let Err(error) = client.install_direct_mutation_lease(
-                                &response_path,
-                                response.direct_mutation_lease,
-                            ) {
-                                eprintln!(
+                                        Err(ServingCallError::Cxl)
+                                    }
+                                };
+                            }
+                            if response.result.is_ok() {
+                                if let Err(error) = client.install_direct_mutation_lease(
+                                    &response_path,
+                                    response.direct_mutation_lease,
+                                ) {
+                                    eprintln!(
                                     "BADFS_REMOVE_METADATA_FAILED stage=install-lease path={:?} error={:?}",
                                     response_path, error
                                 );
-                                return Err(ServingCallError::Cxl);
+                                    return Err(ServingCallError::Cxl);
+                                }
                             }
+                            Ok(response.result)
                         }
-                        Ok(response.result)
-                    }
-                    unexpected => {
-                        eprintln!(
+                        unexpected => {
+                            eprintln!(
                             "BADFS_REMOVE_METADATA_FAILED stage=response-kind path={:?} response={:?}",
                             response_path, unexpected
                         );
-                        Err(ServingCallError::UnexpectedResponse)
-                    }
+                            Err(ServingCallError::UnexpectedResponse)
+                        }
+                    };
                 }
             }
         }
@@ -3493,9 +3525,24 @@ impl CachedDirectMutationWriter {
     }
 }
 
+/// Outstanding receipts own their proof route independently of directory caching.
+#[derive(Debug, Clone)]
+enum PendingMutationPublication {
+    FileVersion,
+    WriteDelta(Arc<CachedDirectMutationWriter>),
+}
+
 #[derive(Debug)]
 pub struct CxlServingClient {
     lane: ClientLane,
+    namespace_io: tokio::sync::Mutex<namespace_io::NamespaceIo>,
+    namespace_file_reads: namespace_io::NamespaceFileReadCounters,
+    namespace_payload_pool: Option<Arc<badfs_common::fabric_mapping::FabricWriteMappingPool>>,
+    namespace_read_pool: Option<badfs_common::fabric_mapping::FabricReadMappingPool>,
+    namespace_payload_bounds: (u64, u64),
+    namespace_payload_region: Option<badfs_common::fabric::FabricRegionId>,
+    namespace_payload_alignment: u64,
+    namespace_payload_gate: Option<Arc<badfs_common::serving_transport::gate::CxlServingGate>>,
     observer: ObserverHandle,
     authority_id: u32,
     process_id: u32,
@@ -3503,6 +3550,8 @@ pub struct CxlServingClient {
     direct_metadata_reader: Option<CxlDirectMetadataReader>,
     direct_metadata_hints: Mutex<HashMap<String, DirectMetadataHint>>,
     direct_mutation_writers: Mutex<HashMap<FileId, Arc<CachedDirectMutationWriter>>>,
+    pending_mutation_publications:
+        Mutex<HashMap<PayloadPublicationIdentity, PendingMutationPublication>>,
     direct_mutation_parents: Mutex<HashMap<String, FileId>>,
     direct_mutation_ofds: Mutex<HashMap<u64, Arc<Mutex<DirectMutationOFDState>>>>,
     direct_write_ring: Option<Arc<DirectWriteRingProducer>>,
@@ -3835,6 +3884,14 @@ impl CxlServingClient {
             .and_then(Result::ok);
         Self {
             lane,
+            namespace_io: tokio::sync::Mutex::new(namespace_io::NamespaceIo::default()),
+            namespace_file_reads: namespace_io::NamespaceFileReadCounters::default(),
+            namespace_payload_pool: None,
+            namespace_read_pool: None,
+            namespace_payload_bounds: (0, 0),
+            namespace_payload_region: None,
+            namespace_payload_alignment: 0,
+            namespace_payload_gate: None,
             observer: ObserverHandle::off(),
             authority_id,
             process_id,
@@ -3842,6 +3899,7 @@ impl CxlServingClient {
             direct_metadata_reader,
             direct_metadata_hints: Mutex::new(HashMap::new()),
             direct_mutation_writers: Mutex::new(HashMap::new()),
+            pending_mutation_publications: Mutex::new(HashMap::new()),
             direct_mutation_parents: Mutex::new(HashMap::new()),
             direct_mutation_ofds: Mutex::new(HashMap::new()),
             direct_write_ring,
@@ -4939,6 +4997,50 @@ impl CxlServingClient {
             .insert(parent_path.to_owned(), lease.parent);
         self.direct_mutation_lease_installs
             .fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn retain_mutation_publication(
+        &self,
+        identity: PayloadPublicationIdentity,
+        pending: PendingMutationPublication,
+    ) -> Result<(), CxlServingClientError> {
+        let mut publications = self
+            .pending_mutation_publications
+            .lock()
+            .map_err(|_| CxlServingClientError::DirectMutation)?;
+        match publications.entry(identity) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(pending);
+                Ok(())
+            }
+            std::collections::hash_map::Entry::Occupied(_) => {
+                Err(CxlServingClientError::DirectMutation)
+            }
+        }
+    }
+
+    fn pending_mutation_publication(
+        &self,
+        identity: PayloadPublicationIdentity,
+    ) -> Result<PendingMutationPublication, CxlServingClientError> {
+        self.pending_mutation_publications
+            .lock()
+            .map_err(|_| CxlServingClientError::DirectMutation)?
+            .get(&identity)
+            .cloned()
+            .ok_or(CxlServingClientError::DirectMutation)
+    }
+
+    fn finish_mutation_publication(
+        &self,
+        identity: PayloadPublicationIdentity,
+    ) -> Result<(), CxlServingClientError> {
+        self.pending_mutation_publications
+            .lock()
+            .map_err(|_| CxlServingClientError::DirectMutation)?
+            .remove(&identity)
+            .ok_or(CxlServingClientError::DirectMutation)?;
         Ok(())
     }
 
@@ -6157,6 +6259,12 @@ impl CxlServingClient {
                     zero_initialized,
                     writer_persisted,
                 )?;
+                if !writer_persisted {
+                    self.retain_mutation_publication(
+                        identity,
+                        PendingMutationPublication::WriteDelta(Arc::clone(&state.writer)),
+                    )?;
+                }
                 state.first_version_eligible = false;
                 if new_file_size != 0 {
                     state.metadata.size = usize::try_from(new_file_size)
@@ -6212,22 +6320,14 @@ impl CxlServingClient {
                 return Err(CxlServingClientError::DirectMutation)
             }
         };
-        let writers = self
-            .direct_mutation_writers
-            .lock()
-            .map_err(|_| CxlServingClientError::DirectMutation)?;
-        let mut matches = writers.values().filter(|writer| {
-            let lease = writer.writer.lease();
-            lease.lane_id == lane_id && lease.lane_generation == lane_generation
-        });
-        let writer = matches
-            .next()
-            .ok_or(CxlServingClientError::DirectMutation)?;
-        if matches.next().is_some() {
-            return Err(CxlServingClientError::DirectMutation);
-        }
-        if !writer.writer.write_proof_supported(record_sequence)? {
+        let pending = self.pending_mutation_publication(receipt.ticket.publication_identity)?;
+        let PendingMutationPublication::WriteDelta(writer) = pending else {
+            self.finish_mutation_publication(receipt.ticket.publication_identity)?;
             return Ok(false);
+        };
+        let lease = writer.writer.lease();
+        if lease.lane_id != lane_id || lease.lane_generation != lane_generation {
+            return Err(CxlServingClientError::DirectMutation);
         }
         writer.writer.publish_write_proof(DirectWriteProofCell {
             record_sequence,
@@ -6235,6 +6335,7 @@ impl CxlServingClient {
             completion_sequence: receipt.completion_sequence,
             evidence_digest: receipt.evidence_digest,
         })?;
+        self.finish_mutation_publication(receipt.ticket.publication_identity)?;
         self.direct_write_proofs_published
             .fetch_add(1, Ordering::Relaxed);
         Ok(true)
@@ -6257,11 +6358,19 @@ impl CxlServingClient {
                 .direct_write_ring
                 .as_ref()
                 .ok_or(CxlServingClientError::DirectMutation)?;
-            let disposition = ring.write_disposition_at(DirectWriteRingPublication {
-                lane_id,
-                lane_generation,
-                record_sequence,
-            })?;
+            let disposition = ring
+                .write_disposition_at(DirectWriteRingPublication {
+                    lane_id,
+                    lane_generation,
+                    record_sequence,
+                })
+                .map_err(|error| {
+                    eprintln!(
+                        "BADFS_WRITE_RING_DISPOSITION_ERROR lane={lane_id} generation={lane_generation} sequence={record_sequence} snapshot={:?} error={error:?}",
+                        ring.snapshot(),
+                    );
+                    error
+                })?;
             match disposition {
                 Some(DirectWriteDisposition::WriterProofRequired) => {
                     self.direct_write_proof_required
@@ -6283,24 +6392,22 @@ impl CxlServingClient {
         else {
             return Ok(Some(DirectWriteDisposition::WriterProofRequired));
         };
-        let writers = self
-            .direct_mutation_writers
-            .lock()
-            .map_err(|_| CxlServingClientError::DirectMutation)?;
-        let mut matches = writers.values().filter(|writer| {
-            let lease = writer.writer.lease();
-            lease.lane_id == lane_id && lease.lane_generation == lane_generation
-        });
-        let writer = matches
-            .next()
-            .ok_or(CxlServingClientError::DirectMutation)?;
-        if matches.next().is_some() {
+        let pending = self.pending_mutation_publication(receipt.ticket.publication_identity)?;
+        let PendingMutationPublication::WriteDelta(writer) = pending else {
+            return Ok(Some(DirectWriteDisposition::WriterProofRequired));
+        };
+        let lease = writer.writer.lease();
+        if lease.lane_id != lane_id || lease.lane_generation != lane_generation {
             return Err(CxlServingClientError::DirectMutation);
         }
-        if !writer.writer.write_proof_supported(record_sequence)? {
-            return Ok(Some(DirectWriteDisposition::WriterProofRequired));
-        }
-        let disposition = writer.writer.write_disposition_at(record_sequence)?;
+        let diagnostic = |stage: &str, error: DirectMutationError| {
+            eprintln!("{}", format!("BADFS_MUTATION_DISPOSITION_ERROR stage={stage} lane={lane_id} generation={lane_generation} sequence={record_sequence} lease={:?} error={error:?}", writer.writer.lease()));
+            error
+        };
+        let disposition = writer
+            .writer
+            .write_disposition_at(record_sequence)
+            .map_err(|error| diagnostic("disposition-cell", error))?;
         match disposition {
             Some(disposition) => match disposition {
                 DirectWriteDisposition::WriterProofRequired => {
@@ -6308,9 +6415,7 @@ impl CxlServingClient {
                         .fetch_add(1, Ordering::Relaxed);
                 }
                 DirectWriteDisposition::ProofNotRequired => {
-                    writer
-                        .writer
-                        .acknowledge_proof_not_required(record_sequence)?;
+                    self.finish_mutation_publication(receipt.ticket.publication_identity)?;
                     self.direct_write_proof_not_required
                         .fetch_add(1, Ordering::Relaxed);
                 }
@@ -6546,6 +6651,12 @@ impl CxlServingClient {
             zero_initialized,
             writer_persisted,
         )?;
+        if !writer_persisted {
+            self.retain_mutation_publication(
+                publication_identity,
+                PendingMutationPublication::FileVersion,
+            )?;
+        }
         drop(state_guard);
         if !ofds
             .get(&ofd_id)
@@ -6903,6 +7014,12 @@ impl CxlServingClient {
             bootstrap_tcp_connections: self.bootstrap_tcp_connections,
             bootstrap_tcp_exchanges: self.bootstrap_tcp_exchanges,
             bootstrap_tcp_bytes: self.bootstrap_tcp_bytes,
+            namespace_file_reads: self.namespace_file_reads.snapshot(),
+            namespace_read_mapping_pool: self
+                .namespace_read_pool
+                .as_ref()
+                .map(|pool| pool.stats().map_err(|_| ServingTransportError::Protocol))
+                .transpose()?,
             sqe_submitted: self.sqe_submitted.load(Ordering::Relaxed),
             cqe_consumed: self.cqe_consumed.load(Ordering::Relaxed),
             shared_sequences: self.lane.sequence_snapshot()?,
@@ -7605,7 +7722,7 @@ mod tests {
                 },
             ),
         };
-        assert!(client
+        let publication_identity = client
             .direct_finalize_small_file(
                 created.file.local_ino,
                 7,
@@ -7623,7 +7740,71 @@ mod tests {
                 false,
             )
             .unwrap()
-            .is_some());
+            .unwrap();
+        let (range_set_digest, range_bytes) =
+            badfs_common::lifecycle::payload_persist_range_set_digest(
+                grant.mapping_length,
+                &[(0, 3901)],
+            )
+            .unwrap();
+        let receipt = HostPersistReceipt::new(
+            badfs_common::lifecycle::PayloadPersistTicket {
+                authority_id: 0,
+                region_id: grant.region_id,
+                allocation_generation: grant.lease.lease_epoch,
+                writer_domain_id: 7,
+                writer_session_generation: 11,
+                file_id: created.file.local_ino,
+                publication_identity,
+                op_id: grant.lease.op_id,
+                extent_id: grant.lease.extent_id,
+                extent_generation: grant.lease.extent_generation,
+                mapping_offset: grant.mapping_offset,
+                mapping_length: grant.mapping_length,
+                data_offset: grant.data_offset,
+                data_length: grant.data_length,
+                range_count: 1,
+                range_bytes,
+                range_set_digest,
+            },
+            19,
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            client.direct_write_disposition(&receipt).unwrap(),
+            Some(DirectWriteDisposition::WriterProofRequired)
+        );
+        // Directory caching does not own an outstanding publication's receipt.
+        // Emulate replacement of that cache reference while the worker is paused.
+        let cached = client
+            .direct_mutation_writers
+            .lock()
+            .unwrap()
+            .remove(&parent)
+            .unwrap();
+        assert_eq!(
+            client.direct_write_disposition(&receipt).unwrap(),
+            Some(DirectWriteDisposition::WriterProofRequired)
+        );
+        assert!(
+            !client.publish_direct_write_proof(receipt).unwrap(),
+            "FileVersion receipts must still use the CXL command path after cache eviction"
+        );
+        assert!(client
+            .pending_mutation_publications
+            .lock()
+            .unwrap()
+            .is_empty());
+        assert!(
+            client.direct_write_disposition(&receipt).is_err(),
+            "a terminal publication must not silently bind to a cached successor"
+        );
+        client
+            .direct_mutation_writers
+            .lock()
+            .unwrap()
+            .insert(parent, cached);
         assert!(!client.has_direct_mutation_ofd(created.file.local_ino, 7, 9));
         assert!(!client.direct_write_pins.lock().unwrap().contains_key(&9));
         assert_eq!(client.counters().sqe_submitted, 0);
@@ -8186,6 +8367,103 @@ mod tests {
                     .direct_unlink_fallback_record_capacity,
                 capacity_unlinks + 1
             );
+            // Exercise the public remove command against a genuinely full
+            // writer. The authority reissues the current lease on the first
+            // command; the second must carry its exact capacity identity.
+            let authority_lane = badfs_common::serving_transport::lane::AuthorityLane::open(
+                Arc::clone(&owner_mapping),
+                layout,
+                0,
+                ServingLaneRole::CLIENT_FS,
+                3,
+                layout.layout_digest(),
+                11,
+                13,
+            )
+            .unwrap();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            for reject_repeat_redirect in [false, true] {
+                runtime.block_on(async {
+                    let authority_commands = async {
+                        for command in 0..2 {
+                            let pending = loop {
+                                if let Some(pending) = authority_lane.poll_request().unwrap() {
+                                    break pending;
+                                }
+                                tokio::task::yield_now().await;
+                            };
+                            let FsOp::RemoveMetadata {
+                                path,
+                                exhausted_direct_mutation,
+                                ..
+                            } = badfs_common::fs_ops::decode_op(&pending.body).unwrap()
+                            else {
+                                panic!("expected remove command");
+                            };
+                            assert_eq!(path, "/alpha");
+                            assert_eq!(
+                                exhausted_direct_mutation,
+                                (command == 1).then_some(DirectMutationCapacitySignal {
+                                    lane_id: lease.lane_id,
+                                    lease_generation: lease.lease_generation,
+                                })
+                            );
+                            let response = if command == 0 || reject_repeat_redirect {
+                                owner_mapping
+                                    .store_u64(
+                                        layout.lane(0).unwrap().direct_mutation_handoff_offset,
+                                        1,
+                                        Ordering::Release,
+                                    )
+                                    .unwrap();
+                                FsResponse::UnitWithDirectMutationLease(
+                                    badfs_common::rpc::CxlMetadataResponse {
+                                        result: Ok(()),
+                                        direct_metadata_hint: None,
+                                        direct_mutation_lease: Some(
+                                            lease.encode_le().unwrap().to_vec(),
+                                        ),
+                                        direct_mutation_retry: true,
+                                    },
+                                )
+                            } else {
+                                FsResponse::Unit(Ok(()))
+                            };
+                            authority_lane
+                                .complete(
+                                    &pending,
+                                    CompletionDisposition::Completed,
+                                    0,
+                                    0,
+                                    &badfs_common::fs_ops::encode_response(&response).unwrap(),
+                                )
+                                .unwrap();
+                        }
+                    };
+                    let serving = ServingClient::Cxl(Arc::clone(&client));
+                    let remove = serving.remove_metadata(
+                        tarpc::context::current(),
+                        Cred::root(),
+                        23,
+                        "/alpha".to_owned(),
+                    );
+                    let (_, result) =
+                        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                            tokio::join!(authority_commands, remove)
+                        })
+                        .await
+                        .expect("capacity continuation must not retry indefinitely");
+                    if reject_repeat_redirect {
+                        assert!(matches!(result, Err(ServingCallError::UnexpectedResponse)));
+                    } else {
+                        assert!(matches!(result, Ok(Ok(()))));
+                    }
+                });
+            }
+            assert_eq!(client.counters().sqe_submitted, 4);
             assert!(client
                 .direct_release_empty_file(held.file.local_ino, 23, 5000)
                 .unwrap());
@@ -8197,7 +8475,7 @@ mod tests {
                     .terminal_reservations,
                 0
             );
-            assert_eq!(client.counters().sqe_submitted, 0);
+            assert_eq!(client.counters().sqe_submitted, 4);
             drain();
         }
 

@@ -1207,7 +1207,9 @@ impl ClientLane {
         Ok(())
     }
 
-    fn validate_live_identity(&self) -> Result<(), ServingTransportError> {
+    /// Validate current registration before lease-authorized payload access.
+    /// This identity check does not itself grant a data lease.
+    pub fn validate_live_identity(&self) -> Result<(), ServingTransportError> {
         validate_live_lane_identity(
             &self.mapping,
             self.region,

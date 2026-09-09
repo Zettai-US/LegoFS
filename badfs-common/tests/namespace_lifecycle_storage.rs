@@ -57,6 +57,8 @@ fn journal(t: &Temp) -> NamespaceJournal {
     metadata.home_generation = 3;
     journal
         .append(&NamespaceBatch {
+            control: None,
+            truncate: None,
             dentries: vec![],
             inodes: vec![InodeUpdate {
                 file: file(),
@@ -283,6 +285,8 @@ fn nonregular_inode_is_not_a_data_file() {
     inode.metadata.ino = 8;
     inode.metadata.mode = libc::S_IFIFO | 0o600;
     j.append(&NamespaceBatch {
+        control: None,
+        truncate: None,
         dentries: vec![],
         inodes: vec![InodeUpdate {
             file: special,

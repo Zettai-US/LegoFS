@@ -178,7 +178,7 @@ impl Metadata {
         stat.st_rdev = 0;
         stat.st_size = self.size as _;
         stat.st_blksize = CHUNK_SIZE as _;
-        stat.st_blocks = ((self.size + 511) / 512) as _;
+        stat.st_blocks = self.size.div_ceil(512) as _;
         stat.st_atime = self.atime as _;
         stat.st_atime_nsec = 0;
         stat.st_mtime = self.mtime as _;
@@ -198,7 +198,7 @@ impl Metadata {
         statx.stx_mode = self.mode as _;
         statx.stx_ino = self.ino;
         statx.stx_size = self.size as _;
-        statx.stx_blocks = ((self.size + 511) / 512) as _;
+        statx.stx_blocks = self.size.div_ceil(512) as _;
         statx.stx_atime.tv_sec = self.atime as _;
         statx.stx_mtime.tv_sec = self.mtime as _;
         statx.stx_ctime.tv_sec = self.ctime as _;

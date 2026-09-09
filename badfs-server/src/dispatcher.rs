@@ -171,6 +171,16 @@ impl CxlFsDispatcher {
             namespace: Some(authority),
         }
     }
+    pub fn new_namespace_for_lane(
+        authority: Arc<crate::namespace_authority::NamespaceAuthority>,
+        observer: ObserverHandle,
+        authority_id: u32,
+        lane: DirectMutationLaneIdentity,
+    ) -> Self {
+        let mut dispatcher = Self::new_namespace(authority, observer);
+        dispatcher.cxl_lane = Some((authority_id, lane));
+        dispatcher
+    }
     pub fn new(server: BadfsServer) -> Self {
         let observer = server.observer_handle();
         Self {
@@ -251,7 +261,7 @@ impl CxlFsDispatcher {
         if op.opcode() != opcode {
             return Err(DispatchError::OpcodeMismatch);
         }
-        if self.namespace.is_some() && !matches!(&op, FsOp::Namespace(_)) {
+        if self.namespace.is_some() && !matches!(&op, FsOp::Namespace(_) | FsOp::StatFs) {
             return Err(DispatchError::OpcodeMismatch);
         }
         let post_remove_lease = match (&self.direct_mutation, &op) {
@@ -332,7 +342,10 @@ impl CxlFsDispatcher {
                                 }
                                 Err(_) => return Err(DispatchError::DirectMutation),
                             };
-                            let redirect = if direct_unlink_eligible {
+                            // An exhausted producer cannot gain physical slots by
+                            // reissuing its lease. Complete this continuation under
+                            // the transient barrier, preserving live peer OFDs.
+                            let redirect = if direct_unlink_eligible && exhausted.is_none() {
                                 match service
                                     .try_grant_directory_for_open(
                                         *lane,
@@ -459,9 +472,28 @@ impl CxlFsDispatcher {
     }
 
     pub async fn dispatch_owned(&self, op: FsOp) -> Result<FsResponse, DispatchError> {
+        if let (Some(authority), FsOp::StatFs) = (&self.namespace, &op) {
+            return authority
+                .filesystem_stats()
+                .map(FsResponse::StatFs)
+                .map_err(|_| DispatchError::OpcodeMismatch);
+        }
         if let FsOp::Namespace(operation) = op {
             let result = match self.namespace.clone() {
-                Some(authority) => authority.execute_serving(operation).await,
+                Some(authority) => {
+                    authority
+                        .execute_for_session(
+                            operation,
+                            self.cxl_lane.map(|(_, lane)| {
+                                badfs_common::namespace::NamespaceSession {
+                                    lane_id: lane.lane_id,
+                                    session_generation: lane.session_generation,
+                                    lane_generation: lane.lane_generation,
+                                }
+                            }),
+                        )
+                        .await
+                }
                 None => Err(badfs_common::error::Error::NotSupported),
             };
             return Ok(FsResponse::NamespaceResult(result));
@@ -1873,6 +1905,45 @@ mod tests {
                 lane_generation: 19,
             })
             .unwrap();
+
+        // A capacity continuation must complete at the authority even when
+        // the current producer still exists and a peer holds a direct OFD.
+        BadfsService::create_metadata(
+            server.clone(),
+            Context::current(),
+            Cred::root(),
+            "/capacity-remove".to_owned(),
+            Metadata::new_file(0o644, 0, 0, 21),
+        )
+        .await
+        .unwrap();
+        let capacity_remove = FsOp::RemoveMetadata {
+            cred: Cred::root(),
+            path: "/capacity-remove".to_owned(),
+            exhausted_direct_mutation: Some(badfs_common::fs_ops::DirectMutationCapacitySignal {
+                lane_id: redirected_lease.lane_id,
+                lease_generation: redirected_lease.lease_generation,
+            }),
+        };
+        let capacity_response = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            redirect_dispatcher.dispatch(
+                capacity_remove.opcode(),
+                &encode_op(&capacity_remove).unwrap(),
+            ),
+        )
+        .await
+        .expect("capacity remove must not wait for the peer's open OFD")
+        .unwrap();
+        assert!(matches!(
+            decode_response(&capacity_response).unwrap(),
+            FsResponse::Unit(Ok(()))
+        ));
+        assert!(server
+            .internal_read_namespace("/capacity-remove".to_owned())
+            .await
+            .unwrap()
+            .is_none());
 
         BadfsService::create_metadata(
             server.clone(),

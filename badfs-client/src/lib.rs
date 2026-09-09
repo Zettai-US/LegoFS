@@ -117,13 +117,36 @@ const WRITER_HOST_PERSIST_CLEAN_CHECKPOINT_BLOCKS: u8 = 16;
 // Successful persistence cohorts are a hot path on native CXL RAM.  Keep
 // logarithmic timing samples for diagnosis without making stderr forwarding
 // part of every fsync/close latency.  Failures are always reported below.
-static WRITER_HOST_PERSIST_TIMING_SAMPLES: AtomicU64 = AtomicU64::new(0);
+#[derive(Default)]
+struct WriterPersistTimingSampler {
+    samples: u64,
+    boundaries: u8,
+}
 
-fn sample_writer_persist_timing() -> bool {
-    WRITER_HOST_PERSIST_TIMING_SAMPLES
-        .fetch_add(1, Ordering::Relaxed)
-        .saturating_add(1)
-        .is_power_of_two()
+impl WriterPersistTimingSampler {
+    fn sample(&mut self, jobs: usize, bytes: u64) -> bool {
+        self.samples = self.samples.saturating_add(1);
+        // At most four extra records per ordering agent. Sparse timing samples
+        // alone cannot prove that a credit/byte boundary actually occurred.
+        let jobs_bit = if jobs == WRITER_HOST_PERSIST_QUEUE_DEPTH {
+            1
+        } else if jobs > 0 && jobs < WRITER_HOST_PERSIST_QUEUE_DEPTH {
+            2
+        } else {
+            0
+        };
+        let bytes_bit = if bytes == WRITER_HOST_PERSIST_BACKPRESSURE_BYTES {
+            4
+        } else if bytes > 0 && bytes < WRITER_HOST_PERSIST_BACKPRESSURE_BYTES {
+            8
+        } else {
+            0
+        };
+        let observed = jobs_bit | bytes_bit;
+        let first_boundary = observed & !self.boundaries != 0;
+        self.boundaries |= observed;
+        self.samples.is_power_of_two() || first_boundary
+    }
 }
 
 fn writer_persist_diagnostic(args: std::fmt::Arguments<'_>) {
@@ -236,7 +259,7 @@ fn bind_split_persistence_ordering_agent() -> std::io::Result<u32> {
 }
 
 tokio::task_local! {
-    static APPLICATION_ADMISSION_ACTIVE: ();
+    static APPLICATION_ADMISSION_ACTIVE: Arc<AtomicBool>;
 }
 
 #[derive(Debug, Default)]
@@ -255,7 +278,7 @@ struct ApplicationAdmission {
 
 struct ApplicationAdmissionGuard<'a> {
     admission: &'a ApplicationAdmission,
-    active: bool,
+    active: Arc<AtomicBool>,
 }
 
 struct ApplicationExclusiveGuard<'a> {
@@ -283,7 +306,7 @@ impl ApplicationAdmission {
                     };
                     return Ok(ApplicationAdmissionGuard {
                         admission: self,
-                        active: true,
+                        active: Arc::new(AtomicBool::new(true)),
                     });
                 }
             }
@@ -320,7 +343,7 @@ impl ApplicationAdmission {
 
 impl Drop for ApplicationAdmissionGuard<'_> {
     fn drop(&mut self) {
-        if !self.active {
+        if !self.active.swap(false, Ordering::AcqRel) {
             return;
         }
         let mut state = self
@@ -335,7 +358,6 @@ impl Drop for ApplicationAdmissionGuard<'_> {
                 state.closed = true;
             }
         }
-        self.active = false;
         drop(state);
         self.admission.changed.notify_waiters();
     }
@@ -1240,6 +1262,7 @@ impl WriterHostPersistence {
                     }
                 };
                 let mut retained = BTreeMap::<usize, Vec<WriterHostPersistJob>>::new();
+                let mut timing_sampler = WriterPersistTimingSampler::default();
                 loop {
                     let (flush, disconnected) = match receiver.recv() {
                         Ok(WriterHostPersistMessage::Cohort(jobs)) => {
@@ -1257,11 +1280,11 @@ impl WriterHostPersistence {
                     let mut batches = std::mem::take(&mut retained);
                     if !batches.is_empty() {
                         let flush_started = Instant::now();
-                        let log_timing = sample_writer_persist_timing();
                         let first = &batches.values().next().unwrap()[0];
                         let flush_owner = first.owner;
                         let flush_jobs = batches.values().map(Vec::len).sum::<usize>();
                         let flush_bytes = batches.values().flatten().map(|job| job.receipt.ticket.range_bytes).sum::<u64>();
+                        let log_timing = timing_sampler.sample(flush_jobs, flush_bytes);
                         if log_timing {
                             writer_persist_diagnostic(format_args!("LEGOFS_WRITER_FLUSH_BEGIN owner={} jobs={} bytes={} clean_failed=false",
                                 flush_owner, flush_jobs, flush_bytes));
@@ -1367,6 +1390,14 @@ impl WriterHostPersistence {
                             }
                         }
 
+                        // Keep the original transport/provider error before
+                        // failed finish_batch completions collapse it to Io.
+                        if let Err(error) = &persisted {
+                            writer_persist_diagnostic(format_args!(
+                                "LEGOFS_WRITER_COHORT_ERROR owner={} jobs={} bytes={} handoff_ns={} drain_ns={} errno={:?} error={}",
+                                flush_owner, flush_jobs, flush_bytes, handoff_ns, drain_wall_ns,
+                                error.raw_os_error(), error));
+                        }
                         let finish_started = Instant::now();
                         let mut completions = Vec::with_capacity(batches.len());
                         for jobs in batches.values_mut() {
@@ -8546,7 +8577,7 @@ impl BadfsClient {
         let badfs_target = self.syscall_targets_badfs(num, a0, a1, a2, a3, a4, a5);
         let result = APPLICATION_ADMISSION_ACTIVE
             .scope(
-                (),
+                application_admission.active.clone(),
                 with_observation_context(context, self.syscall_inner(num, a0, a1, a2, a3, a4, a5)),
             )
             .await;
@@ -9541,12 +9572,50 @@ impl BadfsClient {
         }
     }
 
+    /// An OFD waiter owns no payload work. Exclude a blocked waiter from the
+    /// process drain count, or a position-lock holder draining persistence can
+    /// wait forever for its own lock waiter. Preserve the exact future and
+    /// rejoin application admission before returning the acquired guard.
+    async fn wait_for_ofd<T>(&self, future: impl std::future::Future<Output = T>) -> Result<T> {
+        futures::pin_mut!(future);
+        if let std::task::Poll::Ready(value) = futures::poll!(&mut future) {
+            return Ok(value);
+        }
+        let active = match APPLICATION_ADMISSION_ACTIVE.try_with(Arc::clone) {
+            Ok(active) => active,
+            Err(_) => return Ok(future.await),
+        };
+        {
+            let mut state = self
+                .application_admission
+                .state
+                .lock()
+                .map_err(|_| Error::Io)?;
+            if !active.load(Ordering::Acquire) || state.active == 0 {
+                return Err(Error::Io);
+            }
+            state.active -= 1;
+            active.store(false, Ordering::Release);
+        }
+        self.application_admission.changed.notify_waiters();
+        let value = future.await;
+        let resumed = self.application_admission.enter().await?;
+        // Transfer the one active reference back to the outer syscall guard;
+        // cancellation before this transfer leaves that guard inactive.
+        active.store(true, Ordering::Release);
+        resumed.active.store(false, Ordering::Release);
+        Ok(value)
+    }
+
     /// Stop new process-local CXL operations and wait for existing peers to
     /// leave before the persistence worker requests a generation-bound lane
     /// handoff. The calling syscall itself is excluded from the peer count.
     async fn drain_writer_host_persistence(&self) -> Result<()> {
         if let Some(worker) = &self.writer_host_persistence {
-            let excluded_active = if APPLICATION_ADMISSION_ACTIVE.try_with(|_| ()).is_ok() {
+            let excluded_active = if APPLICATION_ADMISSION_ACTIVE
+                .try_with(|active| active.load(Ordering::Acquire))
+                .unwrap_or(false)
+            {
                 1
             } else {
                 0
@@ -9568,46 +9637,27 @@ impl BadfsClient {
     }
     async fn lseek(&self, fd: c_long, offset: i64, whence: u64) -> Result<c_long> {
         let fd = self.fd_table.get(fd).ok_or(ForwardToKernel)?;
-        let end_size = match whence as _ {
-            libc::SEEK_SET | libc::SEEK_CUR => 0,
+        let lifetime = fd.lifetime();
+        let _admission = self.wait_for_ofd(lifetime.enter()).await??;
+        let _position = self.wait_for_ofd(lifetime.position()).await?;
+        let base = match whence as _ {
+            libc::SEEK_SET => 0,
+            libc::SEEK_CUR => fd.access_ref(|file| file.offset()),
             libc::SEEK_END => {
-                let (metadata_host_id, file_path) = fd.access_ref(|file| {
-                    (
-                        self.distributor.locate_data(file.path()),
-                        file.path().to_owned(),
-                    )
-                });
-                // SEEK_END alone depends on shared file metadata. If it raced
-                // unlink or a server failure, retain the existing fail-soft
-                // behavior instead of crashing the intercepted process.
-                match self.clients[metadata_host_id]
-                    .read_metadata(self.context(), file_path)
-                    .await
-                {
-                    Ok(Some(metadata)) => metadata.size,
-                    _ => 0,
-                }
+                let size = self.metadata_open(&fd).await?.size;
+                size.max(fd.access_ref(|file| file.dirty_size()).unwrap_or(0))
             }
             _ => return Err(Error::Invalid),
         };
-        let new_offset = fd.access_mut(|file| -> Result<usize> {
-            match whence as _ {
-                libc::SEEK_SET => {
-                    if offset < 0 {
-                        return Err(Error::Invalid);
-                    }
-                    file.set_offset(offset as usize);
-                }
-                libc::SEEK_CUR => file.add_offset(offset as isize),
-                libc::SEEK_END => {
-                    let new = (end_size as i64 + offset).max(0) as usize;
-                    file.set_offset(new);
-                }
-                _ => return Err(Error::Invalid),
-            }
-            Ok(file.offset())
-        })?;
-        Ok(new_offset as c_long)
+        let target = base as i128 + i128::from(offset);
+        if target < 0 {
+            return Err(Error::Invalid);
+        }
+        if target > c_long::MAX as i128 || target > usize::MAX as i128 {
+            return Err(Error::Errno(libc::EOVERFLOW));
+        }
+        fd.access_mut(|file| file.set_offset(target as usize));
+        Ok(target as c_long)
     }
 
     async fn stat(&self, path: &str, buf: *mut libc::stat) -> Result<c_long> {
@@ -9630,6 +9680,7 @@ impl BadfsClient {
         if !last_ofd_reference {
             return Ok(0);
         }
+        self.wait_for_ofd(fd_wrapper.lifetime().close()).await??;
         let (
             is_file,
             dirty_size,
@@ -10670,6 +10721,15 @@ impl BadfsClient {
 
     async fn metadata_by_fd(&self, fd: c_long) -> Result<Metadata> {
         let file = self.fd_table.get(fd).ok_or(Error::ForwardToKernel)?;
+        let lifetime = file.lifetime();
+        let _admission = self.wait_for_ofd(lifetime.enter()).await??;
+        self.metadata_open(&file).await
+    }
+
+    async fn metadata_open(
+        &self,
+        file: &badfs_common::fd_table::fd_wrapper::RwLockRefCellFileDescriptorWrapper,
+    ) -> Result<Metadata> {
         let (path, identity) = file.access_ref(|file| (file.path().to_owned(), file.identity()));
         let mut metadata = if self.posix_data_path == PosixDataPath::Lifecycle {
             if let Some(identity) = identity {
@@ -10784,7 +10844,7 @@ impl BadfsClient {
             // OFD close; fail closed until that syscall capability is wired.
             return Err(Error::NotSupported);
         }
-        self.fd_table.dup2(oldfd.into(), newfd.into());
+        self.fd_table.dup2(oldfd.into(), newfd.into())?;
         Ok(newfd as i64)
     }
 
@@ -10856,6 +10916,21 @@ impl BadfsClient {
     async fn read_by_fd(&self, fd: c_long, buf: *mut u8, count: usize) -> Result<c_long> {
         let started = Instant::now();
         let file = self.fd_table.get(fd).ok_or(Error::ForwardToKernel)?;
+        let lifetime = file.lifetime();
+        let _admission = self.wait_for_ofd(lifetime.enter()).await??;
+        let _position = self.wait_for_ofd(lifetime.position()).await?;
+        self.read_open(&file, buf, count, started).await
+    }
+
+    // The caller holds this OFD's admission and position guards for the whole
+    // operation, including every element when invoked by vectored I/O.
+    async fn read_open(
+        &self,
+        file: &badfs_common::fd_table::fd_wrapper::RwLockRefCellFileDescriptorWrapper,
+        buf: *mut u8,
+        count: usize,
+        started: Instant,
+    ) -> Result<c_long> {
         let (path, offset, readable, identity, dirty_size) = file.access_ref(|file| {
             (
                 file.path().to_owned(),
@@ -10944,6 +11019,8 @@ impl BadfsClient {
             return Err(Error::Invalid);
         }
         let file = self.fd_table.get(fd).ok_or(Error::ForwardToKernel)?;
+        let lifetime = file.lifetime();
+        let _admission = self.wait_for_ofd(lifetime.enter()).await??;
         let (path, readable, identity, dirty_size) = file.access_ref(|file| {
             (
                 file.path().to_owned(),
@@ -11012,6 +11089,21 @@ impl BadfsClient {
     async fn write_by_fd(&self, fd: c_long, buf: *const u8, count: usize) -> Result<c_long> {
         let started = Instant::now();
         let file = self.fd_table.get(fd).ok_or(Error::ForwardToKernel)?;
+        let lifetime = file.lifetime();
+        let _admission = self.wait_for_ofd(lifetime.enter()).await??;
+        let _position = self.wait_for_ofd(lifetime.position()).await?;
+        self.write_open(&file, buf, count, started).await
+    }
+
+    // The caller holds this OFD's admission and position guards for the whole
+    // operation, including every element when invoked by vectored I/O.
+    async fn write_open(
+        &self,
+        file: &badfs_common::fd_table::fd_wrapper::RwLockRefCellFileDescriptorWrapper,
+        buf: *const u8,
+        count: usize,
+        started: Instant,
+    ) -> Result<c_long> {
         let (path, offset, writable, identity) = file.access_ref(|file| {
             (
                 file.path().to_owned(),
@@ -11095,6 +11187,8 @@ impl BadfsClient {
             return Err(Error::Invalid);
         }
         let file = self.fd_table.get(fd).ok_or(Error::ForwardToKernel)?;
+        let lifetime = file.lifetime();
+        let _admission = self.wait_for_ofd(lifetime.enter()).await??;
         let (path, writable, identity) =
             file.access_ref(|file| (file.path().to_owned(), file.is_writable(), file.identity()));
         if !writable {
@@ -11159,15 +11253,39 @@ impl BadfsClient {
         if iovcnt > BADFS_IOV_MAX {
             return Err(Error::Invalid);
         }
+        let file = self.fd_table.get(fd).ok_or(Error::ForwardToKernel)?;
+        let lifetime = file.lifetime();
+        let _admission = self.wait_for_ofd(lifetime.enter()).await??;
+        let _position = self.wait_for_ofd(lifetime.position()).await?;
+        if !file.access_ref(|file| file.is_readable()) {
+            return Err(Error::Errno(libc::EBADF));
+        }
+        let mut requested = 0usize;
+        for i in 0..iovcnt {
+            requested = requested
+                .checked_add(unsafe { (*iov.add(i)).iov_len })
+                .filter(|length| *length <= isize::MAX as usize)
+                .ok_or(Error::Invalid)?;
+        }
         let mut total = 0;
         for i in 0..iovcnt {
             let entry = unsafe { *iov.add(i) };
             if entry.iov_len == 0 {
                 continue;
             }
-            let n = self
-                .read_by_fd(fd, entry.iov_base as *mut u8, entry.iov_len)
-                .await?;
+            let n = match self
+                .read_open(
+                    &file,
+                    entry.iov_base as *mut u8,
+                    entry.iov_len,
+                    Instant::now(),
+                )
+                .await
+            {
+                Ok(n) => n,
+                Err(_) if total != 0 => return Ok(total),
+                Err(error) => return Err(error),
+            };
             total += n;
             if n < entry.iov_len as c_long {
                 break;
@@ -11185,15 +11303,39 @@ impl BadfsClient {
         if iovcnt > BADFS_IOV_MAX {
             return Err(Error::Invalid);
         }
+        let file = self.fd_table.get(fd).ok_or(Error::ForwardToKernel)?;
+        let lifetime = file.lifetime();
+        let _admission = self.wait_for_ofd(lifetime.enter()).await??;
+        let _position = self.wait_for_ofd(lifetime.position()).await?;
+        if !file.access_ref(|file| file.is_writable()) {
+            return Err(Error::Errno(libc::EBADF));
+        }
+        let mut requested = 0usize;
+        for i in 0..iovcnt {
+            requested = requested
+                .checked_add(unsafe { (*iov.add(i)).iov_len })
+                .filter(|length| *length <= isize::MAX as usize)
+                .ok_or(Error::Invalid)?;
+        }
         let mut total = 0;
         for i in 0..iovcnt {
             let entry = unsafe { *iov.add(i) };
             if entry.iov_len == 0 {
                 continue;
             }
-            let n = self
-                .write_by_fd(fd, entry.iov_base as *const u8, entry.iov_len)
-                .await?;
+            let n = match self
+                .write_open(
+                    &file,
+                    entry.iov_base as *const u8,
+                    entry.iov_len,
+                    Instant::now(),
+                )
+                .await
+            {
+                Ok(n) => n,
+                Err(_) if total != 0 => return Ok(total),
+                Err(error) => return Err(error),
+            };
             total += n;
             if n < entry.iov_len as c_long {
                 break;
@@ -13699,6 +13841,28 @@ fn ambiguous_staged_action(phase: StagedRpcPhase) -> AmbiguousStagedAction {
 
 #[cfg(test)]
 mod test {
+    #[test]
+    fn writer_persist_boundary_evidence_survives_sparse_timing_samples() {
+        let mut sampler = super::WriterPersistTimingSampler::default();
+        assert!(sampler.sample(1, 4096));
+        assert!(sampler.sample(1, 4096));
+        // Third cohort is not a logarithmic sample, but first full job credit.
+        assert!(sampler.sample(64, 64 * 4096));
+        assert!(sampler.sample(1, 4096));
+        assert!(!sampler.sample(64, 64 * 4096));
+        // Byte-boundary coverage is independent of job-boundary coverage.
+        assert!(sampler.sample(4, super::WRITER_HOST_PERSIST_BACKPRESSURE_BYTES));
+        assert!(!sampler.sample(4, super::WRITER_HOST_PERSIST_BACKPRESSURE_BYTES));
+        // Sampling remains bounded after the first boundary records.
+        for occurrence in 8u64..=4096 {
+            assert_eq!(sampler.sample(64, 64 * 4096), occurrence.is_power_of_two());
+        }
+        let mut full_first = super::WriterPersistTimingSampler::default();
+        assert!(full_first.sample(64, 64 * 4096));
+        assert!(full_first.sample(64, 64 * 4096));
+        assert!(full_first.sample(1, 4096));
+    }
+
     use super::*;
 
     #[tokio::test]
@@ -18287,6 +18451,216 @@ mod test {
             .unwrap()
             .unwrap();
         let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dup_alias_writes_share_one_offset_across_async_payload_operations() {
+        let (mut client, second, server_task, data_dir, _trace) = posix_lifecycle_clients().await;
+        {
+            // Reproduce the lock/drain cycle with the actual syscall admission
+            // counter: a blocked OFD waiter must not prevent exclusive drain.
+            let lifetime = badfs_common::fd_table::lifetime::OfdLifetime::default();
+            let held = lifetime.position().await;
+            let token = client.application_admission.enter().await.unwrap();
+            let waiting = APPLICATION_ADMISSION_ACTIVE.scope(
+                token.active.clone(),
+                client.wait_for_ofd(lifetime.position()),
+            );
+            futures::pin_mut!(waiting);
+            assert!(matches!(
+                futures::poll!(&mut waiting),
+                std::task::Poll::Pending
+            ));
+            assert_eq!(client.application_admission.state.lock().unwrap().active, 0);
+            let drain = client
+                .application_admission
+                .close_excluding(0)
+                .await
+                .unwrap();
+            drop(held);
+            assert!(matches!(
+                futures::poll!(&mut waiting),
+                std::task::Poll::Pending
+            ));
+            drop(drain);
+            drop(waiting.await.unwrap());
+            assert_eq!(client.application_admission.state.lock().unwrap().active, 1);
+            drop(token);
+            assert_eq!(client.application_admission.state.lock().unwrap().active, 0);
+            // Cancellation while excluded cannot decrement the active count twice.
+            let held = lifetime.position().await;
+            let token = client.application_admission.enter().await.unwrap();
+            {
+                let waiting = APPLICATION_ADMISSION_ACTIVE.scope(
+                    token.active.clone(),
+                    client.wait_for_ofd(lifetime.position()),
+                );
+                futures::pin_mut!(waiting);
+                assert!(matches!(
+                    futures::poll!(&mut waiting),
+                    std::task::Poll::Pending
+                ));
+            }
+            drop(token);
+            drop(held);
+            assert_eq!(client.application_admission.state.lock().unwrap().active, 0);
+            assert!(!client.application_admission.state.lock().unwrap().failed);
+        }
+        client.track_open_set = true;
+        let fd = client
+            .open_at("/alias-offset", libc::O_CREAT | libc::O_RDWR, 0o600)
+            .await
+            .unwrap();
+        let alias = client.dup(fd as i32).unwrap();
+        let left = vec![0x31; 4096];
+        let right = vec![0x72; 4096];
+        let (a, b) = tokio::join!(
+            client.write_by_fd(fd, left.as_ptr(), left.len()),
+            client.write_by_fd(alias, right.as_ptr(), right.len())
+        );
+        assert_eq!(a.unwrap(), 4096);
+        assert_eq!(b.unwrap(), 4096);
+        assert_eq!(
+            client.lseek(alias, 0, libc::SEEK_CUR as u64).await.unwrap(),
+            8192
+        );
+        client.fsync(alias).await.unwrap();
+        client.close(fd).await.unwrap();
+        let mut bytes = vec![0; 8192];
+        assert_eq!(
+            client
+                .pread_by_fd(alias, bytes.as_mut_ptr(), bytes.len(), 0)
+                .await
+                .unwrap(),
+            8192
+        );
+        assert!(
+            bytes == [left.as_slice(), right.as_slice()].concat()
+                || bytes == [right.as_slice(), left.as_slice()].concat()
+        );
+        assert_eq!(
+            client.lseek(alias, 0, libc::SEEK_CUR as u64).await.unwrap(),
+            8192
+        );
+        client.lseek(alias, 0, libc::SEEK_SET as u64).await.unwrap();
+        let extra = client.dup(alias as i32).unwrap();
+        let vectors = |bytes: &[u8]| {
+            [
+                libc::iovec {
+                    iov_base: bytes.as_ptr() as *mut libc::c_void,
+                    iov_len: bytes.len(),
+                },
+                libc::iovec {
+                    iov_base: bytes.as_ptr() as *mut libc::c_void,
+                    iov_len: 17,
+                },
+            ]
+        };
+        let a = vectors(&left);
+        let b = vectors(&right);
+        let (a_result, b_result) = tokio::join!(
+            client.writev_by_fd(alias, a.as_ptr(), a.len()),
+            client.writev_by_fd(extra, b.as_ptr(), b.len())
+        );
+        assert_eq!(a_result.unwrap(), 4113);
+        assert_eq!(b_result.unwrap(), 4113);
+        assert_eq!(
+            client.lseek(alias, 0, libc::SEEK_END as u64).await.unwrap(),
+            8226
+        );
+        client.fsync(alias).await.unwrap();
+        let mut combined = vec![0; 8226];
+        assert_eq!(
+            client
+                .pread_by_fd(alias, combined.as_mut_ptr(), combined.len(), 0)
+                .await
+                .unwrap(),
+            8226
+        );
+        let a_group = [left.as_slice(), &left[..17]].concat();
+        let b_group = [right.as_slice(), &right[..17]].concat();
+        assert!(
+            combined == [a_group.as_slice(), b_group.as_slice()].concat()
+                || combined == [b_group.as_slice(), a_group.as_slice()].concat()
+        );
+        second.unlink_at("/alias-offset").await.unwrap();
+        assert_eq!(
+            client
+                .lseek(alias, -1, libc::SEEK_END as u64)
+                .await
+                .unwrap(),
+            8225
+        );
+        assert!(matches!(
+            client.lseek(alias, -8227, libc::SEEK_END as u64).await,
+            Err(Error::Invalid)
+        ));
+        assert_eq!(
+            client.lseek(alias, 0, libc::SEEK_CUR as u64).await.unwrap(),
+            8225
+        );
+        assert_eq!(
+            client
+                .lseek(alias, i64::MAX, libc::SEEK_SET as u64)
+                .await
+                .unwrap(),
+            i64::MAX
+        );
+        assert!(matches!(
+            client.lseek(alias, 1, libc::SEEK_CUR as u64).await,
+            Err(Error::Errno(libc::EOVERFLOW))
+        ));
+        assert_eq!(
+            client.lseek(alias, 0, libc::SEEK_CUR as u64).await.unwrap(),
+            i64::MAX
+        );
+        client.lseek(alias, 0, libc::SEEK_SET as u64).await.unwrap();
+        let oversized = [
+            libc::iovec {
+                iov_base: std::ptr::null_mut(),
+                iov_len: isize::MAX as usize,
+            },
+            libc::iovec {
+                iov_base: std::ptr::null_mut(),
+                iov_len: 1,
+            },
+        ];
+        assert!(matches!(
+            client.writev_by_fd(alias, oversized.as_ptr(), 2).await,
+            Err(Error::Invalid)
+        ));
+        let mut read_a = [0xcc; 5000];
+        let mut read_b = [0xcc; 5000];
+        let read_iov = [
+            libc::iovec {
+                iov_base: read_a.as_mut_ptr() as *mut libc::c_void,
+                iov_len: 5000,
+            },
+            libc::iovec {
+                iov_base: read_b.as_mut_ptr() as *mut libc::c_void,
+                iov_len: 5000,
+            },
+        ];
+        assert_eq!(
+            client
+                .readv_by_fd(alias, read_iov.as_ptr(), 2)
+                .await
+                .unwrap(),
+            8226
+        );
+        assert_eq!(&read_a[..], &combined[..5000]);
+        assert_eq!(&read_b[..3226], &combined[5000..]);
+        assert!(read_b[3226..].iter().all(|byte| *byte == 0xcc));
+        client.close(extra).await.unwrap();
+        client.close(alias).await.unwrap();
+        drop(client);
+        drop(second);
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+        std::fs::remove_dir_all(data_dir).unwrap();
     }
 
     #[cfg(target_os = "linux")]

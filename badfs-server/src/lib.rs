@@ -104,9 +104,16 @@ pub async fn start_server(server_address: &str) {
                 serving_generation: config.cluster_generation,
                 mpi_rank: None,
             });
-            let runtime = namespace_runtime::NamespaceRuntime::open_genesis(config, observer)
-                .await
-                .expect("namespace genesis startup failed");
+            let wait_mode = cxl_serving::AuthorityIdleWaitMode::parse(
+                &std::env::var("BADFS_SERVING_AUTHORITY_WAIT_MODE")
+                    .unwrap_or_else(|_| "timer_sleep".into()),
+            )
+            .expect("invalid BADFS_SERVING_AUTHORITY_WAIT_MODE");
+            let runtime = namespace_runtime::NamespaceRuntime::open_genesis_with_wait_mode(
+                config, observer, wait_mode,
+            )
+            .await
+            .expect("namespace genesis startup failed");
             runtime
                 .serve(server_address)
                 .await

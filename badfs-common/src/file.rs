@@ -34,6 +34,12 @@ pub struct OpenFileIdentity {
 }
 
 impl SomethingOpen {
+    pub fn namespace_handle(&self) -> Option<crate::namespace::NamespaceOpenFile> {
+        match self {
+            Self::OpenFile(file) => file.namespace_handle,
+            Self::OpenDir(_) => None,
+        }
+    }
     pub fn is_readable(&self) -> bool {
         match self {
             SomethingOpen::OpenFile(f) => f.is_readable(),
@@ -232,6 +238,7 @@ pub struct OpenFile {
     flags: i32,
     offset: usize,
     identity: Option<OpenFileIdentity>,
+    namespace_handle: Option<crate::namespace::NamespaceOpenFile>,
     dirty: bool,
     max_written_offset: usize,
     cached_read: bool,
@@ -253,6 +260,11 @@ pub struct OpenDir {
 }
 
 impl OpenFile {
+    pub fn new_namespace(handle: crate::namespace::NamespaceOpenFile, flags: i32) -> Self {
+        let mut file = Self::new("", flags);
+        file.namespace_handle = Some(handle);
+        file
+    }
     pub fn new(path: &str, flags: i32) -> Self {
         Self::new_with_identity(path, flags, None)
     }
@@ -263,6 +275,7 @@ impl OpenFile {
             flags,
             offset: 0,
             identity,
+            namespace_handle: None,
             dirty: false,
             max_written_offset: 0,
             cached_read: false,

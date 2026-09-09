@@ -1119,7 +1119,7 @@ mod tests {
                 },
             )
             .unwrap_err();
-        assert_eq!(error.class, "helper-timeout");
+        assert_eq!(error.class, "helper-timeout", "{error:?}");
         let _ = std::fs::remove_dir_all(root);
     }
 

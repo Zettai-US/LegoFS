@@ -23,6 +23,9 @@ use badfs_common::observation::{
     ComponentId, ObservationKey, ObservationKind, ObservationResult, StageId,
 };
 
+static NAMESPACE_MOUNT: OnceCell<badfs_client::namespace::NamespaceMount> = OnceCell::new();
+static NAMESPACE_SUMMARY_WRITTEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 static LOGGER_INITED: OnceCell<()> = OnceCell::new();
 static STRICT_LIFECYCLE_DIRECT: OnceCell<bool> = OnceCell::new();
 static INTERCEPT_STARTED: OnceCell<Instant> = OnceCell::new();
@@ -161,15 +164,18 @@ fn is_mutating_syscall(syscall: c_long, a2: c_long) -> bool {
         || (syscall == libc::SYS_openat && a2 & c_long::from(libc::O_CREAT | libc::O_TRUNC) != 0)
 }
 
-fn is_expected_posix_result(syscall: c_long, error: Error) -> bool {
+fn is_expected_posix_result(syscall: c_long, a2: c_long, error: Error) -> bool {
     // md-workbench lets every rank remove its own data-set directories and
     // then lets rank zero remove the shared prefix without an intervening MPI
     // barrier.  A faster rank zero can therefore observe another rank's
     // directory and receive ENOTEMPTY; the benchmark explicitly ignores that
     // return and continues cleanup.  Preserve the POSIX result, but do not
     // classify it as an internal LegoFS failure.
-    syscall == libc::SYS_rmdir as c_long
-        && matches!(error, Error::NotEmpty | Error::Errno(libc::ENOTEMPTY))
+    let removes_directory =
+        syscall == libc::SYS_unlinkat && a2 & c_long::from(libc::AT_REMOVEDIR) != 0;
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    let removes_directory = removes_directory || syscall == libc::SYS_rmdir as c_long;
+    removes_directory && matches!(error, Error::NotEmpty | Error::Errno(libc::ENOTEMPTY))
 }
 
 fn report_first_detailed_badfs_error(syscall: c_long, a2: c_long, error: Error) {
@@ -191,7 +197,7 @@ fn report_first_detailed_badfs_error(syscall: c_long, a2: c_long, error: Error) 
         Some(error),
     );
     if !matches!(error, Error::NotFound | Error::Errno(libc::ENOENT))
-        && !is_expected_posix_result(syscall, error)
+        && !is_expected_posix_result(syscall, a2, error)
     {
         if let Some(message) = FIRST_BADFS_NON_NOT_FOUND_ERROR.record_detailed(
             "LEGOFS_FIRST_BADFS_NON_NOT_FOUND_ERROR",
@@ -224,6 +230,14 @@ fn report_first_detailed_badfs_error(syscall: c_long, a2: c_long, error: Error) 
     }
 }
 
+struct NamespaceThreadLifetime;
+impl Drop for NamespaceThreadLifetime {
+    fn drop(&mut self) {
+        let _ = ENABLE_INTERCEPT.try_with(|enabled| enabled.set(false));
+        write_namespace_summary_at_exit();
+    }
+}
+
 struct ThreadClient(Option<BadfsClient>);
 
 impl Drop for ThreadClient {
@@ -246,6 +260,7 @@ thread_local! {
     // owns the client that it drives with its current-thread Tokio runtime.
     // The wrapper flushes evidence while the client still exists, even when
     // process TLS teardown runs before the shared-library destructor.
+    static NAMESPACE_THREAD_LIFETIME: NamespaceThreadLifetime = NamespaceThreadLifetime;
     static THREAD_CLIENT: RefCell<ThreadClient> = const { RefCell::new(ThreadClient(None)) };
     // thread local tokio runtime, blocking when there is a async request
     static TOKIO_RUNTIME: Lazy<tokio::runtime::Runtime> = Lazy::new(||{
@@ -358,6 +373,31 @@ fn init() {
     ENABLE_INTERCEPT.with(|_| {});
     TOKIO_RUNTIME.with(|tokio| tokio.block_on(async {}));
     badfs_common::telemetry::prime_current_thread();
+    if let Some(config_path) = std::env::var_os("BADFS_NAMESPACE_CLIENT_CONFIG") {
+        use std::os::unix::ffi::OsStrExt;
+        let connected = TOKIO_RUNTIME.with(|runtime| {
+            runtime.block_on(async {
+                let root = std::env::var_os("BADFS_NAMESPACE_ROOT").ok_or(Error::Invalid)?;
+                let config = badfs_client::namespace::NamespaceClientConfig::open(config_path)
+                    .map_err(|_| Error::Invalid)?;
+                let client = config.connect().await.map_err(|_| Error::Io)?;
+                badfs_client::namespace::NamespaceMount::new(client, root.as_os_str().as_bytes())
+                    .await
+            })
+        });
+        match connected {
+            Ok(mount) => {
+                if NAMESPACE_MOUNT.set(mount).is_err() {
+                    fail_closed_strict_lifecycle_init(&Error::Invalid);
+                }
+            }
+            Err(error) => fail_closed_strict_lifecycle_init(&error),
+        }
+        NAMESPACE_THREAD_LIFETIME.with(|_| {});
+        install_backend();
+        ENABLE_INTERCEPT.with(|enabled| enabled.set(true));
+        return;
+    }
     let has_client = THREAD_CLIENT.with(|client| client.borrow().0.is_some());
     if !has_client {
         let connected = TOKIO_RUNTIME.with(|tokio| {
@@ -403,6 +443,7 @@ fn init() {
 
 fn shutdown_current_thread() {
     let _ = ENABLE_INTERCEPT.try_with(|enable| enable.set(false));
+    write_namespace_summary_at_exit();
     uninstall_backend();
     let _ = TOKIO_RUNTIME.try_with(|tokio| {
         let _ = THREAD_CLIENT.try_with(|client| {
@@ -422,6 +463,49 @@ fn destroy() {
     // Fallback for dlclose. Normal process exit consumes the client during
     // TLS teardown while its current-thread runtime is still alive.
     shutdown_current_thread();
+}
+
+fn write_namespace_summary_at_exit() {
+    if current_tid() != u64::from(std::process::id()) {
+        return;
+    }
+    let Some(mount) = NAMESPACE_MOUNT.get() else {
+        return;
+    };
+    let Some(directory) = std::env::var_os("BADFS_NAMESPACE_EVIDENCE_DIR").map(PathBuf::from)
+    else {
+        return;
+    };
+    if NAMESPACE_SUMMARY_WRITTEN.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let result = (|| -> std::io::Result<()> {
+        let authorities = mount
+            .serving_evidence()
+            .map_err(|error| std::io::Error::other(format!("{error:?}")))?;
+        if !std::fs::symlink_metadata(&directory)?.file_type().is_dir() {
+            return Err(std::io::Error::other(
+                "namespace evidence directory is not a real directory",
+            ));
+        }
+        let path = directory.join(format!("namespace-serving-{}.json", std::process::id()));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        serde_json::to_writer(
+            file,
+            &serde_json::json!({
+                "schema_version": "legofs.namespace-serving-snapshot.v1",
+                "pid": std::process::id(), "mpi_rank": mpi_rank_from_env(),
+                "authorities": authorities,
+            }),
+        )
+        .map_err(std::io::Error::other)
+    })();
+    if let Err(error) = result {
+        eprintln!("BADFS_NAMESPACE_EVIDENCE_ERROR {error}");
+    }
 }
 
 fn write_posix_path_summary(client: &BadfsClient) -> std::io::Result<()> {
@@ -610,20 +694,23 @@ mod tests {
 
     #[test]
     fn nonempty_rmdir_is_an_expected_posix_result() {
-        assert!(crate::is_expected_posix_result(
-            libc::SYS_rmdir as libc::c_long,
-            Error::NotEmpty
-        ));
-        assert!(crate::is_expected_posix_result(
-            libc::SYS_rmdir as libc::c_long,
-            Error::Errno(libc::ENOTEMPTY)
-        ));
+        for error in [Error::NotEmpty, Error::Errno(libc::ENOTEMPTY)] {
+            assert!(crate::is_expected_posix_result(
+                libc::SYS_unlinkat,
+                libc::AT_REMOVEDIR.into(),
+                error
+            ));
+            assert!(!crate::is_expected_posix_result(
+                libc::SYS_unlinkat,
+                0,
+                error
+            ));
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            assert!(crate::is_expected_posix_result(libc::SYS_rmdir, 0, error));
+        }
         assert!(!crate::is_expected_posix_result(
-            libc::SYS_unlink as libc::c_long,
-            Error::NotEmpty
-        ));
-        assert!(!crate::is_expected_posix_result(
-            libc::SYS_rmdir as libc::c_long,
+            libc::SYS_unlinkat,
+            libc::AT_REMOVEDIR.into(),
             Error::Io
         ));
     }
@@ -928,6 +1015,11 @@ pub extern "C" fn badfs_enable_intercept_for_current_thread() -> libc::c_int {
     // Preserve the same teardown order for application-created threads.
     ENABLE_INTERCEPT.with(|_| {});
     TOKIO_RUNTIME.with(|_| {});
+    if NAMESPACE_MOUNT.get().is_some() {
+        NAMESPACE_THREAD_LIFETIME.with(|_| {});
+        ENABLE_INTERCEPT.with(|enabled| enabled.set(true));
+        return 1;
+    }
     let has_client = THREAD_CLIENT.with(|client| client.borrow().0.is_some());
     if !has_client {
         let strict_lifecycle_direct = strict_lifecycle_direct_contract();
@@ -1022,10 +1114,16 @@ struct InterceptGuard;
 
 impl InterceptGuard {
     fn enter() -> Option<Self> {
-        if !ENABLE_INTERCEPT.with(|f| f.get()) || INTERCEPTED.with(|f| f.get()) {
+        // Runtime/logging destructors can issue syscalls after hook TLS has
+        // been destroyed. Teardown must not reenter or panic inside libc.
+        if !ENABLE_INTERCEPT.try_with(|f| f.get()).unwrap_or(false)
+            || INTERCEPTED.try_with(|f| f.get()).unwrap_or(true)
+        {
             return None;
         }
-        INTERCEPTED.with(|f| f.set(true));
+        if INTERCEPTED.try_with(|f| f.set(true)).is_err() {
+            return None;
+        }
         TASK_COUNT.fetch_add(1, Ordering::SeqCst);
         Some(Self)
     }
@@ -1047,7 +1145,7 @@ fn errno_for_error(error: Error) -> c_long {
 }
 
 enum RealpathDispatch {
-    Handled(String),
+    Handled(Vec<u8>),
     Forward,
     Errno(c_long),
 }
@@ -1058,6 +1156,20 @@ fn dispatch_realpath(pathname: *const c_char) -> RealpathDispatch {
     };
     if pathname.is_null() {
         return RealpathDispatch::Errno(libc::EINVAL as c_long);
+    }
+    if let Some(mount) = NAMESPACE_MOUNT.get() {
+        let bytes = unsafe { CStr::from_ptr(pathname).to_bytes() };
+        return match mount.owns_path(bytes) {
+            Ok(false) => RealpathDispatch::Forward,
+            Ok(true) => match TOKIO_RUNTIME
+                .try_with(|runtime| runtime.block_on(mount.canonicalize(bytes)))
+            {
+                Ok(Ok(path)) => RealpathDispatch::Handled(path),
+                Ok(Err(error)) => RealpathDispatch::Errno(errno_for_error(error)),
+                Err(_) => RealpathDispatch::Errno(libc::EIO as c_long),
+            },
+            Err(error) => RealpathDispatch::Errno(errno_for_error(error)),
+        };
     }
     let path = match unsafe { std::ffi::CStr::from_ptr(pathname).to_str() } {
         Ok(path) => path,
@@ -1075,7 +1187,7 @@ fn dispatch_realpath(pathname: *const c_char) -> RealpathDispatch {
             .unwrap_or(Err(Error::ForwardToKernel))
     });
     match result {
-        Ok(Ok(path)) => RealpathDispatch::Handled(path),
+        Ok(Ok(path)) => RealpathDispatch::Handled(path.into_bytes()),
         Ok(Err(Error::ForwardToKernel)) | Err(_) => RealpathDispatch::Forward,
         Ok(Err(error)) => RealpathDispatch::Errno(errno_for_error(error)),
     }
@@ -1153,11 +1265,11 @@ unsafe fn next_realpath_chk(
 }
 
 unsafe fn copy_resolved_path(
-    path: String,
+    path: Vec<u8>,
     resolved_path: *mut c_char,
     resolved_capacity: Option<usize>,
 ) -> *mut c_char {
-    let bytes = path.as_bytes();
+    let bytes = path.as_slice();
     if resolved_capacity
         .map(|capacity| bytes.len() + 1 > capacity)
         .unwrap_or(false)
@@ -1228,6 +1340,20 @@ fn dispatch_syscall(
     let Some(_guard) = InterceptGuard::enter() else {
         return DispatchResult::Forward;
     };
+    if let Some(mount) = NAMESPACE_MOUNT.get() {
+        if !unsafe { mount.should_dispatch(num, [a0, a1, a2, a3, a4, a5]) } {
+            return DispatchResult::Forward;
+        }
+
+        let result = TOKIO_RUNTIME.try_with(|runtime| {
+            runtime.block_on(unsafe { mount.dispatch(num, [a0, a1, a2, a3, a4, a5]) })
+        });
+        return match result {
+            Ok(Ok(value)) => DispatchResult::Handled(value),
+            Ok(Err(Error::ForwardToKernel)) | Err(_) => DispatchResult::Forward,
+            Ok(Err(error)) => DispatchResult::Errno(errno_for_error(error)),
+        };
+    }
     // trace!("{},{},{},{},{},{},{}", num, a0, a1, a2, a3, a4, a5);
     let syscall_result = TOKIO_RUNTIME.try_with(|tokio| {
         THREAD_CLIENT

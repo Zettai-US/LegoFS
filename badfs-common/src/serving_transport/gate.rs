@@ -67,9 +67,12 @@ pub struct ServingGateSnapshot {
 /// Shared CXL Gate publisher/reader. The sequence word and snapshot occupy
 /// separate cache lines inside the layout's dedicated Gate range. A writer
 /// crash leaves an odd sequence and readers fail closed.
+#[derive(Debug)]
 pub struct CxlServingGate {
     mapping: Arc<FabricRegionMapping>,
     layout: ServingRegionLayout,
+    // The local layout is immutable; the shared snapshot is still validated on every load.
+    layout_digest: u64,
     authority_id: u32,
     format_generation: u32,
     writer: Mutex<()>,
@@ -112,6 +115,7 @@ impl CxlServingGate {
         Ok(Self {
             mapping,
             layout,
+            layout_digest: layout.layout_digest(),
             authority_id,
             format_generation,
             writer: Mutex::new(()),
@@ -128,6 +132,7 @@ impl CxlServingGate {
         let result = Self {
             mapping,
             layout,
+            layout_digest: layout.layout_digest(),
             authority_id,
             format_generation,
             writer: Mutex::new(()),
@@ -253,7 +258,7 @@ impl CxlServingGate {
     fn validate_identity(&self, snapshot: ServingGateSnapshot) -> Result<(), ServingGateError> {
         if snapshot.authority_id != self.authority_id
             || snapshot.format_generation != self.format_generation
-            || snapshot.layout_digest != self.layout.layout_digest()
+            || snapshot.layout_digest != self.layout_digest
         {
             return Err(ServingGateError::Invalid);
         }

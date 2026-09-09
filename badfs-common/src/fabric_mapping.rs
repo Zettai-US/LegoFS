@@ -21,6 +21,9 @@ use crate::fabric::{
     FabricSession, FABRIC_PROTOCOL_VERSION,
 };
 
+mod read_pool;
+pub use read_pool::{FabricReadMappingPool, FabricReadMappingStats, FabricReadView};
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum FabricMapAccess {
     ReadOnly,
@@ -188,6 +191,7 @@ pub struct FabricRegionMapping {
 
 /// Retains virtual address space, never a fabric lease. Every active view is
 /// disjoint and must still be authorized by the caller's current grant.
+#[derive(Debug)]
 pub struct FabricWriteMappingPool(Arc<RetainedWriteRegion>);
 
 #[derive(Debug)]
@@ -573,7 +577,10 @@ impl FabricRegionMapping {
         length: usize,
         protection: FabricMapProtection,
     ) -> io::Result<()> {
-        if self.access != FabricMapAccess::ReadWrite || length == 0 {
+        if length == 0
+            || (self.access == FabricMapAccess::ReadOnly
+                && protection == FabricMapProtection::ReadWrite)
+        {
             return Err(invalid_input("invalid fabric protection range"));
         }
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
@@ -1432,7 +1439,7 @@ mod tests {
     use std::io::{Read, Seek, SeekFrom};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn test_file() -> std::path::PathBuf {
+    pub(super) fn test_file() -> std::path::PathBuf {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()

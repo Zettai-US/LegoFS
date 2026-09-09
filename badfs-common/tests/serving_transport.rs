@@ -2107,7 +2107,9 @@ fn durable_missing_layout_is_consumed_once_instead_of_retried_on_later_progress(
         .unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(1);
-    while store.audit().unwrap().layout_jobs_resolved == 0 {
+    // Resolution and classification update separate audit critical sections.
+    // Only the classification counter proves the missing-layout path completed.
+    while store.audit().unwrap().layout_jobs_without_layout == 0 {
         assert!(Instant::now() < deadline, "layout worker did not run");
         std::thread::yield_now();
     }
@@ -2130,6 +2132,9 @@ fn durable_missing_layout_is_consumed_once_instead_of_retried_on_later_progress(
 
     drop(store);
     worker.join().unwrap();
+    // The run counter marks entry, not completion. Joining prevents a late
+    // redundant resolve from escaping the assertion above.
+    assert_eq!(resolver.attempts.load(Ordering::Relaxed), 1);
 }
 
 #[test]
@@ -2942,6 +2947,8 @@ fn namespace_rebuild_publishes_recovered_identity_index_only_before_serving() {
     metadata.home_generation = 3;
     journal
         .append(&NamespaceBatch {
+            control: None,
+            truncate: None,
             dentries: vec![DentryUpdate {
                 after_is_directory: false,
                 modified_at: 1,
@@ -3054,6 +3061,8 @@ fn namespace_rebuild_failure_disables_runtime_publication() {
         .replay(
             1,
             &NamespaceBatch {
+                control: None,
+                truncate: None,
                 dentries: vec![],
                 inodes: updates,
             },

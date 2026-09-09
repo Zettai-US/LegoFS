@@ -78,48 +78,16 @@ impl AuthorityTransactionStore {
                 Err(AuthorityTransactionError::Invalid)
             };
         }
-        let evidence = evidence.ok_or(AuthorityTransactionError::NotDurable)?;
-        if evidence.authority != txid.coordinator_authority
-            || evidence.format_generation != self.format_generation
-        {
-            return Err(AuthorityTransactionError::Invalid);
+        let checked = self.read_typed_decision(
+            DecisionKind::Directory,
+            txid,
+            digest,
+            evidence.ok_or(AuthorityTransactionError::NotDurable)?,
+        )?;
+        if checked.dependency_digest != dependency_digest {
+            return Err(AuthorityTransactionError::NotDurable);
         }
-        let reader = self
-            .participant_journals
-            .get(&evidence.authority)
-            .ok_or(AuthorityTransactionError::DependencyOpen)?;
-        reader
-            .validate_durable_ref(evidence)
-            .map_err(|_| AuthorityTransactionError::NotDurable)?;
-        let bytes = reader
-            .read_record(evidence.durable_seq)
-            .map_err(|_| AuthorityTransactionError::NotDurable)?;
-        let record: DurableTxnRecord = log_codec()
-            .deserialize(&bytes)
-            .map_err(|_| AuthorityTransactionError::NotDurable)?;
-        match record {
-            DurableTxnRecord::DirectoryCommit {
-                durable_seq,
-                txid: decided,
-                mutation_digest,
-                dependency_digest: recorded,
-                coordinator_decision: None,
-                dependencies,
-            } if durable_seq == evidence.durable_seq
-                && decided == txid
-                && mutation_digest == digest
-                && recorded == dependency_digest =>
-            {
-                let bytes = encode_internal(&dependencies)
-                    .map_err(|_| AuthorityTransactionError::NotDurable)?;
-                let actual: [u8; 32] = Sha256::digest(bytes).into();
-                if actual != recorded {
-                    return Err(AuthorityTransactionError::NotDurable);
-                }
-                Ok(())
-            }
-            _ => Err(AuthorityTransactionError::NotDurable),
-        }
+        Ok(())
     }
 
     /// Call only after local epoch admission is closed and earlier operations
@@ -130,12 +98,24 @@ impl AuthorityTransactionStore {
         &self,
         intent: DirectoryBarrierIntent,
     ) -> Result<PreparedParticipant, AuthorityTransactionError> {
+        self.prepare_directory_barrier_with_admission(intent, || {})
+    }
+
+    /// The caller already holds ordinary namespace admission. Freeze only after
+    /// definitive intent/conflict checks, while the durable-store mutex prevents
+    /// another transaction from invalidating those checks. Once freeze runs,
+    /// persistence/publication errors must leave admission closed.
+    pub(crate) fn prepare_directory_barrier_with_admission(
+        &self,
+        intent: DirectoryBarrierIntent,
+        freeze: impl FnOnce(),
+    ) -> Result<PreparedParticipant, AuthorityTransactionError> {
         self.validate_directory_membership(&intent)?;
         let mut state = self
             .state
             .lock()
             .map_err(|_| AuthorityTransactionError::Io)?;
-        if state.directory_aborts.contains_key(&intent.transaction) {
+        if state.has_typed_abort(intent.transaction) {
             return Err(AuthorityTransactionError::Conflict);
         }
         if let Some(entry) = state.entries.get(&intent.transaction) {
@@ -144,6 +124,7 @@ impl AuthorityTransactionStore {
             {
                 return Err(AuthorityTransactionError::Conflict);
             }
+            freeze();
             return Ok(self.prepared_participant(intent.transaction, entry));
         }
         if directory_barrier_conflicts(&state, &intent) {
@@ -165,6 +146,7 @@ impl AuthorityTransactionStore {
             origin_serving_incarnation: self.serving_incarnation,
             marker_offset,
         };
+        freeze();
         self.append_durable(&state, &record)?;
         apply_record(&mut state, &record)?;
         state.durable_prefix = record.durable_seq();
@@ -286,42 +268,8 @@ impl AuthorityTransactionStore {
             }
             entry.mutation_digest
         };
-        let reader = self
-            .participant_journals
-            .get(&evidence.authority)
-            .ok_or(AuthorityTransactionError::DependencyOpen)?;
-        reader
-            .validate_durable_ref(evidence)
-            .map_err(|_| AuthorityTransactionError::NotDurable)?;
-        let bytes = reader
-            .read_record(evidence.durable_seq)
-            .map_err(|_| AuthorityTransactionError::NotDurable)?;
-        let record: DurableTxnRecord = log_codec()
-            .deserialize(&bytes)
-            .map_err(|_| AuthorityTransactionError::NotDurable)?;
-        match record {
-            DurableTxnRecord::DirectoryCommit {
-                durable_seq,
-                txid: decided,
-                mutation_digest,
-                dependencies,
-                dependency_digest,
-                coordinator_decision: None,
-            } if durable_seq == evidence.durable_seq
-                && decided == txid
-                && mutation_digest == digest =>
-            {
-                // Validate the coordinator record's dependency checksum too,
-                // then commit_validated checks every exact participant record.
-                let encoded =
-                    encode_internal(&dependencies).map_err(|_| AuthorityTransactionError::Io)?;
-                let actual: [u8; 32] = Sha256::digest(encoded).into();
-                if actual != dependency_digest {
-                    return Err(AuthorityTransactionError::NotDurable);
-                }
-                self.commit_validated(txid, digest, dependencies, Some(evidence))
-            }
-            _ => Err(AuthorityTransactionError::NotDurable),
-        }
+        let checked = self.read_typed_decision(DecisionKind::Directory, txid, digest, evidence)?;
+        // This also checks every exact typed prepare record before append.
+        self.commit_validated(txid, digest, checked.dependencies, Some(evidence))
     }
 }

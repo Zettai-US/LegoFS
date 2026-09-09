@@ -51,6 +51,20 @@ impl CxlDirectMetadataStore {
         &mut self,
         shard: &crate::namespace::NamespaceShard,
     ) -> io::Result<()> {
+        self.rebuild_namespace_with_data(shard, |_| Ok(None))
+    }
+
+    /// Overlay only data-owned regular-file attributes from recovered lifecycle
+    /// state. Namespace ownership, permissions, links and identity stay in WAL.
+    /// The caller excludes all data publication until this rebuild completes.
+    pub fn rebuild_namespace_with_data(
+        &mut self,
+        shard: &crate::namespace::NamespaceShard,
+        mut attributes: impl FnMut(
+            FileId,
+        )
+            -> io::Result<Option<crate::lifecycle::LifecycleFileAttributes>>,
+    ) -> io::Result<()> {
         let manifest = self
             .namespace_manifest
             .as_ref()
@@ -91,9 +105,21 @@ impl CxlDirectMetadataStore {
         let result = (|| {
             let mut batch = Vec::with_capacity(64);
             for (file, inode) in shard.inodes() {
+                let mut metadata = inode.value.metadata.clone();
+                if metadata.mode & libc::S_IFMT as u32 == libc::S_IFREG as u32 {
+                    if let Some(data) = attributes(file)? {
+                        if data.size > i64::MAX as u64 {
+                            return Err(invalid("recovered namespace file size exceeds off_t"));
+                        }
+                        metadata.size = usize::try_from(data.size)
+                            .map_err(|_| invalid("recovered namespace file size exceeds usize"))?;
+                        metadata.mtime = data.mtime;
+                        metadata.ctime = metadata.ctime.max(data.ctime);
+                    }
+                }
                 batch.push(DirectMetadataMutation::Inode {
                     file,
-                    metadata: inode.value.metadata.clone(),
+                    metadata,
                     layout_root: 0,
                 });
                 if batch.len() == 64 {
@@ -145,6 +171,21 @@ impl CxlDirectMetadataStore {
 }
 
 impl CxlDirectMetadataReader {
+    /// A namespace payload capability owns its own immutable index lifetime.
+    /// It need not enter the dentry grace domain on every read, but it must
+    /// still reject a disabled publisher. Normal updates leave this anchor
+    /// even; disable makes it odd permanently for this serving incarnation.
+    pub fn namespace_payload_ready(&self, lane: &ClientLane) -> io::Result<bool> {
+        if !std::ptr::eq(self.mapping.as_ref(), lane.mapping()) {
+            return Err(invalid("namespace payload reader/lane mismatch"));
+        }
+        Ok(self.mapping.load_u64(
+            self.layout.metadata_anchor_offset + ROOT_SEQUENCE_RELATIVE,
+            Ordering::Acquire,
+        )? & 1
+            == 0)
+    }
+
     fn namespace_read<T>(
         &self,
         lane: &ClientLane,

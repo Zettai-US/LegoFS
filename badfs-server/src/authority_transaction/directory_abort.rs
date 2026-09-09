@@ -66,6 +66,13 @@ impl AuthorityTransactionStore {
             .state
             .lock()
             .map_err(|_| AuthorityTransactionError::Io)?;
+        if state.move_draft_aborts.contains_key(&intent.transaction)
+            || state.move_aborts.contains_key(&intent.transaction)
+            || state.file_aborts.contains_key(&intent.transaction)
+            || state.rename_aborts.contains_key(&intent.transaction)
+        {
+            return Err(AuthorityTransactionError::Conflict);
+        }
         if let Some((previous, _)) = state.directory_aborts.get(&intent.transaction) {
             return if previous == &intent {
                 Ok(())

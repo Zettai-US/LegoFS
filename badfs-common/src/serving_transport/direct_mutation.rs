@@ -1643,52 +1643,72 @@ impl DirectMutationWriter {
         record_sequence: u64,
     ) -> Result<Option<DirectWriteDisposition>, DirectMutationError> {
         self.validate_gate()?;
-        let applied = self
-            .mapping
-            .load_u64(self.lane.applied_cursor_offset, Ordering::Acquire)
-            .map_err(|_| DirectMutationError::Malformed)?;
-        let visible = self
-            .mapping
-            .load_u64(self.lane.visible_cursor_offset, Ordering::Acquire)
-            .map_err(|_| DirectMutationError::Malformed)?;
-        if applied > visible
-            || record_sequence >= visible
-            || visible - record_sequence > self.lane.capacity()
-        {
-            return Err(DirectMutationError::InvalidTransition);
+        if record_sequence < self.lease.start_sequence {
+            return Err(DirectMutationError::InvalidIdentity);
         }
-        if applied <= record_sequence {
-            return Ok(None);
+        let authority_completed = || {
+            self.mapping
+                .load_u64(self.lane.durable_cursor_offset, Ordering::Acquire)
+                .map(|durable| durable > record_sequence)
+                .map_err(|_| DirectMutationError::Malformed)
+        };
+        // Real D survives the retirement/reuse of this publication's cell.
+        // An outstanding host receipt must not consult recycled record bytes.
+        if authority_completed()? {
+            return Ok(Some(DirectWriteDisposition::ProofNotRequired));
         }
-        let record_offset = self.lane.records.offset
-            + (record_sequence % self.lane.capacity()) * DIRECT_MUTATION_RECORD_BYTES as u64;
-        let record = DirectMutationRecord::decode_le(
-            &self
+        let disposition = (|| {
+            let applied = self
                 .mapping
-                .read(record_offset, DIRECT_MUTATION_RECORD_BYTES)
-                .map_err(|_| DirectMutationError::Malformed)?,
-        )?;
-        if record.sequence != record_sequence
-            || !matches!(
-                record.body,
-                DirectMutationBody::WriteDelta(DirectWriteDeltaBody {
-                    writer_persisted: false,
-                    ..
-                })
-            )
-        {
-            return Err(DirectMutationError::InvalidTransition);
+                .load_u64(self.lane.applied_cursor_offset, Ordering::Acquire)
+                .map_err(|_| DirectMutationError::Malformed)?;
+            let visible = self
+                .mapping
+                .load_u64(self.lane.visible_cursor_offset, Ordering::Acquire)
+                .map_err(|_| DirectMutationError::Malformed)?;
+            if applied > visible
+                || record_sequence >= visible
+                || visible - record_sequence > self.lane.capacity()
+            {
+                return Err(DirectMutationError::InvalidTransition);
+            }
+            if applied <= record_sequence {
+                return Ok(None);
+            }
+            let record_offset = self.lane.records.offset
+                + (record_sequence % self.lane.capacity()) * DIRECT_MUTATION_RECORD_BYTES as u64;
+            let record = DirectMutationRecord::decode_le(
+                &self
+                    .mapping
+                    .read(record_offset, DIRECT_MUTATION_RECORD_BYTES)
+                    .map_err(|_| DirectMutationError::Malformed)?,
+            )?;
+            if record.sequence != record_sequence
+                || !matches!(
+                    record.body,
+                    DirectMutationBody::WriteDelta(DirectWriteDeltaBody {
+                        writer_persisted: false,
+                        ..
+                    })
+                )
+            {
+                return Err(DirectMutationError::InvalidTransition);
+            }
+            let proof_offset = self.lane.proofs.offset
+                + (record_sequence % self.lane.capacity()) * DIRECT_WRITE_PROOF_BYTES as u64;
+            let bytes = self
+                .mapping
+                .read(proof_offset, DIRECT_WRITE_PROOF_BYTES)
+                .map_err(|_| DirectMutationError::Malformed)?;
+            Ok(Some(DirectWriteDisposition::decode_le(
+                &bytes,
+                record_sequence,
+            )?))
+        })();
+        if authority_completed()? {
+            return Ok(Some(DirectWriteDisposition::ProofNotRequired));
         }
-        let proof_offset = self.lane.proofs.offset
-            + (record_sequence % self.lane.capacity()) * DIRECT_WRITE_PROOF_BYTES as u64;
-        let bytes = self
-            .mapping
-            .read(proof_offset, DIRECT_WRITE_PROOF_BYTES)
-            .map_err(|_| DirectMutationError::Malformed)?;
-        Ok(Some(DirectWriteDisposition::decode_le(
-            &bytes,
-            record_sequence,
-        )?))
+        disposition
     }
 
     pub fn acknowledge_proof_not_required(
@@ -7924,6 +7944,23 @@ mod tests {
             .unwrap();
         assert_eq!(writer.acknowledge_proof_not_required(3).unwrap(), 4);
         assert_eq!(authority.persisted_cursor().unwrap(), 4);
+        mapping
+            .store_u64(lane.durable_cursor_offset, 4, Ordering::Release)
+            .unwrap();
+        mapping
+            .store_u64(lane.retired_cursor_offset, 4, Ordering::Release)
+            .unwrap();
+        mapping
+            .write(
+                lane.proofs.offset + 3 * DIRECT_WRITE_PROOF_BYTES as u64,
+                &[0; DIRECT_WRITE_PROOF_BYTES],
+            )
+            .unwrap();
+        assert_eq!(
+            writer.write_disposition_at(3).unwrap(),
+            Some(DirectWriteDisposition::ProofNotRequired),
+            "a delayed receipt uses real D after its cell has been reclaimed"
+        );
         std::fs::remove_file(path).unwrap();
     }
 

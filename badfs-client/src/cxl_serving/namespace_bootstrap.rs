@@ -8,6 +8,14 @@ use badfs_common::{
 };
 
 impl CxlServingClient {
+    pub fn namespace_session(&self) -> badfs_common::namespace::NamespaceSession {
+        badfs_common::namespace::NamespaceSession {
+            lane_id: self.lane.lane_id(),
+            session_generation: self.lane.session_generation(),
+            lane_generation: self.lane.lane_generation(),
+        }
+    }
+
     /// Bind a namespace lane to an explicit immutable manifest. The supplied
     /// device is resolved locally; no server path or legacy fallback is used.
     pub async fn bootstrap_namespace(
@@ -115,7 +123,7 @@ impl CxlServingClient {
         {
             return Err(CxlServingClientError::Bootstrap);
         }
-        Ok(Self::from_lane_with_bootstrap(
+        let mut client = Self::from_lane_with_bootstrap(
             lane,
             ServingLaneRole::CLIENT_FS,
             wait_mode,
@@ -127,6 +135,41 @@ impl CxlServingClient {
             request.authority,
             request.process_id,
             request.exec_incarnation,
-        ))
+        );
+        use std::os::fd::AsRawFd;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(device)
+            .map_err(|_| CxlServingClientError::Bootstrap)?;
+        let pinned = format!("/proc/self/fd/{}", file.as_raw_fd());
+        if badfs_common::fabric::FabricRegionId::derive_from_local_path(&pinned).ok()
+            != Some(request.region)
+        {
+            return Err(CxlServingClientError::Bootstrap);
+        }
+        client.namespace_payload_pool = Some(Arc::new(
+            badfs_common::fabric_mapping::FabricWriteMappingPool::open_file_aligned(
+                &file,
+                layout.data_pool_offset,
+                layout.data_pool_length,
+                required_alignment,
+            )
+            .map_err(|_| CxlServingClientError::Bootstrap)?,
+        ));
+        client.namespace_read_pool = Some(
+            badfs_common::fabric_mapping::FabricReadMappingPool::open_file_aligned(
+                &file,
+                layout.data_pool_offset,
+                layout.data_pool_length,
+                required_alignment,
+            )
+            .map_err(|_| CxlServingClientError::Bootstrap)?,
+        );
+        client.namespace_payload_bounds = (layout.data_pool_offset, layout.data_pool_length);
+        client.namespace_payload_region = Some(request.region);
+        client.namespace_payload_alignment = required_alignment;
+        client.namespace_payload_gate = Some(Arc::new(gate));
+        Ok(client)
     }
 }

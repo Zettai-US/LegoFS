@@ -176,6 +176,14 @@ impl NamespaceAuthority {
                     {
                         receipts.push(prepared.receipt)
                     }
+                    Ok(AuthorityInternalResponse::Prepared(Err(
+                        badfs_common::serving_transport::internal::InternalOperationError::NotEmpty,
+                    ))) => return Err(Error::Errno(libc::ENOTEMPTY)),
+                    Ok(AuthorityInternalResponse::Prepared(Err(
+                        badfs_common::serving_transport::internal::InternalOperationError::Rejected(
+                            error,
+                        ),
+                    ))) => return Err(error),
                     _ => return Err(Error::Io),
                 }
             }

@@ -63,6 +63,8 @@ impl Node {
             metadata.home_generation = 3;
             journal
                 .append(&NamespaceBatch {
+                    control: None,
+                    truncate: None,
                     dentries: vec![],
                     inodes: vec![InodeUpdate {
                         file: manifest.root(),
@@ -660,6 +662,31 @@ async fn directory_gather_rejects_missing_frozen_and_mixed_epoch_contributions()
 fn directory_transaction_stores(
     nodes: &[&Node],
 ) -> Vec<Arc<badfs_server::authority_transaction::AuthorityTransactionStore>> {
+    let images: Vec<_> = nodes
+        .iter()
+        .map(|node| {
+            (
+                node.mapping.clone(),
+                node.layout,
+                node.authority.authority(),
+            )
+        })
+        .collect();
+    open_directory_transaction_images(&images)
+}
+
+fn open_directory_transaction_images(
+    nodes: &[(Arc<FabricRegionMapping>, ServingRegionLayout, u32)],
+) -> Vec<Arc<badfs_server::authority_transaction::AuthorityTransactionStore>> {
+    try_open_directory_transaction_images(nodes).unwrap()
+}
+
+fn try_open_directory_transaction_images(
+    nodes: &[(Arc<FabricRegionMapping>, ServingRegionLayout, u32)],
+) -> std::result::Result<
+    Vec<Arc<badfs_server::authority_transaction::AuthorityTransactionStore>>,
+    badfs_server::authority_transaction::AuthorityTransactionError,
+> {
     use badfs_common::serving_transport::durable_journal::CxlDurableJournal;
     use badfs_common::serving_transport::internal::MarkerSegmentDescriptor;
     use badfs_server::authority_transaction::AuthorityTransactionStore;
@@ -667,10 +694,10 @@ fn directory_transaction_stores(
         .iter()
         .map(|node| {
             CxlDurableJournal::open(
-                node.mapping.clone(),
-                node.layout.txn_journal_offset,
-                node.layout.txn_journal_length,
-                node.authority.authority(),
+                node.0.clone(),
+                node.1.txn_journal_offset,
+                node.1.txn_journal_length,
+                node.2,
                 3,
                 7,
             )
@@ -680,32 +707,30 @@ fn directory_transaction_stores(
     let readers = nodes
         .iter()
         .zip(&journals)
-        .map(|(node, journal)| (node.authority.authority(), journal.reader()))
+        .map(|(node, journal)| (node.2, journal.reader()))
         .collect::<std::collections::BTreeMap<_, _>>();
     nodes
         .iter()
         .zip(journals)
         .map(|(node, journal)| {
-            let id = node.authority.authority();
-            Arc::new(
-                AuthorityTransactionStore::open(
-                    id,
-                    3,
-                    7,
-                    100 + id as u64,
-                    MarkerSegmentDescriptor {
-                        authority: id,
-                        format_generation: 3,
-                        segment_generation: 1,
-                        region_offset: node.layout.marker_segment_offset,
-                        length: node.layout.marker_segment_length,
-                    },
-                    Some(node.mapping.clone()),
-                    journal,
-                    readers.clone(),
-                )
-                .unwrap(),
+            let id = node.2;
+            AuthorityTransactionStore::open(
+                id,
+                3,
+                7,
+                100 + id as u64,
+                MarkerSegmentDescriptor {
+                    authority: id,
+                    format_generation: 3,
+                    segment_generation: 1,
+                    region_offset: node.1.marker_segment_offset,
+                    length: node.1.marker_segment_length,
+                },
+                Some(node.0.clone()),
+                journal,
+                readers.clone(),
             )
+            .map(Arc::new)
         })
         .collect()
 }
@@ -737,6 +762,9 @@ async fn durable_directory_barrier_gates_real_cxl_commands_until_decision_applic
     after.handle = DirectoryHandle::new(&manifest, manifest.root(), 2).unwrap();
     after.mode = libc::S_IFDIR | 0o700;
     let intent = DirectoryBarrierIntent {
+        format_version: 3,
+        removal: None,
+        require_empty: false,
         manifest: manifest.encode(),
         transaction: TxId {
             coordinator_authority: 0,
@@ -876,6 +904,15 @@ fn recovered_directory_service(
     manifest: &NamespaceManifest,
     transactions: Arc<badfs_server::authority_transaction::AuthorityTransactionStore>,
 ) -> (NamespaceAuthority, Arc<FabricRegionMapping>) {
+    try_recovered_directory_service(directory, manifest, transactions).unwrap()
+}
+
+fn try_recovered_directory_service(
+    directory: &std::path::Path,
+    manifest: &NamespaceManifest,
+    transactions: Arc<badfs_server::authority_transaction::AuthorityTransactionStore>,
+) -> std::result::Result<(NamespaceAuthority, Arc<FabricRegionMapping>), badfs_common::error::Error>
+{
     let path = directory.join("recovered-region");
     let layout =
         ServingRegionLayout::new(0, 128 * 1024 * 1024, 2, DEFAULT_LANE_DEPTH, 4096).unwrap();
@@ -919,9 +956,9 @@ fn recovered_directory_service(
     .unwrap();
     let service =
         NamespaceAuthority::new(journal, publisher, transactions.serving_incarnation()).unwrap();
-    service.attach_directory_transactions(transactions).unwrap();
+    service.attach_directory_transactions(transactions)?;
     drop(owner);
-    (service, mapping)
+    Ok((service, mapping))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -949,6 +986,9 @@ async fn committed_barrier_recovery_finishes_missing_application_and_is_idempote
         after.handle = DirectoryHandle::new(&manifest, manifest.root(), 2).unwrap();
         after.mode = libc::S_IFDIR | 0o700;
         let intent = DirectoryBarrierIntent {
+            format_version: 3,
+            removal: None,
+            require_empty: false,
             manifest: manifest.encode(),
             transaction: TxId {
                 coordinator_authority: 0,
@@ -1017,6 +1057,17 @@ async fn committed_barrier_recovery_finishes_missing_application_and_is_idempote
             "recovery must not duplicate the accepted home-inode write"
         );
         assert_eq!(root.value.metadata.ctime, 42);
+        assert_eq!(
+            journal.state().unwrap().applied_control(intent.transaction),
+            Some(intent.digest().unwrap())
+        );
+        drop(journal);
+        let journal =
+            NamespaceJournal::open(&b_path.join("namespace.wal"), manifest.clone(), 1).unwrap();
+        assert_eq!(
+            journal.state().unwrap().applied_control(intent.transaction),
+            Some(intent.digest().unwrap())
+        );
         drop(journal);
         std::fs::remove_dir_all(a_path).unwrap();
         std::fs::remove_dir_all(b_path).unwrap();
@@ -1044,6 +1095,9 @@ async fn aborted_barrier_restores_old_permissions_without_advancing_directory_ep
     after.handle = DirectoryHandle::new(&manifest, manifest.root(), 2).unwrap();
     after.mode = libc::S_IFDIR | 0o700;
     let intent = DirectoryBarrierIntent {
+        format_version: 3,
+        removal: None,
+        require_empty: false,
         manifest: manifest.encode(),
         before: before.clone(),
         after,
@@ -1275,4 +1329,870 @@ async fn directory_pages_preserve_raw_names_and_cursor_permissions_across_shards
     let bp = b.close().await;
     std::fs::remove_dir_all(ap).unwrap();
     std::fs::remove_dir_all(bp).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovered_application_marker_cannot_substitute_for_a_durable_decision() {
+    use badfs_common::namespace::NamespaceControlPublication;
+    use badfs_common::serving_transport::internal::TxId;
+    let manifest = manifest();
+    let a = Node::new(&manifest, 0);
+    let b = Node::new(&manifest, 1);
+    let stores = directory_transaction_stores(&[&a, &b]);
+    let a_path = a.close().await;
+    let b_path = b.close().await;
+    let mut journal =
+        NamespaceJournal::open(&a_path.join("namespace.wal"), manifest.clone(), 0).unwrap();
+    journal
+        .append(&NamespaceBatch {
+            control: Some(NamespaceControlPublication {
+                transaction: TxId {
+                    coordinator_authority: 0,
+                    coordinator_generation: 3,
+                    sequence: 99,
+                },
+                mutation_digest: [7; 32],
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    drop(journal);
+    assert!(try_recovered_directory_service(&a_path, &manifest, stores[0].clone()).is_err());
+    drop(stores);
+    std::fs::remove_dir_all(a_path).unwrap();
+    std::fs::remove_dir_all(b_path).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removal_recovery_finishes_decision_and_preserves_later_name_reuse() {
+    use badfs_common::namespace::{
+        DirectoryBarrierIntent, DirectoryRemoval, NamespaceOp, NamespaceReply,
+    };
+    use badfs_common::serving_transport::internal::TxId;
+    for applied in [false, true] {
+        let manifest = manifest();
+        let a = Node::new(&manifest, 0);
+        let b = Node::new(&manifest, 1);
+        let stores = directory_transaction_stores(&[&a, &b]);
+        let parent = a.authority.directory_view(manifest.root()).unwrap();
+        for (node, store) in [(&a, &stores[0]), (&b, &stores[1])] {
+            node.authority
+                .attach_directory_transactions(store.clone())
+                .unwrap();
+            node.authority
+                .install_directory_from_home(0, parent.clone())
+                .unwrap();
+            node.serve();
+        }
+        let name = (0..1000)
+            .map(|n| format!("remove-{n}").into_bytes())
+            .find(|name| manifest.route(manifest.root(), name).unwrap().authority == 0)
+            .unwrap();
+        let create = || NamespaceOp::CreateDirectory {
+            directory: parent.handle.clone(),
+            name: name.clone(),
+            cred: Cred::root(),
+            mode: 0o755,
+        };
+        let NamespaceReply::Entry { file, .. } = a.authority.execute(create()).unwrap() else {
+            panic!("directory")
+        };
+        let before = a.authority.directory_view(file).unwrap();
+        b.authority
+            .install_directory_from_home(0, before.clone())
+            .unwrap();
+        let NamespaceReply::DirectoryPage(page) = a
+            .authority
+            .execute(NamespaceOp::ReadDirectoryPage {
+                directory: parent.handle.clone(),
+                cred: Cred::root(),
+                cursor: None,
+                limit: 128,
+            })
+            .unwrap()
+        else {
+            panic!("page")
+        };
+        let version = page
+            .entries
+            .iter()
+            .find(|entry| entry.name == name)
+            .unwrap()
+            .version;
+        let mut after = before.clone();
+        after.handle = DirectoryHandle::new(&manifest, file, 2).unwrap();
+        after.removed = true;
+        let intent = DirectoryBarrierIntent {
+            format_version: 3,
+            require_empty: true,
+            removal: Some(DirectoryRemoval {
+                parent: parent.handle.clone(),
+                name: name.clone(),
+                expected_version: version,
+                cred: Cred::root(),
+            }),
+            manifest: manifest.encode(),
+            transaction: TxId {
+                coordinator_authority: 0,
+                coordinator_generation: 3,
+                sequence: 7,
+            },
+            before,
+            after: after.clone(),
+            changed_at: 42,
+        };
+        let pa = a
+            .authority
+            .prepare_directory_barrier(0, intent.clone())
+            .unwrap();
+        let pb = b
+            .authority
+            .prepare_directory_barrier(0, intent.clone())
+            .unwrap();
+        stores[0]
+            .commit(
+                intent.transaction,
+                intent.digest().unwrap(),
+                vec![pa.receipt, pb.receipt],
+            )
+            .unwrap();
+        let replacement = if applied {
+            a.authority
+                .apply_directory_barrier(intent.transaction)
+                .unwrap();
+            let NamespaceReply::Entry {
+                file: replacement, ..
+            } = a.authority.execute(create()).unwrap()
+            else {
+                panic!("replacement")
+            };
+            Some(replacement)
+        } else {
+            None
+        };
+        let a_path = a.close().await;
+        let b_path = b.close().await;
+        let (home, home_mapping) =
+            recovered_directory_service(&a_path, &manifest, stores[0].clone());
+        assert_eq!(home.directory_view(file).unwrap(), after);
+        home.apply_directory_barrier(intent.transaction).unwrap();
+        let (peer, peer_mapping) =
+            recovered_directory_service(&b_path, &manifest, stores[1].clone());
+        peer.import_directory_barrier(
+            intent.transaction,
+            stores[0]
+                .directory_commit_evidence(intent.transaction)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(peer
+            .install_directory_from_home(0, intent.before.clone())
+            .is_err());
+        peer.install_directory_from_home(0, after).unwrap();
+        drop(home);
+        drop(peer);
+        drop(home_mapping);
+        drop(peer_mapping);
+        drop(stores);
+        let journal =
+            NamespaceJournal::open(&a_path.join("namespace.wal"), manifest.clone(), 0).unwrap();
+        let shard = journal.state().unwrap();
+        assert_eq!(
+            shard
+                .lookup(manifest.root(), &name)
+                .unwrap()
+                .map(|entry| entry.value),
+            replacement
+        );
+        assert_eq!(shard.inode(file).unwrap().unwrap().value.metadata.nlink, 0);
+        assert_eq!(
+            shard.applied_control(intent.transaction),
+            Some(intent.digest().unwrap())
+        );
+        drop(journal);
+        std::fs::remove_dir_all(a_path).unwrap();
+        std::fs::remove_dir_all(b_path).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_link_attachment_restores_reservations_and_partial_applications() {
+    use badfs_common::{
+        error::Error,
+        namespace::{FileLinkIntent, FileLinkKind, FileLinkName},
+    };
+    // 0: PREPARED, 1: durable decision only, 2: home applied, 3: both applied
+    // followed by source-name reuse. Rebuild runtime metadata on a fresh mapping;
+    // the original namespace WAL and authority durable streams are retained.
+    for cut in 0..4 {
+        let manifest = manifest();
+        let a = Node::new(&manifest, 0);
+        let b = Node::new(&manifest, 1);
+        let stores = directory_transaction_stores(&[&a, &b]);
+        let root = a.authority.directory_view(manifest.root()).unwrap();
+        for (node, store) in [(&a, &stores[0]), (&b, &stores[1])] {
+            node.authority
+                .attach_directory_transactions(store.clone())
+                .unwrap();
+            node.authority
+                .install_directory_from_home(0, root.clone())
+                .unwrap();
+            node.serve();
+        }
+        let name = |owner, prefix: &str| -> Vec<u8> {
+            (0..1000)
+                .map(|n| format!("{prefix}-{n}").into_bytes())
+                .find(|name| manifest.route(manifest.root(), name).unwrap().authority == owner)
+                .unwrap()
+        };
+        let source = name(0, "source");
+        let destination = name(1, "link");
+        let create = |name: Vec<u8>| NamespaceOp::CreateFile {
+            directory: root.handle.clone(),
+            name,
+            cred: Cred::root(),
+            mode: 0o640,
+        };
+        let NamespaceReply::Entry { file, .. } =
+            a.authority.execute(create(source.clone())).unwrap()
+        else {
+            panic!("file");
+        };
+        let intent = FileLinkIntent {
+            format_version: 1,
+            manifest: manifest.encode(),
+            transaction: TxId {
+                coordinator_authority: 0,
+                coordinator_generation: 3,
+                sequence: 71,
+            },
+            source: FileLinkName {
+                directory: root.handle.clone(),
+                name: source.clone(),
+            },
+            source_version: 2,
+            file,
+            inode_version: 2,
+            before_nlink: 1,
+            inode_mode: libc::S_IFREG | 0o640,
+            inode_uid: 0,
+            inode_gid: 0,
+            cred: Cred::root(),
+            changed_at: 42,
+            kind: FileLinkKind::Link {
+                destination: FileLinkName {
+                    directory: root.handle.clone(),
+                    name: destination.clone(),
+                },
+            },
+        };
+        let receipts = [(&a, 0), (&b, 1)]
+            .iter()
+            .map(|(node, _)| {
+                node.authority
+                    .prepare_file_link(0, intent.clone())
+                    .unwrap()
+                    .receipt
+            })
+            .collect();
+        if cut > 0 {
+            stores[0]
+                .commit(intent.transaction, intent.digest().unwrap(), receipts)
+                .unwrap();
+        }
+        if cut > 1 {
+            a.authority.apply_file_link(intent.transaction).unwrap();
+        }
+        let replacement = if cut == 3 {
+            b.authority
+                .import_file_link(
+                    intent.transaction,
+                    stores[0].file_commit_evidence(intent.transaction).unwrap(),
+                )
+                .unwrap();
+            a.authority
+                .execute(NamespaceOp::UnlinkFile {
+                    directory: root.handle.clone(),
+                    name: source.clone(),
+                    cred: Cred::root(),
+                })
+                .unwrap();
+            let NamespaceReply::Entry { file, .. } =
+                a.authority.execute(create(source.clone())).unwrap()
+            else {
+                panic!("replacement");
+            };
+            Some(file)
+        } else {
+            None
+        };
+        let a_path = a.close().await;
+        let b_path = b.close().await;
+        let (home, home_mapping) =
+            recovered_directory_service(&a_path, &manifest, stores[0].clone());
+        let (peer, peer_mapping) =
+            recovered_directory_service(&b_path, &manifest, stores[1].clone());
+        for (service, mapping, store) in [
+            (&home, &home_mapping, &stores[0]),
+            (&peer, &peer_mapping, &stores[1]),
+        ] {
+            service
+                .install_directory_from_home(0, root.clone())
+                .unwrap();
+            let layout =
+                ServingRegionLayout::new(0, 128 * 1024 * 1024, 2, DEFAULT_LANE_DEPTH, 4096)
+                    .unwrap();
+            let gate = CxlServingGate::open(mapping.clone(), layout, store.authority(), 3).unwrap();
+            gate.transition(
+                gate.current().unwrap(),
+                ServingGateState::Serving,
+                store.serving_incarnation(),
+            )
+            .unwrap();
+        }
+        if cut == 0 {
+            assert!(matches!(
+                home.execute(NamespaceOp::ReadInode { file }),
+                Err(Error::Errno(libc::EBUSY))
+            ));
+            assert!(matches!(
+                peer.execute(create(destination.clone())),
+                Err(Error::Errno(libc::EBUSY))
+            ));
+            home.abort_file_with_decision(0, intent.clone(), None)
+                .unwrap();
+            peer.abort_file_with_decision(
+                0,
+                intent.clone(),
+                Some(stores[0].file_abort_evidence(intent.transaction).unwrap()),
+            )
+            .unwrap();
+            peer.execute(create(destination.clone())).unwrap();
+        } else {
+            if cut < 3 {
+                assert!(matches!(
+                    peer.execute(create(destination.clone())),
+                    Err(Error::Errno(libc::EBUSY))
+                ));
+            }
+            peer.import_file_link(
+                intent.transaction,
+                stores[0].file_commit_evidence(intent.transaction).unwrap(),
+            )
+            .unwrap();
+            home.apply_file_link(intent.transaction).unwrap();
+            let NamespaceReply::Entry { file: actual, .. } = home
+                .execute(NamespaceOp::Lookup {
+                    directory: root.handle.clone(),
+                    name: source.clone(),
+                    cred: Cred::root(),
+                })
+                .unwrap()
+            else {
+                panic!("source");
+            };
+            assert_eq!(actual, replacement.unwrap_or(file));
+            let NamespaceReply::Entry { file: actual, .. } = peer
+                .execute(NamespaceOp::Lookup {
+                    directory: root.handle.clone(),
+                    name: destination.clone(),
+                    cred: Cred::root(),
+                })
+                .unwrap()
+            else {
+                panic!("destination");
+            };
+            assert_eq!(actual, file);
+            assert!(
+                matches!(home.execute(NamespaceOp::ReadInode { file }).unwrap(), NamespaceReply::Inode(inode) if inode.metadata.nlink == if cut == 3 { 1 } else { 2 })
+            );
+        }
+        drop(home);
+        drop(peer);
+        drop(home_mapping);
+        drop(peer_mapping);
+        drop(stores);
+        std::fs::remove_dir_all(a_path).unwrap();
+        std::fs::remove_dir_all(b_path).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rename_attachment_finishes_replacement_and_preserves_source_name_reuse() {
+    use badfs_common::namespace::{FileLinkName, FileRenameIntent, RenameInode, RenameReplacement};
+    for applied in [false, true] {
+        let manifest = manifest();
+        let a = Node::new(&manifest, 0);
+        let b = Node::new(&manifest, 1);
+        let stores = directory_transaction_stores(&[&a, &b]);
+        let root = a.authority.directory_view(manifest.root()).unwrap();
+        for (node, store) in [(&a, &stores[0]), (&b, &stores[1])] {
+            node.authority
+                .attach_directory_transactions(store.clone())
+                .unwrap();
+            node.authority
+                .install_directory_from_home(0, root.clone())
+                .unwrap();
+            node.serve();
+        }
+        let name = |owner, prefix: &str| {
+            (0..1000)
+                .map(|n| format!("{prefix}-{n}").into_bytes())
+                .find(|name| manifest.route(manifest.root(), name).unwrap().authority == owner)
+                .unwrap()
+        };
+        let source = name(0, "rename-source");
+        let destination = name(1, "rename-target");
+        let create = |name: Vec<u8>| NamespaceOp::CreateFile {
+            directory: root.handle.clone(),
+            name,
+            cred: Cred::root(),
+            mode: 0o640,
+        };
+        let NamespaceReply::Entry { file, .. } =
+            a.authority.execute(create(source.clone())).unwrap()
+        else {
+            panic!("source")
+        };
+        let NamespaceReply::Entry { file: victim, .. } =
+            b.authority.execute(create(destination.clone())).unwrap()
+        else {
+            panic!("victim")
+        };
+        let inode = |file, version| RenameInode {
+            file,
+            version,
+            nlink: 1,
+            mode: libc::S_IFREG | 0o640,
+            uid: 0,
+            gid: 0,
+        };
+        let intent = FileRenameIntent {
+            format_version: 1,
+            manifest: manifest.encode(),
+            transaction: TxId {
+                coordinator_authority: 0,
+                coordinator_generation: 3,
+                sequence: 88,
+            },
+            source: FileLinkName {
+                directory: root.handle.clone(),
+                name: source.clone(),
+            },
+            source_version: 2,
+            inode: inode(file, 2),
+            destination: FileLinkName {
+                directory: root.handle.clone(),
+                name: destination.clone(),
+            },
+            replacement: Some(RenameReplacement {
+                name_version: 1,
+                inode: inode(victim, 1),
+            }),
+            cred: Cred::root(),
+            changed_at: 42,
+        };
+        let own = a.authority.prepare_file_rename(0, intent.clone()).unwrap();
+        let peer = b.authority.prepare_file_rename(0, intent.clone()).unwrap();
+        stores[0]
+            .commit(
+                intent.transaction,
+                intent.digest().unwrap(),
+                vec![own.receipt, peer.receipt],
+            )
+            .unwrap();
+        let replacement = if applied {
+            a.authority.apply_file_rename(intent.transaction).unwrap();
+            let NamespaceReply::Entry { file, .. } =
+                a.authority.execute(create(source.clone())).unwrap()
+            else {
+                panic!("recreate")
+            };
+            Some(file)
+        } else {
+            None
+        };
+        let a_path = a.close().await;
+        let b_path = b.close().await;
+        let (home, home_mapping) =
+            recovered_directory_service(&a_path, &manifest, stores[0].clone());
+        let (peer, peer_mapping) =
+            recovered_directory_service(&b_path, &manifest, stores[1].clone());
+        home.apply_file_rename(intent.transaction).unwrap();
+        peer.import_file_rename(
+            intent.transaction,
+            stores[0]
+                .rename_commit_evidence(intent.transaction)
+                .unwrap(),
+        )
+        .unwrap();
+        peer.import_file_rename(
+            intent.transaction,
+            stores[0]
+                .rename_commit_evidence(intent.transaction)
+                .unwrap(),
+        )
+        .unwrap();
+        drop(home);
+        drop(peer);
+        drop(home_mapping);
+        drop(peer_mapping);
+        drop(stores);
+        let home =
+            NamespaceJournal::open(&a_path.join("namespace.wal"), manifest.clone(), 0).unwrap();
+        let peer =
+            NamespaceJournal::open(&b_path.join("namespace.wal"), manifest.clone(), 1).unwrap();
+        let a_state = home.state().unwrap();
+        let b_state = peer.state().unwrap();
+        assert_eq!(
+            a_state
+                .lookup(manifest.root(), &source)
+                .unwrap()
+                .map(|entry| entry.value),
+            replacement
+        );
+        assert_eq!(
+            b_state
+                .lookup(manifest.root(), &destination)
+                .unwrap()
+                .unwrap()
+                .value,
+            file
+        );
+        assert_eq!(
+            b_state.inode(victim).unwrap().unwrap().value.metadata.nlink,
+            0
+        );
+        assert_eq!(
+            a_state.inode(file).unwrap().unwrap().value.metadata.nlink,
+            1
+        );
+        for state in [a_state, b_state] {
+            assert_eq!(
+                state.applied_control(intent.transaction),
+                Some(intent.digest().unwrap())
+            );
+        }
+        drop(home);
+        drop(peer);
+        std::fs::remove_dir_all(a_path).unwrap();
+        std::fs::remove_dir_all(b_path).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn directory_move_attachment_restores_freezes_and_partial_application() {
+    use badfs_common::namespace::{
+        DirectoryMoveInode, DirectoryMoveIntent, DirectoryMoveReplacement, DirectoryTopologyEdge,
+        FileLinkName,
+    };
+    // Undecided, committed before any application, and home-only application.
+    for outcome in 0..7 {
+        let manifest = manifest();
+        let a = Node::new(&manifest, 0);
+        let b = Node::new(&manifest, 1);
+        let stores = directory_transaction_stores(&[&a, &b]);
+        let root = a.authority.directory_view(manifest.root()).unwrap();
+        for (node, store) in [(&a, &stores[0]), (&b, &stores[1])] {
+            node.authority
+                .attach_directory_transactions(store.clone())
+                .unwrap();
+            node.authority
+                .install_directory_from_home(0, root.clone())
+                .unwrap();
+            node.serve();
+        }
+        let name = |parent, owner, prefix: &str| {
+            (0..1000)
+                .map(|i| format!("{prefix}-{i}").into_bytes())
+                .find(|n| manifest.route(parent, n).unwrap().authority == owner)
+                .unwrap()
+        };
+        let source = name(manifest.root(), 0, "move-source");
+        let destination = name(manifest.root(), 1, "move-target");
+        let create = |name: Vec<u8>| NamespaceOp::CreateDirectory {
+            directory: root.handle.clone(),
+            name,
+            cred: Cred::root(),
+            mode: 0o777,
+        };
+        let NamespaceReply::Entry { file, .. } =
+            a.authority.execute(create(source.clone())).unwrap()
+        else {
+            panic!("source")
+        };
+        let NamespaceReply::Entry { file: victim, .. } =
+            b.authority.execute(create(destination.clone())).unwrap()
+        else {
+            panic!("victim")
+        };
+        let moved = a.authority.directory_view(file).unwrap();
+        let removed = b.authority.directory_view(victim).unwrap();
+        for node in [&a, &b] {
+            node.authority
+                .install_directory_from_home(0, moved.clone())
+                .unwrap();
+            node.authority
+                .install_directory_from_home(1, removed.clone())
+                .unwrap();
+        }
+        let child_name = name(file, 1, "move-child");
+        let NamespaceReply::Entry { file: child, .. } = b
+            .authority
+            .execute(NamespaceOp::CreateFile {
+                directory: moved.handle.clone(),
+                name: child_name.clone(),
+                cred: Cred::root(),
+                mode: 0o600,
+            })
+            .unwrap()
+        else {
+            panic!("child")
+        };
+        let intent = DirectoryMoveIntent {
+            format_version: 1,
+            manifest: manifest.encode(),
+            transaction: TxId {
+                coordinator_authority: 0,
+                coordinator_generation: 3,
+                sequence: 89,
+            },
+            source: FileLinkName {
+                directory: root.handle.clone(),
+                name: source.clone(),
+            },
+            source_version: 2,
+            directory: DirectoryMoveInode {
+                version: 2,
+                view: moved.clone(),
+                parent: manifest.root(),
+            },
+            destination: FileLinkName {
+                directory: root.handle.clone(),
+                name: destination.clone(),
+            },
+            replacement: Some(DirectoryMoveReplacement {
+                name_version: 1,
+                inode: DirectoryMoveInode {
+                    version: 1,
+                    view: removed,
+                    parent: manifest.root(),
+                },
+            }),
+            ancestry: vec![DirectoryTopologyEdge {
+                file: manifest.root(),
+                parent: manifest.root(),
+                version: 1,
+                control_epoch: 1,
+            }],
+            cred: Cred::root(),
+            changed_at: 42,
+        };
+        let own = a
+            .authority
+            .prepare_directory_move(0, intent.clone())
+            .unwrap();
+        let peer = b
+            .authority
+            .prepare_directory_move(0, intent.clone())
+            .unwrap();
+        if outcome > 0 {
+            stores[0]
+                .commit(
+                    intent.transaction,
+                    intent.digest().unwrap(),
+                    vec![own.receipt, peer.receipt],
+                )
+                .unwrap();
+        }
+        let images = [
+            (a.mapping.clone(), a.layout, 0),
+            (b.mapping.clone(), b.layout, 1),
+        ];
+        let before_apply = std::fs::read(a.directory.join("namespace.wal")).unwrap();
+        let mut after_apply = Vec::new();
+        let replacement = if outcome >= 2 {
+            a.authority
+                .apply_directory_move(intent.transaction)
+                .unwrap();
+            after_apply = std::fs::read(a.directory.join("namespace.wal")).unwrap();
+            let NamespaceReply::Entry { file, .. } =
+                a.authority.execute(create(source.clone())).unwrap()
+            else {
+                panic!("recreated")
+            };
+            Some(file)
+        } else {
+            None
+        };
+        if outcome >= 2 {
+            a.authority
+                .settle_directory_move(intent.transaction)
+                .unwrap();
+        }
+        if outcome >= 5 {
+            b.authority
+                .import_directory_move(
+                    intent.transaction,
+                    stores[0].move_commit_evidence(intent.transaction).unwrap(),
+                )
+                .unwrap();
+            let settlements = vec![
+                a.authority
+                    .settle_directory_move(intent.transaction)
+                    .unwrap(),
+                b.authority
+                    .settle_directory_move(intent.transaction)
+                    .unwrap(),
+            ];
+            let released = stores[0]
+                .release_directory_move(intent.transaction, settlements)
+                .unwrap();
+            stores[1]
+                .import_move_release(intent.transaction, released)
+                .unwrap();
+        }
+        let a_path = a.close().await;
+        let b_path = b.close().await;
+        drop(stores);
+        if outcome == 6 {
+            use badfs_common::serving_transport::durable_journal::CxlDurableJournal;
+            let (mapping, layout, _) = &images[0];
+            let journal = CxlDurableJournal::open(
+                mapping.clone(),
+                layout.txn_journal_offset,
+                layout.txn_journal_length,
+                0,
+                3,
+                7,
+            )
+            .unwrap();
+            let reader = journal.reader();
+            let prefix = reader.read_prefix().unwrap();
+            // Remove only the latest accepted root RELEASE anchor. Peer retains
+            // its imported release; record bytes alone must not authorize it.
+            mapping
+                .zero(
+                    reader.anchor_offset(prefix.anchor_generation).unwrap(),
+                    4096,
+                )
+                .unwrap();
+            assert_eq!(
+                reader.read_prefix().unwrap().durable_seq,
+                prefix.durable_seq - 1
+            );
+            drop(journal);
+            assert!(try_open_directory_transaction_images(&images).is_err());
+            drop(images);
+            std::fs::remove_dir_all(a_path).unwrap();
+            std::fs::remove_dir_all(b_path).unwrap();
+            continue;
+        }
+        let stores = open_directory_transaction_images(&images);
+        if outcome == 3 || outcome == 4 {
+            // Replace only this fixture's namespace WAL with an earlier complete
+            // valid prefix. Outcome 4 retains the application marker but loses
+            // later bytes covered by the recorded settlement cut.
+            std::fs::write(
+                a_path.join("namespace.wal"),
+                if outcome == 3 {
+                    &before_apply
+                } else {
+                    &after_apply
+                },
+            )
+            .unwrap();
+            assert!(
+                try_recovered_directory_service(&a_path, &manifest, stores[0].clone()).is_err()
+            );
+            drop(stores);
+            drop(images);
+            std::fs::remove_dir_all(a_path).unwrap();
+            std::fs::remove_dir_all(b_path).unwrap();
+            continue;
+        }
+        let (home, home_mapping) =
+            recovered_directory_service(&a_path, &manifest, stores[0].clone());
+        let (peer, peer_mapping) =
+            recovered_directory_service(&b_path, &manifest, stores[1].clone());
+        if outcome == 0 {
+            assert!(home.install_directory_from_home(0, moved.clone()).is_err());
+            assert!(peer.install_directory_from_home(0, moved.clone()).is_err());
+            assert!(home.apply_directory_move(intent.transaction).is_err());
+            home.abort_directory_move(0, intent.clone(), None).unwrap();
+            peer.abort_directory_move(
+                0,
+                intent.clone(),
+                Some(stores[0].move_abort_evidence(intent.transaction).unwrap()),
+            )
+            .unwrap();
+            home.install_directory_from_home(0, moved.clone()).unwrap();
+            peer.install_directory_from_home(0, moved).unwrap();
+        } else {
+            home.apply_directory_move(intent.transaction).unwrap();
+            let proof = stores[0].move_commit_evidence(intent.transaction).unwrap();
+            peer.import_directory_move(intent.transaction, proof)
+                .unwrap();
+            peer.import_directory_move(intent.transaction, proof)
+                .unwrap();
+        }
+        for store in &stores {
+            assert_eq!(
+                store.pending_topology().unwrap(),
+                if outcome == 5 {
+                    None
+                } else {
+                    Some(intent.transaction)
+                }
+            );
+        }
+        drop(home);
+        drop(peer);
+        drop(home_mapping);
+        drop(peer_mapping);
+        drop(stores);
+        let home =
+            NamespaceJournal::open(&a_path.join("namespace.wal"), manifest.clone(), 0).unwrap();
+        let peer =
+            NamespaceJournal::open(&b_path.join("namespace.wal"), manifest.clone(), 1).unwrap();
+        let hs = home.state().unwrap();
+        let ps = peer.state().unwrap();
+        assert_eq!(
+            hs.lookup(manifest.root(), &source)
+                .unwrap()
+                .map(|e| e.value),
+            if outcome == 0 {
+                Some(file)
+            } else {
+                replacement
+            }
+        );
+        assert_eq!(
+            ps.lookup(manifest.root(), &destination)
+                .unwrap()
+                .unwrap()
+                .value,
+            if outcome == 0 { victim } else { file }
+        );
+        assert_eq!(
+            ps.inode(victim).unwrap().unwrap().value.metadata.nlink == 0,
+            outcome > 0
+        );
+        assert_eq!(ps.lookup(file, &child_name).unwrap().unwrap().value, child);
+        assert_eq!(ps.inode(child).unwrap().unwrap().version, 2);
+        for shard in [hs, ps] {
+            assert_eq!(
+                shard.applied_control(intent.transaction),
+                if outcome == 0 {
+                    None
+                } else {
+                    Some(intent.digest().unwrap())
+                }
+            );
+        }
+        drop(home);
+        drop(peer);
+        std::fs::remove_dir_all(a_path).unwrap();
+        std::fs::remove_dir_all(b_path).unwrap();
+    }
 }
