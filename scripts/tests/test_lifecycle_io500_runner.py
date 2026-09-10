@@ -1,4 +1,7 @@
 import importlib.util
+import os
+import subprocess
+import time
 import copy
 import json
 import hashlib
@@ -474,6 +477,15 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
             with self.assertRaises(MODULE.RunnerError):
                 MODULE.validate_authority_idle_policy(text, mode)
 
+    def test_runtime_worker_override_is_explicit_not_inherited(self):
+        with mock.patch.dict(os.environ, {"BADFS_SERVER_RUNTIME_WORKERS": "63"}):
+            for workers in (1, 4):
+                environment = MODULE.server_environment(
+                    self.cxl_args(server_runtime_workers=workers), self.runtime_paths(),
+                    data_dir=Path("/run/server"), pool=Path("/dev/shm/run/cxl-region"),
+                    trace=Path("/bundle/trace"))
+                self.assertEqual(environment["BADFS_SERVER_RUNTIME_WORKERS"], str(workers))
+
     def test_cxl_server_environment_uses_whole_shared_region(self):
         args = self.cxl_args()
         environment = MODULE.server_environment(
@@ -484,6 +496,7 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
             trace=Path("/bundle/trace"),
         )
         self.assertEqual(environment["BADFS_SERVING_TRANSPORT"], "cxl")
+        self.assertEqual(environment["BADFS_SERVER_RUNTIME_WORKERS"], "4")
         self.assertEqual(environment["BADFS_SERVING_AUTHORITY_WAIT_MODE"], "timer_sleep")
         self.assertEqual(environment["BADFS_LIFECYCLE_DURABILITY_PROFILE"], "coherent_seal_no_writeback")
         self.assertEqual(environment["BADFS_PAYLOAD_PERSISTENCE_OWNER"], "writer_receipt")
@@ -551,7 +564,9 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
             client_cpus="1,7,13",
         )
         llcs = {1: 0, 7: 1, 13: 2, 19: 3}
-        with mock.patch.object(MODULE, "cpu_llc_id", side_effect=llcs.__getitem__):
+        with mock.patch.object(MODULE, "cpu_llc_id", side_effect=llcs.__getitem__), mock.patch.object(
+            MODULE, "read_optional", side_effect=lambda p: "0" if p.name == "physical_package_id" else p.parts[-3][3:]
+        ):
             result = MODULE.requested_giga_cpu_llcs(args)
         self.assertTrue(result["accepted"])
         self.assertEqual(
@@ -567,13 +582,34 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
             client_cpus="1,7,13",
         )
         llcs = {1: 0, 7: 1, 13: 2, 18: 3, 19: 3, 20: 3, 21: 3, 22: 3, 23: 3}
-        with mock.patch.object(MODULE, "cpu_llc_id", side_effect=llcs.__getitem__):
+        with mock.patch.object(MODULE, "cpu_llc_id", side_effect=llcs.__getitem__), mock.patch.object(
+            MODULE, "read_optional", side_effect=lambda p: "0" if p.name == "physical_package_id" else p.parts[-3][3:]
+        ):
             result = MODULE.requested_giga_cpu_llcs(args)
         self.assertEqual(result["roles"][-1]["requested_cpus"], [18, 19, 20, 21, 22, 23])
         with self.assertRaises(MODULE.RunnerError):
             MODULE.validate_native_cxl_topology(args=self.cxl_args(server_cpus="1,13"))
         with self.assertRaises(MODULE.RunnerError):
             MODULE.requested_server_cpus(self.cxl_args(server_cpus="18,20"))
+
+    def test_ten_clients_share_llcs_but_not_physical_cores(self):
+        args = self.cxl_args(mpi_ranks=10, server_cpu=19,
+                             server_cpus="18,19,20,21",
+                             client_cpus="1,7,13,2,8,14,3,9,15,4")
+        with mock.patch.object(MODULE, "cpu_llc_id", side_effect=lambda cpu: cpu // 6), mock.patch.object(
+            MODULE, "read_optional", side_effect=lambda p: "0" if p.name == "physical_package_id" else p.parts[-3][3:]
+        ):
+            result = MODULE.requested_giga_cpu_llcs(args)
+            self.assertEqual(len(result["roles"]), 11)
+        with mock.patch.object(MODULE, "read_optional", return_value="0"):
+            with self.assertRaisesRegex(MODULE.RunnerError, "SMT"):
+                MODULE.requested_giga_cpu_llcs(args)
+        with mock.patch.object(MODULE, "read_optional", return_value=None):
+            with self.assertRaisesRegex(MODULE.RunnerError, "topology"):
+                MODULE.requested_giga_cpu_llcs(args)
+        args.server_cpus = "18,19,24"
+        with self.assertRaisesRegex(MODULE.RunnerError, "physical-core"):
+            MODULE.requested_giga_cpu_llcs(args)
 
     def test_server_cpu_set_prefix_keeps_all_threads_on_one_llc_set(self):
         self.assertEqual(
@@ -637,14 +673,47 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
             with self.assertRaisesRegex(MODULE.RunnerError, "safety margin"):
                 MODULE.validate_host(args, snapshot)
 
+    def test_native_watchdog_ignores_duplicate_and_auxiliary_progress(self):
+        watchdog = MODULE.NativePhaseWatchdog()
+        watchdog.observe("IO500 version test\n[RESULT] ior-easy-", 0)
+        watchdog.observe("write 1.0 GiB/s : time 5.0 seconds\n", 5)
+        self.assertEqual(watchdog.completed, {"ior-easy-write"})
+        watchdog.observe("[RESULT] ior-easy-write 1.0 GiB/s : time 5.0 seconds\n", 500)
+        with self.assertRaisesRegex(MODULE.RunnerError, "no phase progress"):
+            watchdog.observe("timestamp 1.0 kIOPS : time 1.0 seconds\n", 606)
+        with self.assertRaisesRegex(MODULE.RunnerError, "exceeded"):
+            MODULE.NativePhaseWatchdog().observe("ior-hard-read 1.0 GiB/s : time 601 seconds\n", 0)
+
+    def test_mpi_cleanup_reaps_session_after_launcher_exit(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            ready = Path(temporary) / "ready"
+            child_code = ("import signal,time,pathlib; signal.signal(signal.SIGTERM,signal.SIG_IGN); "
+                          f"pathlib.Path({str(ready)!r}).write_text('ready'); time.sleep(60)")
+            parent_code = f"import subprocess,sys,time; subprocess.Popen([sys.executable,'-c',{child_code!r}]); time.sleep(0.2)"
+            process = subprocess.Popen([sys.executable, "-c", parent_code], start_new_session=True)
+            birth = int(Path(f"/proc/{process.pid}/stat").read_text().split(") ", 1)[1].split()[19])
+            try:
+                deadline = time.monotonic() + 5
+                while not ready.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(ready.exists())
+                process.wait(timeout=5)
+                self.assertTrue(MODULE.mpi_session_members(process.pid, birth))
+                cleanup = MODULE.stop_mpi_session(process, birth, grace=0.1)
+                self.assertTrue(cleanup["absent"])
+                self.assertFalse(MODULE.mpi_session_members(process.pid, birth))
+            finally:
+                MODULE.stop_mpi_session(process, birth, grace=0.1)
+
     def test_cxl_mpi_command_places_launcher_before_preloaded_application(self):
         args = self.cxl_args()
         paths = self.runtime_paths()
         process = mock.Mock()
         process.wait.return_value = 0
+        process.pid = os.getpid()
         with tempfile.TemporaryDirectory() as temporary, mock.patch.object(
             MODULE.subprocess, "Popen", return_value=process
-        ):
+        ), mock.patch.object(MODULE, "stop_mpi_session", return_value={"absent": True}):
             rc, command = MODULE.run_io500(
                 args,
                 paths,
@@ -850,6 +919,26 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
         self.assertEqual(official["stonewall_seconds"], 300)
         self.assertEqual(MODULE.LIFECYCLE_MAX_EXTENTS, 524288)
         self.assertEqual(MODULE.POOL_DATA_BYTES, 2 * 1024 * 1024 * 1024)
+
+    def test_matched_scaling_profile_is_bounded_and_keeps_all_phases(self):
+        source = MODULE.CONFIG_SOURCE.with_name("namespace-io500-scaling22.ini")
+        record = MODULE.validate_config_source(source)
+        self.assertEqual(record["profile"], "matched-scaling-extended-5s")
+        self.assertEqual(record["tasks"], list(MODULE.EXPECTED_TASKS))
+        changes = [("ior-rnd4K", "legofs-segment-count", "10000000"),
+                   ("ior-easy-write", "legofs-fixed-work", "FALSE"),
+                   ("mdworkbench", "filesPerProc", ""),
+                   ("ior-hard-read", "run", "FALSE")]
+        with tempfile.TemporaryDirectory() as directory:
+            for section, option, value in changes:
+                with self.subTest(section=section, option=option):
+                    config = MODULE.config_parser(source)
+                    config[section][option] = value
+                    path = Path(directory) / "profile.ini"
+                    with path.open("w") as stream:
+                        config.write(stream)
+                    with self.assertRaises(MODULE.RunnerError):
+                        MODULE.validate_config_source(path)
 
     def test_large_pool_keeps_descriptor_capacity_independent(self):
         geometry = MODULE.make_pool_geometry(64 * MODULE.GIB, 524_288)

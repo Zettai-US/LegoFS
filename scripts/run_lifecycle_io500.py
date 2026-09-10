@@ -101,6 +101,7 @@ EXPECTED_TASKS = (
 FIND_TASKS = ("find-easy", "find", "find-hard")
 BOUNDED_CONFIG_PROFILES = {
     (1, 64, 32): "quick",
+    (5, 4096, 4096): "matched-scaling-extended-5s",
     (15, 1024, 256): "find-valid",
     (5, 1_000_000, 1_000_000): "capacity-safe-extended-5s",
     (20, 1_000_000, 1_000_000): "capacity-safe-extended-20s",
@@ -157,7 +158,8 @@ FORBIDDEN_CXL_COUNTERS = (
     "blob_tcp_bytes_after_cxl_ready",
     "transport_fallbacks_after_cxl_ready",
 )
-EXPECTED_GIGA_LLC_IDS = {1: 0, 7: 1, 13: 2, 19: 3}
+EXPECTED_GIGA_LLC_IDS = {cpu: cpu // 6 for cpu in range(24)}
+GIGA_CLIENT_CPUS = (1, 7, 13, 2, 8, 14, 3, 9, 15, 4)
 
 
 class RunnerError(RuntimeError):
@@ -602,16 +604,23 @@ def cpu_llc_id(cpu: int) -> int:
 def requested_giga_cpu_llcs(args: argparse.Namespace) -> dict[str, Any]:
     clients = validate_native_cxl_topology(args)
     server_cpus = requested_server_cpus(args)
-    reviewed = {
-        1: ((1,), 7),
-        2: ((1, 7), 13),
-        3: ((1, 7, 13), 19),
-    }
-    if args.mpi_ranks not in reviewed:
-        raise RunnerError("giga native topology supports only 1C1S, 2C1S, or 3C1S")
-    expected_clients, expected_server = reviewed[args.mpi_ranks]
-    if clients != expected_clients or args.server_cpu != expected_server:
+    if args.mpi_ranks not in (1, 2, 3, 6, 10):
+        raise RunnerError("giga native topology supports only 1/2/3/6/10C1S")
+    if clients != GIGA_CLIENT_CPUS[:args.mpi_ranks] or args.server_cpu != 19:
         raise RunnerError("requested CPUs do not match the reviewed giga topology")
+    if any(cpu not in range(18, 24) for cpu in server_cpus):
+        raise RunnerError("server CPUs must stay in the reviewed physical-core set")
+    physical_cores = set()
+    for cpu in (*clients, *server_cpus):
+        topology = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology")
+        package = read_optional(topology / "physical_package_id")
+        core = read_optional(topology / "core_id")
+        if package is None or core is None:
+            raise RunnerError(f"CPU {cpu} lacks physical core topology")
+        identity = (int(package), int(core))
+        if identity in physical_cores:
+            raise RunnerError("requested CPUs share a physical core (SMT siblings)")
+        physical_cores.add(identity)
     records = [
         {
             "role": f"client{rank}",
@@ -634,8 +643,8 @@ def requested_giga_cpu_llcs(args: argparse.Namespace) -> dict[str, Any]:
             raise RunnerError(
                 f"giga {record['role']} LLC changed: {record['llc_id']} != {expected}"
             )
-    if len({record["llc_id"] for record in records}) != len(records):
-        raise RunnerError("giga native roles do not occupy distinct LLC IDs")
+    if any(record["llc_id"] == records[-1]["llc_id"] for record in records[:-1]):
+        raise RunnerError("server and clients must occupy distinct LLC IDs")
     server_llc = records[-1]["llc_id"]
     if any(cpu_llc_id(cpu) != server_llc for cpu in server_cpus):
         raise RunnerError("all requested server CPUs must share the reviewed server LLC")
@@ -707,7 +716,7 @@ def validate_cpu_llc_placement(
             or record.get("llc_id") != EXPECTED_GIGA_LLC_IDS.get(cpu)
         ):
             raise RunnerError(f"{role} CPU/LLC placement evidence is inconsistent")
-    if len({record["llc_id"] for record in roles}) != len(roles):
+    if any(record["llc_id"] == server["llc_id"] for record in ordered):
         raise RunnerError("server/client roles share an LLC ID")
     for record in ordered:
         begin = record.get("begin_ns")
@@ -915,7 +924,28 @@ def validate_config_source(path: Path) -> dict[str, Any]:
         "capacity-safe-extended-20s",
         "official-extended-300s",
     )
-    if official_geometry:
+    if profile == "matched-scaling-extended-5s":
+        # Shared with the namespace matrix: finite live data and all22 phases.
+        # Keep this an explicit diagnostic profile, never official geometry.
+        expected = {
+            "global": {"scc": "FALSE", "drop-caches": "FALSE"},
+            "ior-easy": {"transferSize": "2m", "blockSize": "512m",
+                         "filePerProc": "TRUE", "uniqueDir": "FALSE"},
+            "ior-easy-write": {"legofs-fixed-work": "TRUE"},
+            "mdtest-easy-write": {"legofs-fixed-work": "TRUE"},
+            "ior-hard": {"segmentCount": "4096"},
+            "mdtest-hard": {"files-per-dir": "4096"},
+            "mdworkbench": {"precreatePerSet": "64", "filesPerProc": "64",
+                            "waitingTime": "0.0"},
+        }
+        for section in ("ior-rnd4K", "ior-rnd1MB"):
+            expected[section] = {"blockSize": "536870912",
+                                 "legofs-segment-count": "1", "randomPrefill": "0"}
+        for section, options in expected.items():
+            for option, value in options.items():
+                if config.get(section, option, fallback=None) != value:
+                    raise RunnerError(f"matched scaling geometry changed: {section}.{option}")
+    elif official_geometry:
         if config.getboolean("global", "scc", fallback=True):
             raise RunnerError("official-geometry profile must not use SCC rules")
         if config.get("ior-easy", "transferSize", fallback=None) != "2m":
@@ -1293,6 +1323,7 @@ def server_environment(
             "BADFS_DISABLE_WAL": "0",
             "BADFS_SNAPSHOT_EVERY": "1000000000",
             "BADFS_SERVER_ADDR": f"127.0.0.1:{args.server_port if port is None else port}",
+            "BADFS_SERVER_RUNTIME_WORKERS": str(getattr(args, "server_runtime_workers", 4)),
             "BADFS_FABRIC_STAGED_IO": "0",
             "BADFS_LIFECYCLE_BLOB": "1",
             "BADFS_LIFECYCLE_DIRECT_FINAL": "1",
@@ -2477,6 +2508,8 @@ def validate_cxl_serving_records(
     mpi_ranks: int,
     cursor_mode: str,
     cq_wait_mode: str,
+    *,
+    require_metadata_activity: bool = True,
 ) -> dict[str, Any]:
     expected_ranks = set(range(mpi_ranks))
     active_ranks: set[int] = set()
@@ -2575,8 +2608,7 @@ def validate_cxl_serving_records(
             lane, "direct_metadata_commands_elided", "direct metadata"
         )
         if (
-            attempts <= 0
-            or hits + not_found <= 0
+            (require_metadata_activity and (attempts <= 0 or hits + not_found <= 0))
             or fallbacks != 0
             or attempts != hits + not_found + fallbacks
             or elided != hits + not_found
@@ -3133,6 +3165,101 @@ def mpi_runtime_environment() -> dict[str, str]:
     return environment
 
 
+
+class NativePhaseWatchdog:
+    pattern = re.compile(r"\b(" + "|".join(map(re.escape, EXPECTED_TASKS))
+                         + r")\s+\S+\s+(?:GiB/s|kIOPS)\s*:\s*time\s+([0-9.]+)\s+seconds")
+
+    def __init__(self, limit=600):
+        self.limit = limit
+        self.partial = ""
+        self.window = None
+        self.completed = set()
+        self.last_phase = "before-first-result"
+
+    def observe(self, text, now):
+        lines = (self.partial + text).split("\n")
+        self.partial = lines.pop()
+        for line in lines:
+            if "IO500 version " in line and self.window is None:
+                self.window = now
+            match = self.pattern.search(line)
+            if match is None:
+                continue
+            phase, seconds = match.group(1), float(match.group(2))
+            if seconds > self.limit:
+                raise RunnerError(f"IO500 phase {phase} exceeded {self.limit}s: {seconds}s")
+            if phase not in self.completed:
+                self.completed.add(phase)
+                self.last_phase = phase
+                self.window = now
+        if self.window is not None and now - self.window > self.limit:
+            raise RunnerError(f"IO500 made no phase progress for {self.limit}s after {self.last_phase}")
+
+
+def mpi_session_members(session_id, birth_ticks):
+    try:
+        leader = Path(f"/proc/{session_id}/stat").read_text().split(") ", 1)[1].split()
+    except (FileNotFoundError, ProcessLookupError):
+        leader = None
+    if leader is not None and int(leader[19]) != birth_ticks:
+        raise RunnerError("MPI session leader PID was reused; refusing cleanup")
+    members = []
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdigit():
+            continue
+        try:
+            fields = (proc / "stat").read_text().split(") ", 1)[1].split()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        if int(fields[3]) == session_id and int(fields[19]) >= birth_ticks and fields[0] != "Z":
+            members.append({"pid": int(proc.name), "start_ticks": int(fields[19])})
+    return members
+
+
+def stop_mpi_session(process, birth_ticks, grace=5):
+    # A dedicated session belongs to this Popen launch, including children left
+    # behind when the launcher exits. pidfds protect against PID reuse.
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for member in mpi_session_members(process.pid, birth_ticks):
+            try:
+                fd = os.pidfd_open(member["pid"])
+                try:
+                    fields = Path(f"/proc/{member['pid']}/stat").read_text().split(") ", 1)[1].split()
+                    if int(fields[3]) != process.pid or int(fields[19]) != member["start_ticks"]:
+                        raise RunnerError("MPI process identity changed during cleanup")
+                    signal.pidfd_send_signal(fd, sig)
+                finally:
+                    os.close(fd)
+            except (FileNotFoundError, ProcessLookupError):
+                pass
+        deadline = time.monotonic() + grace
+        while time.monotonic() < deadline:
+            process.poll()
+            if not mpi_session_members(process.pid, birth_ticks):
+                return {"absent": True, "remaining": [], "session_id": process.pid}
+            time.sleep(0.05)
+    return {"absent": False, "remaining": mpi_session_members(process.pid, birth_ticks),
+            "session_id": process.pid}
+
+
+def wait_io500(process, log, timeout):
+    started = time.monotonic()
+    watcher = NativePhaseWatchdog()
+    with log.open("r", encoding="utf-8", errors="replace") as stream:
+        while True:
+            try:
+                rc = process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                rc = None
+            now = time.monotonic()
+            watcher.observe(stream.read(), now)
+            if rc is not None:
+                return rc
+            if now - started > timeout:
+                raise RunnerError(f"IO500 timed out after {timeout}s")
+
+
 def run_io500(
     args: argparse.Namespace,
     paths: RuntimePaths,
@@ -3141,9 +3268,16 @@ def run_io500(
     config: Path,
     workdir: Path,
     log: Path,
+    application_command: list[str] | None = None,
 ) -> tuple[int, list[str]]:
+    program = (
+        [str(paths.io500), str(config), "--mode=extended"]
+        if application_command is None else list(application_command)
+    )
+    if not program or not program[0]:
+        raise RunnerError("workload application command is empty")
     rank_environment = workload_rank_environment(
-        environment, paths.intercept, paths.io500
+        environment, paths.intercept, Path(program[0])
     )
     command = [
         str(paths.mpirun),
@@ -3160,9 +3294,7 @@ def run_io500(
     application = [
         str(paths.env),
         *rank_environment,
-        str(paths.io500),
-        str(config),
-        "--mode=extended",
+        *program,
     ]
     if getattr(args, "serving_transport", "legacy") == "cxl":
         if paths.rank_launcher is None or paths.numactl is None:
@@ -3197,16 +3329,21 @@ def run_io500(
             env=mpi_environment,
             start_new_session=True,
         )
+        birth_ticks = int(Path(f"/proc/{process.pid}/stat").read_text().split(") ", 1)[1].split()[19])
+        cleanup_path = log.parent / "io500-process-cleanup.json"
+        write_json(log.parent / "io500-process-identity.json", {
+            "pid": process.pid, "start_ticks": birth_ticks, "command": command,
+        })
+        write_json(cleanup_path, {"absent": False, "session_id": process.pid})
         try:
-            rc = process.wait(timeout=args.timeout)
-        except subprocess.TimeoutExpired as error:
-            os.killpg(process.pid, signal.SIGTERM)
-            try:
-                process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait(timeout=10)
-            raise RunnerError(f"IO500 timed out after {args.timeout}s") from error
+            rc = wait_io500(process, log, args.timeout)
+        except KeyboardInterrupt as error:
+            raise RunnerError("IO500 interrupted") from error
+        finally:
+            cleanup_record = stop_mpi_session(process, birth_ticks)
+            write_json(cleanup_path, cleanup_record)
+            if not cleanup_record["absent"]:
+                raise RunnerError(f"MPI session remains after cleanup: {cleanup_record}")
     return rc, command
 
 
@@ -3823,6 +3960,7 @@ def run_workload(args: argparse.Namespace, paths: RuntimePaths, preflight_record
             "system_sync_bridge": system_sync_bridge,
             "cxl_layout": cxl_layout,
             "cpu_llc_placement": cpu_llc_placement,
+            "server_runtime_workers": args.server_runtime_workers,
             "posix_coverage": posix_coverage,
             "coherent_read_cache": coherent_read_cache,
             "lifecycle_rpc": lifecycle_rpc,
@@ -3862,6 +4000,13 @@ def run_workload(args: argparse.Namespace, paths: RuntimePaths, preflight_record
     finally:
         for server_process in server_processes:
             stop_owned_process(server_process)
+        mpi_cleanup_path = paths.bundle / "io500-process-cleanup.json"
+        mpi_live = mpi_cleanup_path.exists() and not read_json(mpi_cleanup_path).get("absent", False)
+        if mpi_live:
+            cleanup = {"absent": False, "run_root": str(paths.run_root),
+                       "reason": "MPI session cleanup is incomplete; region retained"}
+            if failure is None:
+                failure = RunnerError("MPI session cleanup is incomplete")
         if paths.run_root.exists() and cleanup is None:
             try:
                 cleanup = cleanup_owned_run(paths.run_root, token)
@@ -3908,6 +4053,8 @@ def add_common_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--config-source", default=str(CONFIG_SOURCE))
     parser.add_argument("--server-port", type=int, default=3345)
     parser.add_argument("--server-count", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--server-runtime-workers", type=int, choices=range(1, 65), default=4,
+                        help="Tokio workers per server; independent of physical CPU affinity")
     parser.add_argument("--mpi-ranks", type=int, default=2)
     parser.add_argument(
         "--pool-data-gib",
