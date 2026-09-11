@@ -34,6 +34,29 @@ impl NamespaceClient {
             return Err(Error::ForwardToKernel);
         }
         match number {
+            libc::SYS_fadvise64 => {
+                // Namespace descriptors denote regular files/directories,
+                // not host page-cache files. Follow Linux generic_fadvise's
+                // DAX branch: validate length/advice, then ignore the hint.
+                // Offset (including a range beyond EOF) needs no arithmetic.
+                // Do not flush data, revoke read grants, or forward this fd
+                // to the shared-region backing file. Success is not eviction.
+                if args[2] < 0
+                    || !matches!(
+                        args[3] as i32,
+                        libc::POSIX_FADV_NORMAL
+                            | libc::POSIX_FADV_RANDOM
+                            | libc::POSIX_FADV_SEQUENTIAL
+                            | libc::POSIX_FADV_WILLNEED
+                            | libc::POSIX_FADV_DONTNEED
+                            | libc::POSIX_FADV_NOREUSE
+                    )
+                {
+                    Err(Error::Invalid)
+                } else {
+                    Ok(0)
+                }
+            }
             libc::SYS_fcntl => match args[1] as i32 {
                 libc::F_GETFD => self
                     .descriptors

@@ -20,7 +20,174 @@ pub struct NamespaceMount {
 
 #[cfg(test)]
 mod tests {
-    use super::two_path_syscall;
+    use super::*;
+    use badfs_common::{
+        fd_table::fd_wrapper::{FileDescriptorManager, FileDescriptorWrapper},
+        file::{OpenFile, SomethingOpen},
+        namespace::{NamespaceOpenAccess, NamespaceOpenFile, NamespaceSession},
+    };
+
+    // Only FD admission and advisory no-ops are exercised here. No authority
+    // endpoints exist, so an accidental transport operation cannot succeed.
+    fn advice_mount(flags: i32) -> (NamespaceMount, c_long) {
+        let manifest = NamespaceManifest::new([9; 16], 3, &[0]).unwrap();
+        let root = DirectoryHandle::new(&manifest, manifest.root(), 1).unwrap();
+        let file = NamespaceOpenFile {
+            file: FileId {
+                local_ino: 2,
+                ..manifest.root()
+            },
+            serving_incarnation: 1,
+            session: NamespaceSession {
+                lane_id: 0,
+                session_generation: 1,
+                lane_generation: 1,
+            },
+            ofd_id: 1,
+            access: if flags & libc::O_DIRECTORY != 0 {
+                NamespaceOpenAccess::DirectoryRead
+            } else {
+                match flags & libc::O_ACCMODE {
+                    libc::O_RDONLY => NamespaceOpenAccess::Read,
+                    libc::O_WRONLY => NamespaceOpenAccess::Write,
+                    _ => NamespaceOpenAccess::ReadWrite,
+                }
+            },
+        };
+        let descriptors = badfs_common::fd_table::fd_table::HashmapFDTable::new();
+        let fd = descriptors.add(SomethingOpen::OpenFile(OpenFile::new_namespace(
+            file, flags,
+        )));
+        let client = NamespaceClient {
+            manifest,
+            descriptors,
+            directory_streams: Default::default(),
+            endpoints: Default::default(),
+        };
+        (
+            NamespaceMount {
+                client,
+                root: b"/legofs-advice-test".to_vec(),
+                context: NamespacePathContext {
+                    root: root.clone(),
+                    start: root,
+                },
+                process: std::process::id(),
+            },
+            fd,
+        )
+    }
+
+    #[test]
+    fn fadvise_admission_is_owned_only_and_allocation_free() {
+        let (mount, fd) = advice_mount(libc::O_RDONLY);
+        for (candidate, expected) in [(fd, true), (-1, false), (3, false)] {
+            let (actual, allocations) = crate::allocation_test::measure(|| unsafe {
+                mount.should_dispatch(libc::SYS_fadvise64, [candidate, 0, 0, 0, 0, 0])
+            });
+            assert_eq!(actual, expected);
+            assert_eq!(allocations, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn fadvise_valid_hints_leave_descriptor_state_unchanged() {
+        for flags in [
+            libc::O_RDONLY,
+            libc::O_WRONLY,
+            libc::O_RDWR,
+            libc::O_RDONLY | libc::O_DIRECTORY,
+        ] {
+            let (mount, fd) = advice_mount(flags);
+            let descriptor = mount.client.descriptors.get(fd).unwrap();
+            descriptor.access_mut(|file| file.set_offset(17));
+            let before = descriptor
+                .access_ref(|file| (file.flags(), file.offset(), file.namespace_handle()));
+            for advice in [
+                libc::POSIX_FADV_NORMAL,
+                libc::POSIX_FADV_RANDOM,
+                libc::POSIX_FADV_SEQUENTIAL,
+                libc::POSIX_FADV_WILLNEED,
+                libc::POSIX_FADV_DONTNEED,
+                libc::POSIX_FADV_NOREUSE,
+            ] {
+                // Like Linux's DAX branch, the ignored offset/range is not
+                // added, bounded by EOF, or rejected for a negative offset.
+                for (offset, length) in [(0, 0), (7, 3), (-1, 0), (i64::MAX, i64::MAX)] {
+                    let args = [fd, offset, length, advice as c_long, 0, 0];
+                    assert_eq!(
+                        unsafe { mount.dispatch(libc::SYS_fadvise64, args).await }.unwrap(),
+                        0
+                    );
+                }
+            }
+            assert_eq!(
+                descriptor.access_ref(|file| (
+                    file.flags(),
+                    file.offset(),
+                    file.namespace_handle()
+                )),
+                before
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fadvise_rejects_negative_length_and_unknown_advice() {
+        let (mount, fd) = advice_mount(libc::O_RDWR);
+        for (length, advice) in [
+            (-1, libc::POSIX_FADV_NORMAL),
+            (i64::MIN, libc::POSIX_FADV_DONTNEED),
+            (0, -1),
+            (1, 6),
+            (0, i32::MAX),
+        ] {
+            let result = unsafe {
+                mount
+                    .dispatch(libc::SYS_fadvise64, [fd, 0, length, advice as c_long, 0, 0])
+                    .await
+            };
+            assert!(matches!(result, Err(Error::Invalid)), "{:?}", result);
+        }
+    }
+
+    #[tokio::test]
+    async fn fadvise_foreign_and_removed_descriptors_forward_to_kernel() {
+        let (mount, fd) = advice_mount(libc::O_RDONLY);
+        assert!(mount.client.descriptors.remove(fd).unwrap().1);
+        for candidate in [fd, -1, 3] {
+            let args = [candidate, 0, -1, -1, 0, 0];
+            assert!(!unsafe { mount.should_dispatch(libc::SYS_fadvise64, args) });
+            assert!(matches!(
+                unsafe { mount.dispatch(libc::SYS_fadvise64, args).await },
+                Err(Error::ForwardToKernel)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn fadvise_dup_keeps_ownership_after_original_fd_removed() {
+        let (mount, fd) = advice_mount(libc::O_RDONLY);
+        let alias = mount.client.dup_fd(fd).unwrap();
+        assert!(!mount.client.descriptors.remove(fd).unwrap().1);
+        let args = [alias, 0, 0, libc::POSIX_FADV_DONTNEED as c_long, 0, 0];
+        assert!(unsafe { mount.should_dispatch(libc::SYS_fadvise64, args) });
+        assert_eq!(
+            unsafe { mount.dispatch(libc::SYS_fadvise64, args).await }.unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn fadvise_inherited_owned_fd_keeps_fork_guard() {
+        let (mut mount, fd) = advice_mount(libc::O_RDONLY);
+        mount.process = std::process::id().wrapping_add(1);
+        let args = [fd, 0, 0, libc::POSIX_FADV_NORMAL as c_long, 0, 0];
+        assert!(matches!(
+            unsafe { mount.dispatch(libc::SYS_fadvise64, args).await },
+            Err(Error::Errno(libc::ECHILD))
+        ));
+    }
 
     #[test]
     fn two_path_syscalls_keep_portable_at_abis() {
@@ -160,6 +327,7 @@ impl NamespaceMount {
             | libc::SYS_fstat
             | libc::SYS_fsync
             | libc::SYS_fdatasync
+            | libc::SYS_fadvise64
             | libc::SYS_ftruncate
             | libc::SYS_getdents64
             | libc::SYS_dup
