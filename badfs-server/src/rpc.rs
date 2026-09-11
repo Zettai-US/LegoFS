@@ -4774,15 +4774,20 @@ impl BadfsServerInner {
                     && !metadata.is_symlink()
                     && Self::lifecycle_file_exists(lifecycle, metadata.ino)? =>
             {
-                lifecycle.update_file_attributes_at_metadata_lsn(
-                    metadata.ino,
-                    LifecycleFileAttributes {
-                        size: u64::try_from(metadata.size).map_err(|_| Error::Invalid)?,
-                        mtime: metadata.mtime,
-                        ctime: metadata.ctime,
-                    },
-                    record.lsn,
-                )?;
+                let attributes = LifecycleFileAttributes {
+                    size: u64::try_from(metadata.size).map_err(|_| Error::Invalid)?,
+                    mtime: metadata.mtime,
+                    ctime: metadata.ctime,
+                };
+                if self.lifecycle_durability.is_v_before_d() {
+                    lifecycle.update_file_attributes_at_metadata_lsn_deferred(
+                        metadata.ino, attributes, record.lsn,
+                    )?;
+                } else {
+                    lifecycle.update_file_attributes_at_metadata_lsn(
+                        metadata.ino, attributes, record.lsn,
+                    )?;
+                }
                 watermark_committed = true;
             }
             MetaOp::TruncateWithMetadata { metadata, .. }
@@ -10870,6 +10875,162 @@ mod tests {
             .is_some());
         drop(recovered);
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn wal_attribute_tail_path_does_not_join_unrelated_writer_receipt() {
+        exercise_wal_attribute_tail_missing_receipt(false).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn wal_attribute_tail_inode_does_not_join_unrelated_writer_receipt() {
+        exercise_wal_attribute_tail_missing_receipt(true).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn exercise_wal_attribute_tail_missing_receipt(by_inode: bool) {
+        let path = test_file();
+        std::fs::create_dir_all(&path).unwrap();
+        let mut config = lifecycle_direct_config(&path);
+        config.lifecycle_coherent_read_cache = true;
+        config.cxl_map_alignment = 4096;
+        config.lifecycle_pool_size = CxlPoolGeometry::new_coherent_publication_aligned(
+            1, config.lifecycle_max_extents, 4096,
+        ).unwrap().required_bytes as u64;
+        config.lifecycle_durability_profile = LifecycleDurabilityProfile::CoherentSealNoWriteback;
+        config.payload_persistence_owner = PayloadPersistenceOwner::WriterReceipt;
+        let server = BadfsServer::new(&config);
+        for name in ["/peer", "/attributes"] {
+            server.clone().create_metadata(
+                Context::current(), Cred::root(), name.to_owned(),
+                Metadata::new_file(0o644, 0, 0, 1),
+            ).await.unwrap();
+        }
+        server.data.checkpoint_now().unwrap();
+        let peer = server.data.metadata_storage.read("/peer").unwrap().ino;
+        let target = server.data.metadata_storage.read("/attributes").unwrap().ino;
+        let store = server.data.lifecycle().unwrap();
+        let pool = PathBuf::from(config.lifecycle_device.as_ref().unwrap());
+        let region = FabricRegionId::derive_from_local_path(&pool).unwrap();
+        let range = LogicalRange::new(0, 4096).unwrap();
+        let grant = store.acquire_direct_write_arena(77, 1, range.length, region).unwrap()[0];
+        let mapping = FabricRegionMapping::open(
+            &pool, grant.mapping_offset, grant.mapping_length, FabricMapAccess::ReadWrite,
+        ).unwrap();
+        mapping.write(grant.mapping_offset + u64::from(grant.data_offset), b"peer").unwrap();
+        mapping.unmap().unwrap();
+        let outcome = store.commit_direct_write_arena_batch_outcomes(
+            &[LifecycleDirectWriteBatchItem {
+                arena_lease: grant.lease,
+                request: LifecycleReserveRequest {
+                    op_id: grant.lease.op_id, owner: 77, file_id: peer, range,
+                    precondition: LifecycleWritePrecondition::CurrentRange, failpoint: None,
+                },
+                dirty_spans: vec![badfs_common::lifecycle::LifecycleDirtySpan { offset: 0, length: 4 }],
+                writer_persisted: false, zero_initialized: true,
+            }],
+            &[], LifecyclePublicationMode::DeferredPayloadAndState, &[],
+        ).unwrap().remove(0);
+        assert!(outcome.writer_receipt_required().unwrap());
+        let ticket = store.pending_host_persist_ticket(
+            0, 13, 77, peer, PayloadPublicationIdentity::LayoutEpoch(outcome.layout_epoch),
+            outcome.op_id,
+        ).unwrap();
+        let receipt = HostPersistReceipt::new(ticket, 17, 1).unwrap();
+        let before = store.audit().unwrap();
+        assert_eq!(before.pending_payload_dependencies, 1);
+        // The namespace after-image is already WAL-backed. Applying its online
+        // lifecycle tail must not wait for this different file's writer.
+        let record = if by_inode {
+            server.data.metadata_storage.update_size_by_inode_logged(target, 3901)
+        } else {
+            server.data.metadata_storage.update_size_logged("/attributes", 3901)
+        }.unwrap().unwrap();
+        assert!(read_wal(path.join("metadata.wal")).unwrap().iter().any(|r| r.lsn == record.lsn));
+        let data = Arc::clone(&server.data);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _namespace = data.namespace_layout.lock().unwrap();
+            tx.send(data.apply_lifecycle_record_locked(&record)).unwrap();
+        });
+        let early = rx.recv_timeout(Duration::from_secs(1));
+        let online = if matches!(&early, Ok(Ok(()))) { Some(store.audit().unwrap()) } else { None };
+        // Release the negative control before asserting, so a failing old
+        // implementation leaves no blocked worker or detached test process.
+        store.record_host_persist_receipt(0, 13, receipt).unwrap();
+        if early.is_err() {
+            rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        }
+        worker.join().unwrap();
+        assert!(matches!(early, Ok(Ok(()))), "WAL-backed attributes joined an unrelated writer receipt");
+        let online = online.unwrap();
+        assert_eq!(online.state_log_barriers, before.state_log_barriers);
+        assert_eq!(online.pending_payload_dependencies, 1);
+        assert_eq!(store.file_info(target).unwrap().attributes.unwrap().size, 3901);
+        assert!(store.persist_ready_deferred_state(1).unwrap().is_some());
+        assert_eq!(store.audit().unwrap().pending_payload_dependencies, 0);
+        drop(server);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn wal_attribute_tail_preserves_profile_ordering_and_recovers_after_wal_trim() {
+        for profile in [LifecycleDurabilityProfile::DBeforeV,
+                        LifecycleDurabilityProfile::CoherentSealNeedsWriteback,
+                        LifecycleDurabilityProfile::CoherentSealNoWriteback] {
+            for checkpoint in [false, true] {
+                for by_inode in [false, true] {
+                    let path = test_file();
+                    std::fs::create_dir_all(&path).unwrap();
+                    let mut config = lifecycle_config(&path);
+                    config.lifecycle_durability_profile = profile;
+                    config.payload_persistence_owner = if profile == LifecycleDurabilityProfile::DBeforeV {
+                        PayloadPersistenceOwner::WriterBeforeVisibility
+                    } else {
+                        PayloadPersistenceOwner::AuthorityBiAcquire
+                    };
+                    let server = BadfsServer::new(&config);
+                    let target = server.clone().create_metadata(
+                        Context::current(), Cred::root(), "/attributes".to_owned(),
+                        Metadata::new_file(0o644, 0, 0, 1),
+                    ).await.unwrap().ino;
+                    server.data.checkpoint_now().unwrap();
+                    let before = server.data.lifecycle().unwrap().audit().unwrap();
+                    if by_inode {
+                        server.clone().update_file_metadata_size_by_inode(
+                            Context::current(), Cred::root(), target, 3901,
+                        ).await.unwrap();
+                    } else {
+                        server.clone().update_file_metadata_size(
+                            Context::current(), Cred::root(), "/attributes".to_owned(), 3901,
+                        ).await.unwrap();
+                    }
+                    let store = server.data.lifecycle().unwrap();
+                    let expected = store.file_info(target).unwrap().attributes.unwrap();
+                    assert_eq!(expected.size, 3901);
+                    let after = store.audit().unwrap();
+                    if profile == LifecycleDurabilityProfile::DBeforeV {
+                        assert!(after.state_log_barriers > before.state_log_barriers);
+                    } else {
+                        assert_eq!(after.state_log_barriers, before.state_log_barriers);
+                    }
+                    if checkpoint {
+                        server.data.checkpoint_now().unwrap();
+                        assert!(read_wal(path.join("metadata.wal")).unwrap().is_empty());
+                    }
+                    drop(server);
+                    let recovered = BadfsServer::new(&config);
+                    assert_eq!(recovered.data.metadata_storage.read_inode(target).unwrap().size, 3901);
+                    let store = recovered.data.lifecycle().unwrap();
+                    assert_eq!(store.file_info(target).unwrap().attributes, Some(expected));
+                    assert_eq!(store.metadata_lsn(), after.metadata_lsn);
+                    drop(recovered);
+                    std::fs::remove_dir_all(path).unwrap();
+                }
+            }
+        }
     }
 
     #[tokio::test]

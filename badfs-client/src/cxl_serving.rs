@@ -215,7 +215,9 @@ pub struct CxlServingEvidence {
     pub direct_write_delta_eligible_records: u64,
     pub direct_write_delta_publications: u64,
     pub direct_write_ring_publications: u64,
-    pub direct_write_ring_state: DirectWriteRingSnapshot,
+    /// File clients require a real ring snapshot. Control/internal lanes have
+    /// no file-write producer and serialize explicit null, not invented cursors.
+    pub direct_write_ring_state: Option<DirectWriteRingSnapshot>,
     pub direct_write_apply_waits: u64,
     pub direct_write_apply_wait_yields: u64,
     pub direct_write_apply_wait_ns: u64,
@@ -6998,12 +7000,16 @@ impl CxlServingClient {
                 (count != 0).then_some((reason.as_str(), count))
             })
             .collect();
-        let direct_write_ring_state = self
-            .direct_write_ring
-            .as_ref()
-            .ok_or(ServingTransportError::Protocol)?
-            .snapshot()
-            .map_err(|_| ServingTransportError::Protocol)?;
+        let direct_write_ring_state = match (self.lane_role, self.direct_write_ring.as_ref()) {
+            (ServingLaneRole::CLIENT_FS, Some(ring)) => Some(
+                ring.snapshot()
+                    .map_err(|_| ServingTransportError::Protocol)?,
+            ),
+            (ServingLaneRole::CLIENT_FS, None) | (_, Some(_)) => {
+                return Err(ServingTransportError::Protocol);
+            }
+            (_, None) => None,
+        };
         Ok(CxlServingEvidence {
             authority_id,
             lane_id: self.lane.lane_id(),
@@ -7371,6 +7377,219 @@ mod tests {
     use badfs_common::serving_transport::layout::{ServingRegionLayout, DEFAULT_LANE_DEPTH};
 
     use super::*;
+
+    fn role_evidence_client(
+        role: ServingLaneRole,
+    ) -> (
+        CxlServingClient,
+        badfs_common::serving_transport::lane::AuthorityLane,
+    ) {
+        use badfs_common::serving_transport::lane::AuthorityLane;
+        let path = std::env::temp_dir().join(format!(
+            "legofs-role-evidence-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let layout =
+            ServingRegionLayout::new(0, 1024 * 1024 * 1024, 64, DEFAULT_LANE_DEPTH, 4096).unwrap();
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(layout.region_length).unwrap();
+        let mapping = Arc::new(
+            FabricRegionMapping::open(&path, 0, layout.region_length, FabricMapAccess::ReadWrite)
+                .unwrap(),
+        );
+        drop(file);
+        // The mappings retain the inode; no named fixture survives a panic.
+        std::fs::remove_file(path).unwrap();
+        let owner =
+            ServingRegionOwner::initialize(Arc::clone(&mapping), layout, 3, layout.layout_digest())
+                .unwrap();
+        let lane_id = if role == ServingLaneRole::CLIENT_FS {
+            0
+        } else if role == ServingLaneRole::RECOVERY_CONTROL {
+            layout.recovery_control_lane_id(0).unwrap()
+        } else {
+            layout.authority_internal_lane_id(1, 0).unwrap()
+        };
+        owner.initialize_lane(lane_id, role, 11, 13).unwrap();
+        let gate = CxlServingGate::initialize_genesis(Arc::clone(&mapping), layout, 0, 3, 9, 1, 2)
+            .unwrap();
+        gate.transition(gate.current().unwrap(), ServingGateState::Serving, 9)
+            .unwrap();
+        let authority = AuthorityLane::open(
+            Arc::clone(&mapping),
+            layout,
+            lane_id,
+            role,
+            3,
+            layout.layout_digest(),
+            11,
+            13,
+        )
+        .unwrap();
+        let lane = ClientLane::open(
+            mapping,
+            layout,
+            lane_id,
+            role,
+            3,
+            layout.layout_digest(),
+            11,
+            13,
+        )
+        .unwrap();
+        (
+            CxlServingClient::from_lane_with_bootstrap(
+                lane,
+                role,
+                CqWaitMode::TimerSleep,
+                0,
+                0,
+                0,
+                None,
+                0,
+                0,
+                0,
+                0,
+            ),
+            authority,
+        )
+    }
+
+    #[test]
+    fn role_evidence_control_lanes_have_no_file_write_ring() {
+        for role in [
+            ServingLaneRole::RECOVERY_CONTROL,
+            ServingLaneRole::AUTHORITY_INTERNAL,
+        ] {
+            let (client, _) = role_evidence_client(role);
+            assert!(client.direct_write_ring.is_none());
+            let evidence = client
+                .evidence(0)
+                .expect("control evidence must not require a file ring");
+            assert_eq!(evidence.lane_role, role.as_str());
+            assert_eq!(evidence.sqe_submitted, 0);
+            assert_eq!(evidence.shared_sequences.sq_produced, 0);
+            let json = serde_json::to_value(evidence).unwrap();
+            assert!(json
+                .as_object()
+                .unwrap()
+                .contains_key("direct_write_ring_state"));
+            assert!(json["direct_write_ring_state"].is_null());
+        }
+    }
+
+    #[test]
+    fn role_evidence_client_still_requires_a_real_write_ring() {
+        let (mut client, _) = role_evidence_client(ServingLaneRole::CLIENT_FS);
+        assert!(client.direct_write_ring.is_some());
+        let json = serde_json::to_value(client.evidence(0).unwrap()).unwrap();
+        assert!(json["direct_write_ring_state"].is_object());
+        assert_eq!(json["direct_write_ring_state"]["visible"], 0);
+        client.direct_write_ring = None;
+        assert_eq!(client.evidence(0), Err(ServingTransportError::Protocol));
+    }
+
+    #[tokio::test]
+    async fn role_evidence_survives_two_completed_recovery_commands() {
+        use badfs_common::serving_transport::recovery::{
+            decode_recovery_control, encode_recovery_response, RecoveryCheckpoint,
+            RecoveryControlIdentity, RecoveryDataDomain, RecoveryLaneRetirement,
+        };
+        let (client, authority) = role_evidence_client(ServingLaneRole::RECOVERY_CONTROL);
+        let identity = RecoveryControlIdentity {
+            authority: 0,
+            serving_incarnation: 9,
+        };
+        let operations = [
+            RecoveryControlOp::RetireCleanClientLanes { identity },
+            RecoveryControlOp::Checkpoint { identity },
+        ];
+        // A codec/transport fixture, not a substitute for the live durable
+        // checkpoint test: responses cross the real shared SQ/CQ machinery.
+        let serve = async {
+            for operation in operations {
+                let pending = loop {
+                    if let Some(pending) = authority.poll_request().unwrap() {
+                        break pending;
+                    }
+                    tokio::task::yield_now().await;
+                };
+                assert_eq!(decode_recovery_control(&pending.body).unwrap(), operation);
+                assert_eq!(pending.sqe.opcode, operation.opcode());
+                let response = match operation {
+                    RecoveryControlOp::RetireCleanClientLanes { .. } => {
+                        RecoveryControlResponse::RetiredClientLanes(Ok(RecoveryLaneRetirement {
+                            identity,
+                            retired_lanes: 4,
+                            active_client_lanes: 0,
+                        }))
+                    }
+                    RecoveryControlOp::Checkpoint { .. } => {
+                        RecoveryControlResponse::Checkpoint(Ok(RecoveryCheckpoint {
+                            identity,
+                            data_domain: RecoveryDataDomain::Lifecycle,
+                            metadata_lsn: 7,
+                            data_lsn: 0,
+                            lifecycle_lsn: 7,
+                        }))
+                    }
+                    _ => unreachable!(),
+                };
+                authority
+                    .complete(
+                        &pending,
+                        CompletionDisposition::Completed,
+                        0,
+                        0,
+                        &encode_recovery_response(&response).unwrap(),
+                    )
+                    .unwrap();
+            }
+        };
+        let call = async {
+            for operation in operations {
+                match client.call_recovery(operation).await.unwrap() {
+                    RecoveryControlResponse::RetiredClientLanes(Ok(value)) => {
+                        value.validate().unwrap()
+                    }
+                    RecoveryControlResponse::Checkpoint(Ok(value)) => value.validate().unwrap(),
+                    other => panic!("unexpected recovery response: {:?}", other),
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(serve, call);
+        })
+        .await
+        .unwrap();
+        let evidence = client
+            .evidence(0)
+            .expect("completed checkpoint must remain inspectable");
+        assert_eq!((evidence.sqe_submitted, evidence.cqe_consumed), (2, 2));
+        assert_eq!(
+            evidence.shared_sequences,
+            LaneSequenceSnapshot {
+                sq_produced: 2,
+                sq_consumed: 2,
+                cq_produced: 2,
+                cq_consumed: 2,
+            }
+        );
+        assert_eq!(
+            evidence.dispatches_by_opcode,
+            BTreeMap::from([(1, 1), (2, 1)])
+        );
+        assert!(serde_json::to_value(evidence).unwrap()["direct_write_ring_state"].is_null());
+    }
 
     #[test]
     fn apply_credit_waits_for_authority_progress_and_preserves_real_errors() {

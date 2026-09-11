@@ -96,7 +96,7 @@ impl NamespaceClient {
                 std::ptr::write_unaligned(args[2] as *mut libc::stat, stat);
                 Ok(0)
             }
-            libc::SYS_renameat => {
+            number if Some(number) == crate::BadfsClient::sys_renameat() => {
                 let old = path(args[1])?;
                 let new = path(args[3])?;
                 self.renameat_fd(args[0] as i64, &old, args[2] as i64, &new, context, cred)

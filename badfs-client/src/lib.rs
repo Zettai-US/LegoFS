@@ -1,6 +1,8 @@
 pub mod cxl_serving;
 pub mod namespace;
 mod rpc;
+#[cfg(test)]
+mod allocation_test;
 
 use crate::cxl_serving::{
     with_observation_context, CxlServingClient, CxlServingEvidence, DirectCreateOutcome,
@@ -1708,6 +1710,8 @@ const LIFECYCLE_WRITE_SEGMENT_CACHE_ENTRIES: usize = 64;
 #[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
 struct LifecycleWriteSegmentKey {
     region_id: FabricRegionId,
+    // Segment IDs are authority-local even when authorities share a region.
+    mapping_offset: u64,
     segment_id: u64,
     segment_generation: u64,
 }
@@ -1733,6 +1737,7 @@ impl CachedLifecycleWriteSegment {
             return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
         };
         if self.key.region_id != grant.region_id
+            || self.key.mapping_offset != grant.mapping_offset
             || self.key.segment_id != reference.segment_id
             || self.key.segment_generation != reference.segment_generation
             || self.mapping_offset != grant.mapping_offset
@@ -1842,6 +1847,7 @@ impl CachedLifecycleWriteSegment {
             .lock()
             .map_err(|_| std::io::Error::from_raw_os_error(libc::EIO))?;
         if self.key.region_id != grant.region_id
+            || self.key.mapping_offset != grant.mapping_offset
             || self.key.segment_id != reference.segment_id
             || self.key.segment_generation != reference.segment_generation
             || self.mapping_offset != grant.mapping_offset
@@ -1917,6 +1923,7 @@ impl LifecycleWriteMapping {
                 return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
             };
             if segment.key.region_id != grant.region_id
+                || segment.key.mapping_offset != grant.mapping_offset
                 || segment.key.segment_id != reference.segment_id
                 || segment.key.segment_generation != reference.segment_generation
                 || !segment
@@ -5065,6 +5072,7 @@ impl BadfsClient {
         let packed_key = match grant.physical {
             LifecyclePhysicalRef::SmallCell(reference) => Some(LifecycleWriteSegmentKey {
                 region_id: grant.region_id,
+                mapping_offset: grant.mapping_offset,
                 segment_id: reference.segment_id,
                 segment_generation: reference.segment_generation,
             }),
@@ -7362,6 +7370,11 @@ impl BadfsClient {
             }
         }
         if let Some(size) = requested_size {
+            // The home metadata commit waits for the participants' durable
+            // payload dependencies. Writer-receipt publication only queues
+            // those jobs; it does not start their explicit Flush. Complete
+            // the receipts before occupying a serving lane with that commit.
+            self.drain_writer_host_persistence().await?;
             self.update_lifecycle_visible_size_by_file_id(home_server, home_file_id, size)
                 .await?;
         }
@@ -8256,7 +8269,9 @@ impl BadfsClient {
     }
 
     fn fd_is_badfs(&self, fd: c_long) -> bool {
-        self.fd_table.get(fd).is_some()
+        // Do not clone/drop OFD references in syscall admission. The final
+        // drop can itself enter the allocator during a concurrent close.
+        self.fd_table.contains(fd)
     }
 
     fn raw_path_is_badfs_at(&self, dirfd: c_long, path: c_long) -> bool {
@@ -8275,6 +8290,23 @@ impl BadfsClient {
 
     fn raw_path_is_badfs(&self, path: c_long) -> bool {
         self.raw_path_is_badfs_at(libc::AT_FDCWD as c_long, path)
+    }
+
+    /// Allocation-free admission for the lifecycle syscall interceptor.
+    ///
+    /// Run this before entering Tokio, observation, or application admission:
+    /// libc may issue memory syscalls while holding its allocator lock. Keep
+    /// owned-but-unsupported operations admitted so they fail closed, and keep
+    /// global sync admitted even though it has no path or descriptor.
+    /// This is an ownership snapshot; dispatch still validates the operation.
+    ///
+    /// # Safety
+    /// Pathname arguments must be null or point to valid NUL-terminated strings
+    /// for the corresponding syscall throughout this call.
+    pub unsafe fn should_dispatch_syscall(&self, number: c_long, args: [c_long; 6]) -> bool {
+        self.syscall_targets_badfs(
+            number, args[0], args[1], args[2], args[3], args[4], args[5],
+        )
     }
 
     /// Determine ownership before dispatch.  The decision must happen while a
@@ -14214,6 +14246,7 @@ mod test {
         let segment = Arc::new(CachedLifecycleWriteSegment {
             key: LifecycleWriteSegmentKey {
                 region_id,
+                mapping_offset: 0,
                 segment_id: 1,
                 segment_generation: 1,
             },
@@ -14298,6 +14331,145 @@ mod test {
         drop(segment);
         drop(file);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn packed_write_segment_cache_isolates_shared_region_partitions() {
+        use badfs_common::lifecycle::LifecycleLease;
+        use badfs_common::small_segment::SmallCellRef;
+
+        let (mut client, server_tasks, root) = posix_lifecycle_multiserver_client(false).await;
+        let segment_length = 2 * 1024 * 1024;
+        client.cxl_map_alignment = segment_length;
+        let path = root.join("packed-shared-region.pool");
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(4 * segment_length).unwrap();
+        let region_id = FabricRegionId::derive_from_local_path(&path).unwrap();
+        let mut mappings = Vec::new();
+        for authority in 0..4 {
+            // Authority-local IDs may coincide within one shared region.
+            let grant = LifecycleDirectGrant {
+                lease: LifecycleLease {
+                    op_id: 1,
+                    owner: client.owner,
+                    file_id: 1,
+                    range: LogicalRange::new(0, 4096).unwrap(),
+                    extent_id: 1,
+                    extent_generation: 1,
+                    lease_epoch: 1,
+                    prepared_layout_epoch: 1,
+                },
+                region_id,
+                mapping_offset: authority * segment_length,
+                mapping_length: segment_length,
+                data_offset: 63 * 4096,
+                data_length: 4096,
+                physical: LifecyclePhysicalRef::SmallCell(SmallCellRef {
+                    segment_id: 1,
+                    segment_generation: 1,
+                    cell_index: 63,
+                    cell_generation: 1,
+                }),
+            };
+            let (mapping, facts) = client
+                .open_lifecycle_direct_mapping(path.to_str().unwrap(), grant)
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "partition {} must not alias another partition: {:?}",
+                        authority, error
+                    )
+                });
+            let payload = vec![b'a' + authority as u8; 3901];
+            let offset = grant.mapping_offset + u64::from(grant.data_offset);
+            mapping.write(grant, offset, &payload).unwrap();
+            assert_eq!(
+                mapping
+                    .write(grant, offset - 1, b"x")
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::EACCES),
+                "physical mapping reuse must retain exact cell bounds"
+            );
+            mappings.push((grant, mapping, facts, payload));
+        }
+        assert_eq!(client.lifecycle_write_segment_cache.lock().unwrap().len(), 4);
+        for (grant, mapping, facts, payload) in mappings {
+            let offset = grant.mapping_offset + u64::from(grant.data_offset);
+            assert_eq!(
+                mapping.mapping().read(offset, payload.len()).unwrap(),
+                payload
+            );
+            assert!(
+                matches!(
+                    client.open_lifecycle_direct_mapping(path.to_str().unwrap(), grant),
+                    Err(Error::Io)
+                ),
+                "an already writable cell must not be activated twice"
+            );
+            let mut inconsistent = grant;
+            inconsistent.mapping_length /= 2;
+            assert!(
+                matches!(
+                    client.open_lifecycle_direct_mapping(path.to_str().unwrap(), inconsistent),
+                    Err(Error::Io)
+                ),
+                "a cached physical segment must reject a changed mapping envelope"
+            );
+            assert_eq!(client.lifecycle_write_segment_cache.lock().unwrap().len(), 4);
+            let mut peer = grant;
+            peer.data_offset += 4096;
+            peer.physical = LifecyclePhysicalRef::SmallCell(SmallCellRef {
+                segment_id: 1,
+                segment_generation: 1,
+                cell_index: 64,
+                cell_generation: 1,
+            });
+            let (peer_mapping, peer_facts) = client
+                .open_lifecycle_direct_mapping(path.to_str().unwrap(), peer)
+                .unwrap();
+            match (&mapping, &peer_mapping) {
+                (LifecycleWriteMapping::Packed(first), LifecycleWriteMapping::Packed(second)) => {
+                    assert!(
+                        Arc::ptr_eq(first, second),
+                        "peer cells must share their own segment"
+                    );
+                }
+                _ => panic!("packed grants must remain packed mappings"),
+            }
+            peer_mapping
+                .write(
+                    peer,
+                    peer.mapping_offset + u64::from(peer.data_offset),
+                    b"peer",
+                )
+                .unwrap();
+            client
+                .drop_lifecycle_direct_mapping(peer_mapping, peer, peer_facts)
+                .unwrap();
+            client
+                .drop_lifecycle_direct_mapping(mapping, grant, facts)
+                .unwrap();
+        }
+        let counters = client.posix_path_stats();
+        assert_eq!(counters.small_segment_dynamic_mmap_calls, 4);
+        assert_eq!(counters.small_segment_mapped_owner_segments, 4);
+        assert_eq!(counters.small_segment_cache_hits, 12);
+        client.shutdown().await;
+        drop(client);
+        for task in server_tasks {
+            tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        drop(file);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -19342,6 +19514,83 @@ mod test {
             .syscall(libc::SYS_close as c_long, fd, 0, 0, 0, 0, 0)
             .await
             .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn lifecycle_syscall_admission_forwards_host_calls_without_allocating() {
+        let (client, server_task, data_dir) = syscall_contract_client(None).await;
+        let host_path = std::ffi::CString::new("/tmp/host-only").unwrap();
+        let calls = [
+            (libc::SYS_brk, [0; 6]),
+            (libc::SYS_mmap, [0, 4096, 3, (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS) as c_long, -1, 0]),
+            (libc::SYS_munmap, [0, 4096, 0, 0, 0, 0]),
+            (libc::SYS_mprotect, [0, 4096, 0, 0, 0, 0]),
+            (libc::SYS_futex, [0; 6]),
+            (libc::SYS_clock_gettime, [0; 6]),
+            (libc::SYS_getpid, [0; 6]),
+            (libc::SYS_write, [libc::STDERR_FILENO as c_long, 0, 0, 0, 0, 0]),
+            (libc::SYS_ioctl, [libc::STDIN_FILENO as c_long, 0, 0, 0, 0, 0]),
+            (libc::SYS_openat, [libc::AT_FDCWD as c_long, host_path.as_ptr() as c_long, 0, 0, 0, 0]),
+        ];
+        for (number, args) in calls {
+            let (admitted, allocator_calls) = crate::allocation_test::measure(|| unsafe {
+                client.should_dispatch_syscall(number, args)
+            });
+            assert!(!admitted, "host syscall {} must not enter the runtime", number);
+            assert_eq!(allocator_calls, 0, "host syscall {number} entered the allocator");
+        }
+        assert_eq!(client.application_admission.state.lock().unwrap().active, 0);
+        assert!(client.syscall_disposition_summary().syscalls.is_empty());
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(2), server_task).await.unwrap().unwrap();
+        std::fs::remove_dir_all(data_dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn lifecycle_syscall_admission_keeps_owned_errors_and_global_sync() {
+        let (client, server_task, data_dir) = syscall_contract_client(None).await;
+        let path = std::ffi::CString::new("/contract/admission").unwrap();
+        let host_path = std::ffi::CString::new("/tmp/host-only").unwrap();
+        let empty = std::ffi::CString::new("").unwrap();
+        let fd = client.syscall(libc::SYS_openat, libc::AT_FDCWD as c_long,
+            path.as_ptr() as c_long, (libc::O_CREAT | libc::O_RDWR) as c_long, 0o644, 0, 0)
+            .await.unwrap();
+        let at = libc::AT_FDCWD as c_long;
+        let calls = [
+            (libc::SYS_openat, [at, path.as_ptr() as c_long, 0, 0, 0, 0]),
+            (libc::SYS_read, [fd, 0, 0, 0, 0, 0]),
+            (libc::SYS_write, [fd, 0, 0, 0, 0, 0]),
+            (libc::SYS_close, [fd, 0, 0, 0, 0, 0]),
+            (libc::SYS_sync, [0; 6]),
+            (libc::SYS_syncfs, [fd, 0, 0, 0, 0, 0]),
+            (libc::SYS_newfstatat, [fd, empty.as_ptr() as c_long, 0, libc::AT_EMPTY_PATH as c_long, 0, 0]),
+            (libc::SYS_fcntl, [fd, libc::F_GETOWN as c_long, 0, 0, 0, 0]),
+            (libc::SYS_ioctl, [fd, 0, 0, 0, 0, 0]),
+            (libc::SYS_mmap, [0, 4096, 3, libc::MAP_SHARED as c_long, fd, 0]),
+            (libc::SYS_mknodat, [at, path.as_ptr() as c_long, 0o600, 0, 0, 0]),
+            (libc::SYS_renameat2, [at, host_path.as_ptr() as c_long, at, path.as_ptr() as c_long, 0, 0]),
+            (libc::SYS_renameat2, [at, path.as_ptr() as c_long, at, host_path.as_ptr() as c_long, 0, 0]),
+        ];
+        for (number, args) in calls {
+            let (admitted, allocator_calls) = crate::allocation_test::measure(|| unsafe {
+                client.should_dispatch_syscall(number, args)
+            });
+            assert!(admitted, "owned syscall {} must not escape to the kernel", number);
+            assert_eq!(allocator_calls, 0, "owned syscall {number} admission entered the allocator");
+        }
+        // MAP_ANONYMOUS ignores the fd, even when it names a live BadFS file.
+        let (admitted, allocator_calls) = crate::allocation_test::measure(|| unsafe {
+            client.should_dispatch_syscall(libc::SYS_mmap,
+                [0, 4096, 3, (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS) as c_long, fd, 0])
+        });
+        assert!(!admitted);
+        assert_eq!(allocator_calls, 0);
+        client.syscall(libc::SYS_close, fd, 0, 0, 0, 0, 0).await.unwrap();
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(2), server_task).await.unwrap().unwrap();
+        std::fs::remove_dir_all(data_dir).unwrap();
     }
 
     #[cfg(target_os = "linux")]

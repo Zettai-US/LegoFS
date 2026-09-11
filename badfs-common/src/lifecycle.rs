@@ -14029,6 +14029,31 @@ impl LifecycleStore {
         attributes: LifecycleFileAttributes,
         metadata_lsn: u64,
     ) -> Result<(), Error> {
+        self.update_file_attributes_at_metadata_lsn_inner(file_id, attributes, metadata_lsn, true)
+    }
+
+    /// Apply an online V-before-D attribute after-image already backed by the
+    /// namespace WAL, without joining unrelated writers' pending payloads.
+    /// The caller serializes namespace publications. A later real lifecycle
+    /// cut carries attributes and cursor together; restart replays the retained
+    /// WAL through the durable API. Checkpoint must persist_metadata_tail before
+    /// discarding that WAL. This method does not establish a durability cut.
+    pub fn update_file_attributes_at_metadata_lsn_deferred(
+        &self,
+        file_id: u64,
+        attributes: LifecycleFileAttributes,
+        metadata_lsn: u64,
+    ) -> Result<(), Error> {
+        self.update_file_attributes_at_metadata_lsn_inner(file_id, attributes, metadata_lsn, false)
+    }
+
+    fn update_file_attributes_at_metadata_lsn_inner(
+        &self,
+        file_id: u64,
+        attributes: LifecycleFileAttributes,
+        metadata_lsn: u64,
+        durable: bool,
+    ) -> Result<(), Error> {
         if file_id == 0
             || file_id == LIFECYCLE_DIRECT_ARENA_FILE_ID
             || metadata_lsn == 0
@@ -14043,7 +14068,7 @@ impl LifecycleStore {
         }
         file.attributes = Some(attributes);
         state.metadata_lsn = state.metadata_lsn.max(metadata_lsn);
-        self.persist_locked(&mut state)
+        self.persist_locked_with_barrier(&mut state, durable)
     }
 
     /// Advance the recovery cursor without manufacturing a new durability
@@ -18413,6 +18438,66 @@ mod tests {
         assert_eq!(store.persist_ready_deferred_state(1).unwrap(), None);
         store.record_host_persist_receipt(0, 13, receipt).unwrap();
         assert!(store.persist_ready_deferred_state(1).unwrap().is_some());
+    }
+
+    #[test]
+    fn wal_attribute_tail_replays_piggybacks_or_checkpoints_attributes_and_cursor_together() {
+        for completion in ["replay", "piggyback", "checkpoint"] {
+            let fixture = Fixture::new("wal-attribute-tail-recovery");
+            let old = LifecycleFileAttributes { size: 17, mtime: 101, ctime: 102 };
+            let new = LifecycleFileAttributes { size: 3901, mtime: 201, ctime: 202 };
+            {
+                let store = fixture.open("wal-attribute-tail-first");
+                store.ensure_file_at_metadata_lsn(2, "/attributes", 10).unwrap();
+                let op_id = store.grant_operation_ids(44, 1).unwrap().first;
+                store.write_blob(
+                    LifecycleReserveRequest {
+                        op_id, owner: 44, file_id: 2,
+                        range: LogicalRange::new(0, 4096).unwrap(),
+                        precondition: LifecycleWritePrecondition::CurrentRange,
+                        failpoint: None,
+                    },
+                    &[0x5a; 4096],
+                ).unwrap();
+                store.update_file_attributes_at_metadata_lsn(2, old, 10).unwrap();
+                let before = store.audit().unwrap();
+                for (file, lsn, error) in [(0, 20, Error::Invalid), (2, 0, Error::Invalid),
+                                           (99, 20, Error::NotFound)] {
+                    assert_eq!(store.update_file_attributes_at_metadata_lsn_deferred(file, new, lsn), Err(error));
+                }
+                assert_eq!(store.metadata_lsn(), 10);
+                store.update_file_attributes_at_metadata_lsn_deferred(2, new, 20).unwrap();
+                assert_eq!(store.file_info(2).unwrap().attributes, Some(new));
+                assert_eq!(store.metadata_lsn_hint(), 20);
+                assert_eq!(store.durable_metadata_lsn_hint.load(Ordering::Acquire), 10);
+                assert_eq!(store.audit().unwrap().state_log_barriers, before.state_log_barriers);
+                match completion {
+                    "replay" => {}
+                    "piggyback" => store.ensure_file(3, "/real-cut").unwrap(),
+                    "checkpoint" => {
+                        assert_eq!(store.persist_metadata_tail().unwrap(), 20);
+                        assert_eq!(store.audit().unwrap().state_log_barriers, before.state_log_barriers + 1);
+                        assert_eq!(store.persist_metadata_tail().unwrap(), 20);
+                        assert_eq!(store.audit().unwrap().state_log_barriers, before.state_log_barriers + 1);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            {
+                let recovered = fixture.open("wal-attribute-tail-recovered");
+                if completion == "replay" {
+                    assert_eq!(recovered.metadata_lsn(), 10);
+                    assert_eq!(recovered.file_info(2).unwrap().attributes, Some(old));
+                    recovered.update_file_attributes_at_metadata_lsn(2, new, 20).unwrap();
+                }
+                assert_eq!(recovered.metadata_lsn(), 20);
+                assert_eq!(recovered.file_info(2).unwrap().attributes, Some(new));
+                assert_eq!(recovered.read(2, LogicalRange::new(0, 4096).unwrap()).unwrap().data, vec![0x5a; 4096]);
+            }
+            let reopened = fixture.open("wal-attribute-tail-second-reopen");
+            assert_eq!(reopened.metadata_lsn(), 20);
+            assert_eq!(reopened.file_info(2).unwrap().attributes, Some(new));
+        }
     }
 
     #[test]

@@ -50,6 +50,21 @@ fn direct_ro_open_is_proven(stats: &PosixPathStats) -> bool {
         && stats.direct_ro_epoch_releases == elided
 }
 
+fn multiserver_close_is_proven(
+    authority_count: usize,
+    stats: &PosixPathStats,
+    close_path_commands: u64,
+    snapshot_release_commands: u64,
+) -> bool {
+    // Fusing an OFD close with one cached snapshot currently requires a
+    // single authority. Striped files close the home OFD and release each
+    // participant snapshot separately; both operations need positive proof.
+    authority_count > 1
+        && close_path_commands > 0
+        && snapshot_release_commands > 0
+        && stats.direct_read_snapshot_release_rpcs == snapshot_release_commands
+}
+
 macro_rules! print_fabric_stats {
     ($prefix:expr, $server:expr, $stats:expr) => {{
         let stats = $stats;
@@ -220,6 +235,9 @@ async fn main() {
         let evidence = client
             .cxl_serving_evidence()
             .expect("failed to capture syscall-matrix CXL evidence");
+        println!("LEGOFS_SYSCALL_MATRIX_EVIDENCE {}", serde_json::json!({
+            "posix": posix, "cxl_serving_evidence": evidence,
+        }));
         assert!(
             !evidence.is_empty(),
             "syscall matrix did not use CXL serving"
@@ -249,9 +267,19 @@ async fn main() {
             .iter()
             .map(|record| record.fused_close_snapshot_releases)
             .sum::<u64>();
+        let commands = |operation| evidence.iter().map(|record| {
+            record.dispatches_by_opcode.get(&operation).copied().unwrap_or(0)
+        }).sum::<u64>();
+        let multiserver_close = multiserver_close_is_proven(
+            evidence.len(),
+            &posix,
+            commands(opcode::CLOSE_PATH),
+            commands(opcode::LIFECYCLE_RELEASE_READ_SNAPSHOT),
+        );
         assert!(
-            fused_close_snapshot_releases > 0 || posix.direct_ro_close_commands_elided > 0,
-            "neither fused snapshot close nor direct-RO epoch close was exercised"
+            fused_close_snapshot_releases > 0 || posix.direct_ro_close_commands_elided > 0
+                || multiserver_close,
+            "neither single-authority fused/direct-RO close nor multi-authority OFD close and snapshot release was proven: {posix:?}; {evidence:?}"
         );
         let batched_close_commands = evidence
             .iter()
@@ -273,7 +301,7 @@ async fn main() {
                 assert_eq!(
                     (batched_close_commands, batched_close_items),
                     (0, 0),
-                    "command-free direct-RO closes unexpectedly emitted a close batch"
+                    "direct-RO or explicit multi-authority closes unexpectedly emitted a fused close batch"
                 );
                 assert_eq!(
                     posix.direct_ro_epoch_acquires,
@@ -329,7 +357,7 @@ async fn main() {
             lifecycle_open_dispatched || direct_ro_open_is_proven(&posix),
             "OPEN_LIFECYCLE_PATH was neither dispatched nor elided by a validated direct-RO open: {posix:?}"
         );
-        for required in [
+        let missing: Vec<_> = [
             opcode::CREATE_METADATA,
             opcode::REMOVE_METADATA,
             opcode::RENAME,
@@ -338,7 +366,9 @@ async fn main() {
             // cached path/name authority.
             opcode::TRUNCATE_BY_INODE,
             opcode::STATFS,
-            opcode::READ_DIRENTS,
+            // CXL directory walks use bounded snapshot pages, not the
+            // retired unpaged directory response.
+            opcode::READ_DIRENTS_PAGE,
             opcode::READLINK,
             opcode::CHMOD,
             opcode::CHOWN,
@@ -350,17 +380,8 @@ async fn main() {
             opcode::LOCK_ACQUIRE_BY_INODE,
             opcode::LOCK_PROBE_BY_INODE,
             opcode::OPEN_PATH,
-        ] {
-            assert!(
-                evidence.iter().any(|record| record
-                    .dispatches_by_opcode
-                    .get(&required)
-                    .copied()
-                    .unwrap_or(0)
-                    > 0),
-                "required CXL opcode {required} was not dispatched"
-            );
-        }
+        ].into_iter().filter(|required| commands(*required) == 0).collect();
+        assert!(missing.is_empty(), "required CXL opcodes were not dispatched: {missing:?}");
         let lifecycle_close_dispatched = evidence.iter().any(|record| {
             record
                 .dispatches_by_opcode
@@ -377,7 +398,7 @@ async fn main() {
         } else {
             assert!(
                 !lifecycle_close_dispatched,
-                "command-free direct-RO close unexpectedly dispatched CXL opcode {lifecycle_close_opcode}"
+                "direct-RO or explicit multi-authority close unexpectedly dispatched CXL opcode {lifecycle_close_opcode}"
             );
         }
         let calls: u64 = evidence.iter().map(|record| record.sqe_submitted).sum();
@@ -1957,7 +1978,7 @@ fn mib_per_sec(bytes: usize, secs: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{direct_ro_open_is_proven, intercept_path, BenchMode};
+    use super::{direct_ro_open_is_proven, intercept_path, multiserver_close_is_proven, BenchMode};
     use badfs_client::PosixPathStats;
 
     #[test]
@@ -2001,5 +2022,21 @@ mod tests {
         stats.direct_ro_epoch_releases = 1;
         stats.direct_ro_layout_roots_loaded = 0;
         assert!(!direct_ro_open_is_proven(&stats));
+    }
+
+    #[test]
+    fn multiserver_close_proof_requires_both_commands_and_matching_release_accounting() {
+        let stats = PosixPathStats {
+            direct_read_snapshot_release_rpcs: 4,
+            ..PosixPathStats::default()
+        };
+        assert!(multiserver_close_is_proven(4, &stats, 1, 4));
+        assert!(multiserver_close_is_proven(2, &stats, 2, 4));
+        assert!(!multiserver_close_is_proven(1, &stats, 1, 4));
+        assert!(!multiserver_close_is_proven(0, &stats, 1, 4));
+        assert!(!multiserver_close_is_proven(4, &stats, 0, 4));
+        assert!(!multiserver_close_is_proven(4, &stats, 1, 0));
+        assert!(!multiserver_close_is_proven(4, &stats, 1, 3));
+        assert!(!multiserver_close_is_proven(4, &PosixPathStats::default(), 1, 4));
     }
 }

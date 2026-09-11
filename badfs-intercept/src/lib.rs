@@ -1354,7 +1354,21 @@ fn dispatch_syscall(
             Ok(Err(error)) => DispatchResult::Errno(errno_for_error(error)),
         };
     }
-    // trace!("{},{},{},{},{},{},{}", num, a0, a1, a2, a3, a4, a5);
+    // A memory syscall can arrive with libc's allocator lock already held.
+    // Host-only calls must bypass Tokio, observation, and ApplicationAdmission
+    // (which allocates an Arc); the recursion guard cannot release that outer
+    // libc lock. Like namespace admission above, this path has no allocations.
+    // Host bypasses are not filesystem-observation/counter events.
+    let admitted = THREAD_CLIENT
+        .try_with(|slot| {
+            slot.borrow().0.as_ref().map_or(false, |client| unsafe {
+                client.should_dispatch_syscall(num, [a0, a1, a2, a3, a4, a5])
+            })
+        })
+        .unwrap_or(false);
+    if !admitted {
+        return DispatchResult::Forward;
+    }
     let syscall_result = TOKIO_RUNTIME.try_with(|tokio| {
         THREAD_CLIENT
             .try_with(|slot| {

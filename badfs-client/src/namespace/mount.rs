@@ -4,12 +4,45 @@ use super::*;
 use libc::c_long;
 use std::{ffi::CString, os::unix::ffi::OsStrExt};
 
+fn two_path_syscall(number: c_long) -> bool {
+    // RISC-V has renameat2 but no legacy renameat. Reuse the same ABI
+    // selection as the lifecycle interceptor instead of inventing a number.
+    matches!(number, libc::SYS_renameat2 | libc::SYS_linkat)
+        || Some(number) == crate::BadfsClient::sys_renameat()
+}
+
 pub struct NamespaceMount {
     client: NamespaceClient,
     root: Vec<u8>,
     context: NamespacePathContext,
     process: u32,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::two_path_syscall;
+
+    #[test]
+    fn two_path_syscalls_keep_portable_at_abis() {
+        assert!(two_path_syscall(libc::SYS_renameat2));
+        assert!(two_path_syscall(libc::SYS_linkat));
+        for number in [libc::SYS_openat, libc::SYS_symlinkat, -1] {
+            assert!(!two_path_syscall(number));
+        }
+    }
+
+    #[test]
+    fn legacy_renameat_is_selected_by_target_architecture() {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            assert_eq!(crate::BadfsClient::sys_renameat(), Some(libc::SYS_renameat));
+            assert!(two_path_syscall(libc::SYS_renameat));
+        }
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        assert_eq!(crate::BadfsClient::sys_renameat(), None);
+    }
+}
+
 impl NamespaceMount {
     /// Snapshot existing endpoint counters without submitting filesystem work.
     /// The caller must stop its own operations before using this as a final cut.
@@ -85,7 +118,7 @@ impl NamespaceMount {
             | libc::SYS_readlinkat
             | libc::SYS_fchmodat
             | libc::SYS_utimensat => path(args[0] as i64, args[1]),
-            libc::SYS_renameat | libc::SYS_renameat2 | libc::SYS_linkat => {
+            number if two_path_syscall(number) => {
                 path(args[0] as i64, args[1]) || path(args[2] as i64, args[3])
             }
             libc::SYS_symlinkat => path(args[1] as i64, args[2]),
@@ -384,24 +417,20 @@ impl NamespaceMount {
                 | libc::SYS_newfstatat
                 | libc::SYS_linkat
                 | libc::SYS_renameat2
-                | libc::SYS_renameat
                 | libc::SYS_statx
                 | libc::SYS_faccessat
                 | libc::SYS_faccessat2
                 | libc::SYS_readlinkat
                 | libc::SYS_fchmodat
                 | libc::SYS_utimensat
-        );
+        ) || Some(number) == crate::BadfsClient::sys_renameat();
         if path_call {
             if args[1] == 0 {
                 return Err(Error::Errno(libc::EFAULT));
             }
             let original = std::ffi::CStr::from_ptr(args[1] as *const libc::c_char).to_bytes();
             let first = self.route(args[0] as i64, original)?;
-            let second = if matches!(
-                number,
-                libc::SYS_renameat | libc::SYS_renameat2 | libc::SYS_linkat
-            ) {
+            let second = if two_path_syscall(number) {
                 if args[3] == 0 {
                     return Err(Error::Errno(libc::EFAULT));
                 }
