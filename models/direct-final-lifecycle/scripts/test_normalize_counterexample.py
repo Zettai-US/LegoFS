@@ -8,7 +8,7 @@ from normalize_counterexample import causal_minimize, extract_records, find_viol
 
 def record(seq, event, state_from, state_to, *, fault="", extent=2, op=1):
     return {
-        "schema_version": "badfs.lifecycle.v1",
+        "schema_version": "legofs.lifecycle.v1",
         "run_id": "test",
         "seq": seq,
         "monotonic_ns": seq,

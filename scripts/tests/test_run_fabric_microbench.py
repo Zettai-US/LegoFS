@@ -71,7 +71,7 @@ def stats_line(prefix: str, mode: str, *, server: bool) -> str:
 class FabricMicrobenchContractTest(unittest.TestCase):
     def test_numa_arguments_are_all_or_none(self) -> None:
         runner = load_runner()
-        run_root = "/dev/shm/badfs-fabric-microbench-test"
+        run_root = "/dev/shm/legofs-fabric-microbench-test"
 
         without_numa = runner._parse_arguments(["--run-root", run_root])
         self.assertIsNone(runner._numa_placement_from_args(without_numa))
@@ -104,7 +104,7 @@ class FabricMicrobenchContractTest(unittest.TestCase):
         args = runner._parse_arguments(
             [
                 "--run-root",
-                "/dev/shm/badfs-fabric-microbench-test",
+                "/dev/shm/legofs-fabric-microbench-test",
                 "--staging-numa-node",
                 "-1",
                 "--server-numa-node",
@@ -127,12 +127,12 @@ class FabricMicrobenchContractTest(unittest.TestCase):
 
         self.assertEqual(
             runner._require_tmpfs(
-                Path("/dev/shm/badfs-fabric-microbench-test"), mountinfo
+                Path("/dev/shm/legofs-fabric-microbench-test"), mountinfo
             ),
             "tmpfs",
         )
         with self.assertRaisesRegex(runner.RunnerError, "must be on tmpfs"):
-            runner._require_tmpfs(Path("/tmp/badfs-fabric-microbench-test"), mountinfo)
+            runner._require_tmpfs(Path("/tmp/legofs-fabric-microbench-test"), mountinfo)
 
     def test_numa_nodes_must_be_online_and_allowed(self) -> None:
         runner = load_runner()
@@ -177,23 +177,23 @@ class FabricMicrobenchContractTest(unittest.TestCase):
     def test_server_and_client_commands_are_numa_pinned(self) -> None:
         runner = load_runner()
         self.assertEqual(
-            runner._pinned_command(Path("/opt/bin/badfs-server"), 0, Path("/usr/bin/numactl")),
+            runner._pinned_command(Path("/opt/bin/legofs-server"), 0, Path("/usr/bin/numactl")),
             [
                 "/usr/bin/numactl",
                 "--cpunodebind=0",
                 "--membind=0",
                 "--",
-                "/opt/bin/badfs-server",
+                "/opt/bin/legofs-server",
             ],
         )
         self.assertEqual(
-            runner._pinned_command(Path("/opt/bin/badfs-bench"), 1, Path("/usr/bin/numactl")),
+            runner._pinned_command(Path("/opt/bin/legofs-bench"), 1, Path("/usr/bin/numactl")),
             [
                 "/usr/bin/numactl",
                 "--cpunodebind=1",
                 "--membind=1",
                 "--",
-                "/opt/bin/badfs-bench",
+                "/opt/bin/legofs-bench",
             ],
         )
 
@@ -283,9 +283,9 @@ class FabricMicrobenchContractTest(unittest.TestCase):
         runner = load_runner()
         with tempfile.TemporaryDirectory(prefix="fabric-numa-cleanup-") as temp:
             root = Path(temp)
-            run_root = root / "badfs-fabric-microbench-run"
-            server = root / "badfs-server"
-            bench = root / "badfs-bench"
+            run_root = root / "legofs-fabric-microbench-run"
+            server = root / "legofs-server"
+            bench = root / "legofs-bench"
             write_executable(server, "#!/bin/sh\nexit 0\n")
             write_executable(bench, "#!/bin/sh\nexit 0\n")
             runtime = runner.NumaRuntime(
@@ -341,23 +341,23 @@ class FabricMicrobenchContractTest(unittest.TestCase):
 
     def test_mode_environment_selects_exactly_one_payload_path(self) -> None:
         runner = load_runner()
-        device = Path("/tmp/badfs-fabric-microbench-device")
+        device = Path("/tmp/legofs-fabric-microbench-device")
         scalar = runner.mode_environment("scalar-staged", device, "127.0.0.1:4000")
         batched = runner.mode_environment("batched-staged", device, "127.0.0.1:4000")
         blob = runner.mode_environment("blob", device, "127.0.0.1:4000")
 
-        self.assertEqual(scalar["BADFS_FABRIC_STAGED_IO"], "1")
-        self.assertEqual(scalar["BADFS_FABRIC_BATCHED_IO"], "0")
-        self.assertEqual(batched["BADFS_FABRIC_STAGED_IO"], "1")
-        self.assertEqual(batched["BADFS_FABRIC_BATCHED_IO"], "1")
-        self.assertEqual(blob["BADFS_FABRIC_STAGED_IO"], "0")
-        self.assertEqual(blob["BADFS_FABRIC_BATCHED_IO"], "0")
+        self.assertEqual(scalar["LEGOFS_FABRIC_STAGED_IO"], "1")
+        self.assertEqual(scalar["LEGOFS_FABRIC_BATCHED_IO"], "0")
+        self.assertEqual(batched["LEGOFS_FABRIC_STAGED_IO"], "1")
+        self.assertEqual(batched["LEGOFS_FABRIC_BATCHED_IO"], "1")
+        self.assertEqual(blob["LEGOFS_FABRIC_STAGED_IO"], "0")
+        self.assertEqual(blob["LEGOFS_FABRIC_BATCHED_IO"], "0")
         for environment in (scalar, batched, blob):
-            self.assertEqual(environment["BADFS_BACKEND"], "memory")
-            self.assertNotIn("BADFS_FABRIC_REGION_ID", environment)
-            self.assertEqual(environment["BADFS_FABRIC_REGION_SIZE"], str(8 * MIB))
-            self.assertEqual(environment["BADFS_FABRIC_SLOT_SIZE"], str(MIB))
-            self.assertNotIn("BADFS_TRUSTED_DIRECT_FINAL", environment)
+            self.assertEqual(environment["LEGOFS_BACKEND"], "memory")
+            self.assertNotIn("LEGOFS_FABRIC_REGION_ID", environment)
+            self.assertEqual(environment["LEGOFS_FABRIC_REGION_SIZE"], str(8 * MIB))
+            self.assertEqual(environment["LEGOFS_FABRIC_SLOT_SIZE"], str(MIB))
+            self.assertNotIn("LEGOFS_TRUSTED_DIRECT_FINAL", environment)
 
     def test_validation_rejects_wrong_path_bytes_and_checksum_drift(self) -> None:
         runner = load_runner()
@@ -365,11 +365,11 @@ class FabricMicrobenchContractTest(unittest.TestCase):
         for mode in runner.MODE_NAMES:
             output = "\n".join(
                 (
-                    "badfs_bench file_size=16777216 block_size=4194304 iterations=1 "
+                    "legofs_bench file_size=16777216 block_size=4194304 iterations=1 "
                     "written_bytes=16777216 read_bytes=16777216 write_secs=0.25 "
                     "read_secs=0.20 write_mib_s=64.0 read_mib_s=80.0 checksum=12345",
-                    stats_line("badfs_fabric_client_stats", mode, server=False),
-                    stats_line("badfs_fabric_server_stats", mode, server=True),
+                    stats_line("legofs_fabric_client_stats", mode, server=False),
+                    stats_line("legofs_fabric_server_stats", mode, server=True),
                 )
             )
             results[mode] = runner.parse_mode_output(mode, output)
@@ -398,7 +398,7 @@ class FabricMicrobenchContractTest(unittest.TestCase):
         runner = load_runner()
         with tempfile.TemporaryDirectory(prefix="fabric-owner-test-") as temp:
             parent = Path(temp)
-            run_root = parent / "badfs-fabric-microbench-run"
+            run_root = parent / "legofs-fabric-microbench-run"
             owner = runner.OwnedRunRoot.create(run_root)
             sentinel = run_root / "sentinel"
             sentinel.write_text("owned", encoding="ascii")
@@ -425,17 +425,17 @@ class FabricMicrobenchContractTest(unittest.TestCase):
             artifact_dir.mkdir()
             mode_log = root / "modes.log"
             result_file = root / "result.json"
-            run_root = root / "badfs-fabric-microbench-run"
+            run_root = root / "legofs-fabric-microbench-run"
 
             write_executable(
-                artifact_dir / "badfs-server",
+                artifact_dir / "legofs-server",
                 r"""
                 #!/usr/bin/env python3
                 import os
                 import signal
                 import socket
 
-                address, port = os.environ["BADFS_SERVER_ADDR"].rsplit(":", 1)
+                address, port = os.environ["LEGOFS_SERVER_ADDR"].rsplit(":", 1)
                 listener = socket.socket()
                 listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 listener.bind((address, int(port)))
@@ -458,12 +458,12 @@ class FabricMicrobenchContractTest(unittest.TestCase):
                 """,
             )
             write_executable(
-                artifact_dir / "badfs-bench",
+                artifact_dir / "legofs-bench",
                 r"""
                 #!/usr/bin/env python3
                 import os
 
-                mode = os.environ["BADFS_FABRIC_MICROBENCH_MODE"]
+                mode = os.environ["LEGOFS_FABRIC_MICROBENCH_MODE"]
                 with open(os.environ["FAKE_MODE_LOG"], "a", encoding="ascii") as output:
                     output.write(mode + "\n")
                 mib = 1024 * 1024
@@ -496,14 +496,14 @@ class FabricMicrobenchContractTest(unittest.TestCase):
                     "owner_teardowns": 0,
                     **common,
                 }
-                print("badfs_bench file_size=16777216 block_size=4194304 iterations=1 "
+                print("legofs_bench file_size=16777216 block_size=4194304 iterations=1 "
                       "written_bytes=16777216 read_bytes=16777216 write_secs=0.25 "
                       "read_secs=0.20 write_mib_s=64.0 read_mib_s=80.0 checksum=12345")
-                print("badfs_fabric_client_stats " + " ".join(f"{k}={v}" for k, v in data.items()))
+                print("legofs_fabric_client_stats " + " ".join(f"{k}={v}" for k, v in data.items()))
                 data["control_ops"] = control
                 data["control_metadata_bytes"] = 4096
                 data["owner_teardowns"] = 1 if staged else 0
-                print("badfs_fabric_server_stats server=0 " +
+                print("legofs_fabric_server_stats server=0 " +
                       " ".join(f"{k}={v}" for k, v in data.items()))
                 """,
             )

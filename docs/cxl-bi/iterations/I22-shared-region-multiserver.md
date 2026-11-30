@@ -60,7 +60,7 @@ ${SOURCE_ROOT}/platform/CXLMemSim-riscv/target/results/legofs-io500/
   `unmap < SNP_DATA_INV < dirty ACK < completion < success`；
 - server 0/1 的 trusted direct write 分别为 31/29 ops、7,433,656/7,438,864 B；trusted direct read
   分别为 38/370 ops、14,778,368/12,058,624 B，证明两台 server 都实际处理了数据；
-- Blob、staging、legacy payload、payload checksum scan、forbidden BadFS forward、timeout、protocol error、
+- Blob、staging、legacy payload、payload checksum scan、forbidden LegoFS forward、timeout、protocol error、
   delivery failure 和 server-copy failure 均为 0；
 - 结束后 active binding/lease/mapping、pending operation/arena、quarantine 和 owned process 均为 0。
 

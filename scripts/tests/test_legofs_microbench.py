@@ -41,7 +41,7 @@ class LegoFSMicrobenchTest(unittest.TestCase):
         )
         thread_api_source = Path(cls.build_dir.name) / "thread_api.c"
         thread_api_source.write_text(
-            "int badfs_enable_intercept_for_current_thread(void) { return 1; }\n",
+            "int legofs_enable_intercept_for_current_thread(void) { return 1; }\n",
             encoding="utf-8",
         )
         subprocess.run(
@@ -315,8 +315,8 @@ class LegoFSMicrobenchTest(unittest.TestCase):
             "walk",
             "--suite",
             "CARGO_TARGET_DIR",
-            "BADFS_MICROBENCH_RUN_ROOT",
-            "BADFS_MICROBENCH_POOL_DATA_BYTES",
+            "LEGOFS_MICROBENCH_RUN_ROOT",
+            "LEGOFS_MICROBENCH_POOL_DATA_BYTES",
             "128 MiB",
             "32 MiB",
             "8 workers",
@@ -334,12 +334,12 @@ class LegoFSMicrobenchTest(unittest.TestCase):
             ),
             (
                 ("--scenario", "seq-write"),
-                {"BADFS_MICROBENCH_POOL_DATA_BYTES": str(128 * 1024 * 1024 + 1)},
+                {"LEGOFS_MICROBENCH_POOL_DATA_BYTES": str(128 * 1024 * 1024 + 1)},
                 "pool data capacity exceeds 134217728 bytes",
             ),
             (
                 ("--scenario", "seq-write"),
-                {"BADFS_MICROBENCH_TIMEOUT_SECONDS": "11"},
+                {"LEGOFS_MICROBENCH_TIMEOUT_SECONDS": "11"},
                 "timeout must be between 1 and 10 seconds",
             ),
         )
@@ -351,7 +351,7 @@ class LegoFSMicrobenchTest(unittest.TestCase):
                     *arguments,
                     environment={
                         "CARGO_TARGET_DIR": str(self.root / "missing-target"),
-                        "BADFS_MICROBENCH_RUN_ROOT": str(run_root),
+                        "LEGOFS_MICROBENCH_RUN_ROOT": str(run_root),
                         **environment,
                     },
                 )

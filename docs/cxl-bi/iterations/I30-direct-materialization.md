@@ -48,7 +48,7 @@ direct materialization 三次 prepare 为 0.428653/0.401740/0.428848 s；相对 
 
 ## 正确性
 
-- `badfs-common`：210/210；覆盖 direct copy/zero、越界拒绝、同 range 多 writer 合并、COW recovery；
+- `legofs-common`：210/210；覆盖 direct copy/zero、越界拒绝、同 range 多 writer 合并、COW recovery；
 - 最终三轮均 `status=passed`，IO500 integrity verifier 通过；缩短的 hard-smoke 按设计标记 invalid，不能
   作为正式 IO500 分数；
 - 最后一轮 shared-write grants=3753、persistence fences=209；protocol error、timeout、delivery

@@ -175,7 +175,7 @@ static void print_usage(FILE *stream, const char *program)
             "  --fanout N                  walk fanout\n"
             "  --seed N                    deterministic random seed\n"
             "  --fsync-each                 fsync after each write\n"
-            "  --require-thread-intercept   require BadFS worker opt-in API\n"
+            "  --require-thread-intercept   require LegoFS worker opt-in API\n"
             "  --help                       show this help\n"
             "\n"
             "Hard limits: 32 MiB live data, 4,096 files, 65,536 latency "
@@ -806,7 +806,7 @@ static void resolve_worker_interception_api(void)
     }
     worker_interception_api = (worker_interception_api_fn)dlsym(
         worker_interception_handle,
-        "badfs_enable_intercept_for_current_thread");
+        "legofs_enable_intercept_for_current_thread");
 }
 
 static bool enable_worker_interception(const struct config *config)

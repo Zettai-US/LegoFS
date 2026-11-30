@@ -6,7 +6,7 @@
 
 **Architecture:** After namespace tombstones become visible, the authority takes one stable snapshot of every active `CLIENT_FS` pin table and builds a process-DRAM `HashSet<u64>` of pinned local inode IDs. Every inode in the same remove group or reaper batch is classified by membership in that set; a torn or unreadable lane makes the complete batch fail closed, and the snapshot is never cached across batches.
 
-**Tech Stack:** Rust, `badfs-server`, existing CXL serving mappings, Cargo unit tests, QEMU RISC-V/CXLMemSim functional model, IO500 ISC26 tiny workload.
+**Tech Stack:** Rust, `legofs-server`, existing CXL serving mappings, Cargo unit tests, QEMU RISC-V/CXLMemSim functional model, IO500 ISC26 tiny workload.
 
 **Spec:** `docs/superpowers/specs/2026-09-02-legofs-command-free-ro-open-implementation-plan.md`
 
@@ -25,9 +25,9 @@
 ### Task 1: Make pin inspection a batch snapshot
 
 **Files:**
-- Modify: `badfs-server/src/rpc.rs`
-- Modify: `badfs-server/src/cxl_serving.rs`
-- Test: `badfs-server/src/rpc.rs`
+- Modify: `legofs-server/src/rpc.rs`
+- Modify: `legofs-server/src/cxl_serving.rs`
+- Test: `legofs-server/src/rpc.rs`
 
 **Interfaces:**
 - Consumes: `AuthorityLane::direct_ofd_pin_snapshot() -> Result<DirectOfdPinSnapshot, ServingTransportError>`.
@@ -47,7 +47,7 @@ assert_eq!(pins.scans.load(Ordering::Acquire), 1);
 Run:
 
 ```bash
-cargo test -p badfs-server grouped_final_unlinks_snapshot_direct_ofd_pins_once -- --nocapture
+cargo test -p legofs-server grouped_final_unlinks_snapshot_direct_ofd_pins_once -- --nocapture
 ```
 
 Expected before implementation: compile failure because `active_local_pins` is absent, or a scan count greater than one under the old `has_active_local_pin(file_id)` contract.
@@ -82,8 +82,8 @@ In `reap_released_direct_ofd_pins`, call `active_local_pins()` once after acquir
 Run:
 
 ```bash
-cargo test -p badfs-server grouped_final_unlinks_snapshot_direct_ofd_pins_once -- --nocapture
-cargo test -p badfs-server cxl_ofd_pin_retains_final_unlink_until_release_progress -- --nocapture
+cargo test -p legofs-server grouped_final_unlinks_snapshot_direct_ofd_pins_once -- --nocapture
+cargo test -p legofs-server cxl_ofd_pin_retains_final_unlink_until_release_progress -- --nocapture
 ```
 
 Expected: both tests pass; a live pin retains the inode and releasing it permits deferred reclamation.
@@ -91,8 +91,8 @@ Expected: both tests pass; a live pin retains the inode and releasing it permits
 ### Task 2: Prove fail-closed behavior and regression safety
 
 **Files:**
-- Modify: `badfs-server/src/rpc.rs`
-- Test: `badfs-server/src/rpc.rs`
+- Modify: `legofs-server/src/rpc.rs`
+- Test: `legofs-server/src/rpc.rs`
 
 **Interfaces:**
 - Consumes: `DirectOfdPinInspector::active_local_pins()` from Task 1.
@@ -111,8 +111,8 @@ Remove a final link while `fail=true` and assert that the name is gone but the i
 Run:
 
 ```bash
-cargo test -p badfs-server direct_ofd -- --nocapture
-cargo test -p badfs-server grouped_final -- --nocapture
+cargo test -p legofs-server direct_ofd -- --nocapture
+cargo test -p legofs-server grouped_final -- --nocapture
 ```
 
 Expected: all selected tests pass with no timeout and no leaked pending reclaim after pin release.
@@ -123,7 +123,7 @@ Run:
 
 ```bash
 cargo fmt --all -- --check
-cargo test -p badfs-server
+cargo test -p legofs-server
 ```
 
 Expected: both commands exit zero.

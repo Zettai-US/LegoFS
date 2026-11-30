@@ -58,15 +58,15 @@ arena batch，合计留下 251 个 32 KiB slot。16 KiB 把同一通用 size cla
 唯一源码、构建和运行工作树是 `${REMOTE_SOURCE}`；平台位于
 `${SOURCE_ROOT}/platform/CXLMemSim-riscv`。旧 `${SOURCE_ROOT}` 未参与源码、构建或运行。
 
-- `cargo test --workspace` 全部通过：`badfs-common` 202/202、`badfs-client` 41/41（另 2 个显式 ignored）、
-  `badfs-server` 38/38，以及 multiclient history、process-crash、retired-lifecycle 等集成测试；
+- `cargo test --workspace` 全部通过：`legofs-common` 202/202、`legofs-client` 41/41（另 2 个显式 ignored）、
+  `legofs-server` 38/38，以及 multiclient history、process-crash、retired-lifecycle 等集成测试；
 - exact-delta 测试覆盖同 backing range 的不重叠并发写、旧数据补集和单次 generation publish；
 - range-selection 测试只检查通用边界 `1/4096/4097/65536/65537`；multi-server 测试从 size class 推导
   range 数量，不硬编码候选粒度；
 - remote 完整 RISC-V guest/platform build 成功；
 - 三次 10-client QEMU + MPI + CXLMemSim SSD-stream + BI E2E 均 `status=passed`，verifier 数据完整性通过；
 - fixed-record smoke 因未达到官方 stonewall 按预期标为 `INVALID`，不作为正式 IO500 score；
-- forbidden BadFS forward、Blob/staging/legacy payload、checksum、timeout、protocol/delivery/server-copy error
+- forbidden LegoFS forward、Blob/staging/legacy payload、checksum、timeout、protocol/delivery/server-copy error
   均为 0；结束后 active lease、pending、quarantine、binding 和残留进程均为 0。
 
 ## 前后性能

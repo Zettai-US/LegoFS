@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise directory helpers through a preloaded BadFS POSIX path."""
+"""Exercise directory helpers through a preloaded LegoFS POSIX path."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from pathlib import Path
 import sys
 
 
-SCHEMA = "badfs.posix.directory-smoke.v1"
+SCHEMA = "legofs.posix.directory-smoke.v1"
 
 
 def run(base: Path) -> dict[str, object]:

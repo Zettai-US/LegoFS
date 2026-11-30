@@ -45,7 +45,7 @@ mdtest-hard-delete         ior-rnd4K-easy-read
 .cxl-bi-runs/I12-call-coverage-r1-bundle/result.json
 ```
 
-它完成 2 MPI rank、22/22 phase，并对实际 BadFS-owned syscall 得到以下 handled 计数：
+它完成 2 MPI rank、22/22 phase，并对实际 LegoFS-owned syscall 得到以下 handled 计数：
 
 | syscall | handled | syscall | handled |
 |---|---:|---|---:|
@@ -59,7 +59,7 @@ mdtest-hard-delete         ior-rnd4K-easy-read
 | `newfstatat` | 182 | libc `realpath` | 6 |
 
 `access` 的 9 次和 `newfstatat` 的 10 次 rejected 是应用的负向存在性探测；所有进程合计
-`forbidden_badfs_forward=0`。runner 现在把上述调用设为 extended workload 的硬门槛，并要求每个 rank
+`forbidden_legofs_forward=0`。runner 现在把上述调用设为 extended workload 的硬门槛，并要求每个 rank
 都有 read/write/sync/close/unlink 活动。rename、truncate、link、symlink、chmod/chown 和 application
 `mmap` 不是本版 IO500 这些 phase 的实际接口，不能伪造成“已由 IO500 覆盖”；它们继续由定向 POSIX、
 namespace 和 lifecycle 单元/集成测试负责。
@@ -70,24 +70,24 @@ namespace 和 lifecycle 单元/集成测试负责。
 
 首个全 phase 运行在 `find-easy` 失败。目录和 metadata 已存在，根因是 pfind 动态链接
 `__realpath_chk@GLIBC_2.4`。`realpath` 是 libc 路径解析 helper，不等价于一个可以由 syscall dispatcher
-完整接管的 syscall；它因此在 host filesystem 上解析虚拟 BadFS 子目录并返回不存在。
+完整接管的 syscall；它因此在 host filesystem 上解析虚拟 LegoFS 子目录并返回不存在。
 
 修复没有创建 host shadow directory：
 
-- client 按 BadFS metadata 逐组件 canonicalize，处理 `.`、`..`、中间目录、绝对/相对 symlink 和
+- client 按 LegoFS metadata 逐组件 canonicalize，处理 `.`、`..`、中间目录、绝对/相对 symlink 和
   40-link 上限；
-- intercept 同时导出 `realpath` 与 `__realpath_chk`，非 BadFS path 继续调用下一层 libc；
+- intercept 同时导出 `realpath` 与 `__realpath_chk`，非 LegoFS path 继续调用下一层 libc；
 - GNU `resolved_path == NULL` 分配和 Fortify buffer capacity 均被显式处理；
 - pfind 的每 rank、每 find phase 调用计入 `realpath_ops`，最终为 `3 * 2 = 6`。
 
-这一步的目的不是重复拦 syscall，而是补上 pfind 实际使用的 library ABI，使它看到同一个 BadFS
+这一步的目的不是重复拦 syscall，而是补上 pfind 实际使用的 library ABI，使它看到同一个 LegoFS
 namespace。
 
 ### 3.2 旧 syscall census 只证明“进入 hook”，没有证明各接口真的被 workload 使用
 
-runner 现在聚合每个 syscall number/name 的 handled、rejected、non-BadFS forward 和 forbidden-BadFS
+runner 现在聚合每个 syscall number/name 的 handled、rejected、non-LegoFS forward 和 forbidden-LegoFS
 forward，结果写入 `result.json.posix_path.syscalls`。旧 x86 路径 syscall 也获得稳定名称，不再只显示
-`syscall_N`。缺少任一 extended 必需调用、任一 BadFS-owned forward、任一 rank 无实际活动，运行都
+`syscall_N`。缺少任一 extended 必需调用、任一 LegoFS-owned forward、任一 rank 无实际活动，运行都
 fail closed。
 
 ### 3.3 诊断 trace 的逐事件 `fsync` 成为全 workload 串行点
@@ -127,7 +127,7 @@ JSONL 行数精确相等。进程退出 failpoint 测试则继续验证 durable 
   `reusable_extents=0`；
 - payload checksum scans/bytes 均为 0；IOR/MDTest 自身的数据 oracle 保留；
 - direct-read acquire/data-map/release 均为 230，严格配平；cache hit ratio 为 97.361%；
-- `forbidden_badfs_forward=0`，没有 RAS/EDAC 增量，server、MPI 和 owned run process 全部清理；
+- `forbidden_legofs_forward=0`，没有 RAS/EDAC 增量，server、MPI 和 owned run process 全部清理；
 - 全量 `cargo test --workspace` 通过；Python runner/tool tests 128/128 通过。
 
 248 个 direct-mapped extent 在 workload 删除后处于 retired、不可复用状态。这是 I11/P06 的保守

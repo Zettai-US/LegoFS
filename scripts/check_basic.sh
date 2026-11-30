@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 
 set -euo pipefail
+source "$(dirname -- "${BASH_SOURCE[0]}")/legofs-env-compat.sh"
 
 usage() {
     cat <<'EOF'
@@ -34,13 +35,13 @@ export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$REPO/target/riscv64}
 readonly RUN_ROOT=${LEGOFS_RUN_ROOT:-$WORK_ROOT/legofs-basic-check}
 readonly LOCK_DIR=${RUN_ROOT}.lock
 readonly SERVER_ADDR=127.0.0.1:3345
-readonly SERVER_BIN=$CARGO_TARGET_DIR/release/badfs-server
-readonly INTERCEPT_SO=$CARGO_TARGET_DIR/release/libbadfs_intercept.so
+readonly SERVER_BIN=$CARGO_TARGET_DIR/release/legofs-server
+readonly INTERCEPT_SO=$CARGO_TARGET_DIR/release/liblegofs_intercept.so
 readonly CLIENT_SRC=$RUN_ROOT/fsync_check.c
 readonly CLIENT_BIN=$RUN_ROOT/fsync_check
 readonly SERVER_LOG=$RUN_ROOT/server.log
 readonly POOL_FILE=$RUN_ROOT/pool0.bin
-readonly BASE_PATH=$RUN_ROOT/badfs
+readonly BASE_PATH=$RUN_ROOT/legofs
 readonly DATA_DIR=$RUN_ROOT/server-0
 readonly RELEASE_DIR=$CARGO_TARGET_DIR/release
 readonly WINDOW_BLOCKS=1
@@ -105,7 +106,7 @@ if readelf -d "$INTERCEPT_SO" | grep -q 'libsyscall_intercept.so.0'; then
     CLIENT_LOADER_ENV+=("LD_LIBRARY_PATH=$RELEASE_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}")
 fi
 
-for process_name in badfs-server io500 mpirun orted prted; do
+for process_name in legofs-server io500 mpirun orted prted; do
     if process_pids=$(pgrep -x "$process_name"); then
         process_pids=${process_pids//$'\n'/,}
         printf 'busy_process=%s pids=%s\n' \
@@ -400,16 +401,16 @@ EOF
 cc -O2 -Wall -Wextra "$CLIENT_SRC" -o "$CLIENT_BIN"
 fallocate -l "$POOL_SIZE" "$POOL_FILE"
 
-BADFS_BACKEND=cxl \
-BADFS_CXL_DEVICE="$POOL_FILE" \
-BADFS_CXL_POOL_SIZE="$POOL_SIZE" \
-BADFS_CXL_WINDOW_BLOCKS="$WINDOW_BLOCKS" \
-BADFS_CXL_MAX_WINDOWS="$MAX_WINDOWS" \
-BADFS_DATA_DIR="$DATA_DIR" \
-BADFS_WAL=0 \
-BADFS_SNAPSHOT_EVERY=1000000000 \
-BADFS_SNAPSHOT_INTERVAL_SECS=0 \
-BADFS_SERVER_ADDR="$SERVER_ADDR" \
+LEGOFS_BACKEND=cxl \
+LEGOFS_CXL_DEVICE="$POOL_FILE" \
+LEGOFS_CXL_POOL_SIZE="$POOL_SIZE" \
+LEGOFS_CXL_WINDOW_BLOCKS="$WINDOW_BLOCKS" \
+LEGOFS_CXL_MAX_WINDOWS="$MAX_WINDOWS" \
+LEGOFS_DATA_DIR="$DATA_DIR" \
+LEGOFS_WAL=0 \
+LEGOFS_SNAPSHOT_EVERY=1000000000 \
+LEGOFS_SNAPSHOT_INTERVAL_SECS=0 \
+LEGOFS_SERVER_ADDR="$SERVER_ADDR" \
 RUST_LOG=warn,tarpc=error \
 "$SERVER_BIN" >"$SERVER_LOG" 2>&1 &
 SERVER_PID=$!
@@ -437,8 +438,8 @@ run_client() {
     fi
     sudo env \
         "${CLIENT_LOADER_ENV[@]}" \
-        BADFS_SERVERS="$SERVER_ADDR" \
-        BADFS_BASE_PATH="$BASE_PATH" \
+        LEGOFS_SERVERS="$SERVER_ADDR" \
+        LEGOFS_BASE_PATH="$BASE_PATH" \
         RUST_LOG=warn,tarpc::client=error \
         LD_PRELOAD="$INTERCEPT_SO" \
         "$CLIENT_BIN" "$mode" "$path"

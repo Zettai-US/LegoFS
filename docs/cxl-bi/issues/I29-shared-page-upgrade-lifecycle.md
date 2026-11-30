@@ -6,7 +6,7 @@
 `ior-hard-read` 阶段失败：
 
 - QEMU 报告两次 `invalid or unreserved CXLMemSim v2 grant`；
-- `badfs-storage` 随后发生 guest load fault；
+- `legofs-storage` 随后发生 guest load fault；
 - 各 rank 的 47008 B `read()` 返回 `EIO`，MPI 以 255 退出；
 - CXLMemSim 没有 timeout、protocol error 或 delivery failure；全场恰有一次
   `UPGRADE`。

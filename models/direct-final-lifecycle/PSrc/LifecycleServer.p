@@ -59,7 +59,7 @@ machine LifecycleServer {
     );
 
     line = "TRACE_JSON {{";
-    line = line + "\"schema_version\":\"badfs.lifecycle.v1\",";
+    line = line + "\"schema_version\":\"legofs.lifecycle.v1\",";
     line = line + "\"run_id\":\"p-model\",";
     line = line + format("\"seq\":{0},\"monotonic_ns\":{0},", traceSeq);
     line = line + format("\"actor\":\"client-{0}\",", actor);

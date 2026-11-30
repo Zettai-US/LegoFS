@@ -89,9 +89,9 @@ coherence host ID，并且只构建父仓库这一份 LegoFS。bring-up 依次�
    与 node0/node1 派生不同身份并在 `connect_fabric` 时 fail closed。现已改为：普通文件保留
    `(st_dev, st_ino)` 身份，字符/块设备使用设备号、容量和类型；真实硬件仍应由硬件 region identity
    或 attestation 替换该模型规则。
-2. 第二次运行用 BadFS 小文件作 client barrier。一个 1 B marker 仍触发 1 MiB lifecycle COW、2 MiB
+2. 第二次运行用 LegoFS 小文件作 client barrier。一个 1 B marker 仍触发 1 MiB lifecycle COW、2 MiB
    DAX mapping 和完整 payload checksum；运行在进入 same-range case 后已产生 411,206,737 B coherence
-   trace，并最终遇到 host fence。测试协调现已移到宿主 TCP barrier，测试控制流不再进入 BadFS
+   trace，并最终遇到 host fence。测试协调现已移到宿主 TCP barrier，测试控制流不再进入 LegoFS
    namespace/data/coherence/persistence 统计。
 3. 去掉 marker 污染后的运行在第一个真实 workload 即发现 P19：两个互不重叠的 32 KiB write 被
    canonicalize 到同一 1 MiB range，输家连续提交 64 个冲突 operation 后向应用返回 `EAGAIN`。
@@ -337,7 +337,7 @@ payload persistence domain 与未来 V/D group commit，不再是逐事件 trace
 当前 direct write 在返回前执行 `lifecycle_persist`。这比普通 POSIX write 所需语义更强，也让每个小写承受 persistence barrier。
 
 lifecycle fd 的 `fsync/fdatasync` 在更新 visible size 后只查询 `lifecycle_file_info`，没有推进新的
-durable boundary。I09 已让 IO500 MDTest `-Y` 的 `sync()` 和 BadFS fd 的 `syncfs()` 命中 BadFS；在
+durable boundary。I09 已让 IO500 MDTest `-Y` 的 `sync()` 和 LegoFS fd 的 `syncfs()` 命中 LegoFS；在
 当前 durable-write profile 中，data/commit 已逐 write durable，namespace WAL 也在 mutation 返回前
 durable，因此这里只执行全 server authoritative audit 并要求 pending operation 为零。它修复了逃逸，
 但还不是未来 V/D 模型中的 captured-target/group-commit。
@@ -385,7 +385,7 @@ commit，并且各自使用独立 pool/arena/cache，终态无 pending、quarant
 pathname-only placement：server 0/1 的 read ops 为 291/1869，单个 hot file 没有 range striping；
 2C2S SCORE 未稳定超过 2C1S 中位。因此当前是“多 server 功能支持”，不是“多 server 性能扩展”。
 
-现有 `badfs-lifecycle-multiclient` 在一个 current-thread Tokio 进程中建立两个 RPC session/owner，
+现有 `legofs-lifecycle-multiclient` 在一个 current-thread Tokio 进程中建立两个 RPC session/owner，
 属于很有价值的 host-local semantic gate；它不是两个进程、两个 QEMU host ID 或 2C1S 性能证据。
 
 ### P11：现有 performance telemetry 不足以定位下一轮问题
@@ -435,28 +435,28 @@ crash 后的 persistence。因此本轮 `passed` 只证明 guest/Linux/LegoFS/CX
 
 ### P13：真实 IO500 syscall census 已闭合，需随接口扩展持续门禁
 
-“syscall 进入 intercept”与“syscall 最终由 BadFS 执行”是两件事。intercept 的 dispatcher 仍可能
-返回 `ForwardToKernel`；若调用涉及 BadFS base path/fd，这会让 IO500 在 host filesystem 上完成而
-结果仍显示成功。application-created thread 也可能进入 hook、但没有 thread-local BadFS client。
+“syscall 进入 intercept”与“syscall 最终由 LegoFS 执行”是两件事。intercept 的 dispatcher 仍可能
+返回 `ForwardToKernel`；若调用涉及 LegoFS base path/fd，这会让 IO500 在 host filesystem 上完成而
+结果仍显示成功。application-created thread 也可能进入 hook、但没有 thread-local LegoFS client。
 
-本轮已经实现第一层处置闭包：每个进入 BadFS client dispatcher 的调用只能归入 handled、rejected、
-non-BadFS forward 或 forbidden BadFS forward；最后一种在真正返回内核前被转换为 `ENOTSUP`。
-无 fd/path 的全局 `sync()` 也被视为 BadFS durability boundary。I09 首轮真实 IO500 确实捕获到两个
-rank 的 `sync(2)` forbidden forward；补齐 `sync/syncfs` 后，accepted 复测中 forbidden BadFS forward
+本轮已经实现第一层处置闭包：每个进入 LegoFS client dispatcher 的调用只能归入 handled、rejected、
+non-LegoFS forward 或 forbidden LegoFS forward；最后一种在真正返回内核前被转换为 `ENOTSUP`。
+无 fd/path 的全局 `sync()` 也被视为 LegoFS durability boundary。I09 首轮真实 IO500 确实捕获到两个
+rank 的 `sync(2)` forbidden forward；补齐 `sync/syncfs` 后，accepted 复测中 forbidden LegoFS forward
 为零。summary v2 记录 PID/TID/MPI rank 和逐 syscall disposition。
 
 这一步的目的不是再拦截一次 syscall，而是证明 intercept 之后没有逃逸。现有 IO500 ISC26 v2 的
 22 个 extended 输出 phase census 已完成；以后升级 IO500、启用新 phase/API 或改变 thread model 时
 必须重跑。pfind 还暴露了 syscall census 本身看不到的 library ABI：Fortify 构建直接调用
-`__realpath_chk`。I12 为 BadFS namespace 实现 `realpath/__realpath_chk`，并要求三类 find 的两个 rank
+`__realpath_chk`。I12 为 LegoFS namespace 实现 `realpath/__realpath_chk`，并要求三类 find 的两个 rank
 合计至少 6 次。rename、truncate、link、symlink、chmod/chown 与 application `mmap` 不是这组 IO500
 phase 的实际调用，继续由定向接口测试覆盖，不能伪称 IO500 已测。V/D captured-target 语义仍归
 P08/P17，而不是把 P13 重新打开。
 
 修改方向：
 
-- 按 syscall 类型统计 handled、rejected、non-BadFS forward 和 forbidden BadFS forward；
-- 已判定属于 BadFS path/fd 的 unsupported operation 返回 `ENOTSUP`，不得 forward；
+- 按 syscall 类型统计 handled、rejected、non-LegoFS forward 和 forbidden LegoFS forward；
+- 已判定属于 LegoFS path/fd 的 unsupported operation 返回 `ENOTSUP`，不得 forward；
 - 逐 rank/thread 证明 interception coverage；
 - 任一 forbidden forward 使 performance run 无效。
 
@@ -477,12 +477,12 @@ metadata，再清理数据；完整 open-but-unlinked lifetime 仍未实现。
 
 ### P15：应用 `mmap/msync` 与跨 host PTE lifecycle 尚不存在
 
-当前 direct mapping 是 BadFS client 内部的 per-I/O mmap，不是 application MAP_SHARED。CXL BI 可以
+当前 direct mapping 是 LegoFS client 内部的 per-I/O mmap，不是 application MAP_SHARED。CXL BI 可以
 使同一 DPA 的 cache line coherent，却不能让一个 host 的 truncate 自动更新另一个 host 的 PTE。
 
 修改方向：
 
-- 初始 POSIX/IO500 profile 对 BadFS fd 的 application mmap/msync 明确 fail closed；
+- 初始 POSIX/IO500 profile 对 LegoFS fd 的 application mmap/msync 明确 fail closed；
 - 将 MAP_SHARED 作为独立 kernel/FUSE-DAX/DAX fault-path 里程碑；
 - mapped extent 保持 CXL-visible DPA 稳定，write fault 获取 range ownership；
 - truncate/unlink 在跨 host PTE revoke 与 mapping epoch结束前不得复用物理 range。
@@ -521,7 +521,7 @@ class；所有 topology gate 的 DAX payload 非零而 Blob/staging/legacy 为 0
 ### P17：IO500 durability boundary 已可进入，V/D 区分仍未完成
 
 IOR write 使用 `-e` 在阶段末 `fsync`；MDTest create 使用 `-Y` 在计时内调用 `sync`。I09 已消除
-`sync` host forward，并在当前 durable-write profile 下验证这些 boundary 全部进入 BadFS。普通 lifecycle
+`sync` host forward，并在当前 durable-write profile 下验证这些 boundary 全部进入 LegoFS。普通 lifecycle
 write 仍逐操作 persist，`fsync/sync` 主要是 query/audit，因此 benchmark 仍无法区分 visible write
 throughput、group commit 能力与真正 captured-target durability latency。
 

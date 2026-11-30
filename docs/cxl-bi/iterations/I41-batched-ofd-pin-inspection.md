@@ -47,7 +47,7 @@ Remote checks passed:
   successful reaper snapshot reclaims them;
 - the existing live-pin unlink/release test passes;
 - `cargo fmt --all -- --check` passes;
-- all 73 `badfs-server` unit tests and its integration/doc tests pass.
+- all 73 `legofs-server` unit tests and its integration/doc tests pass.
 
 A 2C1S QEMU/CXL tiny gate completed all 13 phases with MPI `rc=0` and clean
 lifecycle residue. The full 10C1S run

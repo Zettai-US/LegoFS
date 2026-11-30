@@ -321,7 +321,7 @@ def main() -> int:
         encoding="utf-8",
     )
     result = {
-        "schema_version": "badfs.lifecycle.direct-final-result.v1",
+        "schema_version": "legofs.lifecycle.direct-final-result.v1",
         "verdict": "accepted",
         "source_head": source,
         "source_identity": source_identity,

@@ -234,7 +234,7 @@ I10 的历史 rnd4K/hard-read 中位数分别为 0.000352/0.003853，与本轮 c
 - `cargo test --workspace --all-targets`：全部通过；其中 client 28 passed + 2 ignored、common 167、
   intercept 9、server 37，并通过 multiclient 和 process-crash 集成测试；
 - `uv run --with pytest pytest -q scripts/tests`：127 passed，另 48 subtests passed；
-- 七次 off 与七次 on runner 均为 accepted，`forbidden_badfs_forward=0`，没有 timeout、protocol error、
+- 七次 off 与七次 on runner 均为 accepted，`forbidden_legofs_forward=0`，没有 timeout、protocol error、
   delivery failure、未配平 mapping/lease 或残留 workload process。
 
 ## 7. 决策与下一步

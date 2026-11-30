@@ -25,7 +25,7 @@
 
 **Architecture:** A writer seals an immutable extent and publishes V without a persistence drain on the `COHERENT_SEAL_NO_WRITEBACK` profile. A bounded, process-wide writer-host worker retains the sealed mapping, persists its exact dirty ranges locally, and submits a fixed-width receipt over the existing CXL SQ/CQ serving transport. The authority never reads or persists writer-owned payload; it persists metadata and advances only a receipt-closed durable prefix. `fsync` waits for the exact file/version dependency closure.
 
-**Tech stack:** Rust (`badfs-common`, `badfs-client`, `badfs-server`), the existing CXL SQ/CQ software ABI, Python IO500 orchestration/evidence, QEMU + CXLMemSim BI only as an unchanged measurement platform.
+**Tech stack:** Rust (`legofs-common`, `legofs-client`, `legofs-server`), the existing CXL SQ/CQ software ABI, Python IO500 orchestration/evidence, QEMU + CXLMemSim BI only as an unchanged measurement platform.
 
 **Authoritative design:** This plan fills the missing Task 7B glue in `2026-08-29-legofs-cxl-shared-region-serving-transport-implementation-plan.md`. It does not introduce a new hardware primitive. A persistence receipt is a LegoFS software object proving completion of the provider's already-defined local persistence operation.
 
@@ -98,11 +98,11 @@ authority maps/pulls/persists writer-owned payload
 
 **Files:**
 
-- Modify: `components/legofs/badfs-common/src/lifecycle.rs`
-- Modify: `components/legofs/badfs-common/src/fs_ops.rs`
-- Modify: `components/legofs/badfs-common/src/cxl_serving.rs`
-- Modify: `components/legofs/badfs-client/src/cxl_serving.rs`
-- Modify: `components/legofs/badfs-server/src/cxl_serving.rs`
+- Modify: `components/legofs/legofs-common/src/lifecycle.rs`
+- Modify: `components/legofs/legofs-common/src/fs_ops.rs`
+- Modify: `components/legofs/legofs-common/src/cxl_serving.rs`
+- Modify: `components/legofs/legofs-client/src/cxl_serving.rs`
+- Modify: `components/legofs/legofs-server/src/cxl_serving.rs`
 - Test: the corresponding `#[cfg(test)]` modules in those files
 
 ### Step 1: Add failing identity and codec tests
@@ -116,7 +116,7 @@ same-identity/different-digest duplicate is rejected.
 Run remotely:
 
 ```bash
-ssh vlm-server 'cd /home/guokc/mypro/gnn-mount-sda1/CXLMemSim-riscv/components/legofs && cargo test -p badfs-common host_persist_receipt -- --nocapture'
+ssh vlm-server 'cd /home/guokc/mypro/gnn-mount-sda1/CXLMemSim-riscv/components/legofs && cargo test -p legofs-common host_persist_receipt -- --nocapture'
 ```
 
 Expected: FAIL because the receipt types and opcode do not exist.
@@ -168,9 +168,9 @@ PASS, with no legacy/TCP receipt variant.
 
 **Files:**
 
-- Modify: `components/legofs/badfs-client/src/lib.rs`
-- Modify: `components/legofs/badfs-client/src/cxl_serving.rs`
-- Test: `components/legofs/badfs-client/src/lib.rs`
+- Modify: `components/legofs/legofs-client/src/lib.rs`
+- Modify: `components/legofs/legofs-client/src/cxl_serving.rs`
+- Test: `components/legofs/legofs-client/src/lib.rs`
 
 ### Step 1: Add failing worker-lifetime tests
 
@@ -187,7 +187,7 @@ waits safely; and `fsync(file, version)` waits for its exact receipt.
 
 ### Step 2: Add one lazy process-wide queue
 
-Create the queue as part of the existing per-process `BadfsClient`/serving
+Create the queue as part of the existing per-process `LegofsClient`/serving
 client state. Use a fixed small worker count and a bounded queue. The job owns:
 
 - the sealed `FabricRegionMapping` or an equivalent lifetime-safe mapping;
@@ -232,7 +232,7 @@ exclusive syscall buckets.
 ### Step 5: Pass focused client tests remotely
 
 ```bash
-ssh vlm-server 'cd /home/guokc/mypro/gnn-mount-sda1/CXLMemSim-riscv/components/legofs && cargo test -p badfs-client lifecycle_writer_host_persist -- --nocapture'
+ssh vlm-server 'cd /home/guokc/mypro/gnn-mount-sda1/CXLMemSim-riscv/components/legofs && cargo test -p legofs-client lifecycle_writer_host_persist -- --nocapture'
 ```
 
 Expected: PASS with foreground persistence waits equal to zero in the
@@ -242,9 +242,9 @@ no-writeback test.
 
 **Files:**
 
-- Modify: `components/legofs/badfs-common/src/lifecycle.rs`
-- Modify: `components/legofs/badfs-server/src/rpc.rs`
-- Modify: `components/legofs/badfs-server/src/direct_mutation.rs`
+- Modify: `components/legofs/legofs-common/src/lifecycle.rs`
+- Modify: `components/legofs/legofs-server/src/rpc.rs`
+- Modify: `components/legofs/legofs-server/src/direct_mutation.rs`
 - Test: the corresponding `#[cfg(test)]` modules
 
 ### Step 1: Replace remote payload work with receipt dependencies
@@ -290,7 +290,7 @@ Test at least:
 ### Step 5: Pass focused lifecycle/server tests remotely
 
 ```bash
-ssh vlm-server 'cd /home/guokc/mypro/gnn-mount-sda1/CXLMemSim-riscv/components/legofs && cargo test -p badfs-common deferred_payload -- --nocapture && cargo test -p badfs-server lifecycle_durability -- --nocapture'
+ssh vlm-server 'cd /home/guokc/mypro/gnn-mount-sda1/CXLMemSim-riscv/components/legofs && cargo test -p legofs-common deferred_payload -- --nocapture && cargo test -p legofs-server lifecycle_durability -- --nocapture'
 ```
 
 Expected: PASS. Tests must assert authority-side payload provider calls are

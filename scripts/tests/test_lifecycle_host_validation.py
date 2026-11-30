@@ -110,7 +110,7 @@ def add_concurrency_fixture(summary, root: Path):
     ]
     summary.update(
         {
-            "concurrency_schema_version": "badfs.lifecycle.concurrency.v1",
+            "concurrency_schema_version": "legofs.lifecycle.concurrency.v1",
             "concurrency_trace": "concurrency-trace.jsonl",
             "concurrency_witnesses": [
                 {
@@ -251,7 +251,7 @@ def add_concurrency_fixture(summary, root: Path):
 
 def accepted_summary():
     return {
-        "schema_version": "badfs.lifecycle.multiclient-history.v1",
+        "schema_version": "legofs.lifecycle.multiclient-history.v1",
         "verdict": "accepted",
         "owners": {"0": 10001, "1": 20002},
         "pool_size": 32 * 1024 * 1024,

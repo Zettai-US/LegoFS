@@ -202,7 +202,7 @@ loopback RTT 对单 client 不是稳定主导项，而 2C1S 的竞争路径获�
 - direct-mapped extent 仍要求 hardware revoke/fence，不能软件复用；
 - 2C1S complete profile 22/22 sections，find 10/2/2；`io500-verify` 确认 hash 正确并按预期报告
   bounded run 为 INVALID（rc=1），本地 runner verdict 为 accepted；
-- strict syscall census 的 forbidden BadFS forward 为 0；
+- strict syscall census 的 forbidden LegoFS forward 为 0；
 - checksum failure、pending operation、quarantine、RAS delta 和残留进程为 0。
 
 I43 最终有 1,026 Free small generation、907 mapped retired generation，共 1,933/2,048 descriptors；

@@ -15,7 +15,7 @@ performance gate failed. Full writer ownership also failed the packed-cell
 cross-host handoff gate, so placement routing is the automatic coherent
 V-before-D strategy.
 
-**Tech Stack:** Rust (`badfs-common`, `badfs-client`, `badfs-server`), existing
+**Tech Stack:** Rust (`legofs-common`, `legofs-client`, `legofs-server`), existing
 CXL SQ/CQ software ABI, Python IO500 evidence runner, unchanged QEMU +
 CXLMemSim BI platform.
 
@@ -42,9 +42,9 @@ CXLMemSim BI platform.
 
 **Files:**
 
-- Modify: `badfs-common/src/lifecycle.rs`
-- Modify: `badfs-client/src/lib.rs`
-- Modify: `badfs-server/src/rpc.rs`
+- Modify: `legofs-common/src/lifecycle.rs`
+- Modify: `legofs-client/src/lib.rs`
+- Modify: `legofs-server/src/rpc.rs`
 - Test: the `#[cfg(test)]` modules in those files
 
 **Interfaces:**
@@ -63,16 +63,16 @@ CXLMemSim BI platform.
   platform, `CoherentSealNoWriteback + AuthorityBiAcquire` is valid;
   `CoherentSealNoWriteback + WriterReceipt` remains valid; unsupported
   combinations return configuration errors.
-- [x] Run `cargo test -p badfs-common payload_persistence_owner -- --nocapture`
+- [x] Run `cargo test -p legofs-common payload_persistence_owner -- --nocapture`
   and the corresponding client/server configuration tests remotely.
 
 ### Task 2: Restore exact authority acquisition behind the strategy
 
 **Files:**
 
-- Modify: `badfs-common/src/lifecycle.rs`
-- Modify: `badfs-common/src/backend.rs`
-- Modify: `badfs-server/src/rpc.rs`
+- Modify: `legofs-common/src/lifecycle.rs`
+- Modify: `legofs-common/src/backend.rs`
+- Modify: `legofs-server/src/rpc.rs`
 - Test: lifecycle/backend unit tests
 
 **Interfaces:**
@@ -101,8 +101,8 @@ CXLMemSim BI platform.
 
 **Files:**
 
-- Modify: `badfs-client/src/lib.rs`
-- Modify: `badfs-server/src/rpc.rs`
+- Modify: `legofs-client/src/lib.rs`
+- Modify: `legofs-server/src/rpc.rs`
 - Test: client and server lifecycle tests
 
 **Interfaces:**
@@ -126,8 +126,8 @@ CXLMemSim BI platform.
 
 **Files:**
 
-- Modify: `badfs-common/src/fabric_mapping.rs`
-- Modify: `badfs-client/src/lib.rs`
+- Modify: `legofs-common/src/fabric_mapping.rs`
+- Modify: `legofs-client/src/lib.rs`
 - Modify: `scripts/build_legofs_io500.sh`
 - Modify: `scripts/rebuild_legofs_io500_payload.sh`
 
@@ -140,14 +140,14 @@ CXLMemSim BI platform.
 - [x] Remove the raw user-space `cbo.clean` path and runtime hwprobe helper.
 - [x] Remove the temporary `+zicbom` disassembly allowance while preserving
   the rv64imafdc ISA gate.
-- [x] Run `cargo fmt --check`, `cargo check -p badfs-common -p badfs-client`,
+- [x] Run `cargo fmt --check`, `cargo check -p legofs-common -p legofs-client`,
   and the build-script tests remotely.
 
 ### Task 5: Close the observability and evidence contract
 
 **Files:**
 
-- Modify: `badfs-common/src/lifecycle.rs`
+- Modify: `legofs-common/src/lifecycle.rs`
 - Modify: `scripts/legofs_io500.py`
 - Modify: `scripts/legofs_observe.py`
 - Modify: `tests/test_legofs_evidence.py`
@@ -202,7 +202,7 @@ CXLMemSim BI platform.
 
 **Files:**
 
-- Modify: `badfs-common/src/lifecycle.rs`
+- Modify: `legofs-common/src/lifecycle.rs`
 - Modify: `scripts/legofs_io500.py`
 - Modify: `tests/test_legofs_io500_runtime.py`
 

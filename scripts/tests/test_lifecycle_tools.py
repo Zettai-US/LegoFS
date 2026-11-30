@@ -16,7 +16,7 @@ CONTRACT = REPO / "models" / "direct-final-lifecycle" / "lifecycle-contract.json
 
 def event(seq: int, before: str, after: str, name: str, **overrides):
     value = {
-        "schema_version": "badfs.lifecycle.v1",
+        "schema_version": "legofs.lifecycle.v1",
         "run_id": "tool-test",
         "seq": seq,
         "monotonic_ns": seq,
@@ -115,7 +115,7 @@ class LifecycleToolsTest(unittest.TestCase):
             self.assertEqual(render.returncode, 0)
             for name in ("timeline.html", "extent-map.html", "recovery-cut.html"):
                 contents = (root / name).read_text(encoding="utf-8")
-                self.assertIn("badfs.lifecycle.v1", contents)
+                self.assertIn("legofs.lifecycle.v1", contents)
                 self.assertNotIn("https://", contents)
 
     def test_publish_before_persist_mutant_is_rejected_with_counterexample(self):

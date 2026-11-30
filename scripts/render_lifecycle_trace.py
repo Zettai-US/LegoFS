@@ -16,7 +16,7 @@ def load(path: Path) -> list[dict[str, Any]]:
         raise ValueError("empty lifecycle trace")
     previous = 0
     for event in events:
-        if event.get("schema_version") != "badfs.lifecycle.v1":
+        if event.get("schema_version") != "legofs.lifecycle.v1":
             raise ValueError("unexpected lifecycle trace schema")
         seq = int(event["seq"])
         if seq <= previous:
@@ -85,19 +85,19 @@ def main() -> int:
     ]
     outputs = {
         "timeline.html": page(
-            "BadFS Lifecycle Timeline",
+            "LegoFS Lifecycle Timeline",
             "Client/control/backend/recovery events from the checker input trace.",
             timeline_columns,
             events,
         ),
         "extent-map.html": page(
-            "BadFS Extent Map",
+            "LegoFS Extent Map",
             "Extent ownership, generation, lease, persistence, fence, and reuse transitions.",
             extent_columns,
             extent_rows,
         ),
         "recovery-cut.html": page(
-            "BadFS Recovery Cut",
+            "LegoFS Recovery Cut",
             "Fault, persist, commit, publish, and restart events; WAL fields remain zero for the independent lifecycle state file.",
             recovery_columns,
             recovery_rows,

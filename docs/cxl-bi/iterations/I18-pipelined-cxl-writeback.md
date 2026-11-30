@@ -37,7 +37,7 @@ wire request ID 严格连续、响应可以逆序。
 - IO500 application integrity verifier 均通过；固定 160-record semantic smoke 按预期标为 `INVALID`，
   不作为官方 score；
 - 每次 11 个 endpoint registration，Blob/staging/legacy payload 为 0，payload checksum scan 为 0；
-- timeout、protocol error、delivery failure、server-copy failure、forbidden BadFS forward 均为 0；
+- timeout、protocol error、delivery failure、server-copy failure、forbidden LegoFS forward 均为 0；
 - 结束后 active binding、read lease、pending operation、quarantine 和残留进程均为 0。
 
 ## 前后性能

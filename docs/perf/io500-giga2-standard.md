@@ -15,7 +15,7 @@
   file-backed backing；它是功能模型，不是物理 CXL-NAND 或 PLP 证明。
 - IO500：官方 `a69cf60`、IOR `5fcf0ba`，POSIX API；standard 配置只覆盖路径、结果目录、
   cache-drop 选择和官方要求的 300 s stonewall，不修改 workload 参数。
-- LegoFS：所有 BadFS 路径 syscall 由 preload 拦截；BadFS-owned syscall 禁止回退宿主 FS；
+- LegoFS：所有 LegoFS 路径 syscall 由 preload 拦截；LegoFS-owned syscall 禁止回退宿主 FS；
   lifecycle direct write/read 均为 required，Blob/staging 均关闭。
 
 ## 已完成数据
@@ -102,7 +102,7 @@ dirty key，只把本次事务 write-set 与上一个 durable cut 比较；序�
 
 两轮的 CXL GET/PUT 数基本相同，timeout、protocol error、delivery failure、server copy failure
 均为 0；因此这里测到的是 LegoFS recovery-state 路径变化，不是减少 workload 或放宽底层协议。
-本地 `badfs-common` 213/213、`badfs-server` 38/38、`badfs-client` 47/47（另 2 项人工用例 ignored）
+本地 `legofs-common` 213/213、`legofs-server` 38/38、`legofs-client` 47/47（另 2 项人工用例 ignored）
 通过；新增 10-client 47008B interleaved rollover readback 和 full-delta/write-set 等价性门禁。
 
 在 write-set 前，仅移除 release/request 的生产全量 validation 后曾运行
@@ -180,7 +180,7 @@ snapshot/WAL 分别升级到 v5/v4，并保留 v4 snapshot、v3 WAL 的显式恢
 IO500 文件名、phase、client 数或数据长度特判，也没有修改 QEMU、CXLMemSim、Linux、BI 或
 syscall intercept 规则。
 
-本地门禁结果：`badfs-client` 48/48、`badfs-common` 216/216（串行）、`badfs-server` 38/38，
+本地门禁结果：`legofs-client` 48/48、`legofs-common` 216/216（串行）、`legofs-server` 38/38，
 另含所有 integration/crash/doc tests；format、check 和 diff whitespace 检查通过。迁移门禁覆盖
 v4 snapshot、v3 WAL 和 namespace-only 判定的重启保持，arena 门禁同时覆盖 batch 与 single-slot
 rebind。
@@ -326,7 +326,7 @@ result、`invalid=false`、verifier `rc=0` 和 `[OK]` 均不受影响，所有 o
 ## 不能掩盖的 recovery-authority 边界
 
 当前 runner 把 CXL payload 放在共享 Type 3 region，却把每个 server 的 lifecycle recovery state
-放在该 server guest 的 `/state/badfs-data`；`/state` 是独立的 4 GiB ext2 virtio image。也就是说，
+放在该 server guest 的 `/state/legofs-data`；`/state` 是独立的 4 GiB ext2 virtio image。也就是说，
 当前 WAL/recovery base 的 `fsync` 完成点是 server-local state disk，不是共享 CXL persistence domain。
 这可以验证单次运行内的 syscall、coherence、崩溃重放代码路径，但不能证明 server 故障后由另一
 server 接管，也不能把 multi-server metadata authority 说成共享持久化。

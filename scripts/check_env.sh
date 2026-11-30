@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 
 set -euo pipefail
+source "$(dirname -- "${BASH_SOURCE[0]}")/legofs-env-compat.sh"
 
 usage() {
     cat <<'EOF'
@@ -34,9 +35,9 @@ export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$REPO/target/riscv64}
 readonly DATA_ROOT=${LEGOFS_DATA_ROOT:-$WORK_ROOT}
 readonly RUN_ROOT=${LEGOFS_RUN_ROOT:-$WORK_ROOT/legofs-basic-check}
 readonly SERVER_ADDR=127.0.0.1:3345
-readonly SERVER_BIN=$CARGO_TARGET_DIR/release/badfs-server
-readonly INTERCEPT_SO=$CARGO_TARGET_DIR/release/libbadfs_intercept.so
-readonly BENCH_BIN=$CARGO_TARGET_DIR/release/badfs-bench
+readonly SERVER_BIN=$CARGO_TARGET_DIR/release/legofs-server
+readonly INTERCEPT_SO=$CARGO_TARGET_DIR/release/liblegofs_intercept.so
+readonly BENCH_BIN=$CARGO_TARGET_DIR/release/legofs-bench
 readonly RELEASE_DIR=$CARGO_TARGET_DIR/release
 
 fail() {
@@ -69,7 +70,7 @@ if readelf -d "$INTERCEPT_SO" | grep -q 'libsyscall_intercept.so.0'; then
         fail "syscall-intercept companion is not RISC-V: $SYSINT_SO"
 fi
 
-for process_name in badfs-server io500 mpirun orted prted; do
+for process_name in legofs-server io500 mpirun orted prted; do
     if process_pids=$(pgrep -x "$process_name"); then
         process_pids=${process_pids//$'\n'/,}
         printf 'busy_process=%s pids=%s\n' \

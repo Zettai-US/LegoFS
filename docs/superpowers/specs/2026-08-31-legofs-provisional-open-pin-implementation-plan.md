@@ -5,7 +5,7 @@
 
 ## 1. Contract 与失败测试
 
-- 在 `badfs-common/fs_ops` 新增 bounded request/response 与独立 opcode；bump codec version。
+- 在 `legofs-common/fs_ops` 新增 bounded request/response 与独立 opcode；bump codec version。
 - encode/decode golden、trailing/malformed、zero OFD、remote-home、symlink/directory/miss、stale
   revalidation 测试先行。
 - response 明确携带 `open_pinned`，client 不根据“返回了 metadata”猜测 pin。

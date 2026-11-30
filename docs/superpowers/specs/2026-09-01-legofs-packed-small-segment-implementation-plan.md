@@ -35,9 +35,9 @@
 
 **Files:**
 
-- Create: `components/legofs/badfs-common/src/small_segment.rs`
-- Modify: `components/legofs/badfs-common/src/lib.rs`
-- Test: `components/legofs/badfs-common/src/small_segment.rs`
+- Create: `components/legofs/legofs-common/src/small_segment.rs`
+- Modify: `components/legofs/legofs-common/src/lib.rs`
+- Test: `components/legofs/legofs-common/src/small_segment.rs`
 
 **Interfaces:**
 
@@ -60,15 +60,15 @@ pub struct SmallSegmentPool { /* bounded runtime allocator over deterministic ce
 - [ ] Implement `SmallSegmentGeometry::new(pool_partition_length, max_general_extents, requested_small_segments, map_alignment)` so it first computes descriptor/publication counts and aligned header, then small/general areas. Require at least one aligned general extent.
 - [ ] Implement deterministic `segment_offset`, `cell_offset`, `publication_offset`, and checked `SmallCellRef` validation. No physical descriptor is created per cell.
 - [ ] Implement the in-memory segment/cell transition engine. Only `CleanFree -> ActiveAppend` emits `SegmentClaimRequired`; grants within an already active owner segment emit no durable allocator action.
-- [ ] Remotely run `cargo test -p badfs-common small_segment -- --nocapture` and the full `badfs-common` suite.
+- [ ] Remotely run `cargo test -p legofs-common small_segment -- --nocapture` and the full `legofs-common` suite.
 
 ### Task 2: Format and access pool layout v7
 
 **Files:**
 
-- Modify: `components/legofs/badfs-common/src/backend.rs`
-- Modify: `components/legofs/badfs-common/src/small_segment.rs`
-- Test: `components/legofs/badfs-common/src/backend.rs`
+- Modify: `components/legofs/legofs-common/src/backend.rs`
+- Modify: `components/legofs/legofs-common/src/small_segment.rs`
+- Test: `components/legofs/legofs-common/src/backend.rs`
 
 **Interfaces:**
 
@@ -86,14 +86,14 @@ impl CxlDaxBackend {
 - [ ] Add explicit v7 superblock fields and checksum domain. Persist the complete fresh geometry in the existing single format cut; do not persist a per-segment or per-cell descriptor table.
 - [ ] Keep all existing v2-v6 open paths byte-for-byte compatible. Expose v7 only through `open_packed_coherent_publication_at`.
 - [ ] Implement exact small-segment mapping and persistence helpers using the existing range-persist provider. A segment claim persists only the durable claim record supplied by Task 3, not allocator metadata per cell.
-- [ ] Remotely run focused backend reopen/corruption/provider-accounting tests and `cargo test -p badfs-common -j64`.
+- [ ] Remotely run focused backend reopen/corruption/provider-accounting tests and `cargo test -p legofs-common -j64`.
 
 ### Task 3: Version durable physical references and recovery
 
 **Files:**
 
-- Modify: `components/legofs/badfs-common/src/lifecycle.rs`
-- Test: `components/legofs/badfs-common/src/lifecycle.rs`
+- Modify: `components/legofs/legofs-common/src/lifecycle.rs`
+- Test: `components/legofs/legofs-common/src/lifecycle.rs`
 
 **Interfaces:**
 
@@ -123,19 +123,19 @@ pub struct LifecycleMappingPlacement {
 
 **Files:**
 
-- Modify: `components/legofs/badfs-common/src/fabric.rs`
-- Modify: `components/legofs/badfs-common/src/fs_ops.rs`
-- Modify: `components/legofs/badfs-common/src/serving_transport/bootstrap.rs`
-- Modify: `components/legofs/badfs-common/src/serving_transport/layout.rs`
-- Modify: `components/legofs/badfs-server/src/rpc.rs`
+- Modify: `components/legofs/legofs-common/src/fabric.rs`
+- Modify: `components/legofs/legofs-common/src/fs_ops.rs`
+- Modify: `components/legofs/legofs-common/src/serving_transport/bootstrap.rs`
+- Modify: `components/legofs/legofs-common/src/serving_transport/layout.rs`
+- Modify: `components/legofs/legofs-server/src/rpc.rs`
 - Modify: `components/legofs/scripts/run_lifecycle_io500.py`
-- Test: `components/legofs/badfs-common/tests/serving_transport.rs`
-- Test: `components/legofs/badfs-server/tests/cxl_dispatch_equivalence.rs`
+- Test: `components/legofs/legofs-common/tests/serving_transport.rs`
+- Test: `components/legofs/legofs-server/tests/cxl_dispatch_equivalence.rs`
 - Test: `components/legofs/scripts/tests/test_lifecycle_io500_runner.py`
 
 - [ ] Add `PACKED_SMALL_SEGMENTS` as a new negotiated capability bit and increment the serving format generation/layout digest domain. Add fixed-width placement encoding with reserved-zero and trailing-byte rejection.
 - [ ] Replace grant/read fields with `LifecycleMappingPlacement`; legacy paths encode `data_offset=0` and a `LegacyWindow` ref.
-- [ ] Add strict server settings `BADFS_LIFECYCLE_PACKED_SMALL_SEGMENTS` and `BADFS_LIFECYCLE_SMALL_SEGMENT_COUNT`. Candidate requires coherent device layout, v7, the new capability, and a nonzero count; any mismatch fails before SERVING.
+- [ ] Add strict server settings `LEGOFS_LIFECYCLE_PACKED_SMALL_SEGMENTS` and `LEGOFS_LIFECYCLE_SMALL_SEGMENT_COUNT`. Candidate requires coherent device layout, v7, the new capability, and a nonzero count; any mismatch fails before SERVING.
 - [ ] Extend runner geometry and manifest with v7 inputs, selected capability, pool checksum, and an A/B selector. Baseline stays v6 and candidate uses v7 from the same payload and unchanged platform artifacts.
 - [ ] Test CXL dispatch equivalence for acquire/commit/read and rejection of old session, wrong generation, out-of-range cell, overlapping placement, and TCP-only codec use.
 - [ ] Remotely run common/server/runner focused tests.
@@ -144,10 +144,10 @@ pub struct LifecycleMappingPlacement {
 
 **Files:**
 
-- Modify: `components/legofs/badfs-common/src/lifecycle.rs`
-- Modify: `components/legofs/badfs-server/src/rpc.rs`
-- Test: `components/legofs/badfs-common/src/lifecycle.rs`
-- Test: `components/legofs/badfs-server/tests/cxl_dispatch_equivalence.rs`
+- Modify: `components/legofs/legofs-common/src/lifecycle.rs`
+- Modify: `components/legofs/legofs-server/src/rpc.rs`
+- Test: `components/legofs/legofs-common/src/lifecycle.rs`
+- Test: `components/legofs/legofs-server/tests/cxl_dispatch_equivalence.rs`
 
 - [ ] Write a failing end-to-end lifecycle test in which 513 writes of lengths spanning `1..=4096` use two segment claims, 513 cell grants, zero legacy reserve calls, and zero cell allocator-persist barriers; a 4097-byte write remains legacy.
 - [ ] In `acquire_direct_write_arena`, select packed cells solely from canonical semantic length. Claim a segment durably before the first grant, then allocate subsequent owner cells without backend reserve or lifecycle durable append.
@@ -161,11 +161,11 @@ pub struct LifecycleMappingPlacement {
 
 **Files:**
 
-- Modify: `components/legofs/badfs-client/src/fabric_mapping.rs`
-- Modify: `components/legofs/badfs-client/src/lib.rs`
-- Modify: `components/legofs/badfs-intercept/src/lib.rs`
-- Test: `components/legofs/badfs-client/src/fabric_mapping.rs`
-- Test: `components/legofs/badfs-client/src/lib.rs`
+- Modify: `components/legofs/legofs-client/src/fabric_mapping.rs`
+- Modify: `components/legofs/legofs-client/src/lib.rs`
+- Modify: `components/legofs/legofs-intercept/src/lib.rs`
+- Test: `components/legofs/legofs-client/src/fabric_mapping.rs`
+- Test: `components/legofs/legofs-client/src/lib.rs`
 - Test: existing intercept syscall tests
 
 - [ ] Add failing tests for a bounded process-wide `SegmentMappingCache` keyed by `(region_id, segment_id, segment_generation, access_mode)`, one mmap for many cells, deterministic eviction, stale-generation rejection, and no eviction with pending cells.

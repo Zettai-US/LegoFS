@@ -355,7 +355,7 @@ def main() -> int:
                 invariant["error"] = error.message
     verdict = "passed" if failure is None else "failed"
     result = {
-        "schema_version": "badfs.lifecycle.invariants.v1",
+        "schema_version": "legofs.lifecycle.invariants.v1",
         "checker": "check_lifecycle_trace.py/v2",
         "contract": contract["schema_version"],
         "verdict": verdict,

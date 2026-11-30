@@ -1,6 +1,6 @@
 {
-  "schema_version": "badfs.lifecycle.contract.v1",
-  "trace_schema": "badfs.lifecycle.v1",
+  "schema_version": "legofs.lifecycle.contract.v1",
+  "trace_schema": "legofs.lifecycle.v1",
   "lifecycle_model_commit": "e5ddb5f4b0e18e23733758d2e44032d1b185052e",
   "legal_transitions": [
     ["Free", "Reserved"],

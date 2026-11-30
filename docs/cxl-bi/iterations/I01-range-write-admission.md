@@ -68,16 +68,16 @@ storage worker 之前，因此等待者不会阻塞当前 owner 的 persist/publ
 
 修改文件：
 
-- `badfs-common/src/lifecycle.rs`
-- `badfs-client/src/lib.rs`
-- `badfs-server/src/rpc.rs`
+- `legofs-common/src/lifecycle.rs`
+- `legofs-client/src/lib.rs`
+- `legofs-server/src/rpc.rs`
 
 ## 4. 本地与 host-level 验证
 
 | 检查 | 结果 |
 |---|---:|
-| `cargo test -p badfs-common -p badfs-client -p badfs-server --lib` | 156 + 26 + 37 通过，2 ignored |
-| `cargo test -p badfs-server --test lifecycle_multiclient_history` | 3/3 通过 |
+| `cargo test -p legofs-common -p legofs-client -p legofs-server --lib` | 156 + 26 + 37 通过，2 ignored |
+| `cargo test -p legofs-server --test lifecycle_multiclient_history` | 3/3 通过 |
 | FIFO、同 op replay、owner cleanup、idle gate 回收 | 通过 |
 | 正常 release 与 owner death 的 teardown 区分 | 通过 |
 | `cargo fmt --all` / `git diff --check` | 通过 |

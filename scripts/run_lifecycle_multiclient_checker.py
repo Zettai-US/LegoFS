@@ -62,7 +62,7 @@ def checker_verdict(
 def copy_checker_identity(checker: Path, output: Path) -> dict[str, str]:
     sources = {
         "deps.edn": checker / "deps.edn",
-        "jepsen_checker.clj": checker / "src" / "badfs" / "jepsen_checker.clj",
+        "jepsen_checker.clj": checker / "src" / "legofs" / "jepsen_checker.clj",
     }
     identity = output / "checker-identity"
     identity.mkdir(parents=True)
@@ -76,7 +76,7 @@ def copy_checker_identity(checker: Path, output: Path) -> dict[str, str]:
     (identity / "identity.json").write_text(
         json.dumps(
             {
-                "adapter": "tools/badfs-jepsen-checker",
+                "adapter": "tools/legofs-jepsen-checker",
                 "source_path": str(checker),
                 "hashes": hashes,
             },
@@ -974,7 +974,7 @@ def validate_concurrency_witnesses(summary: dict, production: Path) -> None:
             raise RuntimeError("lifecycle concurrency range exceeds u64")
         return start, length
 
-    if summary.get("concurrency_schema_version") != "badfs.lifecycle.concurrency.v1":
+    if summary.get("concurrency_schema_version") != "legofs.lifecycle.concurrency.v1":
         raise RuntimeError("generator concurrency schema drifted")
     witnesses = summary.get("concurrency_witnesses")
     if not isinstance(witnesses, list) or len(witnesses) != 2:
@@ -1400,7 +1400,7 @@ def main() -> int:
         observations = summary.get("direct_read_observations", 0)
         if (
             summary.get("schema_version")
-            != "badfs.lifecycle.multiclient-history.v2"
+            != "legofs.lifecycle.multiclient-history.v2"
             or observations <= 0
             or summary.get("direct_read_releases") != observations
             or summary.get("final_audit", {}).get("active_read_leases") != 0
@@ -1501,9 +1501,9 @@ def main() -> int:
     )
     result = {
         "schema_version": (
-            "badfs.lifecycle.multiclient-checker-result.v2"
+            "legofs.lifecycle.multiclient-checker-result.v2"
             if direct_read_mode
-            else "badfs.lifecycle.multiclient-checker-result.v1"
+            else "legofs.lifecycle.multiclient-checker-result.v1"
         ),
         "verdict": "accepted",
         "source_head": head,

@@ -49,14 +49,14 @@ fail-closed。
 ```text
 pending_operations = 0
 payload_checksum_scans = 0
-forbidden_badfs_forward = 0
+forbidden_legofs_forward = 0
 checksum/epoch/lease failures = 0
 Blob/staging/legacy payload = 0
 owned process residue = 0
 ```
 
-完整回归同时通过：Python runner/checker 125/125；Cargo 中 `badfs-common` 163、`badfs-client` 26
-（另 2 项按设计 ignored）、`badfs-intercept` 9、`badfs-server` 37，以及 8 项 multiclient/crash/reuse
+完整回归同时通过：Python runner/checker 125/125；Cargo 中 `legofs-common` 163、`legofs-client` 26
+（另 2 项按设计 ignored）、`legofs-intercept` 9、`legofs-server` 37，以及 8 项 multiclient/crash/reuse
 集成测试。运行结束没有残留 server、IOR、MDTest 或 IO500 进程。
 
 诊断 aggregate（仍为 INVALID）三次中位数由 0.031111 增至 0.035326，+13.55%。该值不作为正式

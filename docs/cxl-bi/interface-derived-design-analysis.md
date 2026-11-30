@@ -71,7 +71,7 @@ per-object physical descriptor 压力。
 
 | 检查 | 结果 | 能证明什么 | 不能证明什么 |
 |---|---:|---|---|
-| `badfs-common` library tests | 154/154 | 当前状态机和基础类型测试通过 | 系统级并发与硬件 BI |
+| `legofs-common` library tests | 154/154 | 当前状态机和基础类型测试通过 | 系统级并发与硬件 BI |
 | lifecycle multiclient tests | 3/3 | 七类 history 的检查器路径通过 | 两个 OS/QEMU client |
 | release multiclient generator | 7 cases accepted | 两个独立 RPC session/owner 可产生并发 history | 2C1S 扩展性与性能 |
 | direct-read generator | accepted | acquire/validate/map/read/unmap/release 路径可执行 | 稳态零 RPC 读取 |
@@ -127,7 +127,7 @@ E2E，也说明依赖检查必须验证实际能力，不能只验证二进制�
 
 当前 `mmap` 只发生在 client 内部：一次 `read()` 或 `write()` 获取 grant 后，client 打开本地
 device、`fstat`、`mmap` exact range、复制数据、`munmap`，再继续 RPC。应用自己的
-`mmap(..., MAP_SHARED, ...)` 和 `msync()` 没有被 BadFS syscall dispatcher 实现。
+`mmap(..., MAP_SHARED, ...)` 和 `msync()` 没有被 LegoFS syscall dispatcher 实现。
 
 因此目前能够声称的是“POSIX read/write 的内部 direct mapping”，不能声称：
 
@@ -184,13 +184,13 @@ mutex，所以另一请求可能先观察到新名字，再遇到尚未完成的
 
 ### 4.4 syscall 进入 intercept 后仍需证明最终处置
 
-intercept hook 看见 syscall 不等于 BadFS 已经处理它：dispatcher 未实现的调用仍会返回
-`ForwardToKernel`。对 BadFS base path/fd 而言，这可能让 benchmark 静默落到 host filesystem；
-application-created thread 也可能进入 hook、但没有 thread-local BadFS client。`sync`、application
+intercept hook 看见 syscall 不等于 LegoFS 已经处理它：dispatcher 未实现的调用仍会返回
+`ForwardToKernel`。对 LegoFS base path/fd 而言，这可能让 benchmark 静默落到 host filesystem；
+application-created thread 也可能进入 hook、但没有 thread-local LegoFS client。`sync`、application
 `mmap/msync` 是直接风险。
 
-当前工作树已在 BadFS client dispatcher 外层加入最终处置闭包：先判断 path/fd/global durability
-ownership，再把结果唯一分类为 handled、rejected、non-BadFS forward 或 forbidden BadFS forward；
+当前工作树已在 LegoFS client dispatcher 外层加入最终处置闭包：先判断 path/fd/global durability
+ownership，再把结果唯一分类为 handled、rejected、non-LegoFS forward 或 forbidden LegoFS forward；
 最后一种在返回内核前变成 `ENOTSUP`。I09 已让 `sync/syncfs` 在 durable-write profile 中执行全
 server authoritative audit，真实 IO500 复测的 forbidden forward 为零；它不是未来 V/D 模型的
 captured-target/group-commit。这个检查不是第二套 syscall interception，而是 intercept 后的防逃逸 gate。
@@ -198,13 +198,13 @@ captured-target/group-commit。这个检查不是第二套 syscall interception�
 正式性能结果必须先有：
 
 ```text
-handled_badfs_syscalls[type]
-rejected_badfs_syscalls[type]
-forwarded_non_badfs_syscalls[type]
-forbidden_badfs_forward[type]
+handled_legofs_syscalls[type]
+rejected_legofs_syscalls[type]
+forwarded_non_legofs_syscalls[type]
+forbidden_legofs_forward[type]
 ```
 
-只要 `forbidden_badfs_forward != 0`，该 run 就无效，而不是“兼容 fallback”。
+只要 `forbidden_legofs_forward != 0`，该 run 就无效，而不是“兼容 fallback”。
 
 ### 4.5 当前同步 proof I/O 会淹没被测协议
 
@@ -228,7 +228,7 @@ fsync。这个机制很适合早期 crash-proof，但不能进入 performance pr
 
 ### 4.6 现有 host multiclient 的准确边界
 
-`badfs-lifecycle-multiclient` 是一个 current-thread Tokio 进程。它在本进程内启动一个 server task，
+`legofs-lifecycle-multiclient` 是一个 current-thread Tokio 进程。它在本进程内启动一个 server task，
 建立两个 `HistoryClient` RPC connection，owner 分别为 10001 和 20002，并用 `tokio::join!`
 制造并发。它证明的是“两逻辑 client session 的状态机 history”，不是：
 
@@ -423,7 +423,7 @@ IO500 score；性能轮要保存 rank CSV、实际 operation count、stonewall s
 | mdtest hard delete | `-r` | dir shard update、open/link lifetime、reclaim backlog |
 | find easy/hard | 遍历 mdtest tree，按 name/size/newer 过滤 | readdir snapshot、stat cache、目录只读 fan-out |
 
-MDTest 的 `-Y` 会调用 `sync`。I09 首轮真实运行捕获到 host forward，随后已补齐 BadFS
+MDTest 的 `-Y` 会调用 `sync`。I09 首轮真实运行捕获到 host forward，随后已补齐 LegoFS
 `sync/syncfs` 并在复测中证明 forbidden forward 为零。当前 profile 是 `V == D` 的 durable-write，
 所以 sync audit 足以保持既有语义；它不替代后续 V/D profile 的 captured-target durable barrier。
 
@@ -433,14 +433,14 @@ MDTest 的 `-Y` 会调用 `sync`。I09 首轮真实运行捕获到 host forward�
 
 | syscall 类别 | 目标行为 |
 |---|---|
-| BadFS base path lookup/open/stat/create/unlink/rename | handled 或明确 `ENOTSUP`，禁止 host forward |
-| BadFS fd read/write/pread/pwrite/readv/writev/lseek/fsync/fdatasync/close | handled，禁止 host forward |
+| LegoFS base path lookup/open/stat/create/unlink/rename | handled 或明确 `ENOTSUP`，禁止 host forward |
+| LegoFS fd read/write/pread/pwrite/readv/writev/lseek/fsync/fdatasync/close | handled，禁止 host forward |
 | `sync`/`syncfs` | 推进 LegoFS 全局/文件系统 durable barrier |
 | application `mmap/msync` | 初始 IO500 profile 若未使用可为 0；一旦出现必须 fail closed，不能伪装 host mmap |
-| 非 BadFS 路径、MPI/runtime fd | 允许 host forward，并单独计数 |
+| 非 LegoFS 路径、MPI/runtime fd | 允许 host forward，并单独计数 |
 
 还必须验证每个真正执行 I/O 的 application thread 已启用 interception。仅进程 constructor 成功并不
-证明 MPI/worker thread 的 syscall 进入 BadFS。
+证明 MPI/worker thread 的 syscall 进入 LegoFS。
 
 ## 8. Coherence 状态机
 
@@ -716,12 +716,12 @@ queue wait 分开统计。
 ### 10.5 `fsync/fdatasync/sync/syncfs`
 
 **当前路径：** lifecycle fsync 更新 size 后 query file_info；普通 write 已逐次 persist；`sync/syncfs`
-已进入 BadFS 并 audit 所有 authoritative lifecycle store 的 pending operation，但不产生新的 group commit。
+已进入 LegoFS 并 audit 所有 authoritative lifecycle store 的 pending operation，但不产生新的 group commit。
 
 **目标路径：** `fsync` capture file target V；驱动 data、extent、required inode/size records 与 commit
 到 persistence domain；group commit 后更新 D。`fdatasync` 可跳过非必要 timestamps，但不能跳过
 恢复 file data 所需的 size/extent。`sync` capture 全部 dirty shard 的 target vector；`syncfs` 只处理
-对应 BadFS instance。
+对应 LegoFS instance。
 
 **linearization/durability：** syscall return 前 `D >= captured target`。并发新 write 可以落在 target
 之后，由下一次 barrier 负责。
@@ -828,7 +828,7 @@ MAPPABLE_STABLE_DPA
 - cache-line BI 处理同一 stable DPA 上的 store visibility；
 - `msync/fsync` 处理 dirty range 到 persistence domain 的顺序；
 - truncate/unlink 必须跨 host revoke PTE 并等待 mapping epoch，不能只发软件 lease release；
-- 在该内核路径完成前，strict IO500/profile 对 BadFS fd 的 mmap/msync 必须 `ENOTSUP`，不能 forward。
+- 在该内核路径完成前，strict IO500/profile 对 LegoFS fd 的 mmap/msync 必须 `ENOTSUP`，不能 forward。
 
 ## 11. NAND-backed 单一 DAX data plane 的可验证设计
 
@@ -993,7 +993,7 @@ retire list；不把内部 payload checksum 当唯一 oracle。
 | 层 | 指标 |
 |---|---|
 | application | IO500 phase rate/bandwidth、rank CSV、useful bytes/ops、p50/p95/p99 |
-| syscall | handled/rejected/forwarded by type、BadFS forbidden forward、thread/rank coverage |
+| syscall | handled/rejected/forwarded by type、LegoFS forbidden forward、thread/rank coverage |
 | protocol | SQE/CQE、同步 round trips、batch size、retry、fallback、owner migration |
 | data | useful/logical/mapped/backing read/write bytes、COW/delta/merge bytes |
 | checksum | production payload checksum bytes 应为 0；benchmark/integrity profile 单列 |
@@ -1007,7 +1007,7 @@ retire list；不把内部 payload checksum 当唯一 oracle。
 不能只看 aggregate IO500 score。候选必须同时满足：
 
 1. 对应 semantic、coherence、persistency gate 全通过；
-2. application `-R/-X` 通过且 BadFS forbidden forward 为 0；
+2. application `-R/-X` 通过且 LegoFS forbidden forward 为 0；
 3. primary phase 指标显著改善；
 4. 结构性工作量按预测变化，例如 checksum bytes 从 4 MiB/range 到 0；
 5. 没有把 latency 移到未计时的 close/background，并让 `fsync/sync` 语义失真；
@@ -1106,7 +1106,7 @@ retire list；不把内部 payload checksum 当唯一 oracle。
 
 后续每轮从下面选一个主假设，不同时修改多个层次：
 
-1. **F0 syscall census：** I09 已捕获并修复 `sync` escape；strict IO500 smoke 的 BadFS forbidden
+1. **F0 syscall census：** I09 已捕获并修复 `sync` escape；strict IO500 smoke 的 LegoFS forbidden
    forward 继续固定为 0，升级 workload/API 后必须重跑。
 2. **F1 V/D：** 将普通 write 从 durable-success 改为 visible-success 后，write barrier/op 降到 0；IOR
    `-e` 仍能让 crash recovery 达到 captured V。

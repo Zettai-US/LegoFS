@@ -41,7 +41,7 @@ class GigaNativeRankTests(unittest.TestCase):
                 "config.ini",
             ],
         )
-        self.assertEqual(environment["BADFS_CLIENT_ENDPOINT_ID"], "1")
+        self.assertEqual(environment["LEGOFS_CLIENT_ENDPOINT_ID"], "1")
         self.assertEqual(environment["BASE"], "kept")
 
     def test_mpich_and_pmix_rank_are_supported(self):
@@ -111,7 +111,7 @@ class GigaNativeRankTests(unittest.TestCase):
         self.assertEqual(command, "/usr/bin/numactl")
         self.assertEqual(command, arguments[0])
         self.assertEqual(arguments[-2:], ["/opt/io500", "config.ini"])
-        self.assertEqual(environment["BADFS_CLIENT_ENDPOINT_ID"], "6")
+        self.assertEqual(environment["LEGOFS_CLIENT_ENDPOINT_ID"], "6")
 
     def test_placement_mode_runs_inside_numactl_and_records_interval(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -140,7 +140,7 @@ class GigaNativeRankTests(unittest.TestCase):
             bound_argv = arguments[separator + 3 :]
             with mock.patch.dict(
                 MODULE.os.environ,
-                {"OMPI_COMM_WORLD_RANK": "1", "BADFS_CLIENT_ENDPOINT_ID": "1"},
+                {"OMPI_COMM_WORLD_RANK": "1", "LEGOFS_CLIENT_ENDPOINT_ID": "1"},
                 clear=True,
             ), mock.patch.object(
                 MODULE, "current_allowed_cpus", return_value={7}

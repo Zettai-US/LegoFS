@@ -71,9 +71,9 @@ OFFICIAL_CONFIG_SOURCE = Path(__file__).with_name(
 )
 DIRECTORY_SMOKE_SOURCE = Path(__file__).with_name("posix_directory_smoke.py")
 IO500_VERSION = "io500-isc26_v2"
-RUN_SCHEMA = "badfs.lifecycle.io500-run.v1"
-OWNERSHIP_SCHEMA = "badfs.lifecycle.io500-ownership.v1"
-INSPECTION_PREFIX = "badfs_lifecycle_inspection "
+RUN_SCHEMA = "legofs.lifecycle.io500-run.v1"
+OWNERSHIP_SCHEMA = "legofs.lifecycle.io500-ownership.v1"
+INSPECTION_PREFIX = "legofs_lifecycle_inspection "
 EXPECTED_TASKS = (
     "ior-easy-write",
     "ior-rnd4K-write",
@@ -132,10 +132,10 @@ CLIENT_ERROR_PATTERN = re.compile(
     r"checksum.*(?:error|mismatch)|incorrect data|\benospc\b|no space left|"
     r"segmentation fault|assertion.*failed|\bpanic(?:ked)?\b|"
     r"intercept disabled|client init failed|forwarded to kernel|"
-    r"LEGOFS_REMOVE_FAILURE|BADFS_REMOVE_METADATA_FAILED|"
-    r"BADFS_DIRECT_MUTATION_HANDOFF_FAILED|"
-    r"BADFS_DIRECT_MUTATION_RETRY(?:_COMPLETE)?|"
-    r"LEGOFS_FIRST_BADFS_NON_NOT_FOUND_ERROR|FAILED in POSIX_",
+    r"LEGOFS_REMOVE_FAILURE|LEGOFS_REMOVE_METADATA_FAILED|"
+    r"LEGOFS_DIRECT_MUTATION_HANDOFF_FAILED|"
+    r"LEGOFS_DIRECT_MUTATION_RETRY(?:_COMPLETE)?|"
+    r"LEGOFS_FIRST_LEGOFS_NON_NOT_FOUND_ERROR|FAILED in POSIX_",
     re.IGNORECASE,
 )
 RAS_PATTERN = re.compile(
@@ -145,12 +145,12 @@ RAS_PATTERN = re.compile(
     re.IGNORECASE,
 )
 CXL_SERVER_LAYOUT_PATTERN = re.compile(
-    r"BADFS_SERVER_INIT_STAGE=cxl_bootstrap_bound\s+"
+    r"LEGOFS_SERVER_INIT_STAGE=cxl_bootstrap_bound\s+"
     r"address=\S+\s+authority=(\d+)\s+region=\S+\s+layout_digest=\d+\s+"
     r"data_pool_offset=(\d+)\s+data_pool_length=(\d+)"
 )
-SYSTEM_SYNC_BRIDGED_TOKEN = "BADFS_SYSTEM_SYNC_BRIDGED"
-INTERCEPT_EXECUTABLE_SKIPPED_TOKEN = "BADFS_INTERCEPT_EXECUTABLE_SKIPPED"
+SYSTEM_SYNC_BRIDGED_TOKEN = "LEGOFS_SYSTEM_SYNC_BRIDGED"
+INTERCEPT_EXECUTABLE_SKIPPED_TOKEN = "LEGOFS_INTERCEPT_EXECUTABLE_SKIPPED"
 FORBIDDEN_CXL_COUNTERS = (
     "unsupported_serving_calls_after_cxl_ready",
     "filesystem_tcp_requests_after_cxl_ready",
@@ -1080,8 +1080,8 @@ def resolve_paths(args: argparse.Namespace) -> RuntimePaths:
         allowed_root=allowed,
         run_root=run,
         bundle=bundle,
-        server=resolve_file(args.server_bin, "BadFS server", executable=True),
-        intercept=resolve_file(args.intercept_so, "BadFS intercept", executable=False),
+        server=resolve_file(args.server_bin, "LegoFS server", executable=True),
+        intercept=resolve_file(args.intercept_so, "LegoFS intercept", executable=False),
         inspector=resolve_file(args.inspector_bin, "lifecycle inspector", executable=True),
         io500=resolve_file(args.io500_bin, "IO500", executable=True),
         verifier=resolve_file(args.io500_verify, "IO500 verifier", executable=True),
@@ -1122,8 +1122,8 @@ def preflight(args: argparse.Namespace, paths: RuntimePaths) -> dict[str, Any]:
     build_manifest = None
     if getattr(args, "build_manifest", None):
         build_manifest = validate_build_manifest(Path(args.build_manifest), {
-            "badfs_server": paths.server, "badfs_bench": paths.inspector,
-            "badfs_intercept": paths.intercept, "io500": paths.io500,
+            "legofs_server": paths.server, "legofs_bench": paths.inspector,
+            "legofs_intercept": paths.intercept, "io500": paths.io500,
             "io500_verify": paths.verifier,
         })
     validate_native_cxl_topology(args)
@@ -1221,12 +1221,16 @@ def preflight(args: argparse.Namespace, paths: RuntimePaths) -> dict[str, Any]:
     }
 
 
+LEGACY_ENV_PREFIX = "BADFS_"
+
+
 def clean_subprocess_env() -> dict[str, str]:
     blocked = {"LD_PRELOAD", "RUST_LOG"}
+    # LegoFS binaries still honour pre-rename BADFS_* aliases, so drop both.
     return {
         key: value
         for key, value in os.environ.items()
-        if not key.startswith("BADFS_") and key not in blocked
+        if not key.startswith(("LEGOFS_", LEGACY_ENV_PREFIX)) and key not in blocked
     }
 
 
@@ -1300,7 +1304,7 @@ def diagnostic_client_environment(
         endpoint = args.mpi_ranks + diagnostic_index
         if endpoint >= serving_client_lane_count(args.serving_max_clients):
             raise RunnerError("CXL diagnostic endpoint is outside CLIENT_FS lanes")
-        configured["BADFS_CLIENT_ENDPOINT_ID"] = str(endpoint)
+        configured["LEGOFS_CLIENT_ENDPOINT_ID"] = str(endpoint)
     return configured
 
 
@@ -1317,36 +1321,36 @@ def server_environment(
     environment = clean_subprocess_env()
     environment.update(
         {
-            "BADFS_BACKEND": "memory",
-            "BADFS_DATA_DIR": str(data_dir),
-            "BADFS_WAL": "1",
-            "BADFS_DISABLE_WAL": "0",
-            "BADFS_SNAPSHOT_EVERY": "1000000000",
-            "BADFS_SERVER_ADDR": f"127.0.0.1:{args.server_port if port is None else port}",
-            "BADFS_SERVER_RUNTIME_WORKERS": str(getattr(args, "server_runtime_workers", 4)),
-            "BADFS_FABRIC_STAGED_IO": "0",
-            "BADFS_LIFECYCLE_BLOB": "1",
-            "BADFS_LIFECYCLE_DIRECT_FINAL": "1",
-            "BADFS_LIFECYCLE_DIRECT_READ": "1",
-            "BADFS_LIFECYCLE_COHERENT_READ_CACHE": "1",
-            "BADFS_LIFECYCLE_CLEAN_FREE_POOL": "1",
-            "BADFS_LIFECYCLE_DEVICE": str(pool),
-            "BADFS_LIFECYCLE_POOL_SIZE": str(geometry.file_bytes),
-            "BADFS_LIFECYCLE_MAX_EXTENTS": str(geometry.max_extents),
-            "BADFS_LIFECYCLE_PACKED_SMALL_SEGMENTS": (
+            "LEGOFS_BACKEND": "memory",
+            "LEGOFS_DATA_DIR": str(data_dir),
+            "LEGOFS_WAL": "1",
+            "LEGOFS_DISABLE_WAL": "0",
+            "LEGOFS_SNAPSHOT_EVERY": "1000000000",
+            "LEGOFS_SERVER_ADDR": f"127.0.0.1:{args.server_port if port is None else port}",
+            "LEGOFS_SERVER_RUNTIME_WORKERS": str(getattr(args, "server_runtime_workers", 4)),
+            "LEGOFS_FABRIC_STAGED_IO": "0",
+            "LEGOFS_LIFECYCLE_BLOB": "1",
+            "LEGOFS_LIFECYCLE_DIRECT_FINAL": "1",
+            "LEGOFS_LIFECYCLE_DIRECT_READ": "1",
+            "LEGOFS_LIFECYCLE_COHERENT_READ_CACHE": "1",
+            "LEGOFS_LIFECYCLE_CLEAN_FREE_POOL": "1",
+            "LEGOFS_LIFECYCLE_DEVICE": str(pool),
+            "LEGOFS_LIFECYCLE_POOL_SIZE": str(geometry.file_bytes),
+            "LEGOFS_LIFECYCLE_MAX_EXTENTS": str(geometry.max_extents),
+            "LEGOFS_LIFECYCLE_PACKED_SMALL_SEGMENTS": (
                 "1" if geometry.layout_version == PACKED_POOL_LAYOUT_VERSION else "0"
             ),
-            "BADFS_LIFECYCLE_SMALL_SEGMENT_COUNT": str(geometry.small_segment_count),
-            "BADFS_START_MODE": "genesis",
-            "BADFS_LIFECYCLE_FRESH_PROVISIONED": "functional_model_only",
-            "BADFS_LIFECYCLE_PROVISIONING_GENERATION": "1",
-            "BADFS_LIFECYCLE_FAILPOINTS": "0",
-            "BADFS_LIFECYCLE_TRACE": str(trace),
-            "BADFS_LIFECYCLE_TRACE_MODE": getattr(args, "lifecycle_trace", "full"),
-            "BADFS_LIFECYCLE_RUN_ID": args.run_id,
-            "BADFS_ROOT_UID": str(os.geteuid()),
-            "BADFS_ROOT_GID": str(os.getegid()),
-            "BADFS_ROOT_MODE": "0755",
+            "LEGOFS_LIFECYCLE_SMALL_SEGMENT_COUNT": str(geometry.small_segment_count),
+            "LEGOFS_START_MODE": "genesis",
+            "LEGOFS_LIFECYCLE_FRESH_PROVISIONED": "functional_model_only",
+            "LEGOFS_LIFECYCLE_PROVISIONING_GENERATION": "1",
+            "LEGOFS_LIFECYCLE_FAILPOINTS": "0",
+            "LEGOFS_LIFECYCLE_TRACE": str(trace),
+            "LEGOFS_LIFECYCLE_TRACE_MODE": getattr(args, "lifecycle_trace", "full"),
+            "LEGOFS_LIFECYCLE_RUN_ID": args.run_id,
+            "LEGOFS_ROOT_UID": str(os.geteuid()),
+            "LEGOFS_ROOT_GID": str(os.getegid()),
+            "LEGOFS_ROOT_MODE": "0755",
             "RUST_LOG": "warn,tarpc=error",
         }
     )
@@ -1354,31 +1358,31 @@ def server_environment(
         region_bytes = args.region_size_gib * GIB
         environment.update(
             {
-                "BADFS_SERVING_TRANSPORT": "cxl",
-                "BADFS_LIFECYCLE_DURABILITY_PROFILE": args.durability_profile.replace("-", "_"),
-                "BADFS_PAYLOAD_PERSISTENCE_OWNER": args.payload_persistence_owner.replace("-", "_"),
-                "BADFS_WRITER_PERSIST_PROVIDER": "msync",
-                "BADFS_LIFECYCLE_CLOSE_BATCH": "1" if args.close_batch_mode == "batched" else "0",
-                "BADFS_SNAPSHOT_INTERVAL_SECS": "0",
-                "BADFS_SERVING_CURSOR_MODE": args.serving_cursor_mode,
-                "BADFS_SERVING_CQ_WAIT_MODE": args.serving_cq_wait_mode,
-                "BADFS_SERVING_AUTHORITY_WAIT_MODE": getattr(args, "serving_authority_wait_mode", "timer_sleep"),
-                "BADFS_SERVING_MAX_CLIENTS": str(args.serving_max_clients),
-                "BADFS_LIFECYCLE_REGION_SIZE": str(region_bytes),
-                "BADFS_CXL_MAP_ALIGNMENT": str(EXTENT_PAGE_BYTES),
-                "BADFS_SERVER_COUNT": "1",
-                "BADFS_SERVER_INDEX": "0",
-                "BADFS_CLUSTER_GENERATION": "1",
-                "BADFS_LOG_STREAM_GENERATION": "1",
-                "BADFS_START_MODE": "genesis",
-                "BADFS_LIFECYCLE_BLOB": "0",
-                "BADFS_LIFECYCLE_DIRECT_REQUIRED": "1",
-                "BADFS_LIFECYCLE_DIRECT_READ_REQUIRED": "1",
-                "BADFS_LIFECYCLE_DEVICE_REQUIRED": "1",
-                "BADFS_LIFECYCLE_REGULAR_FILE_MODEL": "1",
-                "BADFS_LIFECYCLE_POOL_OFFSET": "0",
-                "BADFS_LIFECYCLE_POOL_SIZE": str(region_bytes),
-                "RUST_LOG": "warn,badfs_server=info,tarpc=error",
+                "LEGOFS_SERVING_TRANSPORT": "cxl",
+                "LEGOFS_LIFECYCLE_DURABILITY_PROFILE": args.durability_profile.replace("-", "_"),
+                "LEGOFS_PAYLOAD_PERSISTENCE_OWNER": args.payload_persistence_owner.replace("-", "_"),
+                "LEGOFS_WRITER_PERSIST_PROVIDER": "msync",
+                "LEGOFS_LIFECYCLE_CLOSE_BATCH": "1" if args.close_batch_mode == "batched" else "0",
+                "LEGOFS_SNAPSHOT_INTERVAL_SECS": "0",
+                "LEGOFS_SERVING_CURSOR_MODE": args.serving_cursor_mode,
+                "LEGOFS_SERVING_CQ_WAIT_MODE": args.serving_cq_wait_mode,
+                "LEGOFS_SERVING_AUTHORITY_WAIT_MODE": getattr(args, "serving_authority_wait_mode", "timer_sleep"),
+                "LEGOFS_SERVING_MAX_CLIENTS": str(args.serving_max_clients),
+                "LEGOFS_LIFECYCLE_REGION_SIZE": str(region_bytes),
+                "LEGOFS_CXL_MAP_ALIGNMENT": str(EXTENT_PAGE_BYTES),
+                "LEGOFS_SERVER_COUNT": "1",
+                "LEGOFS_SERVER_INDEX": "0",
+                "LEGOFS_CLUSTER_GENERATION": "1",
+                "LEGOFS_LOG_STREAM_GENERATION": "1",
+                "LEGOFS_START_MODE": "genesis",
+                "LEGOFS_LIFECYCLE_BLOB": "0",
+                "LEGOFS_LIFECYCLE_DIRECT_REQUIRED": "1",
+                "LEGOFS_LIFECYCLE_DIRECT_READ_REQUIRED": "1",
+                "LEGOFS_LIFECYCLE_DEVICE_REQUIRED": "1",
+                "LEGOFS_LIFECYCLE_REGULAR_FILE_MODEL": "1",
+                "LEGOFS_LIFECYCLE_POOL_OFFSET": "0",
+                "LEGOFS_LIFECYCLE_POOL_SIZE": str(region_bytes),
+                "RUST_LOG": "warn,legofs_server=info,tarpc=error",
             }
         )
     return environment
@@ -1402,25 +1406,25 @@ def client_environment(
     ports = [args.server_port + server for server in range(args.server_count)]
     environment.update(
         {
-            "BADFS_SERVERS": ",".join(f"127.0.0.1:{port}" for port in ports),
-            "BADFS_BASE_PATH": str(base_path),
-            "BADFS_DISTRIBUTOR": "consistent",
-            "BADFS_FSYNC_ON_CLOSE": "1",
-            "BADFS_TRACK_OPEN_SET": "1",
-            "BADFS_POSIX_DATA_PATH": "lifecycle",
-            "BADFS_FABRIC_STAGED_IO": "0",
-            "BADFS_DISABLE_FABRIC_MMAP": "0",
-            "BADFS_LIFECYCLE_DIRECT_FINAL": "1",
-            "BADFS_LIFECYCLE_DIRECT_READ": "1",
-            "BADFS_LIFECYCLE_COHERENT_PUBLICATION": "1",
-            "BADFS_LIFECYCLE_COHERENT_READ_CACHE": "1" if coherent_read_cache else "0",
-            "BADFS_LIFECYCLE_PACKED_SMALL_SEGMENTS": (
+            "LEGOFS_SERVERS": ",".join(f"127.0.0.1:{port}" for port in ports),
+            "LEGOFS_BASE_PATH": str(base_path),
+            "LEGOFS_DISTRIBUTOR": "consistent",
+            "LEGOFS_FSYNC_ON_CLOSE": "1",
+            "LEGOFS_TRACK_OPEN_SET": "1",
+            "LEGOFS_POSIX_DATA_PATH": "lifecycle",
+            "LEGOFS_FABRIC_STAGED_IO": "0",
+            "LEGOFS_DISABLE_FABRIC_MMAP": "0",
+            "LEGOFS_LIFECYCLE_DIRECT_FINAL": "1",
+            "LEGOFS_LIFECYCLE_DIRECT_READ": "1",
+            "LEGOFS_LIFECYCLE_COHERENT_PUBLICATION": "1",
+            "LEGOFS_LIFECYCLE_COHERENT_READ_CACHE": "1" if coherent_read_cache else "0",
+            "LEGOFS_LIFECYCLE_PACKED_SMALL_SEGMENTS": (
                 "1" if geometry.layout_version == PACKED_POOL_LAYOUT_VERSION else "0"
             ),
-            "BADFS_LIFECYCLE_READ_CACHE_ENTRIES": str(
+            "LEGOFS_LIFECYCLE_READ_CACHE_ENTRIES": str(
                 getattr(args, "read_cache_entries", DEFAULT_READ_CACHE_ENTRIES)
             ),
-            "BADFS_LIFECYCLE_WRITE_ARENA_SLOTS": str(
+            "LEGOFS_LIFECYCLE_WRITE_ARENA_SLOTS": str(
                 getattr(args, "write_arena_slots", DEFAULT_WRITE_ARENA_SLOTS)
             ),
             # libsyscall_intercept patches libc by default. IO500 and its
@@ -1437,38 +1441,38 @@ def client_environment(
         region_bytes = args.region_size_gib * GIB
         environment.update(
             {
-                "BADFS_SERVING_TRANSPORT": "cxl",
-                "BADFS_LIFECYCLE_DURABILITY_PROFILE": args.durability_profile.replace("-", "_"),
-                "BADFS_PAYLOAD_PERSISTENCE_OWNER": args.payload_persistence_owner.replace("-", "_"),
-                "BADFS_WRITER_PERSIST_PROVIDER": "msync",
-                "BADFS_LIFECYCLE_CLOSE_BATCH": "1" if args.close_batch_mode == "batched" else "0",
-                "BADFS_SNAPSHOT_INTERVAL_SECS": "0",
-                "BADFS_SERVING_CURSOR_MODE": args.serving_cursor_mode,
-                "BADFS_SERVING_CQ_WAIT_MODE": args.serving_cq_wait_mode,
-                "BADFS_SERVING_MAX_CLIENTS": str(args.serving_max_clients),
-                "BADFS_LIFECYCLE_REGION_SIZE": str(region_bytes),
-                "BADFS_CXL_MAP_ALIGNMENT": str(EXTENT_PAGE_BYTES),
-                "BADFS_SERVER_COUNT": "1",
-                "BADFS_CLUSTER_GENERATION": "1",
-                "BADFS_LOG_STREAM_GENERATION": "1",
-                "BADFS_LIFECYCLE_BLOB": "0",
-                "BADFS_LIFECYCLE_DIRECT_REQUIRED": "1",
-                "BADFS_LIFECYCLE_DIRECT_READ_REQUIRED": "1",
-                "BADFS_LIFECYCLE_DEVICE_REQUIRED": "1",
-                "BADFS_LIFECYCLE_REGULAR_FILE_MODEL": "1",
-                "BADFS_LIFECYCLE_DEVICES": ",".join(
+                "LEGOFS_SERVING_TRANSPORT": "cxl",
+                "LEGOFS_LIFECYCLE_DURABILITY_PROFILE": args.durability_profile.replace("-", "_"),
+                "LEGOFS_PAYLOAD_PERSISTENCE_OWNER": args.payload_persistence_owner.replace("-", "_"),
+                "LEGOFS_WRITER_PERSIST_PROVIDER": "msync",
+                "LEGOFS_LIFECYCLE_CLOSE_BATCH": "1" if args.close_batch_mode == "batched" else "0",
+                "LEGOFS_SNAPSHOT_INTERVAL_SECS": "0",
+                "LEGOFS_SERVING_CURSOR_MODE": args.serving_cursor_mode,
+                "LEGOFS_SERVING_CQ_WAIT_MODE": args.serving_cq_wait_mode,
+                "LEGOFS_SERVING_MAX_CLIENTS": str(args.serving_max_clients),
+                "LEGOFS_LIFECYCLE_REGION_SIZE": str(region_bytes),
+                "LEGOFS_CXL_MAP_ALIGNMENT": str(EXTENT_PAGE_BYTES),
+                "LEGOFS_SERVER_COUNT": "1",
+                "LEGOFS_CLUSTER_GENERATION": "1",
+                "LEGOFS_LOG_STREAM_GENERATION": "1",
+                "LEGOFS_LIFECYCLE_BLOB": "0",
+                "LEGOFS_LIFECYCLE_DIRECT_REQUIRED": "1",
+                "LEGOFS_LIFECYCLE_DIRECT_READ_REQUIRED": "1",
+                "LEGOFS_LIFECYCLE_DEVICE_REQUIRED": "1",
+                "LEGOFS_LIFECYCLE_REGULAR_FILE_MODEL": "1",
+                "LEGOFS_LIFECYCLE_DEVICES": ",".join(
                     str(configured_pool) for configured_pool in configured_pools
                 ),
             }
         )
     elif len(configured_pools) == 1:
-        environment["BADFS_LIFECYCLE_DEVICE"] = str(configured_pools[0])
+        environment["LEGOFS_LIFECYCLE_DEVICE"] = str(configured_pools[0])
     else:
-        environment["BADFS_LIFECYCLE_DEVICES"] = ",".join(
+        environment["LEGOFS_LIFECYCLE_DEVICES"] = ",".join(
             str(configured_pool) for configured_pool in configured_pools
         )
     if posix_trace_dir is not None:
-        environment["BADFS_POSIX_TRACE_DIR"] = str(posix_trace_dir)
+        environment["LEGOFS_POSIX_TRACE_DIR"] = str(posix_trace_dir)
     library_path = str(paths.intercept.parent)
     existing = os.environ.get("LD_LIBRARY_PATH")
     environment["LD_LIBRARY_PATH"] = (
@@ -1481,13 +1485,13 @@ def wait_for_server(process: subprocess.Popen[Any], port: int, timeout: int = 30
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if process.poll() is not None:
-            raise RunnerError(f"BadFS server exited during startup rc={process.returncode}")
+            raise RunnerError(f"LegoFS server exited during startup rc={process.returncode}")
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
             probe.settimeout(0.2)
             if probe.connect_ex(("127.0.0.1", port)) == 0:
                 return
         time.sleep(0.1)
-    raise RunnerError(f"BadFS server did not listen on port {port}")
+    raise RunnerError(f"LegoFS server did not listen on port {port}")
 
 
 def parse_cxl_server_layout(text: str) -> dict[str, int]:
@@ -1518,7 +1522,7 @@ def wait_for_cxl_server_layout(
     last_text = ""
     while time.monotonic() < deadline:
         if process.poll() is not None:
-            raise RunnerError(f"BadFS CXL server exited during startup rc={process.returncode}")
+            raise RunnerError(f"LegoFS CXL server exited during startup rc={process.returncode}")
         try:
             last_text = log.read_text(encoding="utf-8", errors="replace")
         except FileNotFoundError:
@@ -1530,7 +1534,7 @@ def wait_for_cxl_server_layout(
                 raise RunnerError("CXL data-pool partition does not end at the shared region")
             return layout
         time.sleep(0.05)
-    raise RunnerError("BadFS CXL server did not publish a serving layout marker")
+    raise RunnerError("LegoFS CXL server did not publish a serving layout marker")
 
 
 def stop_owned_process(process: subprocess.Popen[Any] | None, timeout: int = 10) -> dict[str, Any]:
@@ -1555,7 +1559,7 @@ def run_inspector(
 ) -> dict[str, Any]:
     command = [*numa_prefix(args, paths), str(paths.inspector)]
     inspect_env = dict(environment)
-    inspect_env["BADFS_BENCH_MODE"] = "inspect"
+    inspect_env["LEGOFS_BENCH_MODE"] = "inspect"
     result = command_result(command, env=inspect_env, timeout=120)
     output_path.write_text(result["stdout"], encoding="utf-8")
     output_path.with_suffix(".stderr").write_text(result["stderr"], encoding="utf-8")
@@ -1572,14 +1576,14 @@ def run_directory_smoke(
     output_path: Path,
 ) -> dict[str, Any]:
     smoke_environment = dict(environment)
-    smoke_environment.pop("BADFS_POSIX_TRACE_DIR", None)
+    smoke_environment.pop("LEGOFS_POSIX_TRACE_DIR", None)
     intercept_executable = str(Path(sys.executable).resolve())
     if getattr(args, "serving_transport", "legacy") == "cxl":
         command = [
             *numa_prefix(args, paths),
             str(paths.env),
             f"LD_PRELOAD={paths.intercept}",
-            f"BADFS_INTERCEPT_EXECUTABLE={intercept_executable}",
+            f"LEGOFS_INTERCEPT_EXECUTABLE={intercept_executable}",
             sys.executable,
             str(paths.directory_smoke),
             str(base_path),
@@ -1593,7 +1597,7 @@ def run_directory_smoke(
             str(base_path),
         ]
         smoke_environment["LD_PRELOAD"] = str(paths.intercept)
-        smoke_environment["BADFS_INTERCEPT_EXECUTABLE"] = intercept_executable
+        smoke_environment["LEGOFS_INTERCEPT_EXECUTABLE"] = intercept_executable
     result = command_result(command, env=smoke_environment, timeout=120)
     output_path.write_text(result["stdout"], encoding="utf-8")
     output_path.with_suffix(".stderr").write_text(result["stderr"], encoding="utf-8")
@@ -1608,7 +1612,7 @@ def run_directory_smoke(
     except json.JSONDecodeError as error:
         raise RunnerError(f"invalid POSIX directory smoke JSON: {error}") from error
     if (
-        record.get("schema_version") != "badfs.posix.directory-smoke.v1"
+        record.get("schema_version") != "legofs.posix.directory-smoke.v1"
         or record.get("entry") != "payload.bin"
         or record.get("size") != 0
         or record.get("cleaned") is not True
@@ -1627,7 +1631,7 @@ def parse_inspection(output: str) -> dict[str, Any]:
             record = json.loads(line[len(INSPECTION_PREFIX) :])
         except json.JSONDecodeError as error:
             raise RunnerError(f"invalid lifecycle inspection JSON: {error}") from error
-        if record.get("schema_version") != "badfs.lifecycle.inspection.v1":
+        if record.get("schema_version") != "legofs.lifecycle.inspection.v1":
             raise RunnerError("unexpected lifecycle inspection schema")
         if not isinstance(record.get("server"), int):
             raise RunnerError("lifecycle inspection lacks a numeric server index")
@@ -1667,7 +1671,7 @@ def parse_inspection(output: str) -> dict[str, Any]:
                 raise RunnerError(f"invalid lifecycle audit field {key}: {value!r}")
     audit["extent_states"] = extent_states
     return {
-        "schema_version": "badfs.lifecycle.inspection.aggregate.v1",
+        "schema_version": "legofs.lifecycle.inspection.aggregate.v1",
         "server": "aggregate",
         "fabric": dict(fabric),
         "audit": audit,
@@ -1937,7 +1941,7 @@ def parse_trace(path: Path, run_id: str) -> dict[str, Any]:
             event = json.loads(line)
         except json.JSONDecodeError as error:
             raise RunnerError(f"invalid lifecycle trace line {line_number}: {error}") from error
-        if event.get("schema_version") != "badfs.lifecycle.v1":
+        if event.get("schema_version") != "legofs.lifecycle.v1":
             raise RunnerError(f"unexpected lifecycle trace schema at line {line_number}")
         if event.get("run_id") != run_id:
             raise RunnerError(f"unexpected lifecycle run ID at line {line_number}")
@@ -2258,8 +2262,8 @@ def parse_posix_summaries(directory: Path, mpi_ranks: int = 2) -> dict[str, Any]
     disposition_keys = {
         "handled",
         "rejected",
-        "non_badfs_forward",
-        "forbidden_badfs_forward",
+        "non_legofs_forward",
+        "forbidden_legofs_forward",
     }
     disposition_aggregate: Counter[str] = Counter()
     syscall_aggregate: dict[int, dict[str, Any]] = {}
@@ -2269,9 +2273,9 @@ def parse_posix_summaries(directory: Path, mpi_ranks: int = 2) -> dict[str, Any]
     for path in files:
         record = read_json(path)
         if record.get("schema_version") not in {
-            "badfs.posix.path-summary.v2",
-            "badfs.posix.path-summary.v3",
-            "badfs.posix.path-summary.v4",
+            "legofs.posix.path-summary.v2",
+            "legofs.posix.path-summary.v3",
+            "legofs.posix.path-summary.v4",
         }:
             raise RunnerError(f"unexpected POSIX summary schema: {path}")
         pid = record.get("pid")
@@ -2296,11 +2300,11 @@ def parse_posix_summaries(directory: Path, mpi_ranks: int = 2) -> dict[str, Any]
         stats = record.get("stats")
         expected_keys = required_keys | (
             CURRENT_POSIX_ADDITIONAL_COUNTERS
-            if record["schema_version"] == "badfs.posix.path-summary.v4" else set()
+            if record["schema_version"] == "legofs.posix.path-summary.v4" else set()
         )
         # Accept the historical v4 set or its complete retained-mapping
         # extension. A partial pair or any other unknown field still fails.
-        if (record["schema_version"] == "badfs.posix.path-summary.v4"
+        if (record["schema_version"] == "legofs.posix.path-summary.v4"
                 and isinstance(stats, dict)
                 and RETAINED_WRITE_MAPPING_COUNTERS.intersection(stats)):
             expected_keys |= RETAINED_WRITE_MAPPING_COUNTERS
@@ -2377,15 +2381,15 @@ def parse_posix_summaries(directory: Path, mpi_ranks: int = 2) -> dict[str, Any]
                 raise RunnerError(f"inconsistent syscall disposition total {key}: {path}")
             disposition_aggregate[key] += value
             rank_dispositions[mpi_rank][key] += value
-        if totals["forbidden_badfs_forward"] != 0:
-            raise RunnerError(f"BadFS-owned syscall escaped to host kernel: {path}")
+        if totals["forbidden_legofs_forward"] != 0:
+            raise RunnerError(f"LegoFS-owned syscall escaped to host kernel: {path}")
         if any(stats.values()):
             active_file_counts[mpi_rank] += 1
             if totals["handled"] <= 0:
-                raise RunnerError(f"active POSIX thread handled no BadFS syscall: {path}")
+                raise RunnerError(f"active POSIX thread handled no LegoFS syscall: {path}")
         cxl_evidence = record.get("cxl_serving_evidence")
         endpoint = record.get("endpoint")
-        if endpoint is None and record.get("schema_version") == "badfs.posix.path-summary.v4":
+        if endpoint is None and record.get("schema_version") == "legofs.posix.path-summary.v4":
             lane_ids = {
                 item.get("lane_id")
                 for item in cxl_evidence or []
@@ -2430,7 +2434,7 @@ def parse_posix_summaries(directory: Path, mpi_ranks: int = 2) -> dict[str, Any]
                     f"MPI rank {rank} produced no intercepted POSIX activity for {key}"
                 )
     return {
-        "schema_version": "badfs.posix.path-aggregate.v2",
+        "schema_version": "legofs.posix.path-aggregate.v2",
         "file_count": len(files),
         "active_file_count": sum(active_file_counts.values()),
         "mpi_ranks": sorted(ranks),
@@ -2519,7 +2523,7 @@ def validate_cxl_serving_records(
         rank = record.get("mpi_rank")
         if rank not in expected_ranks or record.get("endpoint") != rank:
             raise RunnerError("CXL POSIX summary rank/endpoint identity is inconsistent")
-        if record.get("schema_version") != "badfs.posix.path-summary.v4":
+        if record.get("schema_version") != "legofs.posix.path-summary.v4":
             raise RunnerError("native CXL run requires POSIX summary schema v4")
         evidence = record.get("cxl_serving_evidence")
         if not isinstance(evidence, list) or len(evidence) != 1:
@@ -3043,12 +3047,12 @@ def validate_find_coverage(result: dict[str, Any], profile: str) -> None:
 
 
 def validate_authority_idle_policy(text: str, expected: str) -> dict[str, Any]:
-    policies = re.findall(r"BADFS_CXL_EXECUTION_POLICY [^\n]*idle_wait_mode=(\w+)", text)
+    policies = re.findall(r"LEGOFS_CXL_EXECUTION_POLICY [^\n]*idle_wait_mode=(\w+)", text)
     if policies != [expected]:
         raise RunnerError(f"authority idle policy mismatch: {policies}, expected {expected}")
     snapshots = []
     for match in re.finditer(
-        r"BADFS_CXL_AUTHORITY_IDLE mode=(\w+) cumulative=true waits=(\d+) "
+        r"LEGOFS_CXL_AUTHORITY_IDLE mode=(\w+) cumulative=true waits=(\d+) "
         r"wait_ns=(\d+) elapsed_ns=(\d+) sqe_polled=(\d+) completed=(\d+)", text
     ):
         if match[1] != expected:
@@ -3141,12 +3145,12 @@ def workload_rank_environment(
     rank_values = {
         key: value
         for key, value in environment.items()
-        if key.startswith("BADFS_")
+        if key.startswith("LEGOFS_")
         or key.startswith("INTERCEPT_")
         or key in ("LD_LIBRARY_PATH", "RUST_LOG")
     }
     rank_values["LD_PRELOAD"] = str(intercept)
-    rank_values["BADFS_INTERCEPT_EXECUTABLE"] = str(executable.resolve())
+    rank_values["LEGOFS_INTERCEPT_EXECUTABLE"] = str(executable.resolve())
     return [f"{key}={value}" for key, value in sorted(rank_values.items())]
 
 
@@ -3356,7 +3360,7 @@ def load_client_placement_records(
             f"expected {mpi_ranks} client placement records, found {len(files)}"
         )
     records = [read_json(path) for path in files]
-    if any(record.get("schema_version") != "badfs.giga-rank-placement.v1" for record in records):
+    if any(record.get("schema_version") != "legofs.giga-rank-placement.v1" for record in records):
         raise RunnerError("client placement record has an unexpected schema")
     return records
 
@@ -3448,7 +3452,7 @@ def copy_server_state(data_dir: Path, destination: Path, pool: Path) -> None:
 
 
 def cleanup_owned_run(run_root: Path, token: str) -> dict[str, Any]:
-    marker = run_root / ".badfs-lifecycle-io500-owned.json"
+    marker = run_root / ".legofs-lifecycle-io500-owned.json"
     record = read_json(marker)
     if (
         record.get("schema_version") != OWNERSHIP_SCHEMA
@@ -3473,7 +3477,7 @@ def run_workload(args: argparse.Namespace, paths: RuntimePaths, preflight_record
         "run_root": str(paths.run_root),
         "bundle": str(paths.bundle),
     }
-    write_json(paths.run_root / ".badfs-lifecycle-io500-owned.json", marker_record)
+    write_json(paths.run_root / ".legofs-lifecycle-io500-owned.json", marker_record)
     write_json(paths.bundle / "ownership.json", marker_record)
     write_json(paths.bundle / "preflight.json", preflight_record)
     if preflight_record.get("build_manifest") is not None:
@@ -3552,10 +3556,10 @@ def run_workload(args: argparse.Namespace, paths: RuntimePaths, preflight_record
         paths.bundle / "environment.json",
         {
             "servers": [
-                {key: environment[key] for key in sorted(environment) if key.startswith("BADFS_")}
+                {key: environment[key] for key in sorted(environment) if key.startswith("LEGOFS_")}
                 for environment in server_envs
             ],
-            "client": {key: client_env[key] for key in sorted(client_env) if key.startswith("BADFS_")},
+            "client": {key: client_env[key] for key in sorted(client_env) if key.startswith("LEGOFS_")},
             "region_ids": ["derived-from-local-pool-identity"] * args.server_count,
         },
     )
@@ -3685,7 +3689,7 @@ def run_workload(args: argparse.Namespace, paths: RuntimePaths, preflight_record
             if process.poll() is not None
         ]
         if failed_servers:
-            raise RunnerError(f"BadFS servers exited during IO500: {failed_servers}")
+            raise RunnerError(f"LegoFS servers exited during IO500: {failed_servers}")
         if getattr(args, "serving_transport", "legacy") == "cxl":
             assert server_cpu_record is not None
             client_cpu_records = load_client_placement_records(

@@ -31,9 +31,9 @@ generation 内，每个唯一 writer 在本机 DRAM 维护 owned cursor 和 requ
 
 **Read/verify:**
 
-- `badfs-client/src/cxl_serving.rs`
-- `badfs-common/src/serving_transport/lane.rs`
-- `badfs-server/src/cxl_serving.rs`
+- `legofs-client/src/cxl_serving.rs`
+- `legofs-common/src/serving_transport/lane.rs`
+- `legofs-server/src/cxl_serving.rs`
 - `scripts/legofs_io500.py`
 
 - [ ] 从现有 Off 产物导出每 request 的 SQ publish、CQ wait、authority queue/backend/publish 以及
@@ -48,8 +48,8 @@ generation 内，每个唯一 writer 在本机 DRAM 维护 owned cursor 和 requ
 
 **Modify:**
 
-- `badfs-common/tests/serving_transport.rs`
-- `badfs-server/tests/cxl_authority_progress.rs`
+- `legofs-common/tests/serving_transport.rs`
+- `legofs-server/tests/cxl_authority_progress.rs`
 
 - [ ] 测试空 lane open 后 local/shared cursor 一致。
 - [ ] 测试多次 submit/complete/consume wrap-around，depth 边界不覆盖未消费 slot。
@@ -65,8 +65,8 @@ generation 内，每个唯一 writer 在本机 DRAM 维护 owned cursor 和 requ
 
 **Modify:**
 
-- `badfs-common/src/serving_transport/lane.rs`
-- `badfs-client/src/cxl_serving.rs`
+- `legofs-common/src/serving_transport/lane.rs`
+- `legofs-client/src/cxl_serving.rs`
 - relevant tests
 
 - [ ] 在 `ClientLane` 初始化时读取一次 shared sequence snapshot，验证 generation 与 quiescent/
@@ -84,8 +84,8 @@ Gate：common/client targeted tests、format/check、原有 serving integration 
 
 **Modify:**
 
-- `badfs-common/src/serving_transport/lane.rs`
-- `badfs-server/src/cxl_serving.rs`
+- `legofs-common/src/serving_transport/lane.rs`
+- `legofs-server/src/cxl_serving.rs`
 - relevant tests
 
 - [ ] `AuthorityLane` open 构造 local SQ consumer/CQ producer state。

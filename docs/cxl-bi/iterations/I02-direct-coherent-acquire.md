@@ -56,10 +56,10 @@ client unmap
 
 修改：
 
-- `badfs-common/src/backend.rs`：新增 backend coherence acquire，并实现 64 B CXL/DAX acquire。
-- `badfs-common/src/lifecycle.rs`：移除 direct candidate 的重复 hash/quarantine 条件，增加
+- `legofs-common/src/backend.rs`：新增 backend coherence acquire，并实现 64 B CXL/DAX acquire。
+- `legofs-common/src/lifecycle.rs`：移除 direct candidate 的重复 hash/quarantine 条件，增加
   `payload_checksum_{bytes,scans}` 和 `coherent_acquire_{bytes,ops}`。
-- `badfs-client/src/lib.rs`：direct write 发送无-checksum 标记；direct read 只校验显式非零 tag。
+- `legofs-client/src/lib.rs`：direct write 发送无-checksum 标记；direct read 只校验显式非零 tag。
 
 新增状态机测试直接验证：一次 4 B dirty write 产生一次、覆盖 4 B 的 coherent acquire；从 seal 到
 publish 的 payload checksum counter 不增加，最终数据仍精确。

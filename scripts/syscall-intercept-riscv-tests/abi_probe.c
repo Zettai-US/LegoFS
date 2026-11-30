@@ -25,12 +25,12 @@ static probe_getter load_getter(const char *name)
 
 int main(void)
 {
-    probe_getter get_calls = load_getter("badfs_probe_calls");
-    probe_getter get_stack_mod16 = load_getter("badfs_probe_stack_mod16");
+    probe_getter get_calls = load_getter("legofs_probe_calls");
+    probe_getter get_stack_mod16 = load_getter("legofs_probe_stack_mod16");
 
     for (int index = 0; index < HANDLED_ITERATIONS; ++index) {
         errno = 0;
-        int result = openat(AT_FDCWD, "badfs-sysint-handled", O_RDONLY);
+        int result = openat(AT_FDCWD, "legofs-sysint-handled", O_RDONLY);
         if (result != 424242 || errno != 0) {
             fprintf(stderr,
                     "handled iteration=%d result=%d errno=%d expected=424242/0\n",
@@ -40,7 +40,7 @@ int main(void)
     }
 
     errno = 0;
-    int result = openat(AT_FDCWD, "badfs-sysint-denied", O_RDONLY);
+    int result = openat(AT_FDCWD, "legofs-sysint-denied", O_RDONLY);
     if (result != -1 || errno != EACCES) {
         fprintf(stderr, "denied result=%d errno=%d expected=-1/%d\n",
                 result, errno, EACCES);

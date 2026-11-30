@@ -175,8 +175,8 @@ QEMU/U-Boot/Linux 构建。只有需要交错重跑 B/C 时，才为两者设置
 
 - operation ID、logical range、generation、host ID 和物理 mapping range 可关联；
 - 无 timeout、protocol error、delivery failure、pending request 和残留进程；
-- strict direct profile 中 Blob、staging、legacy 和 BadFS path/fd 的 host-filesystem fallback 均为零；
-- 每个 syscall 按 handled/rejected/non-BadFS-forward/forbidden-BadFS-forward 分类，最后一项必须为零；
+- strict direct profile 中 Blob、staging、legacy 和 LegoFS path/fd 的 host-filesystem fallback 均为零；
+- 每个 syscall 按 handled/rejected/non-LegoFS-forward/forbidden-LegoFS-forward 分类，最后一项必须为零；
 - 每个实际执行 I/O 的 process、MPI rank 和 application thread 都有 interception coverage 证据；
 - store success 前必须完成该 workload 所要求的 snoop、ACK 和 completion；
 - 结束后 active grant、lease、quarantine 和不可解释的 owned line 为零；
@@ -346,8 +346,8 @@ IO500 不能替代第 6.1/6.2 节的定向 history，但每个可接受候选都
 
 ISC26 extended 的当前固定门槛是 22 个输出 phase 全部存在，并实际覆盖 `read/write/close/fstat/lseek`、
 `access/fsync/sync`、`mkdir/rmdir/unlink`、`statfs/getdents64/openat/newfstatat` 以及三类 find、两个 rank
-共至少 6 次 libc `realpath`。每个实际 syscall 必须落入 handled/rejected/non-BadFS-forward 中之一，
-BadFS-owned forward 必须为零。不是该版 IO500 实际调用的 rename/truncate/link/symlink/chmod/chown/
+共至少 6 次 libc `realpath`。每个实际 syscall 必须落入 handled/rejected/non-LegoFS-forward 中之一，
+LegoFS-owned forward 必须为零。不是该版 IO500 实际调用的 rename/truncate/link/symlink/chmod/chown/
 application `mmap` 由定向接口矩阵覆盖，不得为了“表格全绿”伪造 benchmark 调用。
 
 运行分两级：短 smoke 用于快速定位，但明确标记 `not_an_io500_score=true`；正式 score 必须遵守该版
@@ -372,7 +372,7 @@ LegoFS V/D 状态机；若任一落到 host kernel，本次 phase 无效。
 - 在 commit 后丢 reply 并重试同一 op-id；
 - 给两个 endpoint 配置相同 host ID；
 - 让 strict profile 尝试 Blob/staging fallback；
-- 让 BadFS base path/fd 的 unsupported syscall 尝试 forward；
+- 让 LegoFS base path/fd 的 unsupported syscall 尝试 forward；
 - 在 revoke/owner-epoch 结束后尝试 stale mapping write；
 - 注入错误 generation 或 mapping range。
 
@@ -465,7 +465,7 @@ memdev 的 `pmem=on`，后者提供节点 0 到 LegoFS server 的 user-network �
 
 ```bash
 LIBSYSCALL_INTERCEPT_LIB_DIR="$PWD/.cxl-bi-tools/syscall-intercept-install/lib" \
-  cargo build --release -p badfs-intercept
+  cargo build --release -p legofs-intercept
 ```
 
 运行器将对应 `.so.0` 链接放在 `target/release` 并只把该目录加入 `LD_LIBRARY_PATH`，因此构建和运行

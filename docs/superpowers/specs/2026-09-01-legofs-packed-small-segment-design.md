@@ -126,7 +126,7 @@ restart 只验证 geometry 和恢复 durable refs，不重新持久化整张 seg
 
 ### 5.1 `SmallSegmentPool`
 
-在 `badfs-common` 新建独立模块，负责：
+在 `legofs-common` 新建独立模块，负责：
 
 - v7 geometry 验证和 segment/cell offset 计算；
 - segment claim、cell allocation bitmap 和 generation；

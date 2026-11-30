@@ -44,7 +44,7 @@ RAS_PATTERN = re.compile(
     r"hardware error|aer:.*(?:error|fatal)|cxl.*(?:error|fail|poison)",
     re.IGNORECASE,
 )
-SCHEMA_VERSION = "badfs.lifecycle.host-validation.v1"
+SCHEMA_VERSION = "legofs.lifecycle.host-validation.v1"
 
 
 class ValidationError(RuntimeError):
@@ -324,7 +324,7 @@ def generator_command(
 
 
 def validate_generator_summary(summary: dict[str, Any]) -> None:
-    if summary.get("schema_version") != "badfs.lifecycle.multiclient-history.v1":
+    if summary.get("schema_version") != "legofs.lifecycle.multiclient-history.v1":
         raise ValidationError("unexpected generator summary schema")
     if summary.get("verdict") != "accepted":
         raise ValidationError("lifecycle generator did not report accepted")
@@ -397,7 +397,7 @@ def validate_concurrency_witnesses(summary: dict[str, Any], production: Path) ->
             raise ValidationError("lifecycle concurrency range exceeds u64")
         return start, length
 
-    if summary.get("concurrency_schema_version") != "badfs.lifecycle.concurrency.v1":
+    if summary.get("concurrency_schema_version") != "legofs.lifecycle.concurrency.v1":
         raise ValidationError("generator concurrency schema drifted")
     witnesses = summary.get("concurrency_witnesses")
     if not isinstance(witnesses, list) or len(witnesses) != 2:
@@ -841,7 +841,7 @@ def run_validation(args: argparse.Namespace) -> dict[str, Any]:
     write_json(
         marker,
         {
-            "schema_version": "badfs.lifecycle.validation-ownership.v1",
+            "schema_version": "legofs.lifecycle.validation-ownership.v1",
             "token": token,
             "run_root": str(run_root),
             "bundle": str(bundle),

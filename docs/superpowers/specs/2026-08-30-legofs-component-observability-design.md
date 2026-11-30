@@ -88,7 +88,7 @@ LegoFS 当前性能很差，但现有计数无法闭合一次 syscall 的关键�
 | 组件 | 观测边界 | 必须指标 |
 |---|---|---|
 | `SyscallIntercept` | intercept hook 进入到交给 client 或 kernel | syscall 类型、handled/rejected/forward、参数复制、errno、duration |
-| `ClientSemantics` | `BadfsClient` 操作入口到语义结果 | path steps、FD/OFD、cache、logical sub-ops、CXL calls/op |
+| `ClientSemantics` | `LegofsClient` 操作入口到语义结果 | path steps、FD/OFD、cache、logical sub-ops、CXL calls/op |
 | `DirectMetadataRead` | read admission 到联合验证结束 | hit/retry/fallback、roots/markers、bytes、duration |
 | `CxlClientTransport` | encode、SQ reserve/publish、CQ observe、decode | gate/credit/publish/wait、poll/sleep、queue depth、bytes |
 | `AuthorityProgress` | SQ observation 到 CQ publication | scan、admission、scheduler wait、active work、CQ publication |
@@ -303,7 +303,7 @@ unaccounted share
 
 ### 11.1 Runtime observer
 
-`badfs-common` 提供无业务依赖的 schema、counter/histogram shard、event encoding 和 snapshot 类型。Client、server、transport、metadata、lifecycle 和 persistence 仅调用 probe API。Observer 不能反向依赖这些业务模块。
+`legofs-common` 提供无业务依赖的 schema、counter/histogram shard、event encoding 和 snapshot 类型。Client、server、transport、metadata、lifecycle 和 persistence 仅调用 probe API。Observer 不能反向依赖这些业务模块。
 
 现有 `PosixPathStats`、lane timing 和 WAL timing 首轮通过 adapter 汇入统一 schema；在新旧报告通过等价性验证前不删除旧字段。
 
@@ -418,7 +418,7 @@ performance_comparable
 
 - syscall 和 authority 账本的 unaccounted share 均不超过 5%；
 - mode、sampling、clock cost、drop 和 schema 完整；
-- BadFS-owned syscall forward 为零；
+- LegoFS-owned syscall forward 为零；
 - post-ready TCP/socket serving 为零；
 - SQE/CQE、request correlation 和 active work 全部闭合；
 - IO500 completion、预期 validity、内容校验和 verifier 与原基线一致；

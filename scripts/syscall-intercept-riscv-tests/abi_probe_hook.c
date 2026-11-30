@@ -25,8 +25,8 @@ static int probe_hook(long syscall_number,
         return 1;
 
     const char *path = (const char *)(uintptr_t)arg1;
-    if (strcmp(path, "badfs-sysint-handled") != 0 &&
-        strcmp(path, "badfs-sysint-denied") != 0)
+    if (strcmp(path, "legofs-sysint-handled") != 0 &&
+        strcmp(path, "legofs-sysint-denied") != 0)
         return 1;
 
     uintptr_t stack_pointer;
@@ -35,7 +35,7 @@ static int probe_hook(long syscall_number,
                           memory_order_relaxed);
     atomic_fetch_add_explicit(&probe_calls, 1, memory_order_relaxed);
 
-    if (strcmp(path, "badfs-sysint-handled") == 0) {
+    if (strcmp(path, "legofs-sysint-handled") == 0) {
         *result = 424242;
         return 0;
     }
@@ -44,12 +44,12 @@ static int probe_hook(long syscall_number,
     return 0;
 }
 
-unsigned long badfs_probe_calls(void)
+unsigned long legofs_probe_calls(void)
 {
     return atomic_load_explicit(&probe_calls, memory_order_relaxed);
 }
 
-unsigned long badfs_probe_stack_mod16(void)
+unsigned long legofs_probe_stack_mod16(void)
 {
     return atomic_load_explicit(&probe_stack_mod16, memory_order_relaxed);
 }

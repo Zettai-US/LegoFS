@@ -61,7 +61,7 @@ def extract_records(text: str) -> list[dict[str, Any]]:
             raise TraceError(
                 f"line {line_number}: TRACE_JSON missing fields: {', '.join(missing)}"
             )
-        if record["schema_version"] != "badfs.lifecycle.v1":
+        if record["schema_version"] != "legofs.lifecycle.v1":
             raise TraceError(
                 f"line {line_number}: unsupported schema {record['schema_version']!r}"
             )

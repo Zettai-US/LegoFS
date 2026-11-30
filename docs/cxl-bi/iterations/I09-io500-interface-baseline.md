@@ -25,7 +25,7 @@ x86_64 file-backed functional lifecycle workload
 - 删除源码归档、bundle SHA256 和固定配置 hash；配置仍逐字段验证 workload geometry；
 - 接受同一 IO500 tag 后的干净 git-describe identity，并要求 program/verifier 完全一致；
 - direct-read trace 检查器识别 `read_only` 与 `unmap_ack_not_revoke` 两个定义明确的成功诊断；
-- 补齐 lifecycle `sync/syncfs`，禁止 BadFS durability boundary 落到宿主内核。
+- 补齐 lifecycle `sync/syncfs`，禁止 LegoFS durability boundary 落到宿主内核。
 
 ## 权威基线
 

@@ -23,7 +23,7 @@ I34 每轮有 1,280 次同步 snapshot release RPC，因此尝试在 client 完�
 | snapshot acquire 累计等待 | 54.0–59.5 s | 71.7 s | 明显恶化 |
 
 样本 2 在运行中失败：client 5 报告 `invalid or unreserved CXLMemSim v2 grant` 后发生 load fault；server
-随后对同一地址的两个请求返回 `status=8`，每次相隔约 30 秒，`badfs-storage` 最终 load fault。MPI 以
+随后对同一地址的两个请求返回 `status=8`，每次相隔约 30 秒，`legofs-storage` 最终 load fault。MPI 以
 signal 11 结束，CXLMemSim 记录 3 次 timeout 和 1 次 partial ACK。它不能作为有效性能样本。
 
 证据仅保存在新工作区：

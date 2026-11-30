@@ -35,8 +35,8 @@ EXPECTED_SCALAR_CONTROL_OPS = 2 * (EXPECTED_PIECES * 2) + 1
 EXPECTED_BATCHED_CONTROL_OPS = 2 * (EXPECTED_APPLICATION_CALLS * 2) + 1
 MAX_BATCHED_CONTROL_OPS = EXPECTED_SCALAR_CONTROL_OPS // 2
 EXPECTED_BLOB_CONTROL_OPS = EXPECTED_SCALAR_CONTROL_OPS
-OWNED_PREFIX = "badfs-fabric-microbench-"
-OWNERSHIP_MARKER = ".badfs-fabric-microbench-owned"
+OWNED_PREFIX = "legofs-fabric-microbench-"
+OWNERSHIP_MARKER = ".legofs-fabric-microbench-owned"
 
 STAT_KEYS = (
     "control_ops",
@@ -155,24 +155,24 @@ def mode_environment(mode: str, device: Path, address: str) -> dict[str, str]:
     staged = mode != "blob"
     batched = mode == "batched-staged"
     return {
-        "BADFS_FABRIC_MICROBENCH_MODE": mode,
-        "BADFS_SERVER_ADDR": address,
-        "BADFS_SERVERS": address,
-        "BADFS_BACKEND": "memory",
-        "BADFS_DISABLE_WAL": "1",
-        "BADFS_WAL": "0",
-        "BADFS_SNAPSHOT_EVERY": "1000000",
-        "BADFS_FABRIC_REGION_SIZE": str(STAGING_REGION_BYTES),
-        "BADFS_FABRIC_DEVICE": str(device),
-        "BADFS_FABRIC_SLOT_SIZE": str(STAGING_SLOT_BYTES),
-        "BADFS_FABRIC_STAGED_IO": "1" if staged else "0",
-        "BADFS_FABRIC_BATCHED_IO": "1" if batched else "0",
-        "BADFS_DISABLE_FABRIC_MMAP": "0",
-        "BADFS_BENCH_FILE_SIZE": str(FILE_SIZE_BYTES),
-        "BADFS_BENCH_BLOCK_SIZE": str(APPLICATION_CALL_BYTES),
-        "BADFS_BENCH_ITERATIONS": str(ITERATIONS),
-        "BADFS_BENCH_PATH": f"/fabric-microbench-{mode}.dat",
-        "BADFS_TRACK_OPEN_SET": "1",
+        "LEGOFS_FABRIC_MICROBENCH_MODE": mode,
+        "LEGOFS_SERVER_ADDR": address,
+        "LEGOFS_SERVERS": address,
+        "LEGOFS_BACKEND": "memory",
+        "LEGOFS_DISABLE_WAL": "1",
+        "LEGOFS_WAL": "0",
+        "LEGOFS_SNAPSHOT_EVERY": "1000000",
+        "LEGOFS_FABRIC_REGION_SIZE": str(STAGING_REGION_BYTES),
+        "LEGOFS_FABRIC_DEVICE": str(device),
+        "LEGOFS_FABRIC_SLOT_SIZE": str(STAGING_SLOT_BYTES),
+        "LEGOFS_FABRIC_STAGED_IO": "1" if staged else "0",
+        "LEGOFS_FABRIC_BATCHED_IO": "1" if batched else "0",
+        "LEGOFS_DISABLE_FABRIC_MMAP": "0",
+        "LEGOFS_BENCH_FILE_SIZE": str(FILE_SIZE_BYTES),
+        "LEGOFS_BENCH_BLOCK_SIZE": str(APPLICATION_CALL_BYTES),
+        "LEGOFS_BENCH_ITERATIONS": str(ITERATIONS),
+        "LEGOFS_BENCH_PATH": f"/fabric-microbench-{mode}.dat",
+        "LEGOFS_TRACK_OPEN_SET": "1",
         "RUST_LOG": "warn",
     }
 
@@ -491,7 +491,7 @@ def _parse_stats(line: str, prefix: str, *, server: bool) -> dict[str, int]:
 
 
 def _parse_benchmark(line: str) -> dict[str, Any]:
-    assignments = _parse_assignments(line, "badfs_bench")
+    assignments = _parse_assignments(line, "legofs_bench")
     benchmark: dict[str, Any] = {}
     for key in BENCH_INT_KEYS:
         try:
@@ -524,15 +524,15 @@ def parse_mode_output(mode: str, output: str) -> dict[str, Any]:
     lines = [line.strip() for line in output.splitlines() if line.strip()]
     return {
         "mode": mode,
-        "benchmark": _parse_benchmark(_one_prefixed_line(lines, "badfs_bench ")),
+        "benchmark": _parse_benchmark(_one_prefixed_line(lines, "legofs_bench ")),
         "client_stats": _parse_stats(
-            _one_prefixed_line(lines, "badfs_fabric_client_stats "),
-            "badfs_fabric_client_stats",
+            _one_prefixed_line(lines, "legofs_fabric_client_stats "),
+            "legofs_fabric_client_stats",
             server=False,
         ),
         "server_stats": _parse_stats(
-            _one_prefixed_line(lines, "badfs_fabric_server_stats "),
-            "badfs_fabric_server_stats",
+            _one_prefixed_line(lines, "legofs_fabric_server_stats "),
+            "legofs_fabric_server_stats",
             server=True,
         ),
     }
@@ -676,13 +676,13 @@ def _wait_for_server(process: subprocess.Popen[Any], address: str) -> None:
     deadline = time.monotonic() + 3.0
     while time.monotonic() < deadline:
         if process.poll() is not None:
-            raise RunnerError(f"badfs-server exited during startup with rc={process.returncode}")
+            raise RunnerError(f"legofs-server exited during startup with rc={process.returncode}")
         try:
             with socket.create_connection((host, int(port_text)), timeout=0.2):
                 return
         except OSError:
             time.sleep(0.05)
-    raise RunnerError(f"badfs-server did not listen at {address}")
+    raise RunnerError(f"legofs-server did not listen at {address}")
 
 
 def _stop_owned_process(process: subprocess.Popen[Any]) -> None:
@@ -783,7 +783,7 @@ def run_mode(
                 output = completed.stdout
                 if completed.returncode != 0:
                     raise RunnerError(
-                        f"{mode} badfs-bench exited rc={completed.returncode}:\n"
+                        f"{mode} legofs-bench exited rc={completed.returncode}:\n"
                         f"{output[-4000:]}"
                     )
         except RunnerError as error:
@@ -819,13 +819,18 @@ def _parse_arguments(argv: list[str]) -> argparse.Namespace:
     repo = Path(__file__).resolve().parents[1]
     default_target = Path(os.environ.get("CARGO_TARGET_DIR", repo / "target"))
     parser = argparse.ArgumentParser(
-        description="Run a bounded scalar, batched, and Blob BadFS fabric comparison."
+        description="Run a bounded scalar, batched, and Blob LegoFS fabric comparison."
     )
     parser.add_argument(
         "--artifact-dir",
         type=Path,
-        default=Path(os.environ.get("BADFS_FABRIC_ARTIFACT_DIR", default_target / "release")),
-        help="directory containing badfs-server and badfs-bench",
+        default=Path(
+            os.environ.get(
+                "LEGOFS_FABRIC_ARTIFACT_DIR",
+                os.environ.get("BADFS_FABRIC_ARTIFACT_DIR", default_target / "release"),
+            )
+        ),
+        help="directory containing legofs-server and legofs-bench",
     )
     parser.add_argument("--run-root", type=Path, required=True)
     parser.add_argument("--result-file", type=Path)
@@ -899,8 +904,8 @@ def _validate_arguments(
     args: argparse.Namespace,
 ) -> tuple[Path, Path, Path, Path | None, NumaRuntime | None]:
     artifact_dir = args.artifact_dir.expanduser().resolve()
-    server_binary = artifact_dir / "badfs-server"
-    bench_binary = artifact_dir / "badfs-bench"
+    server_binary = artifact_dir / "legofs-server"
+    bench_binary = artifact_dir / "legofs-bench"
     for binary in (server_binary, bench_binary):
         if not binary.is_file() or not os.access(binary, os.X_OK):
             raise RunnerError(f"missing executable: {binary}")
@@ -996,10 +1001,10 @@ def main(argv: list[str] | None = None) -> int:
             "mode_timeout_seconds": MODE_TIMEOUT_SECONDS,
         },
         "artifacts": {
-            "badfs_server": str(server_binary) if server_binary else None,
-            "badfs_server_sha256": _sha256_file(server_binary) if server_binary else None,
-            "badfs_bench": str(bench_binary) if bench_binary else None,
-            "badfs_bench_sha256": _sha256_file(bench_binary) if bench_binary else None,
+            "legofs_server": str(server_binary) if server_binary else None,
+            "legofs_server_sha256": _sha256_file(server_binary) if server_binary else None,
+            "legofs_bench": str(bench_binary) if bench_binary else None,
+            "legofs_bench_sha256": _sha256_file(bench_binary) if bench_binary else None,
         },
         "modes": modes,
         "comparison": comparison,

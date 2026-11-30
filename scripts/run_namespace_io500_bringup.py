@@ -79,12 +79,12 @@ def main():
     args.output.mkdir(parents=True, exist_ok=False)
     bind = ["numactl", "--membind=" + args.memory_node]
     environment = os.environ.copy()
-    for key in ("LD_PRELOAD", "BADFS_NAMESPACE_CLIENT_CONFIG", "BADFS_NAMESPACE_ROOT", "DISPLAY", "XAUTHORITY"):
+    for key in ("LD_PRELOAD", "LEGOFS_NAMESPACE_CLIENT_CONFIG", "LEGOFS_NAMESPACE_ROOT", "DISPLAY", "XAUTHORITY"):
         environment.pop(key, None)
     environment["LD_LIBRARY_PATH"] = str(args.library_dir)
-    environment["BADFS_NAMESPACE_EVIDENCE_DIR"] = str(args.output)
-    environment["BADFS_SERVING_CQ_WAIT_MODE"] = args.cq_wait_mode
-    environment["BADFS_SERVING_AUTHORITY_WAIT_MODE"] = args.authority_wait_mode
+    environment["LEGOFS_NAMESPACE_EVIDENCE_DIR"] = str(args.output)
+    environment["LEGOFS_SERVING_CQ_WAIT_MODE"] = args.cq_wait_mode
+    environment["LEGOFS_SERVING_AUTHORITY_WAIT_MODE"] = args.authority_wait_mode
     format_config = dict(version=1, cluster_id=list(os.urandom(16)), format_generation=3,
                          provisioner_generation=1, root=str(args.run_root), device=str(args.run_root / "region"),
                          region_size=args.region_bytes, authority_count=count, max_clients=lanes,
@@ -115,10 +115,10 @@ def main():
         for authority, cpu in enumerate(args.server_cpu):
             log = (args.output / f"server-{authority}.log").open("wb")
             logs.append(log)
-            env = dict(environment, BADFS_SERVING_TRANSPORT="namespace-cxl-genesis",
-                       BADFS_NAMESPACE_CONFIG=str(args.run_root / f"server-{authority}.json"),
-                       BADFS_SERVER_ADDR="127.0.0.1:0", BADFS_SERVER_RUNTIME_WORKERS=str(args.server_workers),
-                       BADFS_OBSERVATION_MODE="off")
+            env = dict(environment, LEGOFS_SERVING_TRANSPORT="namespace-cxl-genesis",
+                       LEGOFS_NAMESPACE_CONFIG=str(args.run_root / f"server-{authority}.json"),
+                       LEGOFS_SERVER_ADDR="127.0.0.1:0", LEGOFS_SERVER_RUNTIME_WORKERS=str(args.server_workers),
+                       LEGOFS_OBSERVATION_MODE="off")
             command = bind + ["--physcpubind=" + cpu, str(args.server)]
             result["commands"].append(command)
             servers.append(subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, env=env))
@@ -128,7 +128,7 @@ def main():
                 if server.poll() is not None:
                     raise RuntimeError(f"server {authority} exited before ready")
                 text = (args.output / f"server-{authority}.log").read_text(errors="replace")
-                ready = next((line for line in text.splitlines() if line.startswith("BADFS_NAMESPACE_READY ")), None)
+                ready = next((line for line in text.splitlines() if line.startswith("LEGOFS_NAMESPACE_READY ")), None)
                 if ready:
                     endpoints.append(dict(authority=authority, address=ready.split("address=", 1)[1]))
                     break

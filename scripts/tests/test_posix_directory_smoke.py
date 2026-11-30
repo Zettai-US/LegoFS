@@ -22,7 +22,7 @@ class PosixDirectorySmokeTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             record = json.loads(result.stdout)
             self.assertEqual(
-                record["schema_version"], "badfs.posix.directory-smoke.v1"
+                record["schema_version"], "legofs.posix.directory-smoke.v1"
             )
             self.assertEqual(record["entry"], "payload.bin")
             self.assertEqual(record["size"], 0)

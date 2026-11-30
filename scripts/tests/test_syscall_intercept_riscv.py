@@ -25,8 +25,8 @@ BUILD_LEGOFS = REPO / "scripts" / "build-legofs.sh"
 CHECK_ENV = REPO / "scripts" / "check_env.sh"
 CHECK_BASIC = REPO / "scripts" / "check_basic.sh"
 QEMU_SCRIPT = REPO / "scripts" / "qemu-riscv64-cxl-2node.sh"
-BUILD_RS = REPO / "badfs-intercept" / "build.rs"
-INTERCEPT_RS = REPO / "badfs-intercept" / "src" / "lib.rs"
+BUILD_RS = REPO / "legofs-intercept" / "build.rs"
+INTERCEPT_RS = REPO / "legofs-intercept" / "src" / "lib.rs"
 VENDORED_SOURCE = REPO / "third_party" / "syscall-intercept-riscv"
 INTERCEPT_SOURCE = VENDORED_SOURCE / "src" / "intercept.c"
 
@@ -53,7 +53,7 @@ def parse_lock(path: Path) -> dict[str, str]:
 
 def write_manifest_source(root: Path, repository: str, commit: str) -> None:
     (root / "src" / "arch" / "riscv").mkdir(parents=True)
-    (root / ".badfs-source-manifest").write_text(
+    (root / ".legofs-source-manifest").write_text(
         f"SYSINT_REPOSITORY={repository}\nSYSINT_COMMIT={commit}\n",
         encoding="ascii",
     )
@@ -173,11 +173,11 @@ class SyscallInterceptRiscvContractTest(unittest.TestCase):
         hook = PROBE_HOOK.read_text(encoding="ascii")
 
         self.assertIn("#define HANDLED_ITERATIONS 1000", probe)
-        self.assertIn('openat(AT_FDCWD, "badfs-sysint-handled"', probe)
-        self.assertIn('openat(AT_FDCWD, "badfs-sysint-denied"', probe)
+        self.assertIn('openat(AT_FDCWD, "legofs-sysint-handled"', probe)
+        self.assertIn('openat(AT_FDCWD, "legofs-sysint-denied"', probe)
         self.assertIn('open("/dev/null", O_RDONLY)', probe)
-        self.assertIn("badfs_probe_calls", probe)
-        self.assertIn("badfs_probe_stack_mod16", probe)
+        self.assertIn("legofs_probe_calls", probe)
+        self.assertIn("legofs_probe_stack_mod16", probe)
         self.assertIn("stack_mod16 == 0", probe)
 
         self.assertIn("intercept_hook_point = probe_hook", hook)
@@ -550,10 +550,10 @@ class SyscallInterceptRiscvContractTest(unittest.TestCase):
 
         self.assertIn("riscv64) DEFAULT_INTERCEPT_BACKEND=syscall", build)
         self.assertIn(
-            "BADFS_RISCV_INTERCEPT_BACKEND:-$DEFAULT_INTERCEPT_BACKEND", build
+            "LEGOFS_RISCV_INTERCEPT_BACKEND:-$DEFAULT_INTERCEPT_BACKEND", build
         )
         self.assertIn("--print-intercept-backend", build)
-        self.assertIn("badfs-intercept/syscall-intercept-backend", build)
+        self.assertIn("legofs-intercept/syscall-intercept-backend", build)
         self.assertIn("build-syscall-intercept-riscv.sh", build)
         self.assertIn("intercept_backend=%s", build)
         self.assertIn("libsyscall_intercept.so.0.1.0", build)
@@ -572,7 +572,7 @@ class SyscallInterceptRiscvContractTest(unittest.TestCase):
         self.assertIn("CARGO_FEATURE_SYSCALL_INTERCEPT_BACKEND", build_rs)
         self.assertIn("LIBSYSCALL_INTERCEPT_LIB_DIR is required", build_rs)
         self.assertIn("alpha-unito syscall interception backend", intercept_rs)
-        self.assertIn("badfs_enable_intercept_for_current_thread", intercept_rs)
+        self.assertIn("legofs_enable_intercept_for_current_thread", intercept_rs)
         self.assertIn("static THREAD_CLIENT: RefCell<ThreadClient>", intercept_rs)
         self.assertIn("impl Drop for ThreadClient", intercept_rs)
         self.assertIn("write_posix_path_summary(client)", intercept_rs)
@@ -615,7 +615,7 @@ class SyscallInterceptRiscvContractTest(unittest.TestCase):
             self.assertIn(f"    {assignment} \\", build)
 
     def test_build_legofs_auto_selects_backend_by_native_architecture(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="badfs-build-arch-test-") as temp:
+        with tempfile.TemporaryDirectory(prefix="legofs-build-arch-test-") as temp:
             fake_bin = Path(temp) / "bin"
             fake_bin.mkdir()
             fake_uname = fake_bin / "uname"
@@ -632,9 +632,9 @@ class SyscallInterceptRiscvContractTest(unittest.TestCase):
                 env = os.environ.copy()
                 env["PATH"] = f"{fake_bin}{os.pathsep}{env['PATH']}"
                 if override is None:
-                    env.pop("BADFS_RISCV_INTERCEPT_BACKEND", None)
+                    env.pop("LEGOFS_RISCV_INTERCEPT_BACKEND", None)
                 else:
-                    env["BADFS_RISCV_INTERCEPT_BACKEND"] = override
+                    env["LEGOFS_RISCV_INTERCEPT_BACKEND"] = override
                 return subprocess.run(
                     ["bash", str(BUILD_LEGOFS), "--print-intercept-backend"],
                     cwd=REPO,
@@ -649,23 +649,23 @@ class SyscallInterceptRiscvContractTest(unittest.TestCase):
             self.assertEqual(riscv_auto.returncode, 0, riscv_auto.stdout)
             self.assertIn("build_arch=riscv64", riscv_auto.stdout)
             self.assertIn(
-                "BADFS_RISCV_INTERCEPT_BACKEND=syscall", riscv_auto.stdout
+                "LEGOFS_RISCV_INTERCEPT_BACKEND=syscall", riscv_auto.stdout
             )
 
             riscv_libc = resolve("riscv64", "libc")
             self.assertEqual(riscv_libc.returncode, 0, riscv_libc.stdout)
-            self.assertIn("BADFS_RISCV_INTERCEPT_BACKEND=libc", riscv_libc.stdout)
+            self.assertIn("LEGOFS_RISCV_INTERCEPT_BACKEND=libc", riscv_libc.stdout)
 
             non_riscv_auto = resolve("x86_64")
             self.assertEqual(non_riscv_auto.returncode, 0, non_riscv_auto.stdout)
             self.assertIn("build_arch=x86_64", non_riscv_auto.stdout)
             self.assertIn(
-                "BADFS_RISCV_INTERCEPT_BACKEND=libc", non_riscv_auto.stdout
+                "LEGOFS_RISCV_INTERCEPT_BACKEND=libc", non_riscv_auto.stdout
             )
 
     @unittest.skipUnless(shutil.which("rustc"), "rustc is required")
     def test_riscv_build_script_requires_explicit_linkable_library(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="badfs-build-rs-test-") as temp:
+        with tempfile.TemporaryDirectory(prefix="legofs-build-rs-test-") as temp:
             tempdir = Path(temp)
             executable = tempdir / "build-script"
             compile_result = subprocess.run(
@@ -714,7 +714,7 @@ class SyscallInterceptRiscvContractTest(unittest.TestCase):
 
     def test_build_legofs_rejects_unknown_backend_before_building(self) -> None:
         env = os.environ.copy()
-        env["BADFS_RISCV_INTERCEPT_BACKEND"] = "unknown"
+        env["LEGOFS_RISCV_INTERCEPT_BACKEND"] = "unknown"
         result = subprocess.run(
             ["bash", str(BUILD_LEGOFS)],
             cwd=REPO,
@@ -725,7 +725,7 @@ class SyscallInterceptRiscvContractTest(unittest.TestCase):
             check=False,
         )
         self.assertEqual(result.returncode, 64, result.stdout)
-        self.assertIn("invalid BADFS_RISCV_INTERCEPT_BACKEND", result.stdout)
+        self.assertIn("invalid LEGOFS_RISCV_INTERCEPT_BACKEND", result.stdout)
 
 
 if __name__ == "__main__":

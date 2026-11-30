@@ -42,9 +42,9 @@ ownership remains a correctness-tested fallback and receives no scale run.
 ### Task 1: Add the fixed lane handoff ABI and executable transition checks
 
 **Files:**
-- Modify: `badfs-common/src/serving_transport/layout.rs`
-- Modify: `badfs-common/src/serving_transport/lane.rs`
-- Test: `badfs-common/tests/serving_transport.rs`
+- Modify: `legofs-common/src/serving_transport/layout.rs`
+- Modify: `legofs-common/src/serving_transport/lane.rs`
+- Test: `legofs-common/tests/serving_transport.rs`
 
 **Interfaces:**
 - Produce `LaneLayout::{persist_request_generation_offset,persist_release_generation_offset,persist_grant_generation_offset}`.
@@ -56,13 +56,13 @@ ownership remains a correctness-tested fallback and receives no scale run.
 - [x] Add rejection cases for skip, replay, wrap, `grant > request`, `release > grant`, stale session/lane generation and non-CLIENT_FS roles.
 - [x] Initialize all three words to zero in `ServingRegionOwner::initialize_lane`; clean successor accepts them only at a stable idle cut.
 - [x] Run remotely:
-  `cargo test --manifest-path components/legofs/Cargo.toml -p badfs-common persistence_handoff -- --nocapture`.
+  `cargo test --manifest-path components/legofs/Cargo.toml -p legofs-common persistence_handoff -- --nocapture`.
 
 ### Task 2: Pause and drain one authority lane before grant
 
 **Files:**
-- Modify: `badfs-server/src/cxl_serving.rs`
-- Test: `badfs-server/tests/cxl_authority_progress.rs`
+- Modify: `legofs-server/src/cxl_serving.rs`
+- Test: `legofs-server/tests/cxl_authority_progress.rs`
 
 **Interfaces:**
 - Consume `AuthorityLane::observe_persistence_handoff`.
@@ -73,13 +73,13 @@ ownership remains a correctness-tested fallback and receives no scale run.
 - [x] Before ordinary `poll_request`, observe the three handoff words. On a new request, stop new dispatch for that lane, wait existing busy work and exact SQ/CQ balance, then publish the matching grant.
 - [x] While granted, read only its release word; resume normal polling only after exact matching release. Malformed generations reject the lane without reclaiming it.
 - [x] Run remotely:
-  `cargo test --manifest-path components/legofs/Cargo.toml -p badfs-server --test cxl_authority_progress persistence_handoff -- --nocapture`.
+  `cargo test --manifest-path components/legofs/Cargo.toml -p legofs-server --test cxl_authority_progress persistence_handoff -- --nocapture`.
 
 ### Task 3: Close process-local application admission at persistence boundaries
 
 **Files:**
-- Modify: `badfs-client/src/lib.rs`
-- Test: `badfs-client/src/lib.rs`
+- Modify: `legofs-client/src/lib.rs`
+- Test: `legofs-client/src/lib.rs`
 
 **Interfaces:**
 - Produce `ApplicationAdmission::{enter,close_excluding_current}` and RAII guards.
@@ -90,14 +90,14 @@ ownership remains a correctness-tested fallback and receives no scale run.
 - [x] Replace direct `worker.wait_all()` calls in cohort-full, fsync and sync paths with one helper that closes admission exactly once and never upgrades a Tokio read lock.
 - [x] Shutdown uses an exclude count of zero; a syscall-owned boundary uses one. Overflow, underflow and nested exclusive requests fail closed.
 - [x] Run remotely:
-  `cargo test --manifest-path components/legofs/Cargo.toml -p badfs-client application_admission -- --nocapture`.
+  `cargo test --manifest-path components/legofs/Cargo.toml -p legofs-client application_admission -- --nocapture`.
 
 ### Task 4: Wrap each writer persistence cohort in the CXL handoff
 
 **Files:**
-- Modify: `badfs-client/src/cxl_serving.rs`
-- Modify: `badfs-client/src/lib.rs`
-- Test: `badfs-client/src/lib.rs`
+- Modify: `legofs-client/src/cxl_serving.rs`
+- Modify: `legofs-client/src/lib.rs`
+- Test: `legofs-client/src/lib.rs`
 
 **Interfaces:**
 - Produce `CxlServingClient::{begin_persistence_handoff,end_persistence_handoff}`.
@@ -107,7 +107,7 @@ ownership remains a correctness-tested fallback and receives no scale run.
 - [x] Acquire the existing CXL call gate, verify owned SQ/CQ balanced, publish the next request generation, and wait only for an exact grant. No timeout path may clear request or return success.
 - [x] Persist the complete compatible batch once. Release the exact generation on both success and provider error; only success proceeds to receipt submission.
 - [x] Export client and authority handoff counts/generations/wait time. Mixed ownership or unmatched terminal generations fails evidence validation.
-- [x] Run focused client, common and server tests remotely, followed by `cargo fmt --all -- --check` and `cargo check -p badfs-client -p badfs-server`.
+- [x] Run focused client, common and server tests remotely, followed by `cargo fmt --all -- --check` and `cargo check -p legofs-client -p legofs-server`.
 
 ### Task 5: Gate full writer ownership and run one 2C1S tiny experiment
 

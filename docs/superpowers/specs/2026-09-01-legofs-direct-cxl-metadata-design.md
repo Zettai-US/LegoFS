@@ -295,7 +295,7 @@ path 和最终 inode 时，response-side `register_path` 只返回已分配 offs
 
 ### 6.2 `stat(existing)`
 
-`BadfsClient::stat` 保持现有 syscall 入口。`ServingClient::read_metadata` 在 CXL
+`LegofsClient::stat` 保持现有 syscall 入口。`ServingClient::read_metadata` 在 CXL
 variant 中先查 process-local hint：
 
 - direct hit：返回经上述协议读取的 metadata，`READ_METADATA` opcode 不提交；

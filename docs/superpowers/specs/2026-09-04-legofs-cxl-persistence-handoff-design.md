@@ -85,7 +85,7 @@ CLIENT_FS lane 均 fail closed。等待可以被外部取消并返回错误，�
 
 ## 4. 本地与 authority admission
 
-`BadfsClient` 使用 process-local application admission。每个 syscall 在进入 LegoFS state/data path
+`LegofsClient` 使用 process-local application admission。每个 syscall 在进入 LegoFS state/data path
 前登记 active；writer final-drain boundary 关闭新 admission，并等待除当前 boundary syscall 外的
 active 调用退出。提前 clean 只访问已经撤销全部 write-capable alias 的 immutable ranges，允许与
 其他地址上的 serving/data access 重叠；final drain 与 receipt 边界仍不和同一进程的 direct

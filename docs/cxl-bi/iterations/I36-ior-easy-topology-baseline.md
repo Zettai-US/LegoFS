@@ -14,7 +14,7 @@
   64 GiB CXL Type 3 endpoint；
 - 全部 endpoint 连接同一个原生 CXLMemSim 进程，使用 TCP coherence-v2、4 KiB shared-range grant、
   32 MiB endpoint grant cache、512 MiB SSD device-DRAM cache 和 `ssd-stream` backing；
-- IO500 POSIX 接口全部由 `libbadfs_intercept.so` 接管；每 rank 独立文件，顺序写/读 64 MiB，
+- IO500 POSIX 接口全部由 `liblegofs_intercept.so` 接管；每 rank 独立文件，顺序写/读 64 MiB，
   transfer size 1 MiB，`filePerProc=TRUE`；写路径包含 IOR `-e` durability boundary；
 - 2C/10C 的 IOR `-C -Q 1` 让读取者与写入者错位；1C 无法形成跨 client 读取；
 - 这是 fixed-work diagnostic。工作在 30 s stonewall 前完成，因此 IO500 按规则标为 `INVALID`，
@@ -127,8 +127,8 @@ owner 冲突策略来治疗。
 
 - runner `status=passed`，MPI rc=0；IO500 application integrity verifier 通过，且按 fixed-work 配置
   正确识别为 expected `INVALID`；
-- application write/read bytes 分别精确为 `clients * 64 MiB`，所有 BadFS pathname syscall 都由
-  intercept 处理或 fail closed，`forbidden_badfs_forward=0`；
+- application write/read bytes 分别精确为 `clients * 64 MiB`，所有 LegoFS pathname syscall 都由
+  intercept 处理或 fail closed，`forbidden_legofs_forward=0`；
 - protocol error、timeout、delivery failure、server-copy failure、active binding 均为 0；
 - pending operation、active read lease、quarantine、Blob/checksum fallback 和残留进程均为 0。
 

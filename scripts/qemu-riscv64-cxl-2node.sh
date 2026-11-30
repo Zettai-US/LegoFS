@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 #
-# Boot two qemu-system-riscv64 guests and run a BadFS POSIX benchmark through
+# Boot two qemu-system-riscv64 guests and run a LegoFS POSIX benchmark through
 # the RISC-V libsyscall_intercept backend. The guests share a QEMU ivshmem
-# region backed by /dev/shm so the BadFS server can use its cxl backend from
+# region backed by /dev/shm so the LegoFS server can use its cxl backend from
 # inside the guest even when the host RISC-V QEMU build has no CXL Type-3 device.
 
 set -euo pipefail
+source "$(dirname -- "${BASH_SOURCE[0]}")/legofs-env-compat.sh"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TARGET="${TARGET:-riscv64gc-unknown-linux-gnu}"
@@ -20,7 +21,7 @@ WORKDIR="${WORKDIR:-$ROOT/target/qemu-riscv64-cxl-2node}"
 SYSINT_WORK_ROOT="${SYSINT_WORK_ROOT:-$WORKDIR/syscall-intercept-riscv}"
 SYSINT_BUILD="${SYSINT_BUILD:-$SYSINT_WORK_ROOT/build}"
 SYSINT_SRC_COPY="${SYSINT_SRC_COPY:-$SYSINT_WORK_ROOT/source}"
-KERNEL_BUILD="${KERNEL_BUILD:-/tmp/badfs-riscv-kernel}"
+KERNEL_BUILD="${KERNEL_BUILD:-/tmp/legofs-riscv-kernel}"
 QEMU_KERNEL="${QEMU_KERNEL:-$KERNEL_BUILD/arch/riscv/boot/Image}"
 QEMU_BIOS="${QEMU_BIOS:-/usr/lib/riscv64-linux-gnu/opensbi/generic/fw_jump.bin}"
 QEMU_CPUS="${QEMU_CPUS:-2}"
@@ -32,38 +33,38 @@ CXLMEMSIM_TOPOLOGY="${CXLMEMSIM_TOPOLOGY:-$CXLMEMSIM_ROOT/qemu_integration/topol
 CXLMEMSIM_COMM_MODE="${CXLMEMSIM_COMM_MODE:-}"
 CXLMEMSIM_PGAS_NAME="${CXLMEMSIM_PGAS_NAME:-/cxlmemsim_pgas}"
 CXLMEMSIM_PGAS_FILE="/dev/shm/${CXLMEMSIM_PGAS_NAME#/}"
-BADFS_CXL_POOL_SIZE="${BADFS_CXL_POOL_SIZE:-${CXL_SIZE_MB}M}"
-BADFS_CXL_WINDOW_BLOCKS="${BADFS_CXL_WINDOW_BLOCKS:-16}"
-BADFS_CXL_MAX_WINDOWS="${BADFS_CXL_MAX_WINDOWS:-16}"
-BADFS_BENCH_FILE_SIZE="${BADFS_BENCH_FILE_SIZE:-16777216}"
-BADFS_BENCH_BLOCK_SIZE="${BADFS_BENCH_BLOCK_SIZE:-1048576}"
-BADFS_BENCH_ITERATIONS="${BADFS_BENCH_ITERATIONS:-2}"
-BADFS_BENCH_PATH="${BADFS_BENCH_PATH:-/badfs/bench-node1.dat}"
-BADFS_WORKLOAD="${BADFS_WORKLOAD:-posix}"
+LEGOFS_CXL_POOL_SIZE="${LEGOFS_CXL_POOL_SIZE:-${CXL_SIZE_MB}M}"
+LEGOFS_CXL_WINDOW_BLOCKS="${LEGOFS_CXL_WINDOW_BLOCKS:-16}"
+LEGOFS_CXL_MAX_WINDOWS="${LEGOFS_CXL_MAX_WINDOWS:-16}"
+LEGOFS_BENCH_FILE_SIZE="${LEGOFS_BENCH_FILE_SIZE:-16777216}"
+LEGOFS_BENCH_BLOCK_SIZE="${LEGOFS_BENCH_BLOCK_SIZE:-1048576}"
+LEGOFS_BENCH_ITERATIONS="${LEGOFS_BENCH_ITERATIONS:-2}"
+LEGOFS_BENCH_PATH="${LEGOFS_BENCH_PATH:-/legofs/bench-node1.dat}"
+LEGOFS_WORKLOAD="${LEGOFS_WORKLOAD:-posix}"
 if [[ -z "$CXLMEMSIM_COMM_MODE" ]]; then
-    if [[ "$BADFS_WORKLOAD" == "pgas" ]]; then
+    if [[ "$LEGOFS_WORKLOAD" == "pgas" ]]; then
         CXLMEMSIM_COMM_MODE="pgas-shm"
     else
         CXLMEMSIM_COMM_MODE="shm"
     fi
 fi
-BADFS_BACKEND="${BADFS_BACKEND:-}"
-if [[ -z "$BADFS_BACKEND" ]]; then
-    if [[ "$BADFS_WORKLOAD" != "pgas" && ( "$CXLMEMSIM_COMM_MODE" == "pgas" || "$CXLMEMSIM_COMM_MODE" == "pgas-shm" ) ]]; then
-        BADFS_BACKEND="cxl-pgas"
+LEGOFS_BACKEND="${LEGOFS_BACKEND:-}"
+if [[ -z "$LEGOFS_BACKEND" ]]; then
+    if [[ "$LEGOFS_WORKLOAD" != "pgas" && ( "$CXLMEMSIM_COMM_MODE" == "pgas" || "$CXLMEMSIM_COMM_MODE" == "pgas-shm" ) ]]; then
+        LEGOFS_BACKEND="cxl-pgas"
     else
-        BADFS_BACKEND="cxl"
+        LEGOFS_BACKEND="cxl"
     fi
 fi
-BADFS_WAL="${BADFS_WAL:-0}"
-BADFS_SNAPSHOT_EVERY="${BADFS_SNAPSHOT_EVERY:-1000000000}"
-BADFS_FSYNC_ON_CLOSE="${BADFS_FSYNC_ON_CLOSE:-0}"
-BADFS_TRACK_OPEN_SET="${BADFS_TRACK_OPEN_SET:-1}"
-BADFS_IO500_STONEWALL="${BADFS_IO500_STONEWALL:-1}"
-BADFS_IO500_IOR_EASY_BLOCK_SIZE="${BADFS_IO500_IOR_EASY_BLOCK_SIZE:-16m}"
-BADFS_IO500_IOR_HARD_SEGMENTS="${BADFS_IO500_IOR_HARD_SEGMENTS:-1}"
-BADFS_IO500_MDTEST_N="${BADFS_IO500_MDTEST_N:-1000}"
-BADFS_IO500_RESULTDIR="${BADFS_IO500_RESULTDIR:-/tmp/io500-results}"
+LEGOFS_WAL="${LEGOFS_WAL:-0}"
+LEGOFS_SNAPSHOT_EVERY="${LEGOFS_SNAPSHOT_EVERY:-1000000000}"
+LEGOFS_FSYNC_ON_CLOSE="${LEGOFS_FSYNC_ON_CLOSE:-0}"
+LEGOFS_TRACK_OPEN_SET="${LEGOFS_TRACK_OPEN_SET:-1}"
+LEGOFS_IO500_STONEWALL="${LEGOFS_IO500_STONEWALL:-1}"
+LEGOFS_IO500_IOR_EASY_BLOCK_SIZE="${LEGOFS_IO500_IOR_EASY_BLOCK_SIZE:-16m}"
+LEGOFS_IO500_IOR_HARD_SEGMENTS="${LEGOFS_IO500_IOR_HARD_SEGMENTS:-1}"
+LEGOFS_IO500_MDTEST_N="${LEGOFS_IO500_MDTEST_N:-1000}"
+LEGOFS_IO500_RESULTDIR="${LEGOFS_IO500_RESULTDIR:-/tmp/io500-results}"
 IO500_SRC="${IO500_SRC:-/tmp/io500-src}"
 IO500_RISCV_DIR="${IO500_RISCV_DIR:-$WORKDIR/io500-riscv64-single/io500-src}"
 CXL_QEMU_MAP_SIZE="${CXL_QEMU_MAP_SIZE:-}"
@@ -83,8 +84,8 @@ else
 fi
 CXL_PGAS_OPS="${CXL_PGAS_OPS:-8192}"
 CXL_PGAS_BYTES="${CXL_PGAS_BYTES:-64}"
-BADFS_STATS_INTERVAL_SECS="${BADFS_STATS_INTERVAL_SECS:-1}"
-BADFS_RUST_LOG="${BADFS_RUST_LOG:-info,tarpc=error}"
+LEGOFS_STATS_INTERVAL_SECS="${LEGOFS_STATS_INTERVAL_SECS:-1}"
+LEGOFS_RUST_LOG="${LEGOFS_RUST_LOG:-info,tarpc=error}"
 KEEP_VMS="${KEEP_VMS:-0}"
 
 INITRAMFS_COMMON="$WORKDIR/initramfs-common"
@@ -139,11 +140,11 @@ build_kernel() {
             echo "set LINUX_SRC to a clean kernel tree or QEMU_KERNEL to an existing RISC-V Image" >&2
             exit 2
         fi
-        local extracted="/tmp/badfs-cxl-kernel-src/cxl"
+        local extracted="/tmp/legofs-cxl-kernel-src/cxl"
         if [[ ! -f "$extracted/Makefile" ]]; then
             echo "==> Extracting clean kernel source from $CXL_KERNEL_TAR"
-            mkdir -p /tmp/badfs-cxl-kernel-src
-            tar -xzf "$CXL_KERNEL_TAR" -C /tmp/badfs-cxl-kernel-src
+            mkdir -p /tmp/legofs-cxl-kernel-src
+            tar -xzf "$CXL_KERNEL_TAR" -C /tmp/legofs-cxl-kernel-src
         fi
         LINUX_SRC="$extracted"
         if [[ -f "$LINUX_SRC/.config" || -d "$LINUX_SRC/include/config" || -d "$LINUX_SRC/arch/riscv/include/generated" ]]; then
@@ -174,21 +175,21 @@ build_libsyscall_intercept() {
         "$ROOT/scripts/build-syscall-intercept-riscv.sh"
 }
 
-build_badfs() {
-    echo "==> Building BadFS RISC-V server and preload"
+build_legofs() {
+    echo "==> Building LegoFS RISC-V server and preload"
     export CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER="$LINKER"
 
     CARGO_TARGET_DIR="$WORKDIR/cargo-static" \
     RUSTFLAGS="-C target-feature=+crt-static ${RUSTFLAGS:-}" \
-        cargo build --release --target "$TARGET" -p badfs-server
+        cargo build --release --target "$TARGET" -p legofs-server
 
     CARGO_TARGET_DIR="$WORKDIR/cargo-dynamic" \
     LIBSYSCALL_INTERCEPT_LIB_DIR="$SYSINT_BUILD" \
-        cargo build --release --target "$TARGET" -p badfs-intercept --features syscall-intercept-backend
+        cargo build --release --target "$TARGET" -p legofs-intercept --features syscall-intercept-backend
 }
 
 build_io500() {
-    if [[ "$BADFS_WORKLOAD" != "io500" ]]; then
+    if [[ "$LEGOFS_WORKLOAD" != "io500" ]]; then
         return
     fi
     OUT_DIR="$WORKDIR/io500-riscv64-single" \
@@ -204,7 +205,7 @@ build_io500() {
 }
 
 write_posix_bench() {
-    cat >"$WORKDIR/posix_badfs_bench.c" <<'EOF'
+    cat >"$WORKDIR/posix_legofs_bench.c" <<'EOF'
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -267,12 +268,12 @@ static size_t read_full(int fd, uint8_t *buf, size_t len)
 
 int main(void)
 {
-    const char *path = getenv("BADFS_BENCH_PATH");
-    if (path == NULL || path[0] == '\0') path = "/badfs/bench-node1.dat";
+    const char *path = getenv("LEGOFS_BENCH_PATH");
+    if (path == NULL || path[0] == '\0') path = "/legofs/bench-node1.dat";
 
-    size_t file_size = env_size("BADFS_BENCH_FILE_SIZE", 16 * 1024 * 1024);
-    size_t block_size = env_size("BADFS_BENCH_BLOCK_SIZE", 1024 * 1024);
-    size_t iterations = env_size("BADFS_BENCH_ITERATIONS", 2);
+    size_t file_size = env_size("LEGOFS_BENCH_FILE_SIZE", 16 * 1024 * 1024);
+    size_t block_size = env_size("LEGOFS_BENCH_BLOCK_SIZE", 1024 * 1024);
+    size_t iterations = env_size("LEGOFS_BENCH_ITERATIONS", 2);
     if (block_size > file_size) block_size = file_size;
 
     uint8_t *wbuf = malloc(block_size);
@@ -316,7 +317,7 @@ int main(void)
     double read_secs = now_sec() - read_start;
 
     if (close(fd) < 0) die("close");
-    printf("badfs_posix_bench file_size=%zu block_size=%zu iterations=%zu written_bytes=%zu read_bytes=%zu write_secs=%.6f read_secs=%.6f write_mib_s=%.3f read_mib_s=%.3f checksum=%llu\n",
+    printf("legofs_posix_bench file_size=%zu block_size=%zu iterations=%zu written_bytes=%zu read_bytes=%zu write_secs=%.6f read_secs=%.6f write_mib_s=%.3f read_mib_s=%.3f checksum=%llu\n",
            file_size, block_size, iterations, written, read_bytes,
            write_secs, read_secs,
            write_secs > 0.0 ? (double)written / (1024.0 * 1024.0) / write_secs : 0.0,
@@ -325,7 +326,7 @@ int main(void)
     return read_bytes == file_size * iterations ? 0 : 2;
 }
 EOF
-    "$LINKER" -O2 -Wall "$WORKDIR/posix_badfs_bench.c" -o "$WORKDIR/posix-bench"
+    "$LINKER" -O2 -Wall "$WORKDIR/posix_legofs_bench.c" -o "$WORKDIR/posix-bench"
 }
 
 write_pgas_bench() {
@@ -459,9 +460,9 @@ static int submit(cxl_shm_slot_t *slot, uint32_t req, uint64_t addr, size_t size
 
 int main(void)
 {
-    const char *path = getenv("BADFS_CXL_DEVICE");
+    const char *path = getenv("LEGOFS_CXL_DEVICE");
     if (!path || path[0] == '\0') {
-        fprintf(stderr, "BADFS_CXL_DEVICE is not set\n");
+        fprintf(stderr, "LEGOFS_CXL_DEVICE is not set\n");
         return 2;
     }
 
@@ -755,21 +756,21 @@ static int wait_child(pid_t pid)
 
 int main(void)
 {
-    printf("badfs qemu-riscv64 cxl init: preparing guest\n");
+    printf("legofs qemu-riscv64 cxl init: preparing guest\n");
     mkdir_p("/proc");
     mkdir_p("/sys");
     mkdir_p("/dev");
     mkdir_p("/tmp");
     mkdir_p("/run");
     mkdir_p("/data");
-    mkdir_p("/badfs");
+    mkdir_p("/legofs");
     mount_optional("proc", "/proc", "proc");
     mount_optional("sysfs", "/sys", "sysfs");
     mount_optional("devtmpfs", "/dev", "devtmpfs");
     configure_network();
     load_env_file("/etc/node.env");
     setenv("LD_LIBRARY_PATH", "/lib", 1);
-    const char *rust_log = getenv("BADFS_RUST_LOG");
+    const char *rust_log = getenv("LEGOFS_RUST_LOG");
     setenv("RUST_LOG", rust_log ? rust_log : "warn,tarpc=error", 1);
 
     const char *resource = find_ivshmem_resource();
@@ -778,23 +779,23 @@ int main(void)
         reboot(RB_POWER_OFF);
         return 2;
     }
-    setenv("BADFS_CXL_DEVICE", resource, 1);
+    setenv("LEGOFS_CXL_DEVICE", resource, 1);
     printf("ivshmem resource: %s\n", resource);
 
     const char *role = getenv("NODE_ROLE");
-    const char *workload = getenv("BADFS_WORKLOAD");
+    const char *workload = getenv("LEGOFS_WORKLOAD");
     if (role && strcmp(role, "server") == 0) {
         if (workload && strcmp(workload, "pgas") == 0) {
             printf("NODE_READY pgas-server-idle\n");
             fflush(stdout);
             for (;;) pause();
         }
-        if (getenv("BADFS_BACKEND") == NULL) setenv("BADFS_BACKEND", "cxl", 1);
-        setenv("BADFS_DATA_DIR", "/data", 1);
-        setenv("BADFS_SERVER_ADDR", "0.0.0.0:3345", 1);
+        if (getenv("LEGOFS_BACKEND") == NULL) setenv("LEGOFS_BACKEND", "cxl", 1);
+        setenv("LEGOFS_DATA_DIR", "/data", 1);
+        setenv("LEGOFS_SERVER_ADDR", "0.0.0.0:3345", 1);
         printf("NODE_READY server\n");
         fflush(stdout);
-        pid_t server = spawn("/bin/badfs-server");
+        pid_t server = spawn("/bin/legofs-server");
         if (server < 0) return 127;
         for (;;) pause();
     }
@@ -805,27 +806,27 @@ int main(void)
         fflush(stdout);
         pid_t pgas = spawn("/bin/pgas-bench");
         int rc = wait_child(pgas);
-        printf("badfs qemu-riscv64 cxl init: benchmark exited rc=%d, powering off\n", rc);
+        printf("legofs qemu-riscv64 cxl init: benchmark exited rc=%d, powering off\n", rc);
         fflush(stdout);
         sync();
         reboot(RB_POWER_OFF);
         return rc;
     }
 
-    setenv("LD_PRELOAD", "/lib/libbadfs_intercept.so", 1);
+    setenv("LD_PRELOAD", "/lib/liblegofs_intercept.so", 1);
     printf("NODE_READY client\n");
     fflush(stdout);
     pid_t bench;
     if (workload && strcmp(workload, "io500") == 0) {
-        mkdir_p("/badfs/io500");
-        const char *resultdir = getenv("BADFS_IO500_RESULTDIR");
+        mkdir_p("/legofs/io500");
+        const char *resultdir = getenv("LEGOFS_IO500_RESULTDIR");
         mkdir_p(resultdir ? resultdir : "/tmp/io500-results");
         bench = spawn_one_arg("/bin/io500", "/etc/io500.ini");
     } else {
         bench = spawn("/bin/posix-bench");
     }
     int rc = wait_child(bench);
-    printf("badfs qemu-riscv64 cxl init: benchmark exited rc=%d, powering off\n", rc);
+    printf("legofs qemu-riscv64 cxl init: benchmark exited rc=%d, powering off\n", rc);
     fflush(stdout);
     sync();
     reboot(RB_POWER_OFF);
@@ -839,30 +840,30 @@ write_io500_config() {
     local out="$1"
     cat >"$out" <<EOF
 [global]
-datadir = /badfs/io500
+datadir = /legofs/io500
 timestamp-datadir = FALSE
 timestamp-resultdir = FALSE
-resultdir = $BADFS_IO500_RESULTDIR
+resultdir = $LEGOFS_IO500_RESULTDIR
 verbosity = 1
 scc = TRUE
 
 [debug]
-stonewall-time = $BADFS_IO500_STONEWALL
+stonewall-time = $LEGOFS_IO500_STONEWALL
 
 [ior-easy]
 API = POSIX
 transferSize = 1m
-blockSize = $BADFS_IO500_IOR_EASY_BLOCK_SIZE
+blockSize = $LEGOFS_IO500_IOR_EASY_BLOCK_SIZE
 filePerProc = TRUE
 
 [mdtest-easy]
-n = $BADFS_IO500_MDTEST_N
+n = $LEGOFS_IO500_MDTEST_N
 
 [ior-hard]
-segmentCount = $BADFS_IO500_IOR_HARD_SEGMENTS
+segmentCount = $LEGOFS_IO500_IOR_HARD_SEGMENTS
 
 [mdtest-hard]
-n = $BADFS_IO500_MDTEST_N
+n = $LEGOFS_IO500_MDTEST_N
 
 [ior-rnd4K]
 blockSize = 1048576
@@ -876,13 +877,13 @@ make_root() {
     local dest="$1"
     local role="$2"
     rm -rf "$dest"
-    mkdir -p "$dest"/{bin,dev,etc,lib,proc,sys,tmp,run,data,badfs}
-    cp "$WORKDIR/cargo-static/$TARGET/release/badfs-server" "$dest/bin/"
+    mkdir -p "$dest"/{bin,dev,etc,lib,proc,sys,tmp,run,data,legofs}
+    cp "$WORKDIR/cargo-static/$TARGET/release/legofs-server" "$dest/bin/"
     cp "$WORKDIR/posix-bench" "$dest/bin/"
     cp "$WORKDIR/pgas-bench" "$dest/bin/"
     cp "$WORKDIR/init" "$dest/init"
-    cp "$WORKDIR/cargo-dynamic/$TARGET/release/libbadfs_intercept.so" "$dest/lib/"
-    if [[ "$BADFS_WORKLOAD" == "io500" ]]; then
+    cp "$WORKDIR/cargo-dynamic/$TARGET/release/liblegofs_intercept.so" "$dest/lib/"
+    if [[ "$LEGOFS_WORKLOAD" == "io500" ]]; then
         cp "$IO500_RISCV_DIR/io500" "$dest/bin/"
         write_io500_config "$dest/etc/io500.ini"
     fi
@@ -893,28 +894,28 @@ make_root() {
     find "$SYSINT_BUILD" -name 'libcapstone.so*' -type f -exec cp {} "$dest/lib/" \; 2>/dev/null || true
     cat >"$dest/etc/node.env" <<EOF
 NODE_ROLE=$role
-BADFS_BACKEND=$BADFS_BACKEND
-BADFS_CXL_POOL_SIZE=$BADFS_CXL_POOL_SIZE
-BADFS_CXL_WINDOW_BLOCKS=$BADFS_CXL_WINDOW_BLOCKS
-BADFS_CXL_MAX_WINDOWS=$BADFS_CXL_MAX_WINDOWS
-BADFS_SERVERS=10.0.2.2:$SERVER_FWD_PORT
-BADFS_BASE_PATH=/badfs
-BADFS_DISTRIBUTOR=simple
-BADFS_WAL=$BADFS_WAL
-BADFS_SNAPSHOT_EVERY=$BADFS_SNAPSHOT_EVERY
-BADFS_FSYNC_ON_CLOSE=$BADFS_FSYNC_ON_CLOSE
-BADFS_TRACK_OPEN_SET=$BADFS_TRACK_OPEN_SET
-BADFS_BENCH_FILE_SIZE=$BADFS_BENCH_FILE_SIZE
-BADFS_BENCH_BLOCK_SIZE=$BADFS_BENCH_BLOCK_SIZE
-BADFS_BENCH_ITERATIONS=$BADFS_BENCH_ITERATIONS
-BADFS_BENCH_PATH=$BADFS_BENCH_PATH
-BADFS_WORKLOAD=$BADFS_WORKLOAD
-BADFS_IO500_RESULTDIR=$BADFS_IO500_RESULTDIR
+LEGOFS_BACKEND=$LEGOFS_BACKEND
+LEGOFS_CXL_POOL_SIZE=$LEGOFS_CXL_POOL_SIZE
+LEGOFS_CXL_WINDOW_BLOCKS=$LEGOFS_CXL_WINDOW_BLOCKS
+LEGOFS_CXL_MAX_WINDOWS=$LEGOFS_CXL_MAX_WINDOWS
+LEGOFS_SERVERS=10.0.2.2:$SERVER_FWD_PORT
+LEGOFS_BASE_PATH=/legofs
+LEGOFS_DISTRIBUTOR=simple
+LEGOFS_WAL=$LEGOFS_WAL
+LEGOFS_SNAPSHOT_EVERY=$LEGOFS_SNAPSHOT_EVERY
+LEGOFS_FSYNC_ON_CLOSE=$LEGOFS_FSYNC_ON_CLOSE
+LEGOFS_TRACK_OPEN_SET=$LEGOFS_TRACK_OPEN_SET
+LEGOFS_BENCH_FILE_SIZE=$LEGOFS_BENCH_FILE_SIZE
+LEGOFS_BENCH_BLOCK_SIZE=$LEGOFS_BENCH_BLOCK_SIZE
+LEGOFS_BENCH_ITERATIONS=$LEGOFS_BENCH_ITERATIONS
+LEGOFS_BENCH_PATH=$LEGOFS_BENCH_PATH
+LEGOFS_WORKLOAD=$LEGOFS_WORKLOAD
+LEGOFS_IO500_RESULTDIR=$LEGOFS_IO500_RESULTDIR
 CXL_PGAS_MAP_SIZE=$CXL_PGAS_MAP_SIZE_BYTES
 CXL_PGAS_OPS=$CXL_PGAS_OPS
 CXL_PGAS_BYTES=$CXL_PGAS_BYTES
-BADFS_STATS_INTERVAL_SECS=$BADFS_STATS_INTERVAL_SECS
-BADFS_RUST_LOG=$BADFS_RUST_LOG
+LEGOFS_STATS_INTERVAL_SECS=$LEGOFS_STATS_INTERVAL_SECS
+LEGOFS_RUST_LOG=$LEGOFS_RUST_LOG
 EOF
 }
 
@@ -1051,7 +1052,7 @@ main() {
 
     build_kernel
     build_libsyscall_intercept
-    build_badfs
+    build_legofs
     build_io500
     write_posix_bench
     write_pgas_bench
@@ -1074,13 +1075,13 @@ main() {
     : >"$NODE0_LOG"
     : >"$NODE1_LOG"
 
-    if [[ "$BADFS_WORKLOAD" != "pgas" ]] && (echo >/dev/tcp/127.0.0.1/"$SERVER_FWD_PORT") >/dev/null 2>&1; then
+    if [[ "$LEGOFS_WORKLOAD" != "pgas" ]] && (echo >/dev/tcp/127.0.0.1/"$SERVER_FWD_PORT") >/dev/null 2>&1; then
         echo "host TCP port $SERVER_FWD_PORT is already in use; set SERVER_FWD_PORT to a free port" >&2
         exit 1
     fi
 
     echo "==> Booting node0 server VM"
-    if [[ "$BADFS_WORKLOAD" == "pgas" ]]; then
+    if [[ "$LEGOFS_WORKLOAD" == "pgas" ]]; then
         qemu_common_args "$NODE0_INITRAMFS" \
             -netdev "user,id=net0" \
             -device "virtio-net-pci,netdev=net0" \
@@ -1092,7 +1093,7 @@ main() {
             >"$NODE0_LOG" 2>&1 &
     fi
     QEMU0_PID=$!
-    if [[ "$BADFS_WORKLOAD" == "pgas" ]]; then
+    if [[ "$LEGOFS_WORKLOAD" == "pgas" ]]; then
         sleep 2
         echo "    node0 pid=$QEMU0_PID pgas idle"
     else
@@ -1110,17 +1111,17 @@ main() {
     wait "$QEMU1_PID"
     local node1_rc=$?
     set -e
-    if [[ "$BADFS_STATS_INTERVAL_SECS" =~ ^[1-9][0-9]*$ ]]; then
-        sleep "$BADFS_STATS_INTERVAL_SECS"
+    if [[ "$LEGOFS_STATS_INTERVAL_SECS" =~ ^[1-9][0-9]*$ ]]; then
+        sleep "$LEGOFS_STATS_INTERVAL_SECS"
     fi
     stop_cxlmemsim_server
 
     echo
     echo "==> node1 benchmark output"
-    rg -n "badfs_posix_bench|cxlmemsim_pgas_bench|IO500 version|\\[RESULT\\]|\\[SCORE \\]|benchmark exited|ERROR|error|panic|FATAL|no ivshmem|cannot reach|failed" "$NODE1_LOG" || tail -120 "$NODE1_LOG"
+    rg -n "legofs_posix_bench|cxlmemsim_pgas_bench|IO500 version|\\[RESULT\\]|\\[SCORE \\]|benchmark exited|ERROR|error|panic|FATAL|no ivshmem|cannot reach|failed" "$NODE1_LOG" || tail -120 "$NODE1_LOG"
     echo
-    echo "==> node0 BadFS stats"
-    rg -n "badfs server stats|error|panic" "$NODE0_LOG" || tail -120 "$NODE0_LOG"
+    echo "==> node0 LegoFS stats"
+    rg -n "legofs server stats|error|panic" "$NODE0_LOG" || tail -120 "$NODE0_LOG"
     echo
     echo "==> CXLMemSim server stats"
     rg -n "Server Statistics|Total Reads|Total Writes|Atomic FAA|Atomic CAS|Fences|PGAS_|error|panic" "$CXLMEMSIM_LOG" || tail -120 "$CXLMEMSIM_LOG"

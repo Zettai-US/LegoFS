@@ -24,11 +24,11 @@ def rank_command(config, environment):
     return ["numactl", "--membind=" + config["memory_node"],
                "--physcpubind=" + config["cpus"][rank], "env",
                "LD_PRELOAD=" + config["preload"],
-               "BADFS_NAMESPACE_CLIENT_CONFIG=" + config["clients"][rank],
-               "BADFS_NAMESPACE_ROOT=/legofs-namespace",
-               "BADFS_INTERCEPT_EXECUTABLE=" + str(executable.resolve()),
+               "LEGOFS_NAMESPACE_CLIENT_CONFIG=" + config["clients"][rank],
+               "LEGOFS_NAMESPACE_ROOT=/legofs-namespace",
+               "LEGOFS_INTERCEPT_EXECUTABLE=" + str(executable.resolve()),
                "INTERCEPT_HOOK_CMDLINE_FILTER=" + executable.name,
-               "BADFS_OBSERVATION_MODE=off", config["io500"], config["ini"], "--mode=extended"]
+               "LEGOFS_OBSERVATION_MODE=off", config["io500"], config["ini"], "--mode=extended"]
 
 
 def main():

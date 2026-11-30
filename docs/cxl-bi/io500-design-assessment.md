@@ -125,7 +125,7 @@ sync/syncfs():
   -> return only when all are durable
 ```
 
-当前实现是 `V == D` 的 durable-write profile。I09 已使 `sync/syncfs` 在这个 profile 下正确命中 BadFS，
+当前实现是 `V == D` 的 durable-write profile。I09 已使 `sync/syncfs` 在这个 profile 下正确命中 LegoFS，
 但下一阶段必须真的分开 V/D，而不是把 audit query 当成未来 group commit。
 
 ## 5. I09--I14 的实测结论
@@ -183,8 +183,8 @@ DAX/block hybrid 前，软件端不应继续人为附加一次远程 lease proto
 I12 把 runner 从 13 个常用 phase 扩展为 ISC26 extended 的全部 22 个输出 phase，加入 random 4 KiB
 write/read、random 1 MiB write/read、MDWorkbench create/bench/delete、find easy/hard 和缺失的 MDTest
 阶段。pfind 实际调用的是 Fortify `__realpath_chk`，不是可由 syscall hook 自动接管的单一 syscall；补齐
-BadFS 语义解析后，三类 find 的两个 rank 均能遍历。runner 同时硬性验证 15 类实际 syscall、6 次
-`realpath` 和零 BadFS-owned host forward。
+LegoFS 语义解析后，三类 find 的两个 rank 均能遍历。runner 同时硬性验证 15 类实际 syscall、6 次
+`realpath` 和零 LegoFS-owned host forward。
 
 扩展 workload 发现每个 lifecycle diagnostic event 都在 `fsync`，186 个 write 因而产生 2,361 次
 非权威同步。正常性能模式删除这些 barrier、destructive failpoint 模式保留后，三个 candidate 的短时

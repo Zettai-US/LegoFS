@@ -39,7 +39,7 @@ rejected on end-to-end performance and is not complete.
 
 Priority override (2026-08-29): by explicit review direction, stop topology
 scaling and data-path tuning until Task 4's complete syscall/control surface is
-closed.  "Complete" means every BadFS-owned syscall is classified as exactly
+closed.  "Complete" means every LegoFS-owned syscall is classified as exactly
 one of: authority work encoded as `FsOp` on CXL, host-local FD/OFD work with no
 authority message, or an explicit stable POSIX capability rejection.  It does
 not mean that an owned syscall may fall through to the guest kernel or legacy
@@ -64,18 +64,18 @@ data path and `CLIENT_FS` CXL SQ/CQ transport.  Repair the candidate by removing
 unrequested mechanisms from the **runtime-selected single-authority path**, not
 by rebuilding another filesystem entry path.
 
-For `BADFS_SERVER_COUNT=1`, the accepted candidate is deliberately minimal:
+For `LEGOFS_SERVER_COUNT=1`, the accepted candidate is deliberately minimal:
 
 - TCP is a bounded bootstrap registrar only.  Every post-bootstrap filesystem
   request and response uses the application-visible CXL shared-region
   `CLIENT_FS` lane.  There is no tarpc/socket serving fallback.
 - Namespace, inode, descriptor and lifecycle semantics are the pre-existing
-  single-server BadFS semantics.  The CXL dispatcher calls those same service
+  single-server LegoFS semantics.  The CXL dispatcher calls those same service
   methods; it must not substitute a second metadata implementation.
 - Startup must not open or recover an authority mesh, participant journal,
   authority transaction store, transaction-marker segment, clean-restart
   store, recovery-control lane or takeover state.  It must not install
-  `AuthorityControl` into `BadfsServer`.
+  `AuthorityControl` into `LegofsServer`.
 - Consequently, ordinary lookup/stat/readdir/open/create/unlink/rename/link
   must not execute publication-index, `TxnRef`, `TxnMarker`, durable-prefix or
   ServingGate validation.  With one authority, rename/link are always routed
@@ -94,16 +94,16 @@ For `BADFS_SERVER_COUNT=1`, the accepted candidate is deliberately minimal:
 
 Implement this as an in-place vertical change:
 
-1. Add an explicit startup profile decision in `badfs-server/src/lib.rs` and a
+1. Add an explicit startup profile decision in `legofs-server/src/lib.rs` and a
    unit test: one authority selects `SingleAuthorityMinimal`; multi-authority
    selects the existing advanced path.  Reject `clean_restart` in the minimal
    profile rather than silently constructing recovery state.
-2. Add a transport-only constructor in `badfs-server/src/cxl_serving.rs`.  It
+2. Add a transport-only constructor in `legofs-server/src/cxl_serving.rs`.  It
    initializes the shared lane owner and opens local admission without creating
    a durable ServingGate.  Keep the existing gate-bearing constructors for the
    excluded advanced profile.
 3. Split `start_cxl_server` construction.  The minimal branch constructs
-   `BadfsServer`, starts the `CLIENT_FS` progress worker and accepts only
+   `LegofsServer`, starts the `CLIENT_FS` progress worker and accepts only
    `CLIENT_FS` bootstrap roles.  It does not construct `CxlCleanRestartStore`,
    `CxlDurableJournal`, `AuthorityTransactionStore`, `AuthorityMesh`, internal
    lanes, recovery dispatchers or `BackgroundSnapshotTask`, and it never calls
@@ -132,7 +132,7 @@ The first clean-platform `2C1S tiny` attempt,
 `single-minimal-2c1s-tiny-r106`, found one interaction that must be solved in
 LegoFS.  The rejected PUTM address `0x2e32d40` is not payload or lifecycle
 state: under the bound 64-lane/depth-64/2-MiB layout it is lane 4 response
-cell 3 (`response_cells_offset=0x2e02000`).  Thus a foreground BadFS
+cell 3 (`response_cells_offset=0x2e02000`).  Thus a foreground LegoFS
 persistence fence was entered while another client was acquiring an older CXL
 CQ response written by the same server endpoint.  QEMU and CXLMemSim stay
 unchanged.
@@ -173,7 +173,7 @@ feature, crash boundary or performance gate is complete.
 | `RECOVERY_CONTROL` | `CHECKPOINT`, `RETIRE_CLEAN_CLIENT_LANES`, `PREPARE_CLEAN_STOP`, `AUTHORIZE_CLEAN_RESTART` | bootstrap provisions only the typed lane and closes its socket before the first SQE; recovery decoding and dispatch are exhaustive | r78, r80 and r87/r88/r90/r94 exercise all four opcodes with balanced CXL sequences and zero forbidden post-ready transport | closed over CXL |
 
 The remaining historical layout, block, staged-Blob and Blob-lifecycle methods
-are not an alternative product control plane. `BADFS_SERVING_TRANSPORT=cxl`
+are not an alternative product control plane. `LEGOFS_SERVING_TRANSPORT=cxl`
 requires the lifecycle/direct data profile, so those legacy branches are
 unreachable in a valid candidate. If one is reached accidentally,
 `ServingClient::Cxl` returns `Unsupported` before publishing an SQE and owns no
@@ -279,7 +279,7 @@ fixed-width CXL SQ/CQ operations for:
   `finish_direct_write`, `persist`, `commit` and `publish` controls.
 
 The corresponding client methods, authority dispatcher and fixed-cell codec
-round trips are connected. `BADFS_SERVING_TRANSPORT=cxl` now rejects any
+round trips are connected. `LEGOFS_SERVING_TRANSPORT=cxl` now rejects any
 configuration that is not the lifecycle path with required direct write/read
 and an explicit CXL region/device. Therefore the remaining `legacy_only`
 methods are not an implicit product fallback: they are the retired legacy
@@ -287,8 +287,8 @@ layout/block API, staged-I/O API and Blob payload alternatives. The product
 CXL configuration makes those paths unreachable; direct mapping failure is
 fail-closed.
 
-Remote Rust gates passed with 228 `badfs-common` tests, 48 active
-`badfs-client` tests, the `badfs-bench` tests and four CXL dispatcher/authority
+Remote Rust gates passed with 228 `legofs-common` tests, 48 active
+`legofs-client` tests, the `legofs-bench` tests and four CXL dispatcher/authority
 tests. The exact payload then passed
 `task-rpc-cover-2c1s-tiny-r28` on two client QEMU guests, one server QEMU guest,
 a shared 64 GiB CXL Type-3 region and BI-enabled CXLMemSim. Two independent
@@ -325,7 +325,7 @@ The earlier syscall probe covered only the eight newly added namespace,
 attribute and lock opcodes.  It is therefore an incremental gate, not evidence
 that the whole intercepted syscall surface is connected.  The next Task 4
 increment must exercise every supported syscall family through the real
-intercept-compatible `BadfsClient::syscall` entry, exercise every explicit
+intercept-compatible `LegofsClient::syscall` entry, exercise every explicit
 rejection without a forbidden kernel forward, and require nonzero CXL opcode
 evidence for every row that performs authority work.  Local `dup`/offset/OFD
 bookkeeping is expected to have no CXL opcode; that is not a transport gap.
@@ -334,8 +334,8 @@ That expanded single-authority gate now passes at
 `task4-full-syscall-2c1s-tiny-r33` with payload
 `ce90d9b8662acadbf3299c081af481a9c363afac14590113b25cc5e17063fe99`.
 Both QEMU client guests completed the pre-IO500 matrix with 49 CXL serving
-calls, 49 handled BadFS syscalls, 10 explicit capability rejections and zero
-forbidden BadFS kernel forwards.  The matrix covers ordinary and positioned
+calls, 49 handled LegoFS syscalls, 10 explicit capability rejections and zero
+forbidden LegoFS kernel forwards.  The matrix covers ordinary and positioned
 read/write, vectored I/O, seek, FD and path stat, `statx`, access, truncate,
 fsync/fdatasync/syncfs/sync, statfs, dup/dup3 OFD sharing, locks, attributes,
 same-authority rename/hardlink, symlink/readlink and directory enumeration.
@@ -609,7 +609,7 @@ listed IO500 result from the exact payload that contains its code.
   active read leases is retained as the evidence that release-vector capacity,
   rather than timeout or persistence health, caused the former close failure.
 - Device-DAX mmap geometry and persistence granularity are now separate.
-  `BADFS_CXL_MAP_ALIGNMENT=2 MiB` remains the mapping envelope required by the
+  `LEGOFS_CXL_MAP_ALIGNMENT=2 MiB` remains the mapping envelope required by the
   platform, while production `msync` requests use the system page size. In the
   paired tiny result this reduced lifecycle payload persistence from 6.220 s
   to 0.074 s and improved tiny hard-write from 0.000005 to 0.000024 GiB/s.
@@ -650,7 +650,7 @@ changed runtime path were both exercised.
 Each result bundle records and the verifier checks:
 
 1. source, payload and build-manifest identities for the exact candidate;
-2. `BADFS_SERVING_TRANSPORT` and the negotiated ABI/layout generation;
+2. `LEGOFS_SERVING_TRANSPORT` and the negotiated ABI/layout generation;
 3. a nonzero counter or an explicit state transition unique to the task;
 4. balanced SQ/CQ counts for every active process and lane;
 5. zero filesystem TCP, legacy tarpc, Blob TCP, transport fallback and host
@@ -678,15 +678,15 @@ as a stack.
 Adapt only these ideas:
 
 - explicit little-endian encode/decode from
-  `badfs-common/src/mutation_transport/abi.rs`;
+  `legofs-common/src/mutation_transport/abi.rs`;
 - checked layout arithmetic and page-writer separation from
-  `badfs-common/src/mutation_transport/lane_layout.rs`;
+  `legofs-common/src/mutation_transport/lane_layout.rs`;
 - the basic SPSC `submit`, `poll_request`, `complete` and `poll_completion`
-  head/tail rules from `badfs-common/src/mutation_transport/lane.rs`.
+  head/tail rules from `legofs-common/src/mutation_transport/lane.rs`.
 
 Do not restore:
 
-- `badfs-common/src/control_transport.rs`: it presents CXL as a tarpc byte
+- `legofs-common/src/control_transport.rs`: it presents CXL as a tarpc byte
   stream, which is the rejected transport-emulation approach;
 - response snapshot, snapshot admission, continuation, output-window and
   HostAgent activation machinery before a measured IO500 operation requires
@@ -809,16 +809,16 @@ uses the whole path and the result proves it.
 
 ### Files
 
-- Create `badfs-common/src/serving_transport/{mod,abi,layout,lane,bootstrap}.rs`.
-- Create `badfs-common/src/fs_ops.rs`.
-- Extend `badfs-common/src/fabric_mapping.rs` with checked aligned atomic
-  access and modify `badfs-common/src/lib.rs`.
-- Create `badfs-server/src/{bootstrap,dispatcher,cxl_serving}.rs`.
-- Create `badfs-client/src/{bootstrap,cxl_serving,serving_endpoint}.rs`.
-- Modify `badfs-server/src/{lib,main,rpc}.rs` and
-  `badfs-client/src/lib.rs` only as needed for the connected slice.
-- Modify `badfs-intercept/src/lib.rs` and the required Cargo manifests.
-- Create `badfs-server/tests/cxl_dispatch_equivalence.rs`.
+- Create `legofs-common/src/serving_transport/{mod,abi,layout,lane,bootstrap}.rs`.
+- Create `legofs-common/src/fs_ops.rs`.
+- Extend `legofs-common/src/fabric_mapping.rs` with checked aligned atomic
+  access and modify `legofs-common/src/lib.rs`.
+- Create `legofs-server/src/{bootstrap,dispatcher,cxl_serving}.rs`.
+- Create `legofs-client/src/{bootstrap,cxl_serving,serving_endpoint}.rs`.
+- Modify `legofs-server/src/{lib,main,rpc}.rs` and
+  `legofs-client/src/lib.rs` only as needed for the connected slice.
+- Modify `legofs-intercept/src/lib.rs` and the required Cargo manifests.
+- Create `legofs-server/tests/cxl_dispatch_equivalence.rs`.
 - Create `guest/legofs_cxl_serving_smoke.c`.
 - Modify `guest/legofs_io500_{init,rank}.sh`,
   `scripts/legofs_io500.py`, `tests/test_legofs_io500_runtime.py` and the
@@ -869,18 +869,18 @@ encode an `FsOp`, path, FileId or Blob. After the response:
 `ServingEndpoint` is explicit:
 
 ```text
-Legacy(BadfsServiceClient)   # historical paired runs only
+Legacy(LegofsServiceClient)   # historical paired runs only
 Cxl(CxlServingClient)        # candidate; contains no fallback object
 ```
 
-In CXL mode the server constructs one `BadfsServer`, runs only the bootstrap
+In CXL mode the server constructs one `LegofsServer`, runs only the bootstrap
 registrar on TCP, and polls active CXL lanes with a fixed small number of
 progress workers. The first slice permits one accepted in-flight request per
 lane. It stable-copies before dispatch, does not let one slow lane block others,
 and publishes exactly one matching completion. Clean close drains; uncertain
 death quarantines rather than reuses the lane.
 
-The client uses one process-scoped `Arc<BadfsClient>`, one initial lane and one
+The client uses one process-scoped `Arc<LegofsClient>`, one initial lane and one
 progress worker. Recursion flags remain thread-local. Submission is serialized
 to retain a logical SPSC producer. A fork child marks the inherited endpoint
 stale and lazily rebinds on its first LegoFS syscall. Any CXL initialization or
@@ -892,9 +892,9 @@ interception, forwards to the kernel or creates a legacy client.
 Decode every request into an owned `FsOp` before dispatch and encode its owned
 response into the assigned response cell. Unknown opcodes and malformed or
 oversized bodies fail before execution. For the first slice,
-`FsOpsDispatcher` may call the existing in-process `BadfsService` method
+`FsOpsDispatcher` may call the existing in-process `LegofsService` method
 directly without a socket. This reuses semantics, not the tarpc transport.
-Extract an inherent `BadfsServer` helper only when both adapters need it.
+Extract an inherent `LegofsServer` helper only when both adapters need it.
 
 Begin with the real syscall smoke:
 
@@ -933,8 +933,8 @@ These tests aid diagnosis but do not complete the task.
 
 ```bash
 cd /home/guokc/mypro/gnn-mount-sda1/CXLMemSim-riscv/components/legofs
-cargo test -p badfs-common serving_transport -- --nocapture
-cargo test -p badfs-server --test cxl_dispatch_equivalence -- --nocapture
+cargo test -p legofs-common serving_transport -- --nocapture
+cargo test -p legofs-server --test cxl_dispatch_equivalence -- --nocapture
 
 cd /home/guokc/mypro/gnn-mount-sda1/CXLMemSim-riscv
 ./scripts/rebuild_legofs_io500_payload.sh --jobs 64
@@ -1034,10 +1034,10 @@ cross-authority syscall gate; MPI remains last.
 
 ### Files
 
-- Extend `badfs-common/src/fs_ops.rs`.
-- Extend `badfs-client/src/serving_endpoint.rs`.
-- Extend `badfs-server/src/dispatcher.rs`.
-- Add `badfs-common/src/serving_transport/internal.rs` only when the first real
+- Extend `legofs-common/src/fs_ops.rs`.
+- Extend `legofs-client/src/serving_endpoint.rs`.
+- Extend `legofs-server/src/dispatcher.rs`.
+- Add `legofs-common/src/serving_transport/internal.rs` only when the first real
   internal command is connected.
 - Update the product syscall capability matrix if an operation is intentionally
   unsupported.
@@ -1081,9 +1081,9 @@ This plan supplies no TCP implementation of those interfaces.
 
 **Files:**
 
-- Create `badfs-common/src/serving_transport/internal.rs` for the internal ABI.
-- Modify `badfs-common/src/serving_transport/mod.rs` to export it.
-- Modify `badfs-common/src/metadata/metadata.rs` and the metadata persistence
+- Create `legofs-common/src/serving_transport/internal.rs` for the internal ABI.
+- Modify `legofs-common/src/serving_transport/mod.rs` to export it.
+- Modify `legofs-common/src/metadata/metadata.rs` and the metadata persistence
   codec only when adding the inode-home identity required by the first real
   cross-shard operation.
 
@@ -1114,21 +1114,21 @@ reader lifetime.
       distinct `FileId`s and a rename never changes `FileId.home_authority`.
 - [x] Add tests proving `TxnRef` contains enough region-relative location data
       to resolve its marker without a socket, path lookup or authority RPC.
-- [x] Run these tests remotely with `cargo test -p badfs-common
+- [x] Run these tests remotely with `cargo test -p legofs-common
       serving_transport::internal -j64`.
 
 ### Task 4B — Provision role-separated authority lanes from CXL
 
 **Files:**
 
-- Modify `badfs-common/src/serving_transport/layout.rs` to reserve disjoint,
+- Modify `legofs-common/src/serving_transport/layout.rs` to reserve disjoint,
   bounded lane IDs for clients, authority pairs and recovery controllers.
-- Modify `badfs-common/src/serving_transport/lane.rs` only for role-specific
+- Modify `legofs-common/src/serving_transport/lane.rs` only for role-specific
   ownership validation; keep the SPSC algorithm shared.
-- Modify `badfs-server/src/lib.rs` to map all authority partitions through the
+- Modify `legofs-server/src/lib.rs` to map all authority partitions through the
   already-open CXL region and create deterministic directed authority lanes
   before entering `SERVING`.
-- Modify `guest/legofs_io500_init.sh` to export `BADFS_SERVER_COUNT`, the shared
+- Modify `guest/legofs_io500_init.sh` to export `LEGOFS_SERVER_COUNT`, the shared
   device and partition catalog before launching a server.
 
 For two authorities, lane `A -> B` has A as the sole SQ/request writer and B as
@@ -1149,13 +1149,13 @@ versa, fails with `EPROTO` before decoding an operation body.
 
 **Files:**
 
-- Create `badfs-server/src/authority_transaction.rs` for the semantic planner,
+- Create `legofs-server/src/authority_transaction.rs` for the semantic planner,
   participant state machine and durable receipt log.
-- Create `badfs-server/src/internal_dispatcher.rs` for exhaustive internal
+- Create `legofs-server/src/internal_dispatcher.rs` for exhaustive internal
   opcode dispatch; it has no TCP client type or fallback interface.
-- Modify `badfs-server/src/cxl_serving.rs` so each active lane owns exactly one
+- Modify `legofs-server/src/cxl_serving.rs` so each active lane owns exactly one
   role-specific dispatcher.
-- Reserve a CXL marker table in `badfs-common/src/serving_transport/layout.rs`;
+- Reserve a CXL marker table in `legofs-common/src/serving_transport/layout.rs`;
   marker offsets are stable within a segment generation.
 
 The participant state machine is
@@ -1177,7 +1177,7 @@ already mapped peer partition.  It introduces neither a TCP query nor a global
 durable LSN.
 
 The same audit found `authority-transaction.wal` and the general metadata state
-below `BADFS_DATA_DIR=/state/badfs-data`, where `/state` is a per-server virtio
+below `LEGOFS_DATA_DIR=/state/legofs-data`, where `/state` is a per-server virtio
 block device in the QEMU harness.  Task 4C removes the transaction WAL path and
 makes the CXL journal authoritative for transaction recovery.  The general
 metadata state is **not** migrated by this increment and remains an explicit
@@ -1189,17 +1189,17 @@ caches, queues and compute scratch; it is not durable authority.
 
 **Files and interfaces:**
 
-- Extend `badfs-common/src/serving_transport/layout.rs` with disjoint,
+- Extend `legofs-common/src/serving_transport/layout.rs` with disjoint,
   layout-digest-bound `txn_journal_offset/length`; it must remain before
   `data_pool_offset` and use fixed 4 KiB record/anchor slots.
-- Add `badfs-common/src/serving_transport/durable_journal.rs` defining
+- Add `legofs-common/src/serving_transport/durable_journal.rs` defining
   fixed-width little-endian `DurablePrefixEvidence`, a single-authority
   append/recovery writer and a read-only direct prefix validator.  It consumes
   `FabricRegionMapping`; it has no socket, path lookup or timeout authority.
-- Modify `badfs-server/src/authority_transaction.rs` so durable records append
+- Modify `legofs-server/src/authority_transaction.rs` so durable records append
   to this journal and COMMIT/replay validate every receipt against directly
   read per-authority prefix evidence.
-- Modify `badfs-server/src/authority_mesh.rs` and `badfs-server/src/lib.rs` to
+- Modify `legofs-server/src/authority_mesh.rs` and `legofs-server/src/lib.rs` to
   make the already mapped peer partitions available as read-only logical
   prefix readers before transaction replay; no extra per-transaction mmap is
   permitted.
@@ -1257,17 +1257,17 @@ fencing or persistence evidence.
 
 **Files:**
 
-- Modify `badfs-common/src/fs_ops.rs` so the client sends one coordinator
+- Modify `legofs-common/src/fs_ops.rs` so the client sends one coordinator
   request containing both full paths and their resolved authority identities.
-- Modify `badfs-client/src/lib.rs` to delete the cross-authority `EXDEV` guard;
+- Modify `legofs-client/src/lib.rs` to delete the cross-authority `EXDEV` guard;
   it must never fan out participant calls itself.
-- Modify `badfs-server/src/dispatcher.rs` to enter the authority transaction
+- Modify `legofs-server/src/dispatcher.rs` to enter the authority transaction
   planner for cross-authority rename/link while preserving the existing
   single-participant fast path.
 - Modify metadata records and `LifecycleMetadataView` so a name shard returns
   the stable inode `FileId`/home authority. Reads, writes, locks and open OFDs
   continue to target inode home after rename or hardlink.
-- Extend `badfs-bench/src/main.rs` with deterministic same-authority and
+- Extend `legofs-bench/src/main.rs` with deterministic same-authority and
   cross-authority rename/hardlink probes.
 
 The coordinator is the source-name authority chosen by the durable routing
@@ -1331,8 +1331,8 @@ minimum path counters.
 
 ### Files
 
-- Modify `badfs-client/src/lib.rs` path summaries.
-- Modify `badfs-server/src/rpc.rs` or `dispatcher.rs` inspection output.
+- Modify `legofs-client/src/lib.rs` path summaries.
+- Modify `legofs-server/src/rpc.rs` or `dispatcher.rs` inspection output.
 - Modify `scripts/legofs_io500.py`.
 - Modify `tests/test_legofs_io500_runtime.py`.
 - Modify `guest/legofs_io500_init.sh` summary collection only as needed.
@@ -1501,16 +1501,16 @@ physical takeover remain later, separately proven increments.
 
 **Files:**
 
-- Create `badfs-common/src/serving_transport/gate.rs` for runtime Gate ABI and
+- Create `legofs-common/src/serving_transport/gate.rs` for runtime Gate ABI and
   state validation.
-- Create `badfs-common/src/serving_transport/clean_restart.rs` for the durable
+- Create `legofs-common/src/serving_transport/clean_restart.rs` for the durable
   clean certificate/authorization ABI and one-use transition verifier.
-- Modify `badfs-common/src/serving_transport/{mod.rs,layout.rs,lane.rs,recovery.rs}`
+- Modify `legofs-common/src/serving_transport/{mod.rs,layout.rs,lane.rs,recovery.rs}`
   to reserve protection-granularity ranges, expose Gate/clean refs and add
   role-separated control opcodes.
-- Modify `badfs-server/src/{cxl_serving.rs,recovery_dispatcher.rs,lib.rs}` to
+- Modify `legofs-server/src/{cxl_serving.rs,recovery_dispatcher.rs,lib.rs}` to
   enforce admission, quiesce the old authority and open a clean successor.
-- Modify `badfs-bench/src/main.rs`, `scripts/legofs_io500.py`, guest launch
+- Modify `legofs-bench/src/main.rs`, `scripts/legofs_io500.py`, guest launch
   scripts and `tests/test_legofs_io500_runtime.py` for restart evidence and
   fault orchestration.
 
@@ -1591,7 +1591,7 @@ remain distinct from every physical-isolation type.
 
 - [x] **Step 6: Open and recover the clean successor.**
 
-  `BADFS_START_MODE=clean_restart` opens rather than initializes the prefix,
+  `LEGOFS_START_MODE=clean_restart` opens rather than initializes the prefix,
   requires the exact consumed authorization, advances the incarnation and Gate
   generation once, enters `RECOVERING`, reconstructs `V=D` from continuous
   authority durable prefixes and dependency-closed commits, initializes fresh
@@ -2108,7 +2108,7 @@ wall time and a dependency-closed recovery proof is not an optimization.
 - [x] Every currently exercised serving operation uses the CXL shared-region
       ABI (`task4-role-descriptor-2c2s-tiny-r37`).
 - [x] CXL candidate constructs no tarpc filesystem listener.
-- [x] Current syscall/IO500 TCP, legacy, Blob, fallback and BadFS host-forward
+- [x] Current syscall/IO500 TCP, legacy, Blob, fallback and LegoFS host-forward
       counters are present and zero in r59.
 - [ ] Queue identity/count invariants hold per process and lane.
 - [x] Two-server current locality operations use descriptor-role-validated CXL

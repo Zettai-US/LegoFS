@@ -72,7 +72,7 @@ def inspection_record(*, fresh=True):
             }
         )
     return {
-        "schema_version": "badfs.lifecycle.inspection.v1",
+        "schema_version": "legofs.lifecycle.inspection.v1",
         "server": 0,
         "fabric": fabric,
         "audit": audit,
@@ -81,7 +81,7 @@ def inspection_record(*, fresh=True):
 
 def trace_event(sequence, name, *, operation=1, result="pending"):
     return {
-        "schema_version": "badfs.lifecycle.v1",
+        "schema_version": "legofs.lifecycle.v1",
         "run_id": "semantic-run",
         "seq": sequence,
         "event": name,
@@ -202,8 +202,8 @@ def syscall_classification(handled=1, forbidden=0):
         "name": "write",
         "handled": handled,
         "rejected": 0,
-        "non_badfs_forward": 0,
-        "forbidden_badfs_forward": forbidden,
+        "non_legofs_forward": 0,
+        "forbidden_legofs_forward": forbidden,
     }
     return {
         "totals": {
@@ -211,8 +211,8 @@ def syscall_classification(handled=1, forbidden=0):
             for key in (
                 "handled",
                 "rejected",
-                "non_badfs_forward",
-                "forbidden_badfs_forward",
+                "non_legofs_forward",
+                "forbidden_legofs_forward",
             )
         },
         "syscalls": [row] if handled or forbidden else [],
@@ -296,7 +296,7 @@ def cxl_posix_record(rank, submitted=4):
         "transport_fallbacks_after_cxl_ready": 0,
     }
     return {
-        "schema_version": "badfs.posix.path-summary.v4",
+        "schema_version": "legofs.posix.path-summary.v4",
         "pid": 1000 + rank,
         "tid": 1000 + rank,
         "owner": 2000 + rank,
@@ -311,10 +311,10 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
     def test_client_error_pattern_rejects_remove_protocol_failures(self):
         for marker in (
             'LEGOFS_REMOVE_FAILURE stage=authority-remove-transport error=Cxl',
-            'BADFS_REMOVE_METADATA_FAILED stage=cxl-call error=Rejected(71)',
-            'BADFS_DIRECT_MUTATION_HANDOFF_FAILED stage=client-accept reason=missing',
-            'BADFS_DIRECT_MUTATION_RETRY_COMPLETE retries=1 last_retry=post-grant-capacity-exhausted',
-            'LEGOFS_FIRST_BADFS_NON_NOT_FOUND_ERROR syscall=162 errno=5',
+            'LEGOFS_REMOVE_METADATA_FAILED stage=cxl-call error=Rejected(71)',
+            'LEGOFS_DIRECT_MUTATION_HANDOFF_FAILED stage=client-accept reason=missing',
+            'LEGOFS_DIRECT_MUTATION_RETRY_COMPLETE retries=1 last_retry=post-grant-capacity-exhausted',
+            'LEGOFS_FIRST_LEGOFS_NON_NOT_FOUND_ERROR syscall=162 errno=5',
             'Process 1: FAILED in POSIX_Sync',
         ):
             with self.subTest(marker=marker):
@@ -354,7 +354,7 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
     @staticmethod
     def runtime_paths():
         return MODULE.argparse.Namespace(
-            intercept=Path("/opt/giga-native/lib/libbadfs_intercept.so"),
+            intercept=Path("/opt/giga-native/lib/liblegofs_intercept.so"),
             numactl=Path("/usr/bin/numactl"),
             rank_launcher=Path("/opt/legofs/scripts/giga_native_rank.py"),
             env=Path("/usr/bin/env"),
@@ -468,8 +468,8 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
             MODULE.partition_pool_geometry(4 * MODULE.GIB, 524288, small_segment_count=2048)
 
     def test_authority_idle_policy_rejects_wrong_mode_and_counter_reset(self):
-        policy = "BADFS_CXL_EXECUTION_POLICY mode=runnable-poll idle_wait_mode=cooperative_yield\n"
-        row = "BADFS_CXL_AUTHORITY_IDLE mode=cooperative_yield cumulative=true waits=50 wait_ns=100 elapsed_ns=500 sqe_polled=4 completed=3\n"
+        policy = "LEGOFS_CXL_EXECUTION_POLICY mode=runnable-poll idle_wait_mode=cooperative_yield\n"
+        row = "LEGOFS_CXL_AUTHORITY_IDLE mode=cooperative_yield cumulative=true waits=50 wait_ns=100 elapsed_ns=500 sqe_polled=4 completed=3\n"
         result = MODULE.validate_authority_idle_policy(policy + row, "cooperative_yield")
         self.assertEqual(result["snapshots"][0]["waits"], 50)
         for text, mode in [(policy + row, "timer_sleep"), (row, "cooperative_yield"),
@@ -478,13 +478,13 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
                 MODULE.validate_authority_idle_policy(text, mode)
 
     def test_runtime_worker_override_is_explicit_not_inherited(self):
-        with mock.patch.dict(os.environ, {"BADFS_SERVER_RUNTIME_WORKERS": "63"}):
+        with mock.patch.dict(os.environ, {"LEGOFS_SERVER_RUNTIME_WORKERS": "63"}):
             for workers in (1, 4):
                 environment = MODULE.server_environment(
                     self.cxl_args(server_runtime_workers=workers), self.runtime_paths(),
                     data_dir=Path("/run/server"), pool=Path("/dev/shm/run/cxl-region"),
                     trace=Path("/bundle/trace"))
-                self.assertEqual(environment["BADFS_SERVER_RUNTIME_WORKERS"], str(workers))
+                self.assertEqual(environment["LEGOFS_SERVER_RUNTIME_WORKERS"], str(workers))
 
     def test_cxl_server_environment_uses_whole_shared_region(self):
         args = self.cxl_args()
@@ -495,28 +495,28 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
             pool=Path("/dev/shm/run/cxl-region"),
             trace=Path("/bundle/trace"),
         )
-        self.assertEqual(environment["BADFS_SERVING_TRANSPORT"], "cxl")
-        self.assertEqual(environment["BADFS_SERVER_RUNTIME_WORKERS"], "4")
-        self.assertEqual(environment["BADFS_SERVING_AUTHORITY_WAIT_MODE"], "timer_sleep")
-        self.assertEqual(environment["BADFS_LIFECYCLE_DURABILITY_PROFILE"], "coherent_seal_no_writeback")
-        self.assertEqual(environment["BADFS_PAYLOAD_PERSISTENCE_OWNER"], "writer_receipt")
-        self.assertEqual(environment["BADFS_LIFECYCLE_CLOSE_BATCH"], "1")
-        self.assertEqual(environment["BADFS_WRITER_PERSIST_PROVIDER"], "msync")
+        self.assertEqual(environment["LEGOFS_SERVING_TRANSPORT"], "cxl")
+        self.assertEqual(environment["LEGOFS_SERVER_RUNTIME_WORKERS"], "4")
+        self.assertEqual(environment["LEGOFS_SERVING_AUTHORITY_WAIT_MODE"], "timer_sleep")
+        self.assertEqual(environment["LEGOFS_LIFECYCLE_DURABILITY_PROFILE"], "coherent_seal_no_writeback")
+        self.assertEqual(environment["LEGOFS_PAYLOAD_PERSISTENCE_OWNER"], "writer_receipt")
+        self.assertEqual(environment["LEGOFS_LIFECYCLE_CLOSE_BATCH"], "1")
+        self.assertEqual(environment["LEGOFS_WRITER_PERSIST_PROVIDER"], "msync")
         self.assertEqual(
-            environment["BADFS_LIFECYCLE_REGION_SIZE"], str(64 * MODULE.GIB)
+            environment["LEGOFS_LIFECYCLE_REGION_SIZE"], str(64 * MODULE.GIB)
         )
-        self.assertEqual(environment["BADFS_LIFECYCLE_POOL_OFFSET"], "0")
+        self.assertEqual(environment["LEGOFS_LIFECYCLE_POOL_OFFSET"], "0")
         self.assertEqual(
-            environment["BADFS_LIFECYCLE_POOL_SIZE"], str(64 * MODULE.GIB)
+            environment["LEGOFS_LIFECYCLE_POOL_SIZE"], str(64 * MODULE.GIB)
         )
-        self.assertEqual(environment["BADFS_SERVER_COUNT"], "1")
-        self.assertEqual(environment["BADFS_SERVER_INDEX"], "0")
-        self.assertEqual(environment["BADFS_LIFECYCLE_BLOB"], "0")
-        self.assertEqual(environment["BADFS_LIFECYCLE_DIRECT_REQUIRED"], "1")
-        self.assertEqual(environment["BADFS_LIFECYCLE_REGULAR_FILE_MODEL"], "1")
-        self.assertEqual(environment["BADFS_START_MODE"], "genesis")
+        self.assertEqual(environment["LEGOFS_SERVER_COUNT"], "1")
+        self.assertEqual(environment["LEGOFS_SERVER_INDEX"], "0")
+        self.assertEqual(environment["LEGOFS_LIFECYCLE_BLOB"], "0")
+        self.assertEqual(environment["LEGOFS_LIFECYCLE_DIRECT_REQUIRED"], "1")
+        self.assertEqual(environment["LEGOFS_LIFECYCLE_REGULAR_FILE_MODEL"], "1")
+        self.assertEqual(environment["LEGOFS_START_MODE"], "genesis")
         self.assertEqual(
-            environment["RUST_LOG"], "warn,badfs_server=info,tarpc=error"
+            environment["RUST_LOG"], "warn,legofs_server=info,tarpc=error"
         )
 
     def test_cxl_client_environment_leaves_endpoint_to_rank_launcher(self):
@@ -524,23 +524,23 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
         environment = MODULE.client_environment(
             args,
             self.runtime_paths(),
-            base_path=Path("/badfs"),
+            base_path=Path("/legofs"),
             pools=[Path("/dev/shm/run/cxl-region")],
             posix_trace_dir=Path("/bundle/posix"),
         )
-        self.assertEqual(environment["BADFS_SERVING_TRANSPORT"], "cxl")
-        self.assertEqual(environment["BADFS_LIFECYCLE_DURABILITY_PROFILE"], "coherent_seal_no_writeback")
-        self.assertEqual(environment["BADFS_PAYLOAD_PERSISTENCE_OWNER"], "writer_receipt")
-        self.assertEqual(environment["BADFS_LIFECYCLE_CLOSE_BATCH"], "1")
-        self.assertEqual(environment["BADFS_WRITER_PERSIST_PROVIDER"], "msync")
+        self.assertEqual(environment["LEGOFS_SERVING_TRANSPORT"], "cxl")
+        self.assertEqual(environment["LEGOFS_LIFECYCLE_DURABILITY_PROFILE"], "coherent_seal_no_writeback")
+        self.assertEqual(environment["LEGOFS_PAYLOAD_PERSISTENCE_OWNER"], "writer_receipt")
+        self.assertEqual(environment["LEGOFS_LIFECYCLE_CLOSE_BATCH"], "1")
+        self.assertEqual(environment["LEGOFS_WRITER_PERSIST_PROVIDER"], "msync")
         self.assertEqual(
-            environment["BADFS_LIFECYCLE_DEVICES"], "/dev/shm/run/cxl-region"
+            environment["LEGOFS_LIFECYCLE_DEVICES"], "/dev/shm/run/cxl-region"
         )
-        self.assertNotIn("BADFS_LIFECYCLE_DEVICE", environment)
-        self.assertNotIn("BADFS_CLIENT_ENDPOINT_ID", environment)
-        self.assertEqual(environment["BADFS_LIFECYCLE_BLOB"], "0")
-        self.assertEqual(environment["BADFS_LIFECYCLE_DIRECT_READ_REQUIRED"], "1")
-        self.assertEqual(environment["BADFS_LIFECYCLE_REGULAR_FILE_MODEL"], "1")
+        self.assertNotIn("LEGOFS_LIFECYCLE_DEVICE", environment)
+        self.assertNotIn("LEGOFS_CLIENT_ENDPOINT_ID", environment)
+        self.assertEqual(environment["LEGOFS_LIFECYCLE_BLOB"], "0")
+        self.assertEqual(environment["LEGOFS_LIFECYCLE_DIRECT_READ_REQUIRED"], "1")
+        self.assertEqual(environment["LEGOFS_LIFECYCLE_REGULAR_FILE_MODEL"], "1")
 
     def test_cxl_topology_is_fail_closed(self):
         MODULE.validate_native_cxl_topology(self.cxl_args())
@@ -717,7 +717,7 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
             rc, command = MODULE.run_io500(
                 args,
                 paths,
-                {"BADFS_SERVING_TRANSPORT": "cxl"},
+                {"LEGOFS_SERVING_TRANSPORT": "cxl"},
                 config=Path(temporary) / "config.ini",
                 workdir=Path(temporary),
                 log=Path(temporary) / "io500.log",
@@ -737,7 +737,7 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
 
     def test_parse_cxl_server_layout_reads_data_partition(self):
         record = MODULE.parse_cxl_server_layout(
-            "BADFS_SERVER_INIT_STAGE=cxl_bootstrap_bound address=127.0.0.1:3345 "
+            "LEGOFS_SERVER_INIT_STAGE=cxl_bootstrap_bound address=127.0.0.1:3345 "
             "authority=0 region=9 layout_digest=12 data_pool_offset=701497344 "
             "data_pool_length=68017979392\n"
         )
@@ -752,9 +752,9 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
             MODULE.parse_cxl_server_layout("")
         with self.assertRaises(MODULE.RunnerError):
             MODULE.parse_cxl_server_layout(
-                "BADFS_SERVER_INIT_STAGE=cxl_bootstrap_bound address=x authority=0 "
+                "LEGOFS_SERVER_INIT_STAGE=cxl_bootstrap_bound address=x authority=0 "
                 "region=1 layout_digest=2 data_pool_offset=4096 data_pool_length=4096\n"
-                "BADFS_SERVER_INIT_STAGE=cxl_bootstrap_bound address=x authority=0 "
+                "LEGOFS_SERVER_INIT_STAGE=cxl_bootstrap_bound address=x authority=0 "
                 "region=1 layout_digest=2 data_pool_offset=4096 data_pool_length=4096\n"
             )
 
@@ -1215,18 +1215,18 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
             client_read_cache="on",
             read_cache_entries=4096,
         )
-        paths = MODULE.argparse.Namespace(intercept=Path("/tmp/libbadfs_intercept.so"))
+        paths = MODULE.argparse.Namespace(intercept=Path("/tmp/liblegofs_intercept.so"))
         environment = MODULE.client_environment(
             args,
             paths,
-            base_path=Path("/tmp/badfs"),
+            base_path=Path("/tmp/legofs"),
             pools=[Path("/tmp/pool-0"), Path("/tmp/pool-1")],
             posix_trace_dir=None,
         )
-        self.assertEqual(environment["BADFS_SERVERS"], "127.0.0.1:4100,127.0.0.1:4101")
-        self.assertEqual(environment["BADFS_LIFECYCLE_DEVICES"], "/tmp/pool-0,/tmp/pool-1")
-        self.assertEqual(environment["BADFS_LIFECYCLE_READ_CACHE_ENTRIES"], "4096")
-        self.assertNotIn("BADFS_LIFECYCLE_DEVICE", environment)
+        self.assertEqual(environment["LEGOFS_SERVERS"], "127.0.0.1:4100,127.0.0.1:4101")
+        self.assertEqual(environment["LEGOFS_LIFECYCLE_DEVICES"], "/tmp/pool-0,/tmp/pool-1")
+        self.assertEqual(environment["LEGOFS_LIFECYCLE_READ_CACHE_ENTRIES"], "4096")
+        self.assertNotIn("LEGOFS_LIFECYCLE_DEVICE", environment)
 
     def test_measured_arena_and_cache_defaults(self):
         self.assertEqual(MODULE.DEFAULT_WRITE_ARENA_SLOTS, 64)
@@ -1252,7 +1252,7 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
             for rank in range(2):
                 for process in range(2):
                     record = {
-                        "schema_version": "badfs.posix.path-summary.v2",
+                        "schema_version": "legofs.posix.path-summary.v2",
                         "pid": 100 + rank * 2 + process,
                         "tid": 1000 + rank * 2 + process,
                         "owner": 200 + rank * 2 + process,
@@ -1296,7 +1296,7 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
             directory = Path(temporary)
             for rank in range(10):
                 record = {
-                    "schema_version": "badfs.posix.path-summary.v2",
+                    "schema_version": "legofs.posix.path-summary.v2",
                     "pid": 100 + rank,
                     "tid": 1000 + rank,
                     "owner": 200 + rank,
@@ -1666,19 +1666,19 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
     def test_rank_environment_is_explicit_and_preloads_interceptor(self):
         values = MODULE.workload_rank_environment(
             {
-                "BADFS_POSIX_DATA_PATH": "lifecycle",
+                "LEGOFS_POSIX_DATA_PATH": "lifecycle",
                 "INTERCEPT_ALL_OBJS": "1",
                 "LD_LIBRARY_PATH": "/runtime/lib",
                 "RUST_LOG": "warn",
                 "UNRELATED_SECRET": "must-not-appear",
             },
-            Path("/runtime/lib/libbadfs_intercept.so"),
+            Path("/runtime/lib/liblegofs_intercept.so"),
             Path("/runtime/bin/io500"),
         )
-        self.assertIn("BADFS_POSIX_DATA_PATH=lifecycle", values)
+        self.assertIn("LEGOFS_POSIX_DATA_PATH=lifecycle", values)
         self.assertIn("INTERCEPT_ALL_OBJS=1", values)
-        self.assertIn("LD_PRELOAD=/runtime/lib/libbadfs_intercept.so", values)
-        self.assertIn("BADFS_INTERCEPT_EXECUTABLE=/runtime/bin/io500", values)
+        self.assertIn("LD_PRELOAD=/runtime/lib/liblegofs_intercept.so", values)
+        self.assertIn("LEGOFS_INTERCEPT_EXECUTABLE=/runtime/bin/io500", values)
         self.assertFalse(any("UNRELATED_SECRET" in value for value in values))
 
     def test_mpi_runtime_uses_supported_local_transport_and_pmix_modules(self):
@@ -1700,21 +1700,21 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
                 pool=Path("/runtime/lifecycle.pool"),
                 trace=Path("/runtime/trace.jsonl"),
             )
-        self.assertEqual(environment["BADFS_ROOT_UID"], "1234")
-        self.assertEqual(environment["BADFS_ROOT_GID"], "5678")
-        self.assertEqual(environment["BADFS_ROOT_MODE"], "0755")
+        self.assertEqual(environment["LEGOFS_ROOT_UID"], "1234")
+        self.assertEqual(environment["LEGOFS_ROOT_GID"], "5678")
+        self.assertEqual(environment["LEGOFS_ROOT_MODE"], "0755")
 
     def test_directory_smoke_preloads_interceptor_without_rank_summary(self):
         args = MODULE.argparse.Namespace(claim="native-riscv64-file-backed")
         paths = MODULE.argparse.Namespace(
             directory_smoke=Path("/runtime/posix_directory_smoke.py"),
-            intercept=Path("/runtime/libbadfs_intercept.so"),
+            intercept=Path("/runtime/liblegofs_intercept.so"),
         )
         completed = {
             "rc": 0,
             "stdout": json.dumps(
                 {
-                    "schema_version": "badfs.posix.directory-smoke.v1",
+                    "schema_version": "legofs.posix.directory-smoke.v1",
                     "realpath": "/runtime/namespace/directory-smoke",
                     "entry": "payload.bin",
                     "size": 0,
@@ -1733,19 +1733,19 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
                     args,
                     paths,
                     {
-                        "BADFS_POSIX_TRACE_DIR": "/runtime/rank-summaries",
+                        "LEGOFS_POSIX_TRACE_DIR": "/runtime/rank-summaries",
                         "RUST_LOG": "warn",
                     },
                     Path("/runtime/namespace"),
                     output,
                 )
         launched_environment = execute.call_args.kwargs["env"]
-        self.assertNotIn("BADFS_POSIX_TRACE_DIR", launched_environment)
+        self.assertNotIn("LEGOFS_POSIX_TRACE_DIR", launched_environment)
         self.assertEqual(
-            launched_environment["LD_PRELOAD"], "/runtime/libbadfs_intercept.so"
+            launched_environment["LD_PRELOAD"], "/runtime/liblegofs_intercept.so"
         )
         self.assertEqual(
-            launched_environment["BADFS_INTERCEPT_EXECUTABLE"],
+            launched_environment["LEGOFS_INTERCEPT_EXECUTABLE"],
             str(Path(sys.executable).resolve()),
         )
         self.assertTrue(record["record"]["cleaned"])
@@ -1758,7 +1758,7 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
             "rc": 0,
             "stdout": json.dumps(
                 {
-                    "schema_version": "badfs.posix.directory-smoke.v1",
+                    "schema_version": "legofs.posix.directory-smoke.v1",
                     "realpath": "/runtime/namespace/directory-smoke",
                     "entry": "payload.bin",
                     "size": 0,
@@ -1774,7 +1774,7 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
             MODULE.run_directory_smoke(
                 args,
                 paths,
-                {"BADFS_POSIX_TRACE_DIR": "/runtime/rank-summaries"},
+                {"LEGOFS_POSIX_TRACE_DIR": "/runtime/rank-summaries"},
                 Path("/runtime/namespace"),
                 Path(temporary) / "directory-smoke.log",
             )
@@ -1782,10 +1782,10 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
         launched_environment = execute.call_args.kwargs["env"]
         env_index = command.index(str(paths.env))
         preload_index = command.index(
-            "LD_PRELOAD=/opt/giga-native/lib/libbadfs_intercept.so"
+            "LD_PRELOAD=/opt/giga-native/lib/liblegofs_intercept.so"
         )
         scope_index = command.index(
-            f"BADFS_INTERCEPT_EXECUTABLE={Path(sys.executable).resolve()}"
+            f"LEGOFS_INTERCEPT_EXECUTABLE={Path(sys.executable).resolve()}"
         )
         self.assertGreater(env_index, command.index("--"))
         self.assertGreater(preload_index, env_index)
@@ -1801,7 +1801,7 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
                 "token": "correct",
                 "run_root": str(run_root),
             }
-            MODULE.write_json(run_root / ".badfs-lifecycle-io500-owned.json", marker)
+            MODULE.write_json(run_root / ".legofs-lifecycle-io500-owned.json", marker)
             with self.assertRaises(MODULE.RunnerError):
                 MODULE.cleanup_owned_run(run_root, "wrong")
             self.assertTrue(run_root.is_dir())
@@ -1836,10 +1836,10 @@ class LifecycleIo500RunnerTests(unittest.TestCase):
             SCRIPT.with_suffix(".sh"),
             MODULE.CONFIG_SOURCE,
             MODULE.DIRECTORY_SMOKE_SOURCE,
-            root / "badfs-bench/src/main.rs",
-            root / "badfs-client/src/lib.rs",
-            root / "badfs-intercept/src/lib.rs",
-            root / "badfs-server/src/rpc.rs",
+            root / "legofs-bench/src/main.rs",
+            root / "legofs-client/src/lib.rs",
+            root / "legofs-intercept/src/lib.rs",
+            root / "legofs-server/src/rpc.rs",
         )
         text = "\n".join(path.read_text(encoding="utf-8") for path in paths).lower()
         for letter in "abcde":

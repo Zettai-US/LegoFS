@@ -46,10 +46,10 @@ It must pass the existing two-mapping mutual-exclusion/progress test before one
 ### Task 1: Fixed direct-mutation ABI and executable state model
 
 **Files:**
-- Create: `components/legofs/badfs-common/src/serving_transport/direct_mutation.rs`
-- Modify: `components/legofs/badfs-common/src/serving_transport/mod.rs`
-- Modify: `components/legofs/badfs-common/src/serving_transport/layout.rs`
-- Test: `components/legofs/badfs-common/tests/serving_transport.rs`
+- Create: `components/legofs/legofs-common/src/serving_transport/direct_mutation.rs`
+- Modify: `components/legofs/legofs-common/src/serving_transport/mod.rs`
+- Modify: `components/legofs/legofs-common/src/serving_transport/layout.rs`
+- Test: `components/legofs/legofs-common/tests/serving_transport.rs`
 
 **Interfaces:**
 - Consumes: `FileId`, `DentryKey`, `TxnRef`, `ServingGateSnapshot`, `LifecyclePhysicalRef`, `LifecycleMappingPlacement`, `FabricRegionMapping`.
@@ -60,15 +60,15 @@ It must pass the existing two-mapping mutual-exclusion/progress test before one
 - [ ] Define `DirectMutationRecord` with client-owned header `{sequence, writer_state, kind, txid, lease_generation, body_len, body_digest}` and bounded bodies for create, file-version publication and writer release. Use explicit little-endian offsets; do not use bincode/serde as the CXL memory ABI. Authority never rewrites this record to mark D/R.
 - [ ] Add an executable small-state model with derived transitions `FREE -> WRITING -> SEALED -> VISIBLE -> DURABLE -> RETIRED`; model client-owned record/visible cursor and authority-owned durable/retired cursors separately, enumerate crash after every transition and assert recovery exposes exactly the continuous durable prefix. Assert timeout cannot authorize any transition.
 - [ ] Add codec mutation tests that flip every identity/generation/bounds field and require fail-closed decode/validation. Add tests proving a `TxnRef` directly locates its marker without a path or command.
-- [ ] Run locally: `cargo test --manifest-path components/legofs/Cargo.toml -p badfs-common serving_transport --no-fail-fast` only if it does not trigger a large fresh build; otherwise run it remotely with `--jobs 64`.
+- [ ] Run locally: `cargo test --manifest-path components/legofs/Cargo.toml -p legofs-common serving_transport --no-fail-fast` only if it does not trigger a large fresh build; otherwise run it remotely with `--jobs 64`.
 
 ### Task 2: Lane-owned mutation arena, shared-parent membership and joint reader validation
 
 **Files:**
-- Modify: `components/legofs/badfs-common/src/serving_transport/direct_mutation.rs`
-- Modify: `components/legofs/badfs-common/src/serving_transport/direct_metadata.rs`
-- Modify: `components/legofs/badfs-common/src/serving_transport/lane.rs`
-- Test: `components/legofs/badfs-common/tests/serving_transport.rs`
+- Modify: `components/legofs/legofs-common/src/serving_transport/direct_mutation.rs`
+- Modify: `components/legofs/legofs-common/src/serving_transport/direct_metadata.rs`
+- Modify: `components/legofs/legofs-common/src/serving_transport/lane.rs`
+- Test: `components/legofs/legofs-common/tests/serving_transport.rs`
 
 **Interfaces:**
 - Consumes: Task 1 geometry/records and existing `ClientLane::enter_direct_metadata_read`.
@@ -84,13 +84,13 @@ It must pass the existing two-mapping mutual-exclusion/progress test before one
 ### Task 3: Authority lease manager and dependency-closed background drain
 
 **Files:**
-- Create: `components/legofs/badfs-server/src/direct_mutation.rs`
-- Modify: `components/legofs/badfs-server/src/lib.rs`
-- Modify: `components/legofs/badfs-server/src/rpc.rs`
-- Modify: `components/legofs/badfs-server/src/cxl_serving.rs`
-- Modify: `components/legofs/badfs-common/src/rpc.rs`
-- Test: `components/legofs/badfs-server/tests/cxl_authority_progress.rs`
-- Test: `components/legofs/badfs-server/tests/cxl_dispatch_equivalence.rs`
+- Create: `components/legofs/legofs-server/src/direct_mutation.rs`
+- Modify: `components/legofs/legofs-server/src/lib.rs`
+- Modify: `components/legofs/legofs-server/src/rpc.rs`
+- Modify: `components/legofs/legofs-server/src/cxl_serving.rs`
+- Modify: `components/legofs/legofs-common/src/rpc.rs`
+- Test: `components/legofs/legofs-server/tests/cxl_authority_progress.rs`
+- Test: `components/legofs/legofs-server/tests/cxl_dispatch_equivalence.rs`
 
 **Interfaces:**
 - Consumes: `AuthorityMutationReader::next_visible`, metadata create/batch APIs, lifecycle deferred persistence and authority V/D coordinator.
@@ -107,11 +107,11 @@ It must pass the existing two-mapping mutual-exclusion/progress test before one
 ### Task 4: Syscall-first direct-create correctness slice (unit/model gate only)
 
 **Files:**
-- Modify: `components/legofs/badfs-client/src/cxl_serving.rs`
-- Modify: `components/legofs/badfs-client/src/lib.rs`
-- Modify: `components/legofs/badfs-intercept/src/lib.rs`
-- Modify: `components/legofs/badfs-common/src/fs_ops.rs`
-- Modify: `components/legofs/badfs-server/src/dispatcher.rs`
+- Modify: `components/legofs/legofs-client/src/cxl_serving.rs`
+- Modify: `components/legofs/legofs-client/src/lib.rs`
+- Modify: `components/legofs/legofs-intercept/src/lib.rs`
+- Modify: `components/legofs/legofs-common/src/fs_ops.rs`
+- Modify: `components/legofs/legofs-server/src/dispatcher.rs`
 - Modify: `scripts/legofs_io500.py`
 - Test: existing client/intercept/server tests and `tests/test_legofs_io500_runtime.py`
 
@@ -129,11 +129,11 @@ It must pass the existing two-mapping mutual-exclusion/progress test before one
 ### Task 5: Command-free packed write publication and last close
 
 **Files:**
-- Modify: `components/legofs/badfs-client/src/lib.rs`
-- Modify: `components/legofs/badfs-client/src/fabric_mapping.rs`
-- Modify: `components/legofs/badfs-common/src/serving_transport/direct_mutation.rs`
-- Modify: `components/legofs/badfs-common/src/lifecycle.rs`
-- Modify: `components/legofs/badfs-server/src/direct_mutation.rs`
+- Modify: `components/legofs/legofs-client/src/lib.rs`
+- Modify: `components/legofs/legofs-client/src/fabric_mapping.rs`
+- Modify: `components/legofs/legofs-common/src/serving_transport/direct_mutation.rs`
+- Modify: `components/legofs/legofs-common/src/lifecycle.rs`
+- Modify: `components/legofs/legofs-server/src/direct_mutation.rs`
 - Modify: `scripts/legofs_io500.py`
 - Test: lifecycle, client, intercept and runner tests
 

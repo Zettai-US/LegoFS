@@ -1,6 +1,6 @@
-# BadFS
+# LegoFS
 
-BadFS is an experimental distributed file system implemented in Rust. It
+LegoFS is an experimental distributed file system implemented in Rust. It
 intercepts selected Linux file-system syscalls in a client process, forwards
 metadata and lifecycle operations over RPC, and moves file data through either
 server-authoritative lifecycle mappings or explicit RPC/staging fallbacks.
@@ -39,19 +39,19 @@ Current tree:
 
 ## Workspace Layout
 
-- `badfs-common`: shared metadata, file descriptor, RPC, and data storage types.
-- `badfs-server`: server binary and RPC service implementation.
-- `badfs-client`: syscall-level client logic and distributed read/write path.
-- `badfs-intercept`: preload library that redirects supported file-system calls
-  to `badfs-client` through `libsyscall_intercept` on x86 and libc symbol
+- `legofs-common`: shared metadata, file descriptor, RPC, and data storage types.
+- `legofs-server`: server binary and RPC service implementation.
+- `legofs-client`: syscall-level client logic and distributed read/write path.
+- `legofs-intercept`: preload library that redirects supported file-system calls
+  to `legofs-client` through `libsyscall_intercept` on x86 and libc symbol
   interposition on RISC-V.
-- `badfs-fuzz`: fuzzing harness for client operation sequences.
-- `badfs-bench`: small client-side read/write benchmark used by the RISC-V QEMU
+- `legofs-fuzz`: fuzzing harness for client operation sequences.
+- `legofs-bench`: small client-side read/write benchmark used by the RISC-V QEMU
   smoke test.
 
 ## Architecture
 
-BadFS has two planes:
+LegoFS has two planes:
 
 - Control plane: client and servers communicate with `tarpc` over TCP. This
   path handles metadata, directory entries, file size updates, and allocation
@@ -68,8 +68,8 @@ server-local block offsets.
 
 ## CXL Fabric Path
 
-The CXL path keeps the high-level BadFS protocol and replaces transport-specific
-RDMA types with shared fabric types in `badfs-common/src/fabric.rs`.
+The CXL path keeps the high-level LegoFS protocol and replaces transport-specific
+RDMA types with shared fabric types in `legofs-common/src/fabric.rs`.
 
 Important types:
 
@@ -100,7 +100,7 @@ The default workspace no longer requires the old local RDMA and Corundum paths.
 You need:
 
 - Rust stable toolchain.
-- `libsyscall_intercept` for the x86 `badfs-intercept` backend.
+- `libsyscall_intercept` for the x86 `legofs-intercept` backend.
 - Linux userspace.
 
 The core crates check without RDMA hardware or CXL hardware. Physical CXL use
@@ -123,20 +123,20 @@ linker:
 ```bash
 rustup target add riscv64gc-unknown-linux-gnu
 CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER=riscv64-linux-gnu-gcc \
-  cargo check -p badfs-client --target riscv64gc-unknown-linux-gnu
+  cargo check -p legofs-client --target riscv64gc-unknown-linux-gnu
 ```
 
-On `riscv64gc-unknown-linux-gnu`, `badfs-intercept` does not link
+On `riscv64gc-unknown-linux-gnu`, `legofs-intercept` does not link
 `libsyscall_intercept`; it builds a `LD_PRELOAD` library that interposes common
 libc entry points such as `openat`, `read`, `write`, `close`, `mkdirat`,
 `unlinkat`, `newfstatat`, and `getdents64`, then falls back to raw Linux
-syscalls for non-BadFS paths and fds.
+syscalls for non-LegoFS paths and fds.
 
 Build the RISC-V preload library with:
 
 ```bash
 CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER=riscv64-linux-gnu-gcc \
-  cargo build -p badfs-intercept --target riscv64gc-unknown-linux-gnu
+  cargo build -p legofs-intercept --target riscv64gc-unknown-linux-gnu
 ```
 
 For user-mode QEMU smoke testing, run a RISC-V dynamically linked application
@@ -144,9 +144,9 @@ with the guest environment set through `qemu-riscv64`:
 
 ```bash
 qemu-riscv64 -L /usr/riscv64-linux-gnu \
-  -E LD_PRELOAD=$PWD/target/riscv64gc-unknown-linux-gnu/debug/libbadfs_intercept.so \
-  -E BADFS_SERVERS=127.0.0.1:3345 \
-  -E BADFS_BASE_PATH=/storage/io500-test \
+  -E LD_PRELOAD=$PWD/target/riscv64gc-unknown-linux-gnu/debug/liblegofs_intercept.so \
+  -E LEGOFS_SERVERS=127.0.0.1:3345 \
+  -E LEGOFS_BASE_PATH=/storage/io500-test \
   ./your-riscv64-program
 ```
 
@@ -155,24 +155,24 @@ qemu-riscv64 -L /usr/riscv64-linux-gnu \
 Runtime configuration is intentionally simple and environment-based:
 
 ```bash
-BADFS_SERVER_ADDR=0.0.0.0:3345        # server bind address
-BADFS_SERVERS=127.0.0.1:3345          # comma-separated client server list
-BADFS_BASE_PATH=/storage/io500-test   # intercepted path prefix
+LEGOFS_SERVER_ADDR=0.0.0.0:3345        # server bind address
+LEGOFS_SERVERS=127.0.0.1:3345          # comma-separated client server list
+LEGOFS_BASE_PATH=/storage/io500-test   # intercepted path prefix
 ```
 
 To run the current prototype:
 
-1. Start one `badfs-server` process per configured server address.
+1. Start one `legofs-server` process per configured server address.
 2. Build the client and intercept library.
-3. Run a target application with the BadFS intercept library preloaded.
+3. Run a target application with the LegoFS intercept library preloaded.
 4. Access files under the configured `base_path`.
 
 Example shape:
 
 ```bash
 cargo build --release
-cargo run -p badfs-server --release
-LD_PRELOAD=target/release/libbadfs_intercept.so <application>
+cargo run -p legofs-server --release
+LD_PRELOAD=target/release/liblegofs_intercept.so <application>
 ```
 
 The exact command may need adjustment for the local toolchain and hardware
@@ -180,7 +180,7 @@ setup.
 
 ## Bounded POSIX Microbenchmarks
 
-`scripts/run_legofs_microbench.sh` owns one BadFS server and one file-backed
+`scripts/run_legofs_microbench.sh` owns one LegoFS server and one file-backed
 CXL v2 pool for a short diagnostic run. It compiles a POSIX C client, runs it
 through `LD_PRELOAD`, validates the pool header and counters, stops only its
 recorded server process, and removes its pool and run directory.
@@ -189,7 +189,7 @@ Run one workload:
 
 ```bash
 CARGO_TARGET_DIR=/path/to/legofs-target \
-BADFS_MICROBENCH_RUN_ROOT=/approved/scratch/legofs-microbench \
+LEGOFS_MICROBENCH_RUN_ROOT=/approved/scratch/legofs-microbench \
 scripts/run_legofs_microbench.sh --scenario seq-write --workers 1
 ```
 
@@ -207,21 +207,21 @@ pages and extents after cleanup, and no fatal server-log text.
 
 Application pthreads do not automatically inherit the preload's
 thread-local client. The microbenchmark therefore requires the exported
-`badfs_enable_intercept_for_current_thread` API; each worker creates its own
+`legofs_enable_intercept_for_current_thread` API; each worker creates its own
 runtime-bound client and opens its own descriptors. The RISC-V libc backend
 also interposes `pread`, `pread64`, `pwrite`, and `pwrite64` for these data
 workloads.
 
-The runner sets `BADFS_SNAPSHOT_INTERVAL_SECS=0` and uses a very large
-`BADFS_SNAPSHOT_EVERY` value. In the current server, setting
-`BADFS_SNAPSHOT_EVERY=0` triggers a snapshot on every counted operation; it
+The runner sets `LEGOFS_SNAPSHOT_INTERVAL_SECS=0` and uses a very large
+`LEGOFS_SNAPSHOT_EVERY` value. In the current server, setting
+`LEGOFS_SNAPSHOT_EVERY=0` triggers a snapshot on every counted operation; it
 does not disable operation-count snapshots.
 
 ## Benchmarking In qemu-system-riscv64
 
-`scripts/qemu-riscv64-bench.sh` builds `badfs-server` and `badfs-bench` as
+`scripts/qemu-riscv64-bench.sh` builds `legofs-server` and `legofs-bench` as
 static `riscv64gc-unknown-linux-gnu` binaries, creates a minimal initramfs, boots
-it with `qemu-system-riscv64`, starts a local BadFS server inside the guest, and
+it with `qemu-system-riscv64`, starts a local LegoFS server inside the guest, and
 prints a single benchmark line.
 
 Requirements:
@@ -237,18 +237,18 @@ Example:
 rustup target add riscv64gc-unknown-linux-gnu
 
 QEMU_KERNEL=/path/to/riscv64/boot/Image \
-BADFS_BENCH_FILE_SIZE=$((8 * 1024 * 1024)) \
-BADFS_BENCH_ITERATIONS=1 \
+LEGOFS_BENCH_FILE_SIZE=$((8 * 1024 * 1024)) \
+LEGOFS_BENCH_ITERATIONS=1 \
 scripts/qemu-riscv64-bench.sh
 ```
 
 Benchmark knobs:
 
 ```bash
-BADFS_BENCH_FILE_SIZE=67108864
-BADFS_BENCH_BLOCK_SIZE=1048576
-BADFS_BENCH_ITERATIONS=3
-BADFS_BENCH_PATH=/bench.dat
+LEGOFS_BENCH_FILE_SIZE=67108864
+LEGOFS_BENCH_BLOCK_SIZE=1048576
+LEGOFS_BENCH_ITERATIONS=3
+LEGOFS_BENCH_PATH=/bench.dat
 QEMU_CPUS=2
 QEMU_MEMORY=2G
 ```
@@ -256,7 +256,7 @@ QEMU_MEMORY=2G
 The output line has this shape:
 
 ```text
-badfs_bench file_size=8388608 block_size=1048576 iterations=1 written_bytes=8388608 read_bytes=8388608 write_secs=0.164573 read_secs=0.091254 write_mib_s=48.611 read_mib_s=87.668 checksum=1048515208
+legofs_bench file_size=8388608 block_size=1048576 iterations=1 written_bytes=8388608 read_bytes=8388608 write_secs=0.164573 read_secs=0.091254 write_mib_s=48.611 read_mib_s=87.668 checksum=1048515208
 ```
 
 ## Supported Operations
@@ -274,50 +274,50 @@ Unsupported operations are forwarded back to the kernel when possible.
 
 ## Backends
 
-The server picks its data backend from `BADFS_BACKEND`:
+The server picks its data backend from `LEGOFS_BACKEND`:
 
 - `memory` (default): the original in-memory model. Not durable.
 - `mmap`: each window is a sparse memory-mapped file under
-  `BADFS_DATA_DIR/blocks/`. `BADFS_FSYNC_ON_CLOSE=1` makes `close(2)` request
+  `LEGOFS_DATA_DIR/blocks/`. `LEGOFS_FSYNC_ON_CLOSE=1` makes `close(2)` request
   the legacy fsync path, but that path does not yet propagate backend flush
   failures and is not a complete durability contract. Metadata WAL + snapshot
   recovery happens on startup.
-- `cxl`: opens a CXL/DAX device (`BADFS_CXL_DEVICE`, e.g. `/dev/dax0.0` or any
+- `cxl`: opens a CXL/DAX device (`LEGOFS_CXL_DEVICE`, e.g. `/dev/dax0.0` or any
   pre-allocated file) and manages a persistent pool. In the legacy data domain
   this remains a server-owned backend reached by Blob RPC or staging; it is not
   exported as a whole-pool client mapping.
 
 Lifecycle direct uses a server-authoritative pool and one client-local device
-mapping per server. `BADFS_LIFECYCLE_DEVICE` configures the one-server case;
-`BADFS_LIFECYCLE_DEVICES` is a comma-separated list aligned one-to-one with
-`BADFS_SERVERS`. A strict write/read setup uses, as applicable:
+mapping per server. `LEGOFS_LIFECYCLE_DEVICE` configures the one-server case;
+`LEGOFS_LIFECYCLE_DEVICES` is a comma-separated list aligned one-to-one with
+`LEGOFS_SERVERS`. A strict write/read setup uses, as applicable:
 
 ```bash
-BADFS_POSIX_DATA_PATH=lifecycle
-BADFS_LIFECYCLE_DEVICE=/dev/dax0.0
-BADFS_LIFECYCLE_DIRECT_REQUIRED=1
-BADFS_LIFECYCLE_DIRECT_READ_REQUIRED=1
+LEGOFS_POSIX_DATA_PATH=lifecycle
+LEGOFS_LIFECYCLE_DEVICE=/dev/dax0.0
+LEGOFS_LIFECYCLE_DIRECT_REQUIRED=1
+LEGOFS_LIFECYCLE_DIRECT_READ_REQUIRED=1
 ```
 
 When either `REQUIRED` setting is enabled, preload client initialization is
 fail-closed: a missing server, device, or negotiated capability terminates the
-process with `BADFS_STRICT_LIFECYCLE_DIRECT_INIT_FAILED` instead of disabling
+process with `LEGOFS_STRICT_LIFECYCLE_DIRECT_INIT_FAILED` instead of disabling
 interception and running the workload against the host filesystem. The same
 contract applies when an application-created thread calls
-`badfs_enable_intercept_for_current_thread`.
+`legofs_enable_intercept_for_current_thread`.
 
-`BADFS_TRUSTED_DIRECT_FINAL` is retired. Only unset or an explicit false value
+`LEGOFS_TRUSTED_DIRECT_FINAL` is retired. Only unset or an explicit false value
 is accepted; true, invalid text, and non-UTF-8 values fail at startup instead
 of silently falling back to another payload route or the host filesystem.
 
 ```bash
-BADFS_BACKEND=cxl
-BADFS_CXL_DEVICE=/dev/dax0.0
-BADFS_CXL_POOL_SIZE=4G
-BADFS_CXL_WINDOW_BLOCKS=64
-BADFS_CXL_MAX_WINDOWS=1024
-BADFS_DATA_DIR=/var/lib/badfs       # holds metadata WAL + snapshot
-BADFS_DISTRIBUTOR=consistent        # ring placement, or "simple" (default)
+LEGOFS_BACKEND=cxl
+LEGOFS_CXL_DEVICE=/dev/dax0.0
+LEGOFS_CXL_POOL_SIZE=4G
+LEGOFS_CXL_WINDOW_BLOCKS=64
+LEGOFS_CXL_MAX_WINDOWS=1024
+LEGOFS_DATA_DIR=/var/lib/legofs       # holds metadata WAL + snapshot
+LEGOFS_DISTRIBUTOR=consistent        # ring placement, or "simple" (default)
 ```
 
 ## File locking, unlink-while-open, and cross-server transactions
@@ -329,14 +329,14 @@ BADFS_DISTRIBUTOR=consistent        # ring placement, or "simple" (default)
 - Open fds are tracked per `(owner, fd, path)` on every server. `unlink(2)`
   detaches the path from the namespace immediately but defers data eviction
   until the last `close(2)`, matching POSIX unlink-while-open semantics.
-- The client opens `BADFS_TXN_LOG` (if set) and writes a `Begin`/`Commit`
+- The client opens `LEGOFS_TXN_LOG` (if set) and writes a `Begin`/`Commit`
   intent record around each multi-server operation (`unlink`, `rename`),
   fsync'd. On the next client startup, any `Begin` without a matching
   `Commit` is retried — the server-side ops are idempotent. Compact the log
   periodically when it grows.
 
 ```bash
-BADFS_TXN_LOG=/var/lib/badfs-client/txn.log
+LEGOFS_TXN_LOG=/var/lib/legofs-client/txn.log
 ```
 
 ## Benchmark
@@ -467,7 +467,7 @@ performance A/B for the 2026-09-04 tiny run.
 - xattrs and ACLs are not implemented.
 - Blocking lock requests surface `EWOULDBLOCK` and require client retry.
 - Application-created threads must explicitly opt into interception and own a
-  runtime-local BadFS client; arbitrary pthread interception is not automatic.
+  runtime-local LegoFS client; arbitrary pthread interception is not automatic.
 - The transaction log gives durable retry-on-restart, not full two-phase
   commit across the cluster.
 
@@ -528,15 +528,15 @@ when switching between baseline and candidate.
 
 Useful places to start:
 
-- `badfs-common/src/rpc.rs`: shared RPC interface.
-- `badfs-common/src/fabric.rs`: CXL-oriented fabric session and block handle
+- `legofs-common/src/rpc.rs`: shared RPC interface.
+- `legofs-common/src/fabric.rs`: CXL-oriented fabric session and block handle
   types.
-- `badfs-common/src/data/data_storage.rs`: server-side data allocation and
+- `legofs-common/src/data/data_storage.rs`: server-side data allocation and
   exported block locations.
-- `badfs-client/src/lib.rs`: client syscall handling and read/write scheduling.
-- `badfs-server/src/rpc.rs`: server RPC implementation.
+- `legofs-client/src/lib.rs`: client syscall handling and read/write scheduling.
+- `legofs-server/src/rpc.rs`: server RPC implementation.
 
 For a physical CXL port, start at the lifecycle grant, local region identity,
-exact-range mapping and range-persistence contracts in `badfs-common` and
-`badfs-server`. Do not reintroduce whole-pool mapping through
+exact-range mapping and range-persistence contracts in `legofs-common` and
+`legofs-server`. Do not reintroduce whole-pool mapping through
 `FabricBlockHandle`.

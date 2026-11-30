@@ -68,14 +68,14 @@ trusted direct read 完全一致。
 唯一源码、构建和运行工作树是 `${REMOTE_SOURCE}`；平台位于
 `${SOURCE_ROOT}/platform/CXLMemSim-riscv`。旧 `${SOURCE_ROOT}` 未参与源码、构建或运行。
 
-- 本地 `badfs-common` 203/203、`badfs-client` 41/41（另 2 个显式 ignored）、`badfs-server` 38/38；
+- 本地 `legofs-common` 203/203、`legofs-client` 41/41（另 2 个显式 ignored）、`legofs-server` 38/38；
   multiclient history 3/3、process-crash 2/2 和 retired-lifecycle 2/2 均通过；
 - snapshot 单测覆盖一个 lifetime、并发 replacement 后旧 generation 稳定、mapped subset、幂等 replay
   和不同 replay 参数 fail closed；
 - remote 完整 RISC-V guest/platform build 成功；
 - 三次 10-client QEMU + MPI + CXLMemSim SSD-stream + BI E2E 均 `status=passed`，verifier 数据完整性通过；
 - fixed-record smoke 因未达到官方 stonewall 按预期标为 `INVALID`，只用于同配置相对诊断；
-- forbidden BadFS forward、Blob/staging/legacy payload、production checksum scan、timeout、protocol error、
+- forbidden LegoFS forward、Blob/staging/legacy payload、production checksum scan、timeout、protocol error、
   delivery failure 和 server-copy failure 均为 0；
 - 每轮结束后 active read/fabric lease、direct mapping、pending operation/arena、quarantine、binding 和残留
   进程均为 0。

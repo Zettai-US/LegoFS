@@ -360,7 +360,7 @@ def run_locked(config, output, resume=False):
         try:
             check_hashes(config)
             environment = {key: value for key, value in os.environ.items()
-                           if not key.startswith(("BADFS_", "INTERCEPT_")) and key != "LD_PRELOAD"}
+                           if not key.startswith(("LEGOFS_", "INTERCEPT_")) and key != "LD_PRELOAD"}
             environment["LD_LIBRARY_PATH"] = config["library_dir"]
             with (output / (case["name"] + ".log")).open("wb") as log:
                 completed = subprocess.run(record["command"], stdout=log, stderr=subprocess.STDOUT, env=environment)

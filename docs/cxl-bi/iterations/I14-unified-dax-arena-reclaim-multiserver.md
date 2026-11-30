@@ -180,7 +180,7 @@ server 1 为 102 write/1869 read；两边 pending、quarantine 和 direct-mapped
 - direct read generation 在最后 trusted unmap 后回收；incomplete/lost release fail-closed；
 - lazy arena slot 第一次使用会构造完整 semantic candidate，不暴露复用残留；
 - persist-before-state、state-before-publication 顺序不变；
-- exact syscall interception census 通过，BadFS-owned forward 为 0；
+- exact syscall interception census 通过，LegoFS-owned forward 为 0；
 - final 1C1S、2C1S、2C2S 均为 runner `accepted`，22 个 extended phase 完整；
 - Blob/staging/legacy、payload checksum、protocol error、pending、quarantine 和残留进程均为 0。
 

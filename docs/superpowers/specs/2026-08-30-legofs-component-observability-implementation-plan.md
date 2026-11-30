@@ -5,7 +5,7 @@
 
 **Goal:** 在不改变 LegoFS 业务控制流、CXL serving ABI、持久化语义和硬件模型的前提下，建立低开销、可关联、可闭合的组件观测，使一次 IO500 syscall 的时间和工作放大能够归属到具体组件，随后才允许选择一个组件做独立优化。
 
-**Architecture:** `badfs-common` 提供只写本机 DRAM 的 process-local observer。`Off` 是零时钟/零事件路径；`Aggregate` 使用预分配的 per-producer counters、固定误差 histogram 和请求 multiset digest；`Sampled` 再写 64-byte bounded events。Client 与 authority 不改 wire，通过现有复合 request identity 离线关联。Guest 在 workload 结束后导出 mmap arena，host analyzer 重建 syscall/request 账本、component matrix 和 sampled causal DAG。
+**Architecture:** `legofs-common` 提供只写本机 DRAM 的 process-local observer。`Off` 是零时钟/零事件路径；`Aggregate` 使用预分配的 per-producer counters、固定误差 histogram 和请求 multiset digest；`Sampled` 再写 64-byte bounded events。Client 与 authority 不改 wire，通过现有复合 request identity 离线关联。Guest 在 workload 结束后导出 mmap arena，host analyzer 重建 syscall/request 账本、component matrix 和 sampled causal DAG。
 
 **Tech Stack:** Rust 2018/2021、固定宽度 little-endian binary schema、`libc::mmap`、LD_PRELOAD syscall intercept、Python 3 analyzer、QEMU RISC-V CXL Type-3/BI、CXLMemSim、MPI/IO500、Linux `/proc` 与可选 `perf`。
 
@@ -39,16 +39,16 @@
 
 | 责任 | 文件 |
 |---|---|
-| observer schema/runtime/arena | `components/legofs/badfs-common/src/observation/{mod.rs,schema.rs,histogram.rs,arena.rs,runtime.rs}` |
-| common tests | `components/legofs/badfs-common/tests/observation.rs` |
-| syscall root 与 client semantics | `components/legofs/badfs-intercept/src/lib.rs`, `components/legofs/badfs-client/src/lib.rs` |
-| client CXL transport | `components/legofs/badfs-client/src/cxl_serving.rs` |
-| authority progress | `components/legofs/badfs-server/src/cxl_serving.rs` |
-| dispatcher codec/semantic mapping | `components/legofs/badfs-server/src/dispatcher.rs`, `components/legofs/badfs-common/src/fs_ops.rs` |
-| namespace metadata | `components/legofs/badfs-common/src/metadata/metadata_storage.rs` |
-| lifecycle/arena state | `components/legofs/badfs-common/src/lifecycle.rs` |
-| WAL/persistence | `components/legofs/badfs-common/src/persistence.rs`, `components/legofs/badfs-common/src/range_persist.rs` |
-| server observer construction | `components/legofs/badfs-server/src/lib.rs`, `components/legofs/badfs-server/src/rpc.rs` |
+| observer schema/runtime/arena | `components/legofs/legofs-common/src/observation/{mod.rs,schema.rs,histogram.rs,arena.rs,runtime.rs}` |
+| common tests | `components/legofs/legofs-common/tests/observation.rs` |
+| syscall root 与 client semantics | `components/legofs/legofs-intercept/src/lib.rs`, `components/legofs/legofs-client/src/lib.rs` |
+| client CXL transport | `components/legofs/legofs-client/src/cxl_serving.rs` |
+| authority progress | `components/legofs/legofs-server/src/cxl_serving.rs` |
+| dispatcher codec/semantic mapping | `components/legofs/legofs-server/src/dispatcher.rs`, `components/legofs/legofs-common/src/fs_ops.rs` |
+| namespace metadata | `components/legofs/legofs-common/src/metadata/metadata_storage.rs` |
+| lifecycle/arena state | `components/legofs/legofs-common/src/lifecycle.rs` |
+| WAL/persistence | `components/legofs/legofs-common/src/persistence.rs`, `components/legofs/legofs-common/src/range_persist.rs` |
+| server observer construction | `components/legofs/legofs-server/src/lib.rs`, `components/legofs/legofs-server/src/rpc.rs` |
 | binary decode/analyze/compare | `scripts/legofs_observe.py` |
 | runner/export/profiler | `scripts/legofs_io500.py`, `run-legofs-io500.sh`, `guest/legofs_io500_init.sh`, `guest/legofs_io500_rank.sh` |
 | host contract tests | `tests/test_legofs_io500_runtime.py`, `tests/test_legofs_evidence.py` |
@@ -252,7 +252,7 @@ Arena header同时记录初始化时背靠背读取的`CLOCK_REALTIME`与`CLOCK_
 ### 1.4 Arena 与 histogram 固定预算
 
 - binary magic：`LEGOFSO1`；schema：major `1`、minor `0`；所有字段 little-endian；非 little-endian target 令 observer 初始化无效但不影响 filesystem。
-- `BADFS_OBSERVATION_DIR` 初始化时必须以`statfs`证明是`TMPFS_MAGIC`或`RAMFS_MAGIC`，且文件必须`O_NOFOLLOW|O_CREAT|O_EXCL`、regular、link count 1。否则observer无效并禁用；不得落到server state disk或CXL region。
+- `LEGOFS_OBSERVATION_DIR` 初始化时必须以`statfs`证明是`TMPFS_MAGIC`或`RAMFS_MAGIC`，且文件必须`O_NOFOLLOW|O_CREAT|O_EXCL`、regular、link count 1。否则observer无效并禁用；不得落到server state disk或CXL region。
 - `Off`：0-byte、无 mmap。
 - `Aggregate`：默认 12 MiB。
 - `Sampled`：默认总计 16 MiB，不另外分配 event heap。
@@ -292,12 +292,12 @@ Runner 固定支持：
 Guest 转换成：
 
 ```text
-BADFS_OBSERVATION_MODE
-BADFS_OBSERVATION_SAMPLE_SHIFT
-BADFS_OBSERVATION_ARENA_BYTES
-BADFS_OBSERVATION_RUN_ID
-BADFS_OBSERVATION_DIR=/tmp/legofs-observation
-BADFS_OBSERVATION_WORKLOAD_ENDPOINTS=0,1,...,N-1
+LEGOFS_OBSERVATION_MODE
+LEGOFS_OBSERVATION_SAMPLE_SHIFT
+LEGOFS_OBSERVATION_ARENA_BYTES
+LEGOFS_OBSERVATION_RUN_ID
+LEGOFS_OBSERVATION_DIR=/tmp/legofs-observation
+LEGOFS_OBSERVATION_WORKLOAD_ENDPOINTS=0,1,...,N-1
 ```
 
 `default` 不设置 mode 环境变量，用于证明默认路径等价于 Off。`--observation-profile-manifest` 与手写mode/shift/arena参数互斥，并从 `target/results/legofs-io500/observation-profiles/o1-aggregate-v1.json` 读取冻结值。Post-run `LEGOFS_DUMP_OBSERVATION` 使用 guest BusyBox `base64` 和 `sha256sum` 输出 bounded arena；host 验证marker、长度、digest、header和process identity后保存到result bundle。Runner必须在MPI完成、rank lane clean release完成后先导出observation，再发起lifecycle inspector等诊断请求；导出不计入elapsed。
@@ -329,7 +329,7 @@ Phase归属由host analyzer完成：解析现有IO500 `result.txt` 的`t_start/t
       --result-label obs-o0-prechange-2c1s-tiny-r1'
   ```
 
-  Expected: every configured tiny phase completes; expected tiny invalidity classification is preserved; RISC-V verifier classification, content/namespace validation, zero BadFS-owned forward and zero post-ready TCP/tarpc/fallback all pass. Timeout is failure, never score 0。
+  Expected: every configured tiny phase completes; expected tiny invalidity classification is preserved; RISC-V verifier classification, content/namespace validation, zero LegoFS-owned forward and zero post-ready TCP/tarpc/fallback all pass. Timeout is failure, never score 0。
 
 - [ ] 保存 `result.json`、`result.txt`、client/server logs、manifest digest 和以下 anchor 值：各 phase GiB/s/kIOPS、elapsed、rank wall、CXL calls、SQ publish、CQ wait、authority timing、arena acquire 与 persistence barriers。
 
@@ -343,18 +343,18 @@ Phase归属由host analyzer完成：解析现有IO500 `result.txt` 的`t_start/t
 
 **Files:**
 
-- Create: `components/legofs/badfs-common/src/observation/mod.rs`
-- Create: `components/legofs/badfs-common/src/observation/schema.rs`
-- Create: `components/legofs/badfs-common/src/observation/histogram.rs`
-- Create: `components/legofs/badfs-common/src/observation/arena.rs`
-- Create: `components/legofs/badfs-common/src/observation/runtime.rs`
-- Create: `components/legofs/badfs-common/tests/observation.rs`
+- Create: `components/legofs/legofs-common/src/observation/mod.rs`
+- Create: `components/legofs/legofs-common/src/observation/schema.rs`
+- Create: `components/legofs/legofs-common/src/observation/histogram.rs`
+- Create: `components/legofs/legofs-common/src/observation/arena.rs`
+- Create: `components/legofs/legofs-common/src/observation/runtime.rs`
+- Create: `components/legofs/legofs-common/tests/observation.rs`
 - Create: `scripts/legofs_observe.py`
-- Modify: `components/legofs/badfs-common/src/lib.rs`
-- Modify: `components/legofs/badfs-client/src/lib.rs`
-- Modify: `components/legofs/badfs-intercept/src/lib.rs`
-- Modify: `components/legofs/badfs-server/src/lib.rs`
-- Modify: `components/legofs/badfs-server/src/rpc.rs`
+- Modify: `components/legofs/legofs-common/src/lib.rs`
+- Modify: `components/legofs/legofs-client/src/lib.rs`
+- Modify: `components/legofs/legofs-intercept/src/lib.rs`
+- Modify: `components/legofs/legofs-server/src/lib.rs`
+- Modify: `components/legofs/legofs-server/src/rpc.rs`
 - Modify: `guest/legofs_io500_init.sh`
 - Modify: `guest/legofs_io500_rank.sh`
 - Modify: `scripts/legofs_io500.py`
@@ -364,7 +364,7 @@ Phase归属由host analyzer完成：解析现有IO500 `result.txt` 的`t_start/t
 
 ### 1.1 先写会失败的 common tests
 
-- [ ] 在 `badfs-common/tests/observation.rs` 写具体测试：
+- [ ] 在 `legofs-common/tests/observation.rs` 写具体测试：
 
   - component/root/semantic/stage discriminant 与上述表逐项相等；
   - `size_of::<ObservationEvent>() == 64` 且 encode/decode 明确 little-endian；
@@ -386,16 +386,16 @@ Phase归属由host analyzer完成：解析现有IO500 `result.txt` 的`t_start/t
     source scripts/legofs_toolchain_path.sh && \
     legofs_toolchain_activate observation-test bash cargo rustc cc ar ld python3 && \
     cargo test --manifest-path components/legofs/Cargo.toml \
-      -p badfs-common --test observation -- --nocapture'
+      -p legofs-common --test observation -- --nocapture'
   ```
 
-  Expected failure: unresolved `badfs_common::observation`，不是 unrelated compile failure。
+  Expected failure: unresolved `legofs_common::observation`，不是 unrelated compile failure。
 
 ### 1.2 实现无业务依赖 runtime
 
-- [ ] 在 `badfs-common/src/lib.rs` 导出 `pub mod observation;`，实现 1.2--1.4 的类型、arena、histogram、TLS producer registry、saturating counters、scope lifecycle 和 status flags。
+- [ ] 在 `legofs-common/src/lib.rs` 导出 `pub mod observation;`，实现 1.2--1.4 的类型、arena、histogram、TLS producer registry、saturating counters、scope lifecycle 和 status flags。
 
-- [ ] `ObserverHandle::initialize` 必须捕获所有 filesystem/mmap/config 错误并返回带 invalid status 的 disabled handle；不得把错误返回给 BadfsClient/BadfsServer constructor。
+- [ ] `ObserverHandle::initialize` 必须捕获所有 filesystem/mmap/config 错误并返回带 invalid status 的 disabled handle；不得把错误返回给 LegofsClient/LegofsServer constructor。
 
 - [ ] clock backend 使用 `clock_gettime(CLOCK_MONOTONIC)`；enabled mode 初始化时做 4096 次 back-to-back read，记录 p50/p99 read cost。不同 VM timestamp 不相减。
 
@@ -404,28 +404,28 @@ Phase归属由host analyzer完成：解析现有IO500 `result.txt` 的`t_start/t
 - [ ] 跑 Task 1.1 测试直至通过，再跑：
 
   ```bash
-  cargo test --manifest-path components/legofs/Cargo.toml -p badfs-common observation
+  cargo test --manifest-path components/legofs/Cargo.toml -p legofs-common observation
   ```
 
 ### 1.3 接 syscall 根，不改 syscall 分支
 
-- [ ] `BadfsClient` 新增一个 `ObserverHandle` 字段。`BadfsClient::new()` 从 env 构造 client identity；tests 使用 `new_with_observer(ObserverHandle::off())` 或现有 constructor 的 Off default。
+- [ ] `LegofsClient` 新增一个 `ObserverHandle` 字段。`LegofsClient::new()` 从 env 构造 client identity；tests 使用 `new_with_observer(ObserverHandle::off())` 或现有 constructor 的 Off default。
 
 - [ ] 增加纯分类函数 `root_syscall_family(num, flags)`。对 `open/openat(O_CREAT)` root 为 `Create`，普通 open 为 `Open`；`getdents64` 为 `Readdir`；未知 syscall 为 `Other`。分类不得解引用或复制路径。
 
-- [ ] `BadfsClient::syscall` 只增加 root context 和 `ClientSemantics` parent scope；原 `syscall_inner` match、error mapping 和 `SyscallDisposition` 顺序保持原样。
+- [ ] `LegofsClient::syscall` 只增加 root context 和 `ClientSemantics` parent scope；原 `syscall_inner` match、error mapping 和 `SyscallDisposition` 顺序保持原样。
 
-- [ ] `badfs-intercept::dispatch_syscall` 用同一 context 覆盖 `SyscallIntercept/hook_to_client` 和 `result_translate`。增加 `BadfsClient::syscall_with_context`，而现有 public `syscall` 为非-intercept caller 自行创建 context；不得生成两个 root trace。
+- [ ] `legofs-intercept::dispatch_syscall` 用同一 context 覆盖 `SyscallIntercept/hook_to_client` 和 `result_translate`。增加 `LegofsClient::syscall_with_context`，而现有 public `syscall` 为非-intercept caller 自行创建 context；不得生成两个 root trace。
 
 - [ ] 现有 `PosixPathStats` 和 syscall disposition 保留；summary schema 增加 `observation_status` 与 arena filename，不删除/改名旧字段。用 adapter 将已有全量 counters 映射到 O1 component counters，并标记 `coverage="legacy_adapter"`。
 
-- [ ] 测试 handled/rejected/non-BadFS-forward/forbidden-BadFS-forward 在 Off、Aggregate、observer-init-failure 三种情况下返回与 errno 完全相同；测试 Off summary 不声明 runtime event。
+- [ ] 测试 handled/rejected/non-LegoFS-forward/forbidden-LegoFS-forward 在 Off、Aggregate、observer-init-failure 三种情况下返回与 errno 完全相同；测试 Off summary 不声明 runtime event。
 
 ### 1.4 接 server startup 和安全导出
 
 - [ ] 在 `start_cxl_server` 第一条现有 startup operation 前构造 server observer。仅在 `start_cxl_server` 外围记录已存在的 mapping、authority open、namespace recovery、advanced control、listener/lane provision 阶段；不移动 constructor 或 readiness 顺序。
 
-- [ ] `BadfsServer::new_with_observer(&cfg, observer)` 先只保存 handle；现有 `BadfsServer::new` 委托 Off，保证旧 tests 不需环境变量。
+- [ ] `LegofsServer::new_with_observer(&cfg, observer)` 先只保存 handle；现有 `LegofsServer::new` 委托 Off，保证旧 tests 不需环境变量。
 
 - [ ] 在 client/server guest init 都创建 `/tmp/legofs-observation`，以 cmdline 中的 opaque run id、mode、shift、arena bytes 导出 env。禁止从 guest 自行选择不同 sampling profile。
 
@@ -453,7 +453,7 @@ Phase归属由host analyzer完成：解析现有IO500 `result.txt` 的`t_start/t
   - profile manifest与手写mode/shift/arena互斥，schema digest或profile hash不匹配时在启动QEMU前拒绝；
   - QEMU cmdline/guest env 精确传播相同 run id/mode/shift/size；
   - workload endpoint集合只包含真实rank lanes，diagnostic lanes不进入IO500 matrix；
-  - default 不设置 `BADFS_OBSERVATION_MODE`；
+  - default 不设置 `LEGOFS_OBSERVATION_MODE`；
   - begin/end role/endpoint/filename 不匹配、base64 截断、长度不符、digest 不符全部拒绝；
   - observation export 位于 MPI completion window 后；
   - phase window投影传播realtime/monotonic与guest-sync误差，边界事件标为ambiguous而不是静默归类；
@@ -465,9 +465,9 @@ Phase归属由host analyzer完成：解析现有IO500 `result.txt` 的`t_start/t
 
   ```bash
   python3 -m unittest tests.test_legofs_io500_runtime tests.test_legofs_evidence
-  cargo test --manifest-path components/legofs/Cargo.toml -p badfs-client observation
-  cargo test --manifest-path components/legofs/Cargo.toml -p badfs-intercept observation
-  cargo test --manifest-path components/legofs/Cargo.toml -p badfs-server observation
+  cargo test --manifest-path components/legofs/Cargo.toml -p legofs-client observation
+  cargo test --manifest-path components/legofs/Cargo.toml -p legofs-intercept observation
+  cargo test --manifest-path components/legofs/Cargo.toml -p legofs-server observation
   ```
 
 ### 1.6 O1 真实门禁
@@ -500,7 +500,7 @@ Phase归属由host analyzer完成：解析现有IO500 `result.txt` 的`t_start/t
       --timeout 7200 --result-label obs-o1-aggregate-s4-2c1s-tiny-r1'
   ```
 
-- [ ] Correctness exit：所有 tiny phases 完成；errno/namespace/content/verifier 与 Task 0 一致；`BadFS-owned forward=0`；post-ready TCP/tarpc/fallback=0；Off 无 arena/clock/event；Aggregate arena 覆盖恰好两个 rank process 和一个 server process，producer overflow、hist saturation、export error 均为 0。
+- [ ] Correctness exit：所有 tiny phases 完成；errno/namespace/content/verifier 与 Task 0 一致；`LegoFS-owned forward=0`；post-ready TCP/tarpc/fallback=0；Off 无 arena/clock/event；Aggregate arena 覆盖恰好两个 rank process 和一个 server process，producer overflow、hist saturation、export error 均为 0。
 
 - [ ] 以 `sample_shift=4,6,8` 为候选，按 Latin-square 顺序运行至少五组 `(default, off, aggregate)` paired triples。选择满足 Aggregate 对 Off protected phase median regression `<=3%` 的最小 shift；若全部失败，O1 阻塞，不靠删 probe 或只挑最快样本通过。Default 对显式 Off 也必须 `<=3%`。
 
@@ -514,14 +514,14 @@ Phase归属由host analyzer完成：解析现有IO500 `result.txt` 的`t_start/t
 
 **Files:**
 
-- Modify: `components/legofs/badfs-client/src/cxl_serving.rs`
-- Modify: `components/legofs/badfs-server/src/cxl_serving.rs`
-- Modify: `components/legofs/badfs-server/src/dispatcher.rs`
-- Modify: `components/legofs/badfs-common/src/fs_ops.rs`
-- Modify: `components/legofs/badfs-common/tests/serving_transport.rs`
-- Modify: `components/legofs/badfs-client/tests/cxl_serving.rs`
-- Modify: `components/legofs/badfs-server/tests/cxl_authority_progress.rs`
-- Modify: `components/legofs/badfs-server/tests/cxl_dispatch_equivalence.rs`
+- Modify: `components/legofs/legofs-client/src/cxl_serving.rs`
+- Modify: `components/legofs/legofs-server/src/cxl_serving.rs`
+- Modify: `components/legofs/legofs-server/src/dispatcher.rs`
+- Modify: `components/legofs/legofs-common/src/fs_ops.rs`
+- Modify: `components/legofs/legofs-common/tests/serving_transport.rs`
+- Modify: `components/legofs/legofs-client/tests/cxl_serving.rs`
+- Modify: `components/legofs/legofs-server/tests/cxl_authority_progress.rs`
+- Modify: `components/legofs/legofs-server/tests/cxl_dispatch_equivalence.rs`
 - Modify: `scripts/legofs_observe.py`
 - Modify: `tests/test_legofs_io500_runtime.py`
 
@@ -537,7 +537,7 @@ Phase归属由host analyzer完成：解析现有IO500 `result.txt` 的`t_start/t
 
 ### 2.2 Client transport 精确分段
 
-- [ ] `CxlServingClient` 保存 cloned `ObserverHandle` 和 bootstrap 时注册的 identity index。现有 constructors 默认为 Off；BadfsClient 创建 CXL client 后显式绑定 process observer。
+- [ ] `CxlServingClient` 保存 cloned `ObserverHandle` 和 bootstrap 时注册的 identity index。现有 constructors 默认为 Off；LegofsClient 创建 CXL client 后显式绑定 process observer。
 
 - [ ] 在 `call()` 中测 encode，在 completion 后测 decode；`call_encoded()` 保留原单 lane call gate、request ID allocation、submit 和 poll loop顺序，只被动记录：
 
@@ -599,10 +599,10 @@ Phase归属由host analyzer完成：解析现有IO500 `result.txt` 的`t_start/t
 - [ ] 远端通过：
 
   ```bash
-  cargo test --manifest-path components/legofs/Cargo.toml -p badfs-common serving_transport
-  cargo test --manifest-path components/legofs/Cargo.toml -p badfs-client cxl_serving
-  cargo test --manifest-path components/legofs/Cargo.toml -p badfs-server cxl_authority_progress
-  cargo test --manifest-path components/legofs/Cargo.toml -p badfs-server cxl_dispatch_equivalence
+  cargo test --manifest-path components/legofs/Cargo.toml -p legofs-common serving_transport
+  cargo test --manifest-path components/legofs/Cargo.toml -p legofs-client cxl_serving
+  cargo test --manifest-path components/legofs/Cargo.toml -p legofs-server cxl_authority_progress
+  cargo test --manifest-path components/legofs/Cargo.toml -p legofs-server cxl_dispatch_equivalence
   python3 -m unittest tests.test_legofs_io500_runtime
   ```
 
@@ -622,12 +622,12 @@ Phase归属由host analyzer完成：解析现有IO500 `result.txt` 的`t_start/t
 
 **Files:**
 
-- Modify: `components/legofs/badfs-client/src/lib.rs`
-- Modify: `components/legofs/badfs-common/src/metadata/metadata_storage.rs`
-- Modify: `components/legofs/badfs-common/src/lifecycle.rs`
-- Modify: `components/legofs/badfs-common/src/persistence.rs`
-- Modify: `components/legofs/badfs-common/src/range_persist.rs`
-- Modify: `components/legofs/badfs-server/src/rpc.rs`
+- Modify: `components/legofs/legofs-client/src/lib.rs`
+- Modify: `components/legofs/legofs-common/src/metadata/metadata_storage.rs`
+- Modify: `components/legofs/legofs-common/src/lifecycle.rs`
+- Modify: `components/legofs/legofs-common/src/persistence.rs`
+- Modify: `components/legofs/legofs-common/src/range_persist.rs`
+- Modify: `components/legofs/legofs-server/src/rpc.rs`
 - Modify: `scripts/legofs_observe.py`
 - Modify: `tests/test_legofs_evidence.py`
 - Modify: existing metadata/lifecycle/persistence unit tests in the files above
@@ -636,7 +636,7 @@ Phase归属由host analyzer完成：解析现有IO500 `result.txt` 的`t_start/t
 
 - [ ] 为 `DashMapMetadataStorage<RWLockMetadataWrapper>` 增加 `new_with_observer`；trait `new()` 委托 Off。为 `LifecycleStore` 增加 `open_observed/open_bounded_observed`；旧 `open/open_bounded` 委托 Off。为 `WalWriter` 增加 `open*_observed`；旧 constructors 委托 Off。
 
-- [ ] `BadfsServer::new_with_observer` 将同一 handle 传入 metadata、lifecycle、WAL/range persistence；不得让 common observer 反向依赖 server/client 类型。
+- [ ] `LegofsServer::new_with_observer` 将同一 handle 传入 metadata、lifecycle、WAL/range persistence；不得让 common observer 反向依赖 server/client 类型。
 
 - [ ] Constructor equivalence tests 比较 Off 与 observed store 的 root inode、WAL replay、allocator/lifecycle state 和 fault injection结果。
 
@@ -724,12 +724,12 @@ Phase归属由host analyzer完成：解析现有IO500 `result.txt` 的`t_start/t
 
 **Files:**
 
-- Modify: `components/legofs/badfs-common/src/observation/arena.rs`
-- Modify: `components/legofs/badfs-common/src/observation/runtime.rs`
-- Modify: `components/legofs/badfs-common/src/lifecycle.rs`
-- Modify: `components/legofs/badfs-common/src/serving_transport/lane.rs`
-- Modify: `components/legofs/badfs-client/src/cxl_serving.rs`
-- Modify: `components/legofs/badfs-server/src/cxl_serving.rs`
+- Modify: `components/legofs/legofs-common/src/observation/arena.rs`
+- Modify: `components/legofs/legofs-common/src/observation/runtime.rs`
+- Modify: `components/legofs/legofs-common/src/lifecycle.rs`
+- Modify: `components/legofs/legofs-common/src/serving_transport/lane.rs`
+- Modify: `components/legofs/legofs-client/src/cxl_serving.rs`
+- Modify: `components/legofs/legofs-server/src/cxl_serving.rs`
 - Modify: `scripts/legofs_observe.py`
 - Modify: `tests/test_legofs_evidence.py`
 - Modify: `tests/test_legofs_io500_runtime.py`
@@ -879,7 +879,7 @@ Phase归属由host analyzer完成：解析现有IO500 `result.txt` 的`t_start/t
   - Aggregate对Off各protected phase median regression `<=3%`；
   - schema/mode/shift/arena/clock/platform provenance一致；
   - no drops/saturation/overflow；
-  - BadFS-owned forward=0、post-ready serving TCP/tarpc/fallback=0；
+  - LegoFS-owned forward=0、post-ready serving TCP/tarpc/fallback=0；
   - SQE/CQE/request/active work闭合；
   - syscall和authority unaccounted均`<=5%`；
   - IO500 completion、预期tiny validity、内容校验和verifier与Task 0一致。

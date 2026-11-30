@@ -48,11 +48,11 @@ TCG can amplify every guest and shared-access cost, but LegoFS chooses the per-s
 ### Task 1: Freeze the v10 metadata segment ABI
 
 **Files:**
-- Create: `components/legofs/badfs-common/src/serving_transport/direct_metadata.rs`
-- Modify: `components/legofs/badfs-common/src/serving_transport/mod.rs`
-- Modify: `components/legofs/badfs-common/src/serving_transport/layout.rs`
-- Modify: `components/legofs/badfs-common/src/serving_transport/bootstrap.rs`
-- Test: `components/legofs/badfs-common/tests/serving_transport.rs`
+- Create: `components/legofs/legofs-common/src/serving_transport/direct_metadata.rs`
+- Modify: `components/legofs/legofs-common/src/serving_transport/mod.rs`
+- Modify: `components/legofs/legofs-common/src/serving_transport/layout.rs`
+- Modify: `components/legofs/legofs-common/src/serving_transport/bootstrap.rs`
+- Test: `components/legofs/legofs-common/tests/serving_transport.rs`
 
 **Interfaces:**
 - Produces: `DirectMetadataHint`, `DirectDentryRef`, `DirectMetadataRootSnapshot`, `DirectMetadataAudit`, `DirectMetadataReadOutcome`, `CxlDirectMetadataStore::initialize`, and `CxlDirectMetadataReader::open`.
@@ -85,7 +85,7 @@ Round-trip one hint containing two component refs; reject trailing bytes, a zero
 Run remotely:
 
 ```bash
-cargo test -p badfs-common --test serving_transport direct_metadata -- --nocapture
+cargo test -p legofs-common --test serving_transport direct_metadata -- --nocapture
 ```
 
 Expected: compile failure because the direct-metadata ABI and layout fields do not exist.
@@ -119,8 +119,8 @@ Use explicit `encode_le`/`decode_le` functions with exact lengths and reserved-z
 Run remotely:
 
 ```bash
-cargo test -p badfs-common --test serving_transport direct_metadata -- --nocapture
-cargo test -p badfs-common serving_transport::layout -- --nocapture
+cargo test -p legofs-common --test serving_transport direct_metadata -- --nocapture
+cargo test -p legofs-common serving_transport::layout -- --nocapture
 ```
 
 Expected: PASS.
@@ -128,10 +128,10 @@ Expected: PASS.
 ### Task 2: Implement RootAnchor publication and bounded direct reads
 
 **Files:**
-- Modify: `components/legofs/badfs-common/src/serving_transport/direct_metadata.rs`
-- Modify: `components/legofs/badfs-common/src/serving_transport/lane.rs`
-- Modify: `components/legofs/badfs-common/src/serving_transport/layout.rs`
-- Test: `components/legofs/badfs-common/tests/serving_transport.rs`
+- Modify: `components/legofs/legofs-common/src/serving_transport/direct_metadata.rs`
+- Modify: `components/legofs/legofs-common/src/serving_transport/lane.rs`
+- Modify: `components/legofs/legofs-common/src/serving_transport/layout.rs`
+- Test: `components/legofs/legofs-common/tests/serving_transport.rs`
 
 **Interfaces:**
 - Consumes: Task 1 layout and ABI.
@@ -159,7 +159,7 @@ reader_active is INACTIVE after every success and error return
 Run remotely:
 
 ```bash
-cargo test -p badfs-common --test serving_transport direct_metadata_reader -- --nocapture
+cargo test -p legofs-common --test serving_transport direct_metadata_reader -- --nocapture
 ```
 
 Expected: compile failure for missing store/reader methods.
@@ -204,8 +204,8 @@ Focused direct-metadata, collision, and recovery-rebuild tests pass remotely; th
 Run remotely:
 
 ```bash
-cargo test -p badfs-common --test serving_transport -- --nocapture
-cargo test -p badfs-common -j64
+cargo test -p legofs-common --test serving_transport -- --nocapture
+cargo test -p legofs-common -j64
 ```
 
 Expected: PASS with no timeout or ignored failing test.
@@ -213,15 +213,15 @@ Expected: PASS with no timeout or ignored failing test.
 ### Task 3: Feed publication from the authoritative metadata mutation boundary
 
 **Files:**
-- Modify: `components/legofs/badfs-common/src/metadata/metadata_storage.rs`
-- Modify: `components/legofs/badfs-common/src/serving_transport/direct_metadata.rs`
-- Modify: `components/legofs/badfs-server/src/rpc.rs`
-- Test: `components/legofs/badfs-common/src/metadata/metadata_storage.rs`
-- Test: `components/legofs/badfs-server/tests/cxl_dispatch_equivalence.rs`
+- Modify: `components/legofs/legofs-common/src/metadata/metadata_storage.rs`
+- Modify: `components/legofs/legofs-common/src/serving_transport/direct_metadata.rs`
+- Modify: `components/legofs/legofs-server/src/rpc.rs`
+- Test: `components/legofs/legofs-common/src/metadata/metadata_storage.rs`
+- Test: `components/legofs/legofs-server/tests/cxl_dispatch_equivalence.rs`
 
 **Interfaces:**
 - Consumes: Task 2 `publish_batch` and `register_path`.
-- Produces: `MetadataPublicationSink`, atomic full-recovery rebuild plus sink installation, `DashMapMetadataStorage::direct_metadata_hint`, and `BadfsServer::direct_metadata_hint`.
+- Produces: `MetadataPublicationSink`, atomic full-recovery rebuild plus sink installation, `DashMapMetadataStorage::direct_metadata_hint`, and `LegofsServer::direct_metadata_hint`.
 
 - [x] **Step 1: Write failing mutation-equivalence tests**
 
@@ -244,7 +244,7 @@ Assert that a sink failure does not change the already-authoritative filesystem 
 Run remotely:
 
 ```bash
-cargo test -p badfs-common metadata_publication -- --nocapture
+cargo test -p legofs-common metadata_publication -- --nocapture
 ```
 
 Expected: compile failure for missing sink installation.
@@ -257,15 +257,15 @@ Do not publish during WAL replay. `direct_metadata_hint(path)` locks `mutation`,
 
 - [x] **Step 4: Connect the store during authority startup**
 
-In `badfs-server`, create the store after durable namespace recovery, rebuild the complete recovered namespace and atomically install the incremental sink under the mutation lock, then publish ServingGate `SERVING`. For single-authority mode, initialize the existing runtime `CxlServingGate` rather than leaving the gate absent. Do not create recovery-control or transaction components solely for this feature.
+In `legofs-server`, create the store after durable namespace recovery, rebuild the complete recovered namespace and atomically install the incremental sink under the mutation lock, then publish ServingGate `SERVING`. For single-authority mode, initialize the existing runtime `CxlServingGate` rather than leaving the gate absent. Do not create recovery-control or transaction components solely for this feature.
 
 - [x] **Step 5: Run metadata and server equivalence tests**
 
 Run remotely:
 
 ```bash
-cargo test -p badfs-common metadata_storage -- --nocapture
-cargo test -p badfs-server --test cxl_dispatch_equivalence -- --nocapture
+cargo test -p legofs-common metadata_storage -- --nocapture
+cargo test -p legofs-server --test cxl_dispatch_equivalence -- --nocapture
 ```
 
 Expected: PASS, including concurrent unlink/recreate and rename tests.
@@ -273,15 +273,15 @@ Expected: PASS, including concurrent unlink/recreate and rename tests.
 ### Task 4: Carry hints on existing CXL responses and fast-path real `stat`
 
 **Files:**
-- Modify: `components/legofs/badfs-common/src/fabric.rs`
-- Modify: `components/legofs/badfs-common/src/fs_ops.rs`
-- Modify: `components/legofs/badfs-common/src/rpc.rs`
-- Modify: `components/legofs/badfs-client/src/cxl_serving.rs`
-- Modify: `components/legofs/badfs-client/src/lib.rs`
-- Modify: `components/legofs/badfs-server/src/dispatcher.rs`
-- Modify: `components/legofs/badfs-server/src/rpc.rs`
-- Test: `components/legofs/badfs-server/tests/cxl_dispatch_equivalence.rs`
-- Test: `components/legofs/badfs-client/src/lib.rs`
+- Modify: `components/legofs/legofs-common/src/fabric.rs`
+- Modify: `components/legofs/legofs-common/src/fs_ops.rs`
+- Modify: `components/legofs/legofs-common/src/rpc.rs`
+- Modify: `components/legofs/legofs-client/src/cxl_serving.rs`
+- Modify: `components/legofs/legofs-client/src/lib.rs`
+- Modify: `components/legofs/legofs-server/src/dispatcher.rs`
+- Modify: `components/legofs/legofs-server/src/rpc.rs`
+- Test: `components/legofs/legofs-server/tests/cxl_dispatch_equivalence.rs`
+- Test: `components/legofs/legofs-client/src/lib.rs`
 
 **Interfaces:**
 - Consumes: Task 3 hint endpoint and Task 2 reader.
@@ -306,8 +306,8 @@ assert READ_METADATA opcode count did not increase at stat
 Run remotely:
 
 ```bash
-cargo test -p badfs-server --test cxl_dispatch_equivalence direct_metadata -- --nocapture
-cargo test -p badfs-client direct_metadata_stat -- --nocapture
+cargo test -p legofs-server --test cxl_dispatch_equivalence direct_metadata -- --nocapture
+cargo test -p legofs-client direct_metadata_stat -- --nocapture
 ```
 
 Expected: compile failure for the capability and response view.
@@ -320,7 +320,7 @@ Reserve capability bit 10 as `DIRECT_METADATA_READ`, include it in `KNOWN`, and 
 
 Add a process-local cache owned by `CxlServingClient`, keyed by normalized path and bounded by the metadata dentry capacity. On CXL `read_metadata`, try a valid hint first and then bounded cold hash lookup. A Hit or NotFound returns immediately; only cold fallback submits the original `READ_METADATA` opcode and may refresh the hint. Create, lifecycle metadata lookup, and fused open responses also install hints.
 
-Keep `BadfsClient::stat` unchanged except for observation scopes; it must exercise the optimized path through the same public `read_metadata` call used before this candidate.
+Keep `LegofsClient::stat` unchanged except for observation scopes; it must exercise the optimized path through the same public `read_metadata` call used before this candidate.
 
 - [ ] **Step 5: Run client/server/common tests**
 
@@ -329,9 +329,9 @@ Focused client zero-SQE and server equivalence tests plus all package `cargo che
 Run remotely:
 
 ```bash
-cargo test -p badfs-common -j64
-cargo test -p badfs-client -j64
-cargo test -p badfs-server -j64
+cargo test -p legofs-common -j64
+cargo test -p legofs-client -j64
+cargo test -p legofs-server -j64
 ```
 
 Expected: PASS.
@@ -339,10 +339,10 @@ Expected: PASS.
 ### Task 5: Close the observation and runner contracts
 
 **Files:**
-- Modify: `components/legofs/badfs-client/src/cxl_serving.rs`
-- Modify: `components/legofs/badfs-common/src/serving_transport/direct_metadata.rs`
-- Modify: `components/legofs/badfs-common/src/lifecycle.rs`
-- Modify: `components/legofs/badfs-server/src/rpc.rs`
+- Modify: `components/legofs/legofs-client/src/cxl_serving.rs`
+- Modify: `components/legofs/legofs-common/src/serving_transport/direct_metadata.rs`
+- Modify: `components/legofs/legofs-common/src/lifecycle.rs`
+- Modify: `components/legofs/legofs-server/src/rpc.rs`
 - Modify: `scripts/legofs_io500.py`
 - Modify: `guest/legofs_io500_init.sh`
 - Modify: `tests/test_legofs_io500_runtime.py`

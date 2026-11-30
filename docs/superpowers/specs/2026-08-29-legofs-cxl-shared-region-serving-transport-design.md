@@ -126,7 +126,7 @@ transport stacks.
 
 ### 4.3 `FsOpsDispatcher`
 
-Filesystem semantics are extracted from the current `BadfsServer` transport
+Filesystem semantics are extracted from the current `LegofsServer` transport
 adapter into one transport-neutral dispatcher. `FsOp` is the sole serving
 operation vocabulary and is matched exhaustively. The CXL adapter decodes a
 frame and invokes this dispatcher. A legacy tarpc adapter may remain for legacy
@@ -356,8 +356,8 @@ It then expands `FsOp` in IO500 phase order:
 6. random 4 KiB read.
 
 After the IO500 surface is complete, every remaining serving method in the
-current `BadfsService` is either represented by `FsOp` or explicitly declared
-unsupported by the product capability matrix. A BadFS-owned unsupported syscall
+current `LegofsService` is either represented by `FsOp` or explicitly declared
+unsupported by the product capability matrix. A LegoFS-owned unsupported syscall
 fails closed. It is never forwarded to the host filesystem or tarpc.
 
 ## 10. Incremental implementation gates

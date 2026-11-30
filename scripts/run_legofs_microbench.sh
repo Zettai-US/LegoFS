@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 
 set -euo pipefail
+source "$(dirname -- "${BASH_SOURCE[0]}")/legofs-env-compat.sh"
 
 readonly SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 readonly REPO=$(cd -- "$SCRIPT_DIR/.." && pwd -P)
@@ -48,10 +49,10 @@ Options:
 
 Environment:
   CARGO_TARGET_DIR                    release artifact root (default: REPO/target)
-  BADFS_MICROBENCH_RUN_ROOT           fixed owned run root
-  BADFS_MICROBENCH_POOL_DATA_BYTES    pool data capacity (default: 128 MiB)
-  BADFS_MICROBENCH_TIMEOUT_SECONDS    per-scenario timeout (default: 10)
-  BADFS_MICROBENCH_SERVER_ADDR        loopback server address
+  LEGOFS_MICROBENCH_RUN_ROOT           fixed owned run root
+  LEGOFS_MICROBENCH_POOL_DATA_BYTES    pool data capacity (default: 128 MiB)
+  LEGOFS_MICROBENCH_TIMEOUT_SECONDS    per-scenario timeout (default: 10)
+  LEGOFS_MICROBENCH_SERVER_ADDR        loopback server address
 
 Hard limits: 128 MiB pool data, 32 MiB aggregate live data, 4,096 files,
 8 workers, 65,536 latency samples, and 10 seconds per scenario. There is no
@@ -313,10 +314,10 @@ require_uint "seed" "$SEED"
 (( FANOUT <= MAX_FILES )) || fail "file count exceeds 4096"
 
 TARGET_ROOT=${CARGO_TARGET_DIR:-$REPO/target}
-RUN_ROOT=${BADFS_MICROBENCH_RUN_ROOT:-$REPO/.worktmp/legofs-microbench}
-POOL_DATA_BYTES=${BADFS_MICROBENCH_POOL_DATA_BYTES:-$MAX_POOL_DATA_BYTES}
-TIMEOUT_SECONDS=${BADFS_MICROBENCH_TIMEOUT_SECONDS:-$MAX_TIMEOUT_SECONDS}
-SERVER_ADDR=${BADFS_MICROBENCH_SERVER_ADDR:-127.0.0.1:3345}
+RUN_ROOT=${LEGOFS_MICROBENCH_RUN_ROOT:-$REPO/.worktmp/legofs-microbench}
+POOL_DATA_BYTES=${LEGOFS_MICROBENCH_POOL_DATA_BYTES:-$MAX_POOL_DATA_BYTES}
+TIMEOUT_SECONDS=${LEGOFS_MICROBENCH_TIMEOUT_SECONDS:-$MAX_TIMEOUT_SECONDS}
+SERVER_ADDR=${LEGOFS_MICROBENCH_SERVER_ADDR:-127.0.0.1:3345}
 
 require_positive "pool data capacity" "$POOL_DATA_BYTES"
 require_positive "timeout" "$TIMEOUT_SECONDS"
@@ -341,9 +342,9 @@ fi
 # Everything above is state-free and must reject unsafe requests first.
 [[ "$(uname -s)" == Linux ]] || fail "Linux is required"
 [[ "$RUN_ROOT" == /* && "$RUN_ROOT" != / ]] ||
-    fail "BADFS_MICROBENCH_RUN_ROOT must be an absolute non-root path"
+    fail "LEGOFS_MICROBENCH_RUN_ROOT must be an absolute non-root path"
 [[ "$SERVER_ADDR" =~ ^(127\.0\.0\.1|localhost):([0-9]+)$ ]] ||
-    fail "BADFS_MICROBENCH_SERVER_ADDR must use a loopback IPv4 address"
+    fail "LEGOFS_MICROBENCH_SERVER_ADDR must use a loopback IPv4 address"
 readonly SERVER_HOST=${SERVER_ADDR%:*}
 readonly SERVER_PORT=${SERVER_ADDR##*:}
 (( SERVER_PORT >= 1 && SERVER_PORT <= 65535 )) || fail "invalid server port"
@@ -352,8 +353,8 @@ for command in cc fallocate ldd python3 readelf sha256sum timeout; do
     command -v "$command" >/dev/null || fail "required command is missing: $command"
 done
 
-readonly SERVER_BIN=$TARGET_ROOT/release/badfs-server
-readonly INTERCEPT_SO=$TARGET_ROOT/release/libbadfs_intercept.so
+readonly SERVER_BIN=$TARGET_ROOT/release/legofs-server
+readonly INTERCEPT_SO=$TARGET_ROOT/release/liblegofs_intercept.so
 readonly RELEASE_DIR=$TARGET_ROOT/release
 [[ -x "$SERVER_BIN" ]] || fail "missing executable server: $SERVER_BIN"
 [[ -f "$INTERCEPT_SO" ]] || fail "missing preload library: $INTERCEPT_SO"
@@ -417,7 +418,7 @@ readonly POOL_FILE=$RUN_ROOT/pool.bin
 readonly DATA_DIR=$RUN_ROOT/server-data
 readonly CLIENT_BIN=$RUN_ROOT/legofs_microbench
 readonly SERVER_LOG=$RUN_ROOT/server.log
-readonly BASE_PATH=$RUN_ROOT/badfs-mapping
+readonly BASE_PATH=$RUN_ROOT/legofs-mapping
 readonly BENCH_ROOT=$BASE_PATH/bench
 
 SERVER_PID=
@@ -429,8 +430,8 @@ SETUP_SUDO=false
 client_env() {
     env \
         "${CLIENT_LIBRARY_ENV[@]}" \
-        BADFS_SERVERS="$SERVER_ADDR" \
-        BADFS_BASE_PATH="$BASE_PATH" \
+        LEGOFS_SERVERS="$SERVER_ADDR" \
+        LEGOFS_BASE_PATH="$BASE_PATH" \
         RUST_LOG=error \
         LD_PRELOAD="$INTERCEPT_SO" \
         "$@"
@@ -439,8 +440,8 @@ client_env() {
 sudo_client_env() {
     sudo -n env \
         "${CLIENT_LIBRARY_ENV[@]}" \
-        BADFS_SERVERS="$SERVER_ADDR" \
-        BADFS_BASE_PATH="$BASE_PATH" \
+        LEGOFS_SERVERS="$SERVER_ADDR" \
+        LEGOFS_BASE_PATH="$BASE_PATH" \
         RUST_LOG=error \
         LD_PRELOAD="$INTERCEPT_SO" \
         "$@"
@@ -514,16 +515,16 @@ cc -std=c11 -O2 -pthread -Wall -Wextra -Werror \
     "$SOURCE" -o "$CLIENT_BIN" -ldl
 fallocate -l "$POOL_BYTES" "$POOL_FILE"
 
-BADFS_BACKEND=cxl \
-BADFS_CXL_DEVICE="$POOL_FILE" \
-BADFS_CXL_POOL_SIZE="$POOL_BYTES" \
-BADFS_CXL_WINDOW_BLOCKS="$WINDOW_BLOCKS" \
-BADFS_CXL_MAX_WINDOWS="$MAX_WINDOWS" \
-BADFS_DATA_DIR="$DATA_DIR" \
-BADFS_WAL=0 \
-BADFS_SNAPSHOT_EVERY=1000000000 \
-BADFS_SNAPSHOT_INTERVAL_SECS=0 \
-BADFS_SERVER_ADDR="$SERVER_ADDR" \
+LEGOFS_BACKEND=cxl \
+LEGOFS_CXL_DEVICE="$POOL_FILE" \
+LEGOFS_CXL_POOL_SIZE="$POOL_BYTES" \
+LEGOFS_CXL_WINDOW_BLOCKS="$WINDOW_BLOCKS" \
+LEGOFS_CXL_MAX_WINDOWS="$MAX_WINDOWS" \
+LEGOFS_DATA_DIR="$DATA_DIR" \
+LEGOFS_WAL=0 \
+LEGOFS_SNAPSHOT_EVERY=1000000000 \
+LEGOFS_SNAPSHOT_INTERVAL_SECS=0 \
+LEGOFS_SERVER_ADDR="$SERVER_ADDR" \
 RUST_LOG=warn,tarpc=error \
 "$SERVER_BIN" >"$SERVER_LOG" 2>&1 &
 SERVER_PID=$!
@@ -552,8 +553,8 @@ done
 if client_env mkdir "$BENCH_ROOT" >/dev/null 2>&1; then
     client_env chmod 0777 "$BENCH_ROOT" >/dev/null
 else
-    command -v sudo >/dev/null || fail "sudo is required to create the BadFS benchmark directory"
-    sudo -n true >/dev/null 2>&1 || fail "passwordless sudo is required for BadFS directory setup"
+    command -v sudo >/dev/null || fail "sudo is required to create the LegoFS benchmark directory"
+    sudo -n true >/dev/null 2>&1 || fail "passwordless sudo is required for LegoFS directory setup"
     sudo_client_env mkdir "$BENCH_ROOT" >/dev/null
     sudo_client_env chmod 0777 "$BENCH_ROOT" >/dev/null
     SETUP_SUDO=true
@@ -614,8 +615,8 @@ run_case() {
     timeout --signal=TERM --kill-after=2 "${TIMEOUT_SECONDS}s" \
         env \
         "${CLIENT_LIBRARY_ENV[@]}" \
-        BADFS_SERVERS="$SERVER_ADDR" \
-        BADFS_BASE_PATH="$BASE_PATH" \
+        LEGOFS_SERVERS="$SERVER_ADDR" \
+        LEGOFS_BASE_PATH="$BASE_PATH" \
         RUST_LOG=error \
         LD_PRELOAD="$INTERCEPT_SO" \
         "$CLIENT_BIN" "${arguments[@]}"
@@ -632,7 +633,7 @@ else
     done
 fi
 
-remove_benchmark_root || fail "cannot remove the BadFS benchmark directory"
+remove_benchmark_root || fail "cannot remove the LegoFS benchmark directory"
 pool_usage=$(python3 - "$POOL_FILE" "$WINDOW_BLOCKS" "$MAX_WINDOWS" \
     "$DESCRIPTOR_COUNT" "$HEADER_BYTES" "$POOL_DATA_BYTES" <<'PY'
 from pathlib import Path

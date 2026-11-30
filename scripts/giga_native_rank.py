@@ -82,7 +82,7 @@ def build_rank_exec(
     ):
         raise RankLaunchError("rank placement is invalid or out of range")
     environment = dict(os.environ)
-    environment["BADFS_CLIENT_ENDPOINT_ID"] = str(endpoint_base + rank)
+    environment["LEGOFS_CLIENT_ENDPOINT_ID"] = str(endpoint_base + rank)
     arguments = [
         numactl,
         f"--physcpubind={cpus[rank]}",
@@ -167,7 +167,7 @@ def record_bound_main(argv: Sequence[str]) -> int:
         raise RankLaunchError("bound rank command is empty")
     if resolve_rank(os.environ) != args.rank:
         raise RankLaunchError("bound placement rank differs from MPI environment")
-    if os.environ.get("BADFS_CLIENT_ENDPOINT_ID") != str(args.endpoint):
+    if os.environ.get("LEGOFS_CLIENT_ENDPOINT_ID") != str(args.endpoint):
         raise RankLaunchError("bound placement endpoint differs from client environment")
     allowed_cpus = current_allowed_cpus()
     if allowed_cpus != {args.requested_cpu}:
@@ -179,7 +179,7 @@ def record_bound_main(argv: Sequence[str]) -> int:
         raise RankLaunchError("placement directory must be a real existing directory")
     output = directory / f"rank-{args.rank}.json"
     record: dict[str, object] = {
-        "schema_version": "badfs.giga-rank-placement.v1",
+        "schema_version": "legofs.giga-rank-placement.v1",
         "role": f"client{args.rank}",
         "rank": args.rank,
         "pid": os.getpid(),

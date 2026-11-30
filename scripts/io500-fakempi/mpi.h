@@ -1,5 +1,5 @@
-#ifndef BADFS_FAKE_MPI_H
-#define BADFS_FAKE_MPI_H
+#ifndef LEGOFS_FAKE_MPI_H
+#define LEGOFS_FAKE_MPI_H
 
 #include <stdint.h>
 #include <stdio.h>
@@ -235,7 +235,7 @@ static inline int MPI_Iprobe(
     return MPI_SUCCESS;
 }
 
-static inline size_t badfs_fake_mpi_type_size(MPI_Datatype datatype) {
+static inline size_t legofs_fake_mpi_type_size(MPI_Datatype datatype) {
     switch (datatype) {
     case MPI_CHAR:
     case MPI_BYTE:
@@ -259,7 +259,7 @@ static inline size_t badfs_fake_mpi_type_size(MPI_Datatype datatype) {
     }
 }
 
-static inline int badfs_fake_mpi_copy(
+static inline int legofs_fake_mpi_copy(
     void *recvbuf,
     const void *sendbuf,
     int count,
@@ -271,7 +271,7 @@ static inline int badfs_fake_mpi_copy(
     ) {
         return MPI_SUCCESS;
     }
-    memcpy(recvbuf, sendbuf, (size_t)count * badfs_fake_mpi_type_size(datatype));
+    memcpy(recvbuf, sendbuf, (size_t)count * legofs_fake_mpi_type_size(datatype));
     return MPI_SUCCESS;
 }
 
@@ -287,7 +287,7 @@ static inline int MPI_Reduce(
     (void)op;
     (void)root;
     (void)comm;
-    return badfs_fake_mpi_copy(recvbuf, sendbuf, count, datatype);
+    return legofs_fake_mpi_copy(recvbuf, sendbuf, count, datatype);
 }
 static inline int MPI_Allreduce(
     const void *sendbuf,
@@ -299,7 +299,7 @@ static inline int MPI_Allreduce(
 ) {
     (void)op;
     (void)comm;
-    return badfs_fake_mpi_copy(recvbuf, sendbuf, count, datatype);
+    return legofs_fake_mpi_copy(recvbuf, sendbuf, count, datatype);
 }
 static inline int MPI_Gather(
     const void *sendbuf,
@@ -315,7 +315,7 @@ static inline int MPI_Gather(
     (void)recvtype;
     (void)root;
     (void)comm;
-    return badfs_fake_mpi_copy(recvbuf, sendbuf, sendcount, sendtype);
+    return legofs_fake_mpi_copy(recvbuf, sendbuf, sendcount, sendtype);
 }
 static inline int MPI_Get_count(const MPI_Status *status, MPI_Datatype datatype, int *count) {
     (void)datatype;
@@ -337,7 +337,7 @@ static inline int MPI_Error_string(int errorcode, char *string, int *resultlen) 
     return MPI_SUCCESS;
 }
 static inline int MPI_Get_processor_name(char *name, int *resultlen) {
-    const char *n = "badfs-fake-mpi";
+    const char *n = "legofs-fake-mpi";
     strcpy(name, n);
     if (resultlen) *resultlen = (int)strlen(n);
     return MPI_SUCCESS;
@@ -453,7 +453,7 @@ static inline int MPI_Type_free(MPI_Datatype *datatype) {
     return MPI_SUCCESS;
 }
 static inline int MPI_Type_size_x(MPI_Datatype datatype, MPI_Count *size) {
-    *size = (MPI_Count)badfs_fake_mpi_type_size(datatype);
+    *size = (MPI_Count)legofs_fake_mpi_type_size(datatype);
     return MPI_SUCCESS;
 }
 

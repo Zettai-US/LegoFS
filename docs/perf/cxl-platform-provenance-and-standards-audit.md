@@ -284,7 +284,7 @@ IO500 runner 默认关闭，除非命令行明确请求。
 ## 不能掩盖的 recovery authority 边界
 
 当前 runner 把 payload 放在共享 CXL Type 3 region，却把每个 LegoFS server 的 lifecycle WAL
-与 recovery base 放在该 guest 的 `/state/badfs-data`。`/state` 是每个 server 独立的 4 GiB ext2
+与 recovery base 放在该 guest 的 `/state/legofs-data`。`/state` 是每个 server 独立的 4 GiB ext2
 virtio image；所以 metadata `fsync` 的 durable endpoint 是 server-local state disk，不是共享 CXL
 persistence domain。
 

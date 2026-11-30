@@ -123,114 +123,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c08606f8c3cbf4ce6ec8e28fb0014a2c086708fe954eaa885384a6165172e7e8"
 
 [[package]]
-name = "badfs-bench"
-version = "0.1.0"
-dependencies = [
- "badfs-client",
- "badfs-common",
- "libc",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "badfs-client"
-version = "0.1.0"
-dependencies = [
- "badfs-common",
- "badfs-server",
- "env_logger 0.11.10",
- "futures 0.3.32",
- "libc",
- "log",
- "mimalloc-rust",
- "serde",
- "serde_json",
- "tarpc",
- "tokio",
- "tokio-serde",
-]
-
-[[package]]
-name = "badfs-common"
-version = "0.1.0"
-dependencies = [
- "bincode",
- "bytes 1.11.1",
- "dashmap",
- "env_logger 0.9.3",
- "futures 0.3.32",
- "libc",
- "log",
- "once_cell",
- "opentelemetry",
- "rand",
- "regex",
- "serde",
- "serde_bytes",
- "serde_json",
- "sha2",
- "sharded-slab",
- "tarpc",
- "thiserror",
- "tokio",
- "tokio-io",
- "tokio-util",
- "tracing",
- "tracing-opentelemetry",
- "tracing-subscriber",
- "zerocopy 0.6.6",
-]
-
-[[package]]
-name = "badfs-fuzz"
-version = "0.1.0"
-dependencies = [
- "arbitrary",
- "badfs-client",
- "badfs-common",
- "badfs-server",
- "futures 0.3.32",
- "once_cell",
- "tokio",
-]
-
-[[package]]
-name = "badfs-intercept"
-version = "0.1.0"
-dependencies = [
- "badfs-client",
- "badfs-common",
- "ctor",
- "env_logger 0.9.3",
- "libc",
- "log",
- "mimalloc-rust",
- "once_cell",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "badfs-server"
-version = "0.1.0"
-dependencies = [
- "badfs-client",
- "badfs-common",
- "bincode",
- "env_logger 0.9.3",
- "futures 0.3.32",
- "libc",
- "log",
- "serde",
- "serde_json",
- "sha2",
- "tarpc",
- "tokio",
- "tokio-serde",
-]
-
-[[package]]
 name = "bincode"
 version = "1.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -692,6 +584,114 @@ name = "lazy_static"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
+
+[[package]]
+name = "legofs-bench"
+version = "0.1.0"
+dependencies = [
+ "legofs-client",
+ "legofs-common",
+ "libc",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "legofs-client"
+version = "0.1.0"
+dependencies = [
+ "env_logger 0.11.10",
+ "futures 0.3.32",
+ "legofs-common",
+ "legofs-server",
+ "libc",
+ "log",
+ "mimalloc-rust",
+ "serde",
+ "serde_json",
+ "tarpc",
+ "tokio",
+ "tokio-serde",
+]
+
+[[package]]
+name = "legofs-common"
+version = "0.1.0"
+dependencies = [
+ "bincode",
+ "bytes 1.11.1",
+ "dashmap",
+ "env_logger 0.9.3",
+ "futures 0.3.32",
+ "libc",
+ "log",
+ "once_cell",
+ "opentelemetry",
+ "rand",
+ "regex",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "sha2",
+ "sharded-slab",
+ "tarpc",
+ "thiserror",
+ "tokio",
+ "tokio-io",
+ "tokio-util",
+ "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
+ "zerocopy 0.6.6",
+]
+
+[[package]]
+name = "legofs-fuzz"
+version = "0.1.0"
+dependencies = [
+ "arbitrary",
+ "futures 0.3.32",
+ "legofs-client",
+ "legofs-common",
+ "legofs-server",
+ "once_cell",
+ "tokio",
+]
+
+[[package]]
+name = "legofs-intercept"
+version = "0.1.0"
+dependencies = [
+ "ctor",
+ "env_logger 0.9.3",
+ "legofs-client",
+ "legofs-common",
+ "libc",
+ "log",
+ "mimalloc-rust",
+ "once_cell",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "legofs-server"
+version = "0.1.0"
+dependencies = [
+ "bincode",
+ "env_logger 0.9.3",
+ "futures 0.3.32",
+ "legofs-client",
+ "legofs-common",
+ "libc",
+ "log",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tarpc",
+ "tokio",
+ "tokio-serde",
+]
 
 [[package]]
 name = "libc"

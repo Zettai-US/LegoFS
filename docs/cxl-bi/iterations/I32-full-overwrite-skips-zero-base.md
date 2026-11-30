@@ -36,4 +36,4 @@ writer-persisted、persist-before-publish、已有 generation COW 和 BI reclaim
 
 - 单测覆盖完整覆盖、partial head/tail 和已有 generation；
 - 三次 E2E 均通过数据 verifier、lifecycle/BI 和进程清理检查；
-- Blob、staged、legacy payload、timeout、protocol/delivery/server-copy error 和 forbidden BadFS forward 为 0。
+- Blob、staged、legacy payload、timeout、protocol/delivery/server-copy error 和 forbidden LegoFS forward 为 0。

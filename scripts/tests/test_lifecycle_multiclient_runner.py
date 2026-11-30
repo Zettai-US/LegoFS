@@ -358,7 +358,7 @@ def concurrency_fixture(root: Path, *, overlap_winner: int = 0):
         for entry in overlap_participants
     ]
     summary = {
-        "concurrency_schema_version": "badfs.lifecycle.concurrency.v1",
+        "concurrency_schema_version": "legofs.lifecycle.concurrency.v1",
         "concurrency_trace": "concurrency-trace.jsonl",
         "concurrency_witnesses": [
             {

@@ -1,4 +1,4 @@
-# BadFS Completeness — Design
+# LegoFS Completeness — Design
 
 Date: 2026-05-18
 
@@ -16,7 +16,7 @@ client/server protocol that the rest of the code already builds on.
 
 ## Architecture
 
-### 1. Hardware CXL backend (`badfs-server`)
+### 1. Hardware CXL backend (`legofs-server`)
 
 Introduce a `BlockBackend` trait that owns the contents of `FabricBlockHandle`s.
 
@@ -37,7 +37,7 @@ Implementations:
 
 - `InMemoryBackend` — wraps the current `Vec<Block>` model.
 - `MmapFileBackend` — backs each window with a sparse memory-mapped file in
-  `BADFS_DATA_DIR`. Reads/writes go through the mapping; `flush` calls `msync`.
+  `LEGOFS_DATA_DIR`. Reads/writes go through the mapping; `flush` calls `msync`.
 - `CxlDaxBackend` — opens a DAX device or pre-allocated file (e.g.
   `/dev/dax0.0`, `/sys/bus/cxl/...`, or any user-supplied path), `mmap`s it
   once, and partitions it into fixed-size windows. The device path is surfaced
@@ -47,11 +47,11 @@ Implementations:
 The choice is driven by env vars:
 
 ```
-BADFS_BACKEND=memory|mmap|cxl     # default: memory
-BADFS_DATA_DIR=/var/lib/badfs     # mmap backend
-BADFS_CXL_DEVICE=/dev/dax0.0      # cxl backend
-BADFS_CXL_POOL_SIZE=4G            # cxl backend
-BADFS_CXL_WINDOW_SIZE=64M         # cxl backend
+LEGOFS_BACKEND=memory|mmap|cxl     # default: memory
+LEGOFS_DATA_DIR=/var/lib/legofs     # mmap backend
+LEGOFS_CXL_DEVICE=/dev/dax0.0      # cxl backend
+LEGOFS_CXL_POOL_SIZE=4G            # cxl backend
+LEGOFS_CXL_WINDOW_SIZE=64M         # cxl backend
 ```
 
 Clients receive the device path in `FabricSession`; if they can `mmap` it
@@ -61,7 +61,7 @@ they fall back to the existing RPC, so nothing regresses on hosts without CXL.
 
 ### 2. Persistence
 
-Two persistent stores, both rooted at `BADFS_DATA_DIR`:
+Two persistent stores, both rooted at `LEGOFS_DATA_DIR`:
 
 - **Metadata WAL + snapshot.** Per-server `metadata.wal` is an append-only
   bincode-framed log of `MetaOp` records (`CreateFile`, `CreateDir`,
@@ -80,7 +80,7 @@ On startup, before the tarpc listener binds:
 
 1. Load `metadata.snap` if present.
 2. Replay `metadata.wal`. Each record is idempotent.
-3. For `MmapFileBackend`, scan `BADFS_DATA_DIR/blocks/` and re-attach each
+3. For `MmapFileBackend`, scan `LEGOFS_DATA_DIR/blocks/` and re-attach each
    `window_id -> path` pair from the metadata snapshot.
 4. For `CxlDaxBackend`, the persistent window directory lives in a small
    header at the start of the CXL pool: `[magic][version][window_count]` then
@@ -152,24 +152,24 @@ accept eager deletion, matching most distributed FS prototypes).
 
 ## Components
 
-- `badfs-common/src/backend.rs` — new `BlockBackend` trait and three impls.
-- `badfs-common/src/persistence.rs` — new WAL + snapshot.
-- `badfs-common/src/cred.rs` — `Cred` type.
-- `badfs-common/src/metadata/metadata.rs` — extended `Metadata`.
-- `badfs-common/src/rpc.rs` — new RPC surface (rename, truncate, chmod, …)
+- `legofs-common/src/backend.rs` — new `BlockBackend` trait and three impls.
+- `legofs-common/src/persistence.rs` — new WAL + snapshot.
+- `legofs-common/src/cred.rs` — `Cred` type.
+- `legofs-common/src/metadata/metadata.rs` — extended `Metadata`.
+- `legofs-common/src/rpc.rs` — new RPC surface (rename, truncate, chmod, …)
   with `Cred`.
-- `badfs-common/src/fabric.rs` — `FabricSession.device_path: Option<String>`
+- `legofs-common/src/fabric.rs` — `FabricSession.device_path: Option<String>`
   and `block_byte_offset: u64` on `FabricBlockHandle`.
-- `badfs-server/src/rpc.rs` — switch storage to backend + persistence.
-- `badfs-server/src/main.rs` — backend selection from env vars; recovery on
+- `legofs-server/src/rpc.rs` — switch storage to backend + persistence.
+- `legofs-server/src/main.rs` — backend selection from env vars; recovery on
   startup.
-- `badfs-client/src/lib.rs` — pass `Cred`, handle new syscalls, optional
+- `legofs-client/src/lib.rs` — pass `Cred`, handle new syscalls, optional
   client-side CXL mmap.
 
 ## Data flow
 
 ```
-syscall -> badfs-intercept -> badfs-client::syscall
+syscall -> legofs-intercept -> legofs-client::syscall
   -> build Cred + locate server
   -> rpc(..., cred, args)
   -> server: enforce perms, append WAL, mutate metadata
@@ -192,8 +192,8 @@ syscall -> badfs-intercept -> badfs-client::syscall
 - Unit tests for `Metadata` time fields, `Cred` permission decisions, WAL
   round-trip, and `MmapFileBackend` durability across reopen.
 - Integration: existing benchmark continues to pass against the
-  `mmap` backend in `BADFS_DATA_DIR=$(mktemp -d)`.
-- CXL backend is exercised by pointing `BADFS_CXL_DEVICE` at a
+  `mmap` backend in `LEGOFS_DATA_DIR=$(mktemp -d)`.
+- CXL backend is exercised by pointing `LEGOFS_CXL_DEVICE` at a
   file-backed pool (`fallocate -l 1G /tmp/cxl.pool`); the same code path
   is what runs against a real `/dev/dax*`.
 

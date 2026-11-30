@@ -6,7 +6,7 @@
 
 **Architecture:** A typed fresh-pool authorization permits a provisioner-proven zero range to be formatted from a bounded superblock read without scanning unused descriptors. Recovery invalidates only publication slots reachable from recovered durable state and live backend descriptors. `SmallSegmentPool` stores only claimed segments and lazily materializes their cell state, so startup and clone cost scale with durable/reachable work rather than configured cell capacity.
 
-**Tech Stack:** Rust, `badfs-common`, `badfs-server`, shell/Python guest and IO500 runners, QEMU RISC-V CXL Type-3, existing CXLMemSim BI functional platform.
+**Tech Stack:** Rust, `legofs-common`, `legofs-server`, shell/Python guest and IO500 runners, QEMU RISC-V CXL Type-3, existing CXLMemSim BI functional platform.
 
 **Spec:** `components/legofs/docs/superpowers/specs/2026-09-01-legofs-packed-small-segment-design.md`
 
@@ -28,11 +28,11 @@
 ### Task 1: Typed layout-v7 fresh-format authorization
 
 **Files:**
-- Modify: `components/legofs/badfs-common/src/backend.rs`
-- Modify: `components/legofs/badfs-server/src/rpc.rs`
+- Modify: `components/legofs/legofs-common/src/backend.rs`
+- Modify: `components/legofs/legofs-server/src/rpc.rs`
 - Modify: `guest/legofs_io500_init.sh`
 - Modify: `components/legofs/scripts/run_lifecycle_io500.py`
-- Test: `components/legofs/badfs-common/src/backend.rs`
+- Test: `components/legofs/legofs-common/src/backend.rs`
 - Test: `components/legofs/scripts/tests/test_lifecycle_io500_runner.py`
 - Test: `tests/test_legofs_io500_runtime.py`
 
@@ -45,7 +45,7 @@
 - [ ] Add a failing test proving wrong range, wrong geometry digest, zero generation, or a nonzero/torn header is rejected rather than overwritten.
 - [ ] Implement the fixed-width authorization and validate it before writing any header byte.
 - [ ] Replace the v7 `metadata.iter().any(...)` path with the authorization check; retain bounded header/geometry validation and the existing header persistence cut.
-- [ ] Parse a strict server-side functional-model provisioning flag, allow it only for explicit `BADFS_START_MODE=genesis`, and pass `OpenExisting` for clean restart.
+- [ ] Parse a strict server-side functional-model provisioning flag, allow it only for explicit `LEGOFS_START_MODE=genesis`, and pass `OpenExisting` for clean restart.
 - [ ] Make the QEMU guest PID 1 explicitly export genesis plus functional fresh provisioning only for the first process; clear the flag before every clean-restart successor.
 - [ ] Make the file-backed lifecycle runner set the same functional evidence only because it creates a fresh, run-owned pool file.
 - [ ] Run focused Rust and Python tests and verify the new negative cases fail closed.
@@ -53,10 +53,10 @@
 ### Task 2: Reachability-bounded publication invalidation
 
 **Files:**
-- Modify: `components/legofs/badfs-common/src/backend.rs`
-- Modify: `components/legofs/badfs-common/src/lifecycle.rs`
-- Test: `components/legofs/badfs-common/src/backend.rs`
-- Test: `components/legofs/badfs-common/src/lifecycle.rs`
+- Modify: `components/legofs/legofs-common/src/backend.rs`
+- Modify: `components/legofs/legofs-common/src/lifecycle.rs`
+- Test: `components/legofs/legofs-common/src/backend.rs`
+- Test: `components/legofs/legofs-common/src/lifecycle.rs`
 
 **Interfaces:**
 - Produces: backend invalidation of currently live general descriptor slots only.
@@ -74,10 +74,10 @@
 ### Task 3: Sparse, lazily materialized `SmallSegmentPool`
 
 **Files:**
-- Modify: `components/legofs/badfs-common/src/small_segment.rs`
-- Modify: `components/legofs/badfs-common/src/lifecycle.rs`
-- Test: `components/legofs/badfs-common/src/small_segment.rs`
-- Test: `components/legofs/badfs-common/src/lifecycle.rs`
+- Modify: `components/legofs/legofs-common/src/small_segment.rs`
+- Modify: `components/legofs/legofs-common/src/lifecycle.rs`
+- Test: `components/legofs/legofs-common/src/small_segment.rs`
+- Test: `components/legofs/legofs-common/src/lifecycle.rs`
 
 **Interfaces:**
 - Produces: a sparse map of claimed segments plus a monotonic unclaimed cursor/reusable set.
@@ -94,12 +94,12 @@
 ### Task 4: Startup work accounting and capacity-scaling regression gates
 
 **Files:**
-- Modify: `components/legofs/badfs-common/src/backend.rs`
-- Modify: `components/legofs/badfs-common/src/lifecycle.rs`
-- Modify: `components/legofs/badfs-server/src/rpc.rs`
+- Modify: `components/legofs/legofs-common/src/backend.rs`
+- Modify: `components/legofs/legofs-common/src/lifecycle.rs`
+- Modify: `components/legofs/legofs-server/src/rpc.rs`
 - Modify: `scripts/legofs_io500.py`
-- Test: `components/legofs/badfs-common/src/backend.rs`
-- Test: `components/legofs/badfs-common/src/lifecycle.rs`
+- Test: `components/legofs/legofs-common/src/backend.rs`
+- Test: `components/legofs/legofs-common/src/lifecycle.rs`
 - Test: `tests/test_legofs_io500_runtime.py`
 
 **Interfaces:**

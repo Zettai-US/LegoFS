@@ -1,11 +1,11 @@
 [workspace]
 members = [
-    "badfs-server",
-    "badfs-client",
-    "badfs-intercept",
-    "badfs-common",
-    "badfs-fuzz",
-    "badfs-bench",
+    "legofs-server",
+    "legofs-client",
+    "legofs-intercept",
+    "legofs-common",
+    "legofs-fuzz",
+    "legofs-bench",
 ]
 resolver = "2"
 [profile.release]

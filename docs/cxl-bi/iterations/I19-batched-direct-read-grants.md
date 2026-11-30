@@ -33,14 +33,14 @@ extent 的普通读取。payload 始终走 CXL/DAX，没有新增 Blob、staging
 唯一源码、构建和运行工作树是 `${REMOTE_SOURCE}`；平台位于
 `${SOURCE_ROOT}/platform/CXLMemSim-riscv`。旧 `${SOURCE_ROOT}` 未参与源码、构建或运行。
 
-- `badfs-client`：41 个测试通过，2 个显式 ignored；
-- `badfs-common`：202/202 通过，新增 present/hole、连续 lease ID、批量释放、重复 range 拒绝测试；
-- `badfs-server`：38/38 通过；multiclient history 3/3、process crash 2/2、retired lifecycle 2/2 通过；
+- `legofs-client`：41 个测试通过，2 个显式 ignored；
+- `legofs-common`：202/202 通过，新增 present/hole、连续 lease ID、批量释放、重复 range 拒绝测试；
+- `legofs-server`：38/38 通过；multiclient history 3/3、process crash 2/2、retired lifecycle 2/2 通过；
 - remote 完整 RISC-V guest/platform build 成功；
 - 三次 10-client QEMU + MPI + CXLMemSim SSD-stream + BI E2E 均 `status=passed`；
 - 三次 verifier 均通过数据完整性；固定 160-record smoke 因不足官方 stonewall 按预期标为 `INVALID`，
   不作为正式 IO500 score；
-- 每次 forbidden BadFS forward、Blob/staging/legacy payload、checksum scan、timeout、protocol error、
+- 每次 forbidden LegoFS forward、Blob/staging/legacy payload、checksum scan、timeout、protocol error、
   delivery failure 和 server-copy failure均为 0；
 - 每次结束后 active read lease、pending operation、quarantine、active binding 和残留进程均为 0。
 

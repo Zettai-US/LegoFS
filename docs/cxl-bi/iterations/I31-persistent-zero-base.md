@@ -51,7 +51,7 @@ tiny 使用 1 秒 stonewall，各 phase 工作量会变化，因此这里只用�
 
 ## 正确性
 
-- `badfs-common` 213/213，`badfs-client` 43/43（另 2 个显式忽略）；
+- `legofs-common` 213/213，`legofs-client` 43/43（另 2 个显式忽略）；
 - 新用例证明 partial new range 可直接 publish/recover；stale client hint 遇到已有 generation 必须保留旧
   COW base；无 writer fence 的 hint 必须被忽略；
 - 三轮 hard-smoke 和一轮 tiny 均 `status=passed`，IO500 integrity verifier 通过；缩时 smoke 按设计为

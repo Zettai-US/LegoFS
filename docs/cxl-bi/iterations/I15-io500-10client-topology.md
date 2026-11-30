@@ -73,7 +73,7 @@ IOR 项单位是 GiB/s；MDTest、find 和 mdworkbench 项单位是 kIOPS。
 两轮均满足：
 
 - 10/10 rank 有独立、非空 syscall census，22 个 phase 全部执行；
-- `forbidden_badfs_forward=0`；
+- `forbidden_legofs_forward=0`；
 - Blob/staging/legacy payload operation 和 payload checksum scan 均为 0；
 - data persist -> state persist -> publication 顺序仍由 lifecycle verifier 检查；
 - final pending operation、pending arena slot、quarantine、direct mapping 均为 0；

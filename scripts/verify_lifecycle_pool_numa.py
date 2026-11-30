@@ -295,7 +295,7 @@ def build_verdict(
     )
     verdict.update(
         {
-            "schema_version": "badfs.lifecycle.pool-numa-placement.v1",
+            "schema_version": "legofs.lifecycle.pool-numa-placement.v1",
             "path": str(path),
             "geometry": geometry,
             "page_size": os.sysconf("SC_PAGE_SIZE"),

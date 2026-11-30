@@ -37,16 +37,16 @@ and reproducibility authorities.
 
 ## Production Blob Lifecycle Refinement
 
-`badfs-common/src/lifecycle.rs` implements the same state vocabulary over a
+`legofs-common/src/lifecycle.rs` implements the same state vocabulary over a
 server-owned file-backed `BlockBackend`. The opt-in tarpc surface moves payloads
 as `Blob`; it exposes no client mapping or raw backend offset. Enable it with a
-durable `BADFS_DATA_DIR` plus `BADFS_LIFECYCLE_BLOB=1`. Process-exit failpoints
-additionally require `BADFS_LIFECYCLE_FAILPOINTS=1` and are intended only for
+durable `LEGOFS_DATA_DIR` plus `LEGOFS_LIFECYCLE_BLOB=1`. Process-exit failpoints
+additionally require `LEGOFS_LIFECYCLE_FAILPOINTS=1` and are intended only for
 the dedicated harness.
 
 The canonical production contract is `lifecycle-contract.json`. Run
 `scripts/run_lifecycle_blob_crash_matrix.py` with the built
-`badfs-lifecycle-harness` binary to execute the named crash/restart matrix,
+`legofs-lifecycle-harness` binary to execute the named crash/restart matrix,
 check every JSONL trace, reject the `publish_before_persist` mutant, render the
 three offline HTML views, and seal the result files with SHA-256 hashes. This
 proves only the software/file-backed/no-mmap predecessor; it does not enable or

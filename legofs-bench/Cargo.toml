@@ -1,0 +1,11 @@
+[package]
+name = "legofs-bench"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+legofs-client = { path = "../legofs-client" }
+legofs-common = { path = "../legofs-common" }
+libc = "0.2"
+serde_json = "1.0"
+tokio = { version = "1.0", features = ["macros", "rt", "time"] }
